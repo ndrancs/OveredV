@@ -3,6 +3,21 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.5-beta] - 2026-12-13
+
+### ACV Metallic Setup Wizard Redesign, Usability Fixes & Windows Launch Parity
+- **ACV Metallic Setup Wizard (`port/overedv_setup_gui.cpp`):**
+  - Redesigned the native SDL2 first-run Setup & Recompiler Wizard across all 4 views (`Configure`, `Building`, `Done`, `Error`) to match the `v0.3.4` Launcher/Overlay: vertical steel bezel gradient + technical blueprint grid, burnt-amber metallic `V` emblem, split-horizon 2-band gunmetal cards with status-colored left accent bars, sapphire-cyan hover & controller focus frames with left-edge orange chevron, burnt-amber metallic primary action buttons, crimson cancel button, and a beveled amber progress bar with active step highlight.
+  - Added a **`RESET`** button to clear manual path overrides back to auto-detection, unified `SCANNING` badges & clean all-card messaging if scan/Python bootstrap fails, cleared stale step progress labels on step transitions, clarified `Step ETA` vs overall percentage, and preserved source-line colors across wrapped build log lines.
+  - Improved drag-and-drop & firmware guidance: recognizes `.prx` / `.sprx` files and `libsre.prx` directories, intercepts `PS3UPDAT.PUP` drops with clear RPCS3 `Install Firmware` guidance instead of overwriting the game path, updates the Firmware card subtitle (`libsre.sprx`, `libspurs_jq.sprx` + optional `flashMP3.pic`), adds RPCS3 file filters, locks the save-import checkbox while busy with hover/gamepad focus framing, auto-clears the expired 3 s Esc/B exit hint, and fixes mutex guards on `import_save` and file-picker overrides.
+- **Windows Launch & Relaunch Parity (`port/overedv_setup_gui.cpp`):**
+  - Scrubbed launcher-owned `ACV_JQ_NATIVE` / `ACV_LAUNCHER_JQ_NATIVE` on Windows auto-update relaunch, set `LC_NUMERIC=C`, added `PS3_DEV_FLASH` fallback, and aligned optional DLC `.rap` lookup across all 3 canonical paths (`exdata/`, `dev_hdd0/home/00000001/exdata/`, and `RPCS3_DIR`).
+- **Documentation & Issue Template Sync (`README.md`, `docs/`, `.github/ISSUE_TEMPLATE/bug_report.yml`):**
+  - Fixed setup build log path references (`setup/build.log`), firmware MP3 module name (`flashMP3.pic`), patch range (`0001..0088`), 4-blade launcher / 4-page overlay docs, RPCS3 `Enable UPNP` step, and World Mode autonomous season / 5-boss documentation.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.4-beta] - 2026-12-12
 
 ### ACV Menu Aesthetics, Dedicated In-Game Controls, Controller Tooltips, Top Radar Map & Server MOTD

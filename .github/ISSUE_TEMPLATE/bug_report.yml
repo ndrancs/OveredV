@@ -14,8 +14,8 @@ body:
     id: version
     attributes:
       label: OveredV Version
-      description: Release tag or git commit (e.g. `v0.3.4-beta`)
-      placeholder: "v0.3.4-beta"
+      description: Release tag or git commit (e.g. `v0.3.5-beta`)
+      placeholder: "v0.3.5-beta"
     validations:
       required: true
 

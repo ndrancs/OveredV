@@ -49,7 +49,7 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 4 — Extended PC & Community Vanilla+ QoL (`v0.2.4-beta` .. `v0.3.4-beta`) — SHIPPED
+## Wave 4 — Extended PC & Community Vanilla+ QoL (`v0.2.4-beta` .. `v0.3.5-beta`) — SHIPPED
 
 - **Native 16:10 (Steam Deck `1280×800`) & Ultrawide (`21:9` / `32:9`) Hor+ Support + Custom FOV Slider:** **SHIPPED** (`port/acv_camera.{h,cpp}`, sniper-scope taper, aspect-preserving FMV/cutscene framing, ultrawide HUD/emblem fixes).
 - **Keybind Remapping UI + Custom Saveable Control Schemes + `AC6 Modern` Preset + Independent Sniper/Zoom Sensitivity:** **SHIPPED** (`port/acv_input.{h,cpp}`, `port/acv_menu.cpp`).
