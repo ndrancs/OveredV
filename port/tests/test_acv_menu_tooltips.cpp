@@ -88,6 +88,9 @@ int main()
     for (int st = 0; st < 5; ++st) {
         check_tip(ACT_SETTINGS_TAB, st, false, "TAB");
     }
+    for (int bl = 0; bl < 4; ++bl) {
+        check_tip(ACT_BLADE, bl, false, "MODE");
+    }
 
     /* Unknown / ACT_NONE returns invalid (empty) tooltip cleanly. */
     assert(!menu_action_tooltip(ACT_NONE, 0, true).valid());

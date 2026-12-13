@@ -506,10 +506,29 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "", false, false };
 
     /* ---- Launcher Play Modes, MOTD & Saves ---- */
+    case ACT_BLADE:
+        if (param == 0) {
+            return { "MODE", "OVERED (ACCOUNT + 1 WORLD SAVE)",
+                     "Sign in for RPCS3 crossplay, Friends & World Mode. World Mode binds 1 save/account.",
+                     "Don't mix local saves across PCs; clone to [INDEP] before testing builds.", true, false };
+        }
+        if (param == 1) {
+            return { "MODE", "INDEPENDENT (NO LOGIN, MULTI-SAVE)",
+                     "Zero-account IP-masked Free Battle lobbies with unlimited local saves & PvP clones.",
+                     "Independent saves never sync to World Mode and cannot overwrite server progress.", false, false };
+        }
+        if (param == 2) {
+            return { "MODE", "OFFLINE (NO LOGIN, MULTI-SAVE)",
+                     "Zero network traffic. Freely create, switch, or clone multiple local save profiles.",
+                     "World saves can be played or cloned offline without touching server progress.", false, false };
+        }
+        return { "MODE", "SETTINGS & SAVE PROFILES",
+                 "Configure Display, Controls, Aim/Reticle, Save Profiles (.zip/share codes) & System.",
+                 "Select to expand full launcher settings.", false, false };
     case ACT_TOGGLE_WORLD_MODE:
-        return { "NEXT LAUNCH", "WORLD MODE (BETA)",
-                 "Connects to ACVSV World Server for Teams, Conquest Territory War & World Bosses.",
-                 "Each account binds one [WORLD] save; launch guards protect local progress.", false, false };
+        return { "NEXT LAUNCH", "WORLD MODE",
+                 "Teams, Conquest & World Bosses. Binds 1 server-synced [WORLD] save per account.",
+                 "Don't share 1 account across different local saves; clone to [INDEP] to experiment.", true, false };
     case ACT_LAUNCH:
         return { "ACTION", "LAUNCH ARMORED CORE V",
                  "Saves all settings and boots Armored Core V in the selected network mode.",
@@ -554,7 +573,7 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         if (param == 0) return { "TAB", "DISPLAY SETTINGS", "Window mode, monitor, resolution, aspect, FOV, graphics presets, VSync & audio.", "", false, false };
         if (param == 1) return { "TAB", "CONTROLS SETTINGS", "Control schemes, KB+M, Gyro, Button Glyphs, and live key/gamepad rebinding.", "", false, false };
         if (param == 2) return { "TAB", "AIM & RETICLE", "Mouse aim mode, reticle style, sensitivity, zoom, elasticity, deadzone & curve.", "", false, false };
-        if (param == 3) return { "TAB", "SAVE PROFILES", "Switch, clone, backup (.zip), create PvP saves, and share AC/Emblem codes.", "", false, false };
+        if (param == 3) return { "TAB", "SAVE PROFILES", "OVERED World = 1 synced save/account. Independent & Offline = unlimited local saves.", "Clone, backup (.zip), create PvP saves, and import/export AC & Emblem codes.", false, false };
         return { "TAB", "SYSTEM SETTINGS", "Portable mode, Geometry Job Threads, SPURS, file folders, updates & bug reports.", "", false, false };
     default:
         return {};

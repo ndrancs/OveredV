@@ -4782,18 +4782,22 @@ void draw_update_pill(const DrawCtx &d, float x, float y, float w, float h, int 
 void draw_world_mode_bar(const DrawCtx &d, float x, float y, float w)
 {
     bool pad = false;
-    const bool hover = d.add_focus_hit(x, y, w, 44, ACT_TOGGLE_WORLD_MODE, 0, 0, false, &pad);
+    const bool hover = d.add_focus_hit(x, y, w, 46, ACT_TOGGLE_WORLD_MODE, 0, 0, false, &pad);
     const bool on = g_menu.cfg.world_mode;
-    d.acv_gloss_bar(x, y, w, 44, on, hover, true);
+    d.acv_gloss_bar(x, y, w, 46, on, hover, true);
     if (on && !hover)
-        d.border(x, y, w, 44, 1.0f, kOlOr);
-    d.text(x + 14, y + 14, .95f, hover ? 0xFFF8F0FFu : kOlFg, "WORLD MODE (BETA)", w - 140);
-    d.text(x + w - 106, y + 15, .85f, on ? kOlOr : kOlMuted, on ? "ON" : "OFF", 36);
-    d.rect(x + w - 64, y + 11, 52, 22, on ? kOlOrBg : 0x070B10FFu);
-    d.border(x + w - 64, y + 11, 52, 22, 1, on ? kOlOr : kOlLineHi);
-    d.rect(x + w - (on ? 32 : 60), y + 13, 18, 18, on ? kOlOr : kOlDim);
+        d.border(x, y, w, 46, 1.0f, kOlOr);
+    d.text(x + 14, y + 6, .92f, hover ? 0xFFF8F0FFu : kOlFg, "WORLD MODE", w - 130);
+    d.text(x + 14, y + 26, .72f, on ? kColTitleOrange : kOlMuted,
+           on ? "1 synced save per account - don't mix saves across PCs"
+              : "OFF (Free Battle only) - ON binds 1 synced save per account",
+           w - 130);
+    d.text(x + w - 106, y + 16, .85f, on ? kOlOr : kOlMuted, on ? "ON" : "OFF", 36);
+    d.rect(x + w - 64, y + 12, 52, 22, on ? kOlOrBg : 0x070B10FFu);
+    d.border(x + w - 64, y + 12, 52, 22, 1, on ? kOlOr : kOlLineHi);
+    d.rect(x + w - (on ? 32 : 60), y + 14, 18, 18, on ? kOlOr : kOlDim);
     if (pad)
-        d.draw_focus_frame(x, y, w, 44);
+        d.draw_focus_frame(x, y, w, 46);
 }
 
 void draw_profile_row(const DrawCtx &d, float x, float y, float w, float h, const acv::SaveProfileInfo &p,
@@ -5139,7 +5143,8 @@ void draw_blade_settings(const DrawCtx &d)
         d.acv_button(508, 406, 152, 30, "NEXT SAVES",    ACT_PROFILE_SCROLL,   6, 0, .80f, 14);
 
         d.text(28, 448, .80f, kOlMuted, "Backups save to backups/*.zip (IMPORT restores clipboard .zip or newest).", 632);
-        d.text(28, 470, .80f, kOlMuted, "One [WORLD] save per account. [INDEP] saves never sync.", 632);
+        d.text(28, 470, .80f, kColTitleOrange,
+               "OVERED World = 1 synced save/account.  INDEPENDENT & OFFLINE = unlimited local saves.", 632);
     }
     else
     {
@@ -5351,28 +5356,64 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
         if (!expanded)
         {
             c.opacity = std::clamp((320.f - b.w) / 48.f, 0.f, 1.f);
+            auto draw_rule_pill = [&](float px, float py, float pw, const char *txt, uint32_t col, uint32_t bg)
+            {
+                c.rect(px, py, pw, 22.f, bg);
+                c.border(px, py, pw, 22.f, 1.0f, col);
+                c.rect(px + 1.f, py + 1.f, 3.f, 20.f, col);
+                c.text(px + 9.f, py + 5.f, .76f, col, txt, pw - 14.f);
+            };
             if (i == 0)
             {
                 /* Anchor world map at the TOP of the collapsed OVERED blade too! */
                 draw_blade_map(c, 1, 33, b.w - 2, 134, map_enabled, true);
                 draw_v_chevron(c, b.w / 2, 54, 2);
-                c.text(16, 178, .9f, kOlFg,
+                c.text(16, 176, .9f, kOlFg,
                        g_menu.cfg.rpcn_verified ? g_menu.cfg.rpcn_username.c_str() : "NOT SIGNED IN",
                        b.w - 32);
-                c.text(16, 206, .8f, kOlMuted, badge.c_str(), b.w - 32);
-                c.text(16, 244, .85f, g_menu.cfg.world_mode ? kColTitleOrange : kOlMuted,
-                       g_menu.cfg.world_mode ? "WORLD MODE ON" : "WORLD MODE OFF",
+                draw_rule_pill(16, 204, b.w - 32, "ACCOUNT LOGIN REQUIRED", kColTitleOrange, kOlOrBg);
+                draw_rule_pill(16, 232, b.w - 32, "1 WORLD SAVE PER ACCOUNT", kColTitleOrange, kOlOrBg);
+                c.text(16, 266, .85f, g_menu.cfg.world_mode ? kColTitleOrange : kOlMuted,
+                       g_menu.cfg.world_mode ? "WORLD MODE: ON" : "WORLD MODE: OFF",
                        b.w - 32);
+                c.text(16, 290, .78f, kOlDim, "Crossplay: OveredV + RPCS3", b.w - 32);
+                c.text(16, 310, .78f, kOlDim, "Server-synced World progress", b.w - 32);
+                c.rect(16, 338, b.w - 32, 1, kOlLineSub);
+                c.text(16, 348, .75f, kOlDim, "ACTIVE SAVE", b.w - 32);
+                c.text(16, 366, .8f, kOlMuted, badge.c_str(), b.w - 32);
+            }
+            else if (i == 1)
+            {
+                c.text(16, 44, 2, kOlFg, titles[i], b.w - 32);
+                draw_rule_pill(16, 88, b.w - 32, "NO LOGIN NEEDED", kOlCy, kOlCyBg);
+                draw_rule_pill(16, 116, b.w - 32, "MULTIPLE SAVES OK", kOlCy, kOlCyBg);
+                c.text(16, 150, .82f, kOlFg,
+                       g_menu.indep_submode ? "CUSTOM / LAN SERVER" : "OFFICIAL RELAY (IP-MASKED)",
+                       b.w - 32);
+                c.text(16, 174, .78f, kOlMuted, "Freely switch local saves", b.w - 32);
+                c.text(16, 194, .78f, kOlMuted, "or PvP-Ready clones.", b.w - 32);
+                c.text(16, 218, .78f, kOlDim, "Never syncs or overwrites", b.w - 32);
+                c.text(16, 238, .78f, kOlDim, "OVERED World saves.", b.w - 32);
+                c.rect(16, 266, b.w - 32, 1, kOlLineSub);
+                c.text(16, 276, .75f, kOlDim, "ACTIVE SAVE", b.w - 32);
+                c.text(16, 294, .82f, kOlCy, badge.c_str(), b.w - 32);
+            }
+            else if (i == 2)
+            {
+                c.text(16, 44, 2, kOlFg, titles[i], b.w - 32);
+                draw_rule_pill(16, 88, b.w - 32, "NO LOGIN  -  LOCAL ONLY", kOlMuted, 0x101822CCu);
+                c.text(16, 118, .82f, kOlCy, "Multiple local saves & clones", b.w - 32);
+                c.text(16, 140, .78f, kOlDim, "Zero network traffic", b.w - 32);
+                c.rect(16, 166, b.w - 32, 1, kOlLineSub);
+                c.text(16, 176, .8f, kOlMuted, badge.c_str(), b.w - 32);
             }
             else
             {
                 c.text(16, 44, 2, kOlFg, titles[i], b.w - 32);
-                c.text(16, 92, .85f, kOlMuted,
-                       i == 1   ? (g_menu.indep_submode ? "CUSTOM / LAN" : "OFFICIAL RELAY")
-                       : i == 2 ? "NETWORK: NONE"
-                                : "LIVE SETTINGS",
-                       b.w - 32);
-                c.text(16, 116, .85f, kOlMuted, badge.c_str(), b.w - 32);
+                c.text(16, 92, .85f, kOlMuted, "LIVE SETTINGS & SAVES", b.w - 32);
+                c.text(16, 116, .82f, kOlMuted, badge.c_str(), b.w - 32);
+                c.text(16, 144, .78f, kOlDim, "Display, Controls, Aim,", b.w - 32);
+                c.text(16, 164, .78f, kOlDim, "Save Profiles & Backups", b.w - 32);
             }
             continue;
         }
@@ -5389,10 +5430,11 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
             draw_blade_map(c, 1, 33, 686, 228, map_enabled, true);
             draw_v_chevron(c, 344, 46, 4);
             {
-                const char *tag = "ARMORED CORE V // WORLD NETWORK";
-                const float tw = acv_ui_text_width(tag, .85f);
-                c.rect(344.f - tw * 0.5f - 10.f, 198, tw + 20.f, 22.f, 0x060A10CCu);
-                c.text(344.f - tw * 0.5f, 202, .85f, kColCyan, tag);
+                const char *tag = "ACCOUNT LOGIN  //  1 SYNCED WORLD SAVE PER ACCOUNT";
+                const float tw = acv_ui_text_width(tag, .82f);
+                c.rect(344.f - tw * 0.5f - 12.f, 198, tw + 24.f, 22.f, 0x060A10DCu);
+                c.border(344.f - tw * 0.5f - 12.f, 198, tw + 24.f, 22.f, 1.0f, 0xF27C22AAu);
+                c.text(344.f - tw * 0.5f, 202, .82f, kColTitleOrange, tag);
             }
             c.grad(94, 236, 500, 208, 0x0E1620EAu, 0x070B11F2u);
             c.border(94, 236, 500, 208, 1, 0x4A7290FFu);
@@ -5410,8 +5452,12 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
                 c.text(110, 286, .85f, kOlOr, badge.c_str(), 468);
                 const auto endpoint=acv::active_server_endpoint(g_menu.cfg);
                 const std::string server="Server: "+endpoint.host+":"+std::to_string(endpoint.port);
-                c.text(110,318,.85f,kOlMuted,server.c_str(),468);
-                c.text(110,340,.8f,kOlDim,"World sync runs on launch when World Mode is ON",468);
+                c.text(110,316,.84f,kOlMuted,server.c_str(),468);
+                c.text(110,338,.78f,g_menu.cfg.world_mode ? kColTitleOrange : kOlDim,
+                       g_menu.cfg.world_mode
+                           ? "1 World save per account - clone as [INDEP] to experiment safely"
+                           : "World Mode OFF (Free Battle) - ON binds 1 synced save per account",
+                       468);
                 c.acv_button(110, 370, 226, 36, "TEST", ACT_RPCN_TEST_LOGIN, 0, 0, .9f, 11);
                 c.acv_button(344, 370, 234, 36, "SWITCH", ACT_RPCN_SWITCH_ACCOUNT, 1, 0, .9f, 11);
             }
@@ -5447,15 +5493,19 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
                           true);
                     c.acv_button(110, 388, 468, 30, "2. UPDATE PASS", ACT_RPCN_RESET_PASS, 0, 1, .9f, 11);
                 }
-                c.text(110, 424, .8f, g_menu.rpcn_auth_err ? kOlErr : kOlMuted, g_menu.rpcn_auth_msg.c_str(),
+                const bool has_auth_msg = !g_menu.rpcn_auth_msg.empty();
+                c.text(110, 424, .78f,
+                       has_auth_msg ? (g_menu.rpcn_auth_err ? kOlErr : kOlMuted) : kOlMuted,
+                       has_auth_msg ? g_menu.rpcn_auth_msg.c_str()
+                                    : "New here? Use CREATE above, or pick INDEPENDENT (no login).",
                        g_menu.rpcn_switch_account ? 370 : 468);
                 if (g_menu.rpcn_switch_account && g_menu.cfg.rpcn_verified)
                     c.acv_button(494, 422, 84, 18, "BACK", ACT_RPCN_SWITCH_ACCOUNT, 0, 0, .7f);
             }
-            draw_world_mode_bar(c, 94, 452, 500);
-            c.acv_button(94, 500, 328, 48, g_menu.launch_blade == 1 ? "LAUNCH CUSTOM / LAN" : "LAUNCH OVERED",
+            draw_world_mode_bar(c, 94, 450, 500);
+            c.acv_button(94, 502, 328, 48, g_menu.launch_blade == 1 ? "LAUNCH CUSTOM / LAN" : "LAUNCH OVERED",
                          ACT_LAUNCH, 0, 1, 1.f, 10);
-            c.acv_button(430, 500, 164, 48, "SAVES", ACT_SETTINGS_TAB, 3, 0, .95f, 10);
+            c.acv_button(430, 502, 164, 48, "SAVES", ACT_SETTINGS_TAB, 3, 0, .95f, 10);
             if (g_menu.launch_blade == 1)
                 c.acv_button(94, 558, 500, 30, "BACK TO CUSTOM / LAN", ACT_BLADE, 1, 0, .85f);
             else
@@ -5465,7 +5515,18 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
         else if (i == 1)
         {
             c.text(16, 44, 2, kOlFg, "INDEPENDENT");
-            c.text(16, 82, .85f, kOlMuted, "No account needed - relay or your own server");
+            {
+                auto pill = [&](float px, float pw, const char *txt)
+                {
+                    c.rect(px, 82, pw, 22, kOlCyBg);
+                    c.border(px, 82, pw, 22, 1.0f, kOlCy);
+                    c.rect(px + 1, 83, 3, 20, kOlCy);
+                    c.text(px + 9, 87, .76f, kOlCy, txt, pw - 14);
+                };
+                pill(16, 162, "NO LOGIN NEEDED");
+                pill(186, 212, "MULTIPLE SAVES OK");
+                c.text(408, 87, .78f, kOlMuted, "Relay or LAN - never syncs", 264);
+            }
             c.grad(16, 150, 656, 290, 0x0E1620FFu, 0x070B10FFu);
             c.border(16, 150, 656, 290, 1, 0x4E728EFFu);
             c.acv_corner_ticks(16, 150, 656, 290, 7.0f, 0x54D4F799u);
@@ -5506,9 +5567,11 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
                 f(28, 4, 632, "World Pubkey", g_menu.cfg.world_pubkey_path, ACT_EDIT_WORLD_PUBKEY);
                 f(28, 5, 632, "RPCN Account", g_menu.cfg.rpcn_username, ACT_RPCN_VIEW);
             }
-            c.text(16, 460, .85f, kOlCy, ("ACTIVE SAVE  " + badge).c_str(), 656);
-            c.acv_button(16, 496, 432, 56, "LAUNCH INDEPENDENT", ACT_LAUNCH, 0, 1, 1.f, 10);
-            c.acv_button(456, 496, 216, 56, "SAVES", ACT_SETTINGS_TAB, 3, 0, .95f, 10);
+            c.text(16, 448, .85f, kOlCy, ("ACTIVE SAVE  " + badge).c_str(), 656);
+            c.text(16, 470, .78f, kOlMuted,
+                   "Unlimited local saves & PvP clones - never syncs or overwrites OVERED World saves", 656);
+            c.acv_button(16, 498, 432, 56, "LAUNCH INDEPENDENT", ACT_LAUNCH, 0, 1, 1.f, 10);
+            c.acv_button(456, 498, 216, 56, "SAVES", ACT_SETTINGS_TAB, 3, 0, .95f, 10);
             c.text(16, 570, .85f, kOlMuted, g_menu.status_msg.c_str(), 656);
         }
         else if (i == 2)
