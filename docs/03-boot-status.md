@@ -5,7 +5,7 @@
 ### Current Feature & Verification Matrix (`v0.3.4-beta`)
 
 - **UI, Launcher & Overlay (`port/acv_menu.cpp`, `port/acv_overlay_d3d12.c`, `port/acv_font.h`):**
-  - Native D3D12 pre-boot launcher (5 sections) + 3-page `ESC` / `L3+R3` (`F1` fallback) in-game overlay (`[ DISPLAY, FPS & CONTROLS ]` | `[ AIM & RETICLE CALIBRATION ]` | `[ ONLINE & FRIENDS ]`) + native in-window `cellOskDialog` keyboard / toggleable On-Screen Keyboard (`Auto (Gamepad)` / `Always ON` / `OFF`) + privacy-safe `COPY BUG INFO`.
+  - Native 4-blade ACV-metallic D3D12 pre-boot launcher (`OVERED` / `INDEPENDENT` / `OFFLINE` / `SETTINGS`) + 4-page `ESC` / `L3+R3` (`F1` fallback) in-game overlay (`[ DISPLAY & AUDIO ]` | `[ CONTROLS ]` | `[ AIM & RETICLE ]` | `[ ONLINE & FRIENDS ]`) with controller-friendly option tooltips + native in-window `cellOskDialog` keyboard / toggleable On-Screen Keyboard (`Auto (Gamepad)` / `Always ON` / `OFF`) + privacy-safe `COPY BUG INFO`.
   - Pilot-named isolated **Save Profiles** (`gamedata/profiles/<name>/`, never overwrites default `gamedata/savedata/`), 1-click **`+ PVP-READY CLONE`** (`port/acv_save_pvp.*`), and automatic rolling `world_backups/` + World Mode save-parity check.
 - **Graphics, Aspect Ratio & Audio (`patches/0001..0088`, `port/acv_camera.*`, `port/acv_fps.*`, `port/acv_visual_clarity.*`):**
   - Live Internal Resolution (`720p` / `1080p` / `1440p` / `4K`), **16:10 Vert+ (Steam Deck)** & **21:9 / 32:9 Hor+ Ultrawide** + **Custom FOV Slider** (`-10°..+25°` with sniper-scope taper), Anti-Aliasing (`FXAA` / `SMAA`), Upscaling (`FSR 1.0` / `CAS Sharpen` / `Sharp`), `16x` AF, Visual Clarity toggles (Scan Mode tint & Boost distortion), **Mute Audio on Unfocus** (`0063`), and live-toggleable **30 / 60 FPS** verified for offline & online PvP parity.
@@ -75,8 +75,8 @@ PPU wait before inflation finished; the loader then refilled the shared staging
 buffer mid-job. Skipping round notification for this flag leaves completion to
 the SPU's work counter and event-flag code. The earlier missing-payload-read
 hypothesis was superseded by the per-push dumps. Details are in
-`docs/07-resume.md` (Update 18:30), `docs/10-dcx-submit-protocol.md`, and
-`docs/09-lfqueue-push-analysis.md` (the push-side fix in 0012).
+`docs/archive/07-resume.md` (Update 18:30), `docs/archive/10-dcx-submit-protocol.md`, and
+`docs/archive/09-lfqueue-push-analysis.md` (the push-side fix in 0012).
 
 ## Resolved: FMOD mixer and Start Game
 
@@ -86,7 +86,7 @@ models and AC textures. Patch 0019 interprets runtime-loaded SPU code, including
 FMOD DSP plugins; patch 0020 fixes return ownership so mixer rounds no longer
 leak host frames into the recursion guard. In run-20261108-011943.log, depth
 stayed at 9 with 17,927 real completions of 0x01D7A980 and no blocked waits or
-assertions (`docs/07-resume.md`, Update 01:40; docs/16–20).
+assertions (`docs/archive/07-resume.md`, Update 01:40; `docs/archive/16-*`–`20-*`).
 
 Both `0x01D7A980` (FMOD mix completion) and `0x01D7AA00` (FMOD SPU MP3 stream-decode completion) are
 SPU-owned and listed in `SPURS_ROUND_NOTIFY_SKIP=40459180,01D7A980,01D7AA00` (both `run.sh` and

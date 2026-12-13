@@ -49,10 +49,11 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 4 — Extended PC & Community Vanilla+ QoL (`v0.2.4-beta` & Ongoing)
+## Wave 4 — Extended PC & Community Vanilla+ QoL (`v0.2.4-beta` .. `v0.3.4-beta`) — SHIPPED
 
-- **Native 16:10 (Steam Deck `1280×800`) & Ultrawide (`21:9` / `32:9`) Hor+ Support + Custom FOV Slider:** **SHIPPED (`v0.2.4-beta`)** (`port/acv_camera.{h,cpp}`, sniper-scope taper below `35°`).
-- **Keybind Remapping UI + `AC6 Modern` Preset + Independent Sniper/Zoom Sensitivity:** **SHIPPED (`v0.2.4-beta`)** (`port/acv_input.{h,cpp}`, `port/acv_menu.cpp`).
-- **Native SDL2 IMU Gyro Aim** on Steam Deck & DualSense (Linux/SteamOS): **SHIPPED (`v0.2.4-beta`)** (`port/acv_input.{h,cpp}`).
-- **One-Click `+ PVP-READY CLONE`** directly in Pre-Boot `Save Profiles`: **SHIPPED (`v0.2.4-beta`)** (`port/acv_save_pvp.{h,cpp}`).
-- **Next Up:** Custom saveable control schemes (incl. IJKL left-handed preset), native-feeling mouse nav on controller menus & Mission Select reticle, crisp uncompressed RGBA8 clean-room button prompts, tabbed menus matching `overed.link`, official Portable Mode + transparent file locations, **AC Schematic & 128-Layer Emblem Share Codes**, **Shadow Map Resolution Multiplier & LOD Bias**, and first-run shader-compile toast.
+- **Native 16:10 (Steam Deck `1280×800`) & Ultrawide (`21:9` / `32:9`) Hor+ Support + Custom FOV Slider:** **SHIPPED** (`port/acv_camera.{h,cpp}`, sniper-scope taper, aspect-preserving FMV/cutscene framing, ultrawide HUD/emblem fixes).
+- **Keybind Remapping UI + Custom Saveable Control Schemes + `AC6 Modern` Preset + Independent Sniper/Zoom Sensitivity:** **SHIPPED** (`port/acv_input.{h,cpp}`, `port/acv_menu.cpp`).
+- **Native SDL2 IMU Gyro Aim** on Steam Deck & DualSense (Linux/SteamOS): **SHIPPED** (`port/acv_input.{h,cpp}`).
+- **One-Click `+ PVP-READY CLONE`** directly in Pre-Boot `Save Profiles` + **AC Schematic & 128-Layer Emblem Share Codes**: **SHIPPED** (`port/acv_save_pvp.{h,cpp}`, `port/acv_share_codes.{h,cpp}`).
+- **4-Blade ACV-Metallic Launcher, 4-Page Overlay (`ESC`/`L3+R3`), Controller Tooltips, Portable Mode, Shadow Map Resolution / LOD Bias, Shader Compile Toast & Framerate Monitor:** **SHIPPED (`v0.3.4-beta`)**.
+- **Full World Mode (Conquest, Teams, Mercenaries, Full v01.03 Shop & `9/9` Weapon Tuning, 5 Extra Mission Bosses & Autonomous 60-Day `00:00Z` Seasons):** **SHIPPED & LIVE ON `v.overed.link`**.

@@ -75,8 +75,8 @@ body:
       label: Logs & Diagnostic Info (Report a Bug, `overedv.log`, or `overedv.prev.log`)
       description: |
         Use **Report a Bug** in the Pre-Boot Launcher, the **ESC / L3+R3** In-Game Overlay, or the Crash-on-Last-Run banner. Review the scrubbed diagnostic summary before submitting. Attach relevant logs (drag-and-drop works in GitHub issues):
-        - **Linux:** `${XDG_DATA_HOME:-~/.local/share}/OveredV/overedv.log` and `overedv.prev.log` (previous session); setup logs: `work/build.log`.
-        - **Windows:** `%LOCALAPPDATA%\OveredV\overedv.log` and `overedv.prev.log`; setup logs: `work\build.log`.
+        - **Linux:** `${XDG_DATA_HOME:-~/.local/share}/OveredV/overedv.log` and `overedv.prev.log` (previous session); setup logs: `setup/build.log`.
+        - **Windows:** `%LOCALAPPDATA%\OveredV\overedv.log` and `overedv.prev.log`; setup logs: `setup\build.log`.
         - **Portable Mode:** `portable.txt` stores data in the folder next to OveredV. Legacy AppImage `.home` folders and `OVEREDV_DATA_DIR` overrides may change these locations. Check File Locations in OveredV.
         - Review full logs for personal information before uploading.
       render: text

@@ -15,7 +15,7 @@ You need your own copy of the **US PlayStation 3 version (`BLUS30516`)** — the
 
 ## Status
 
-**v0.3.4-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, **native 16:10 / 21:9 / 32:9 aspect ratio & custom FOV**, **live 60 FPS online & offline gameplay**, **live Online Multiplayer (OveredV ↔ RPCS3 crossplay with non-intrusive 1-click invite join & automatic OVRL P2P relay fallback)**, and opt-in **World Mode (Beta)** are playable. Expect beta rough edges.
+**v0.3.4-beta** — Campaign, Order Missions, Bosses, Workshop, Assembly, Paint, Emblem Editor, Shop, Overed Weapons, FMV cinematics, **native 16:10 / 21:9 / 32:9 aspect ratio & custom FOV**, **live 60 FPS online & offline gameplay**, **live Online Multiplayer (OveredV ↔ RPCS3 crossplay with non-intrusive 1-click invite join & automatic OVRL P2P relay fallback)**, and opt-in **World Mode** (60-day autonomous Conquest seasons, 5 Extra Mission bosses, full v01.03 Shop & `9/9` weapon tuning) are playable. Expect beta rough edges.
 
 - **Supported release:** US **`BLUS30516` v01.03** only (`BLES01440` Europe and `BLJM60378` Japan are not supported).
 
@@ -45,10 +45,10 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
   - Full **Keyboard + Mouse** support (`Type-A Classic` & `AC6 Modern` presets, interactive click-to-rebind combat keys, independent **Sniper/Zoom Sensitivity**, targeting-coupled **Chase Reticle** + **Direct Stick**, customizable reticle color/opacity/sensitivity/curve, Scan Mode reticle, mouse menus, and drag-to-orbit Workshop camera).
   - Controller support with **native SDL2 IMU Gyro Aim** on Steam Deck & DualSense (Linux/SteamOS), live-switching in-game button prompts (**KB+M**, **PlayStation**, **Xbox 360**, **Steam Deck**), and a toggleable **On-Screen Keyboard** (`Auto (Gamepad)` / `Always ON` / `OFF`, plus an on-demand `KEYS` button and `Ctrl+V` / `PASTE` clipboard support).
 - **Launcher, Overlay & Saves**
-  - Pilot-named isolated **Save Profiles** (create/clone/delete slots + 1-click **`+ PVP-READY CLONE`** without touching your main save), 3-page `ESC` / `L3+R3` in-game overlay (**Display & Controls**, **Aim & Reticle**, **Online & Friends**), privacy-safe **`COPY BUG INFO`**, and native in-window `cellOskDialog` text input.
+  - Pilot-named isolated **Save Profiles** (create/clone/delete slots + 1-click **`+ PVP-READY CLONE`** without touching your main save), 4-blade ACV-metallic pre-boot launcher (`OVERED` / `INDEPENDENT` / `OFFLINE` / `SETTINGS`), 4-page `ESC` / `L3+R3` in-game overlay (**Display & Audio**, **Controls**, **Aim & Reticle**, **Online & Friends**) with controller-friendly option tooltips, privacy-safe **`COPY BUG INFO`**, and native in-window `cellOskDialog` text input.
 - **Online Multiplayer & RPCS3 Crossplay ([`overed.link`](https://overed.link/))**
   - **4 Online Modes:**
-    - **`OVERED` (`v.overed.link:31313`):** Dedicated OveredLink community server (runs the open-source RPCN server software separately from the main public RPCN network) with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, non-intrusive 1-click room invites (passive HUD toast only — accept/join strictly inside `ESC` / `L3+R3` → **Online & Friends**), Leaderboards, opt-in **World Mode (Beta)** (`v.overed.link:50017`, Teams/Mercenaries/Conquest/World Bosses/Seasons), and Pilot Card / shareable friend links via **[`https://overed.link/`](https://overed.link/)**.
+    - **`OVERED` (`v.overed.link:31313`):** Dedicated OveredLink community server (runs the open-source RPCN server software separately from the main public RPCN network) with **live OveredV ↔ RPCS3 crossplay**, Ranked & Player Match Free Battles, Friends, non-intrusive 1-click room invites (passive HUD toast only — accept/join strictly inside `ESC` / `L3+R3` → **Online & Friends**), Leaderboards, opt-in **World Mode** (`v.overed.link:50017`, Teams/Mercenaries/Conquest/World Bosses/Shop/Seasons), and Pilot Card / shareable friend links via **[`https://overed.link/`](https://overed.link/)**.
     - **`INDEPENDENT` (`v.overed.link:36100`):** Zero-account forced-relay IP-private PvP server (no port forwarding, no account required).
     - **`OFFLINE`** (zero network traffic) and **`CUSTOM / LAN`** (self-hosted [OveredLink](https://github.com/shameless-vibecoder/OveredLink) or RPCN server).
   - Live unified **OVERED + INDEPENDENT Global Pilot Map** and **Conquest Territory Map** in **[`https://overed.link/`](https://overed.link/)** (coarse ~220 km region telemetry, RAM-only, zero IP logs).
@@ -64,15 +64,15 @@ Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck) 
 ## Troubleshooting & Bug Reports
 
 - **Where are logs and saves stored?**
-  - **Linux:** `~/.local/share/OveredV/` (game log: `overedv.log`, setup build log: `work/build.log`, saves: `gamedata/savedata/`). Create an empty `OveredV-x86_64.AppImage.home/` folder beside the AppImage for portable mode.
-  - **Windows:** `%LOCALAPPDATA%\OveredV\` (game log: `overedv.log`, setup build log: `work\build.log`, saves: `gamedata\savedata\`). Create an empty `portable.txt` beside `OveredV.exe` for portable mode.
+  - **Linux:** `~/.local/share/OveredV/` (game log: `overedv.log`, setup build log: `setup/build.log`, saves: `gamedata/savedata/`). Create an empty `OveredV-x86_64.AppImage.home/` folder beside the AppImage for portable mode.
+  - **Windows:** `%LOCALAPPDATA%\OveredV\` (game log: `overedv.log`, setup build log: `setup\build.log`, saves: `gamedata\savedata\`). Create an empty `portable.txt` beside `OveredV.exe` for portable mode.
 - **Linux AppImage won't start / FUSE / Wayland / Vulkan:**
   - If your system blocks FUSE mounts (containers, restricted kernels), run `APPIMAGE_EXTRACT_AND_RUN=1 ./OveredV-x86_64.AppImage`.
   - Requires a Vulkan 1.1+ driver (`vulkan-radeon` / `mesa-vulkan-drivers` for AMD/Intel, or proprietary NVIDIA Vulkan drivers).
 - **Windows SmartScreen / Defender / RPCS3:**
   - Unsigned beta binaries trigger Windows SmartScreen (**More info → Run anyway**). If Windows Defender slows or locks files during local compilation, temporarily exclude `%LOCALAPPDATA%\OveredV`.
   - If you use a portable RPCS3 folder, browse to `rpcs3.exe` (or its folder) in the Setup Wizard.
-- **Filing a bug report:** Please use the [Bug Report template](https://github.com/shameless-vibecoder/OveredV/issues/new?template=bug_report.yml) and attach `overedv.log` (or `work/build.log` for setup failures).
+- **Filing a bug report:** Please use the [Bug Report template](https://github.com/shameless-vibecoder/OveredV/issues/new?template=bug_report.yml) and attach `overedv.log` (or `setup/build.log` for setup failures).
 
 ## Building from Source & Utilities
 

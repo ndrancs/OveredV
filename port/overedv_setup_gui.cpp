@@ -85,23 +85,31 @@ constexpr int kWinW = 1020;
 constexpr int kWinH = 696;
 constexpr int kExitLaunch = 42;
 
-/* ACV-aligned palette (RGBA8888) */
-constexpr uint32_t kColBg          = 0x0B0E12FFu;
-constexpr uint32_t kColBezel       = 0x141A22FFu;
-constexpr uint32_t kColPanel       = 0x10161EFFu;
-constexpr uint32_t kColCard        = 0x151D27FFu;
-constexpr uint32_t kColCardHover   = 0x1B2634FFu;
-constexpr uint32_t kColBorder      = 0x2F3F52FFu;
-constexpr uint32_t kColCyan        = 0x52D8ECFFu;
-constexpr uint32_t kColCyanDim     = 0x2B7385FFu;
-constexpr uint32_t kColOrange      = 0xF07822FFu;
-constexpr uint32_t kColOrangeHot   = 0xFF8E3BFFu;
+/* ACV v0.3.4 metallic palette (RGBA8888, aligned with port/acv_menu.cpp) */
+constexpr uint32_t kColBg          = 0x070A0EFFu;
+constexpr uint32_t kColBezelTop    = 0x161E28FFu;
+constexpr uint32_t kColBezelBot    = 0x0C1118FFu;
+constexpr uint32_t kColBorder      = 0x2F4154FFu;
+constexpr uint32_t kColBorderHi    = 0x456078FFu;
+constexpr uint32_t kColCyan        = 0x54D4F7FFu;
+constexpr uint32_t kColCyanDim     = 0x2E748AFFu;
+constexpr uint32_t kColTitleOrange = 0xF27C22FFu;
 constexpr uint32_t kColGreen       = 0x4ED888FFu;
 constexpr uint32_t kColRed         = 0xEF5C58FFu;
 constexpr uint32_t kColAmber       = 0xF2B84BFFu;
-constexpr uint32_t kColText        = 0xE8EEF4FFu;
-constexpr uint32_t kColTextDim     = 0x90A4B8FFu;
-constexpr uint32_t kColDisabled    = 0x252D38FFu;
+constexpr uint32_t kColText        = 0xEBF2F7FFu;
+constexpr uint32_t kColTextDim     = 0x92A8BCFFu;
+constexpr uint32_t kColDisabled    = 0x1A212BFFu;
+
+inline SDL_Color to_sdl_color(uint32_t rgba)
+{
+    return SDL_Color{
+        static_cast<Uint8>((rgba >> 24) & 0xFFu),
+        static_cast<Uint8>((rgba >> 16) & 0xFFu),
+        static_cast<Uint8>((rgba >> 8) & 0xFFu),
+        static_cast<Uint8>(rgba & 0xFFu),
+    };
+}
 
 inline void set_col(SDL_Renderer* r, uint32_t rgba)
 {
@@ -119,6 +127,45 @@ void fill_rect(SDL_Renderer* r, int x, int y, int w, int h, uint32_t rgba)
     set_col(r, rgba);
     SDL_Rect rc{x, y, w, h};
     SDL_RenderFillRect(r, &rc);
+}
+
+void fill_grad_v(SDL_Renderer* r, int x, int y, int w, int h, uint32_t top_rgba, uint32_t bot_rgba)
+{
+    if (w <= 0 || h <= 0) return;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    const SDL_Color ct = to_sdl_color(top_rgba);
+    const SDL_Color cb = to_sdl_color(bot_rgba);
+    const float x0 = static_cast<float>(x);
+    const float y0 = static_cast<float>(y);
+    const float x1 = static_cast<float>(x + w);
+    const float y1 = static_cast<float>(y + h);
+    SDL_Vertex v[4] = {
+        {{x0, y0}, ct, {0.0f, 0.0f}},
+        {{x1, y0}, ct, {0.0f, 0.0f}},
+        {{x1, y1}, cb, {0.0f, 0.0f}},
+        {{x0, y1}, cb, {0.0f, 0.0f}},
+    };
+    const int idx[6] = {0, 1, 2, 0, 2, 3};
+    SDL_RenderGeometry(r, nullptr, v, 4, idx, 6);
+#else
+    fill_rect(r, x, y, w, h, top_rgba);
+    (void)bot_rgba;
+#endif
+}
+
+void fill_tri(SDL_Renderer* r, float x0, float y0, float x1, float y1, float x2, float y2, uint32_t rgba)
+{
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    const SDL_Color c = to_sdl_color(rgba);
+    SDL_Vertex v[3] = {
+        {{x0, y0}, c, {0.0f, 0.0f}},
+        {{x1, y1}, c, {0.0f, 0.0f}},
+        {{x2, y2}, c, {0.0f, 0.0f}},
+    };
+    SDL_RenderGeometry(r, nullptr, v, 3, nullptr, 0);
+#else
+    (void)r; (void)x0; (void)y0; (void)x1; (void)y1; (void)x2; (void)y2; (void)rgba;
+#endif
 }
 
 void draw_border(SDL_Renderer* r, int x, int y, int w, int h, uint32_t rgba)
@@ -141,21 +188,68 @@ void draw_brackets(SDL_Renderer* r, int x, int y, int w, int h, int arm, uint32_
     fill_rect(r, x + w - 2, y + h - arm, 2, arm, rgba);
 }
 
-/* Crisp minimalist Armored Core V "V" emblem rendered directly as filled scanlines */
+void draw_blueprint_grid(SDL_Renderer* r, int x, int y, int w, int h, int step = 32)
+{
+    for (int c = 1; c * step < w; ++c) {
+        fill_rect(r, x + c * step, y, 1, h, (c % 4 == 0) ? 0x6AB8D418u : 0x6AB8D40Au);
+    }
+    for (int row = 1; row * step < h; ++row) {
+        fill_rect(r, x, y + row * step, w, 1, (row % 4 == 0) ? 0x6AB8D418u : 0x6AB8D40Au);
+    }
+}
+
+void draw_bevel_panel(SDL_Renderer* r, int x, int y, int w, int h, uint32_t border_col,
+                      uint32_t left_accent = 0u)
+{
+    const int mid = std::max(2, h * 46 / 100);
+    fill_grad_v(r, x, y, w, mid, 0x1D2631FFu, 0x121922FFu);
+    fill_grad_v(r, x, y + mid, w, h - mid, 0x0C1118FFu, 0x131B24FFu);
+    fill_rect(r, x + 1, y + 1, w - 2, 1, 0x8BA6BE2Eu);
+    draw_border(r, x, y, w, h, border_col);
+    if (left_accent != 0u) {
+        fill_rect(r, x + 1, y + 1, 3, h - 2, left_accent);
+    }
+}
+
+void draw_focus_frame(SDL_Renderer* r, int x, int y, int w, int h)
+{
+    draw_border(r, x - 2, y - 2, w + 4, h + 4, 0x9CF8FFFFu);
+    draw_border(r, x - 3, y - 3, w + 6, h + 6, 0x54D4F766u);
+    const float cy = static_cast<float>(y) + static_cast<float>(h) * 0.5f;
+    fill_tri(r, static_cast<float>(x + 4), cy - 5.0f,
+             static_cast<float>(x + 4), cy + 5.0f,
+             static_cast<float>(x + 10), cy, kColTitleOrange);
+}
+
+/* Crisp metallic Armored Core V "V" emblem matching the v0.3.4 Launcher & overed.link */
 void draw_acv_v_mark(SDL_Renderer* r, int x, int y, int sz, uint32_t col)
 {
-    fill_rect(r, x, y, sz, sz, 0x050608FFu);
-    draw_border(r, x, y, sz, sz, 0x2E3844FFu);
-    set_col(r, col);
+    const int mid = std::max(2, sz / 2);
+    fill_grad_v(r, x, y, sz, mid, 0x1B2530FFu, 0x0E141BFFu);
+    fill_grad_v(r, x, y + mid, sz, sz - mid, 0x080C12FFu, 0x121A24FFu);
+    fill_rect(r, x + 1, y + 1, sz - 2, 1, 0xFFAE6838u);
+    draw_border(r, x, y, sz, sz, 0xA8501AFFu);
+    draw_brackets(r, x, y, sz, sz, std::max(6, sz / 6), kColTitleOrange);
+
     const float fx = static_cast<float>(x);
     const float fy = static_cast<float>(y);
     const float fs = static_cast<float>(sz);
-    const float top_y = fy + fs * 0.14f;
-    const float bot_y = fy + fs * 0.87f;
+    const float top_y = fy + fs * 0.16f;
+    const float bot_y = fy + fs * 0.85f;
     const float cx = fx + fs * 0.50f;
-    const float outer_half = fs * 0.37f;
-    const float stroke_w = fs * 0.135f;
+    const float outer_half = fs * 0.35f;
+    const float stroke_w = fs * 0.13f;
 
+    /* Subtle inner echo stroke */
+    set_col(r, (col & 0xFFFFFF00u) | 0x44u);
+    for (int py = static_cast<int>(top_y); py <= static_cast<int>(bot_y - fs * 0.08f); ++py) {
+        const float t = (static_cast<float>(py) - top_y) / std::max(1.0f, (bot_y - fs * 0.08f) - top_y);
+        const float ox = (outer_half * 0.72f) * (1.0f - t);
+        SDL_RenderDrawPoint(r, static_cast<int>(std::round(cx - ox)), py);
+        SDL_RenderDrawPoint(r, static_cast<int>(std::round(cx + ox)), py);
+    }
+
+    set_col(r, col);
     for (int py = static_cast<int>(top_y); py <= static_cast<int>(bot_y); ++py) {
         const float t = (static_cast<float>(py) - top_y) / std::max(1.0f, bot_y - top_y);
         const float ox = outer_half * (1.0f - t);
@@ -1102,12 +1196,14 @@ struct SetupApp {
             argv.push_back(ps3recomp_dir);
         }
         std::string ov_disc, ov_eboot, ov_fw, ov_rpcs3;
+        bool want_import_save = false;
         {
             std::lock_guard<std::mutex> lk(mtx);
             ov_disc = override_disc;
             ov_eboot = override_eboot;
             ov_fw = override_fw;
             ov_rpcs3 = override_rpcs3;
+            want_import_save = import_save;
         }
         if (!ov_disc.empty()) {
             argv.push_back("--vfs-root");
@@ -1125,7 +1221,7 @@ struct SetupApp {
             argv.push_back("--rpcs3");
             argv.push_back(ov_rpcs3);
         }
-        if (std::strcmp(mode_flag, "--build") == 0 && import_save) {
+        if (std::strcmp(mode_flag, "--build") == 0 && want_import_save) {
             argv.push_back("--import-save");
         }
         return argv;
@@ -1186,6 +1282,7 @@ struct SetupApp {
             step_detail = json_get_string(line, "detail");
             progress_frac = 0.0;
             eta_s = -1.0;
+            progress_label.clear();
             push_log_locked("==> " + step_name + ": " + step_detail);
         } else if (kind == "progress") {
             progress_frac = std::clamp(json_get_number(line, "fraction", 0.0), 0.0, 1.0);
@@ -1807,9 +1904,20 @@ struct SetupApp {
             if (!ensure_python()) {
                 if (!cancel_requested.load()) {
                     std::lock_guard<std::mutex> lk(mtx);
-                    bootstrap_status.clear();
+                    bootstrap_status = "Portable Python download failed - check internet connection or install Python 3, then click Re-Scan.";
                     scan.loaded = true;
-                    scan.disc_msg = "Could not download portable Python - check internet connection or install Python 3";
+                    scan.disc_ok = false;
+                    scan.eboot_ok = false;
+                    scan.fw_ok = false;
+                    scan.rpcs3_ok = false;
+                    scan.rpcs3_needed = false;
+                    scan.compiler_ok = false;
+                    scan.can_build = false;
+                    scan.disc_msg = "Scan unavailable until Python 3 is ready.";
+                    scan.eboot_msg = "Scan unavailable until Python 3 is ready.";
+                    scan.fw_msg = "Scan unavailable until Python 3 is ready.";
+                    scan.rpcs3_msg = "Scan unavailable until Python 3 is ready.";
+                    scan.compiler_msg = "Python 3 unavailable - install Python 3 or check internet connection.";
                 }
                 worker_running.store(false);
                 return;
@@ -1827,8 +1935,20 @@ struct SetupApp {
             if (rc != 0) {
                 std::lock_guard<std::mutex> lk(mtx);
                 if (!scan.loaded) {
+                    bootstrap_status = "Auto-scan failed (builder exit " + std::to_string(rc) + ") - verify Python / permissions and click Re-Scan.";
                     scan.loaded = true;
-                    scan.disc_msg = "Auto-scan failed - check internet connection and click Re-Scan";
+                    scan.disc_ok = false;
+                    scan.eboot_ok = false;
+                    scan.fw_ok = false;
+                    scan.rpcs3_ok = false;
+                    scan.rpcs3_needed = false;
+                    scan.compiler_ok = false;
+                    scan.can_build = false;
+                    scan.disc_msg = "Auto-scan did not complete - browse manually or click Re-Scan.";
+                    scan.eboot_msg = "Auto-scan did not complete - click Re-Scan to retry.";
+                    scan.fw_msg = "Auto-scan did not complete - browse dev_flash/ or click Re-Scan.";
+                    scan.rpcs3_msg = "Auto-scan did not complete.";
+                    scan.compiler_msg = "Build-tool check failed - click Re-Scan to retry.";
                 }
             }
             worker_running.store(false);
@@ -1908,6 +2028,7 @@ enum ActionId {
     ACT_BROWSE_RPCS3,
     ACT_TOGGLE_IMPORT_SAVE,
     ACT_RESCAN,
+    ACT_RESET_OVERRIDES,
     ACT_START_BUILD,
     ACT_LAUNCH,
     ACT_CANCEL_BUILD,
@@ -1919,9 +2040,24 @@ enum ActionId {
     ACT_QUIT,
 };
 
+void draw_section_header(SDL_Renderer* r, const SdfFont& font, int x, int y, int w, int h,
+                         const char* title, uint32_t accent, float text_scale = 0.88f)
+{
+    const int mid = std::max(2, h * 48 / 100);
+    fill_grad_v(r, x, y, w, mid, 0x2F3946EEu, 0x182029EEu);
+    fill_grad_v(r, x, y + mid, w, h - mid, 0x0B1016EEu, 0x151D26EEu);
+    fill_rect(r, x + 1, y + 1, w - 2, 1, 0x8BA6BE44u);
+    draw_border(r, x, y, w, h, 0x3D5266DDu);
+    fill_rect(r, x + 1, y + 1, 3, h - 2, accent);
+    const float th = 16.0f * text_scale;
+    font.draw(static_cast<float>(x + 12), static_cast<float>(y) + (static_cast<float>(h) - th) * 0.5f,
+              text_scale, accent, title, static_cast<float>(w - 20));
+}
+
 void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                   int mx, int my, std::vector<HitBox>& hits, int focused_idx = -1)
 {
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     hits.clear();
     auto add_button = [&](int x, int y, int w, int h, const char* label, int act,
                           int style, bool enabled = true) {
@@ -1932,76 +2068,121 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
         }
         const bool pad_foc = (my_idx >= 0 && my_idx == focused_idx);
         const bool hov = enabled && (pad_foc || (mx >= x && mx < x + w && my >= y && my < y + h));
-        uint32_t bg = kColCard;
-        uint32_t bd = kColBorder;
+        const int mid = std::max(2, h * 48 / 100);
+        uint32_t bd = 0x314558FFu;
         uint32_t tc = kColText;
         if (!enabled) {
-            bg = kColDisabled;
-            bd = 0x2F3946FFu;
-            tc = 0x5E6E7EFFu;
+            fill_rect(r, x, y, w, h, kColDisabled);
+            bd = 0x26313EFFu;
+            tc = 0x5B6D80FFu;
+            draw_border(r, x, y, w, h, bd);
         } else if (style == 1) {
-            /* Primary fiery-orange action button */
-            bg = hov ? kColOrangeHot : kColOrange;
-            bd = 0xFFB675FFu;
-            tc = 0x0B0E12FFu;
+            /* Primary ACV burnt-amber metallic bevel button */
+            if (hov) {
+                fill_grad_v(r, x, y, w, mid, 0xE26A1EFFu, 0xB84E0EFFu);
+                fill_grad_v(r, x, y + mid, w, h - mid, 0x9E400AFFu, 0xBA5010FFu);
+                fill_rect(r, x + 1, y + 1, w - 2, 1, 0xFFE6CC78u);
+                bd = 0xFFB26EFFu;
+                tc = 0xFFFFFFFFu;
+            } else {
+                fill_grad_v(r, x, y, w, mid, 0xC85814FFu, 0x9E420CFFu);
+                fill_grad_v(r, x, y + mid, w, h - mid, 0x853508FFu, 0x9C410CFFu);
+                fill_rect(r, x + 1, y + 1, w - 2, 1, 0xFFDCC058u);
+                bd = 0xF28430FFu;
+                tc = 0xFFF8F0FFu;
+            }
+            draw_border(r, x, y, w, h, bd);
         } else if (style == 2) {
-            /* Danger / cancel */
-            bg = hov ? 0x622426FFu : 0x3E181AFFu;
-            bd = kColRed;
-            tc = 0xFFD8D6FFu;
+            /* Crimson metallic danger/cancel button */
+            if (hov) {
+                fill_grad_v(r, x, y, w, mid, 0x7A2C2EFFu, 0x521B1DFFu);
+                fill_grad_v(r, x, y + mid, w, h - mid, 0x3A1315FFu, 0x581E20FFu);
+                fill_rect(r, x + 1, y + 1, w - 2, 1, 0xFFB0AE60u);
+                bd = 0xFF706BFFu;
+                tc = 0xFFFFFFFFu;
+            } else {
+                fill_grad_v(r, x, y, w, mid, 0x5A2022FFu, 0x3A1416FFu);
+                fill_grad_v(r, x, y + mid, w, h - mid, 0x280E10FFu, 0x3E1618FFu);
+                fill_rect(r, x + 1, y + 1, w - 2, 1, 0xFF989844u);
+                bd = kColRed;
+                tc = 0xFFE0DEFFu;
+            }
+            draw_border(r, x, y, w, h, bd);
         } else if (hov) {
-            bg = kColCardHover;
-            bd = kColCyan;
+            /* ACV sapphire-cyan glossy hover bar */
+            fill_grad_v(r, x, y, w, mid, 0x2B6F94FFu, 0x163E58FFu);
+            fill_grad_v(r, x, y + mid, w, h - mid, 0x0C2336FFu, 0x1F577AFFu);
+            fill_rect(r, x + 1, y + 1, w - 2, 1, 0xB8F8FF78u);
+            draw_border(r, x, y, w, h, 0x5CE0FFFFu);
+            fill_rect(r, x + 1, y + 1, 3, h - 2, kColTitleOrange);
             tc = 0xFFFFFFFFu;
+        } else {
+            /* Idle brushed dark gunmetal split-horizon bevel */
+            fill_grad_v(r, x, y, w, mid, 0x26323EFFu, 0x151D26FFu);
+            fill_grad_v(r, x, y + mid, w, h - mid, 0x0B1016FFu, 0x141C25FFu);
+            fill_rect(r, x + 1, y + 1, w - 2, 1, 0x7A94AE40u);
+            draw_border(r, x, y, w, h, bd);
+            tc = 0xD8E6F2FFu;
         }
-        fill_rect(r, x, y, w, h, bg);
-        draw_border(r, x, y, w, h, bd);
         if (pad_foc) {
-            draw_border(r, x - 2, y - 2, w + 4, h + 4, 0x9CF8FFFFu);
+            draw_focus_frame(r, x, y, w, h);
         }
-        const float sc = (style == 1 && h >= 44) ? 1.15f : 0.92f;
+        const float sc = (style == 1 && h >= 44) ? 1.12f : 0.90f;
         const float tw = font.measure(label, sc);
         const float tx = static_cast<float>(x) + (static_cast<float>(w) - std::min(tw, static_cast<float>(w - 16))) * 0.5f;
         const float ty = static_cast<float>(y) + (static_cast<float>(h) - 16.0f * sc) * 0.5f;
         font.draw(tx, ty, sc, tc, label, static_cast<float>(w - 16));
     };
 
-    /* Clear full window (including letterbox margins when maximized) + ACV monitor bezel */
+    /* Clear full window (including letterbox margins when maximized) + ACV steel bezel + blueprint grid */
     set_col(r, kColBg);
     SDL_RenderClear(r);
     fill_rect(r, 0, 0, kWinW, kWinH, kColBg);
-    fill_rect(r, 16, 16, kWinW - 32, kWinH - 32, kColBezel);
-    draw_border(r, 16, 16, kWinW - 32, kWinH - 32, kColBorder);
-    draw_brackets(r, 20, 20, kWinW - 40, kWinH - 40, 18, kColCyanDim);
+    fill_grad_v(r, 14, 14, kWinW - 28, kWinH - 28, kColBezelTop, kColBezelBot);
+    draw_blueprint_grid(r, 16, 16, kWinW - 32, kWinH - 32, 32);
+    draw_border(r, 14, 14, kWinW - 28, kWinH - 28, kColBorder);
+    draw_brackets(r, 18, 18, kWinW - 36, kWinH - 36, 18, 0x62C8E4AAu);
 
-    /* Header strip with sharp minimalist ACV "V" emblem */
-    fill_rect(r, 28, 28, kWinW - 56, 66, kColPanel);
-    draw_border(r, 28, 28, kWinW - 56, 66, kColBorder);
-    draw_acv_v_mark(r, 40, 38, 46, 0xEAEAEAFFu);
-    font.draw(100, 38, 1.45f, kColText, "OVEREDV");
-    font.draw(224, 43, 0.95f, kColOrange, "// SETUP & RECOMPILER");
-    font.draw(100, 68, 0.85f, kColTextDim,
+    /* Metallic Header Strip with ACV burnt-amber "V" crest */
+    draw_bevel_panel(r, 28, 26, kWinW - 56, 66, kColBorderHi);
+    fill_rect(r, 29, 27, kWinW - 58, 2, kColTitleOrange);
+    draw_acv_v_mark(r, 40, 36, 46, kColTitleOrange);
+    font.draw(100, 36, 1.46f, kColTitleOrange, "OVEREDV");
+    font.draw(204, 42, 0.94f, kColText, "// SETUP & RECOMPILER");
+    font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
 #  define OVEREDV_VERSION_STR "v0.3.4-beta"
 #endif
-    font.draw(kWinW - 156, 46, 0.95f, kColCyan, OVEREDV_VERSION_STR);
+    {
+        const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
+        const int pw = static_cast<int>(std::ceil(vw)) + 20;
+        const int px = kWinW - 40 - pw;
+        fill_rect(r, px, 43, pw, 26, 0x070B10FFu);
+        draw_border(r, px, 43, pw, 26, kColCyanDim);
+        font.draw(static_cast<float>(px + 10), 49.0f, 0.88f, kColCyan, OVEREDV_VERSION_STR);
+    }
 
     std::lock_guard<std::mutex> lk(app.mtx);
     const bool busy = app.worker_running.load();
+    const bool has_overrides = !app.override_disc.empty() || !app.override_eboot.empty() ||
+                               !app.override_fw.empty() || !app.override_rpcs3.empty();
 
     if (app.mode == ViewMode::Configure) {
-        font.draw(36, 108, 1.0f, kColCyan, "1. VERIFY YOUR COPY OF ARMORED CORE V");
+        draw_section_header(r, font, 36, 102, kWinW - 72, 24,
+                            "1. VERIFY YOUR COPY OF ARMORED CORE V", kColCyan, 0.88f);
         const char* sub_hint = !app.bootstrap_status.empty()
             ? app.bootstrap_status.c_str()
-            : "Select your BLUS30516 folder or .dec.iso - Update 01.03 & build tools download automatically.";
-        font.draw(36, 129, 0.85f, !app.bootstrap_status.empty() ? kColOrange : kColTextDim, sub_hint);
+            : "Select or drag-and-drop your BLUS30516 folder or .dec.iso - Update 01.03 & build tools download automatically.";
+        font.draw_clipped(38, 132, 0.83f, !app.bootstrap_status.empty() ? kColAmber : kColTextDim,
+                          sub_hint, static_cast<float>(kWinW - 76));
 
         struct RowCard {
             const char* title;
             const char* expected;
             bool ok;
             bool warn;
+            bool scanning;
             const char* badge;
             std::string detail;
             const char* btn;
@@ -2009,8 +2190,10 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             const char* btn2;
             int act2;
         };
+        const bool is_scanning = !app.scan.loaded;
         const char* eb_badge = "AUTO-DOWNLOAD";
-        if (app.scan.eboot_status == "decrypted") eb_badge = "VERIFIED";
+        if (is_scanning) eb_badge = "SCANNING";
+        else if (app.scan.eboot_status == "decrypted") eb_badge = "VERIFIED";
         else if (app.scan.eboot_status == "encrypted") eb_badge = "AUTO-DECRYPT";
         else if (app.scan.eboot_status == "pkg") eb_badge = "PKG READY";
         else if (app.scan.eboot_status == "auto_download" || app.scan.eboot_status.empty()) eb_badge = "AUTO-DOWNLOAD";
@@ -2026,8 +2209,8 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             {
                 "Armored Core V Game (US BLUS30516)",
                 "Expected: Extracted PS3_GAME/ folder OR decrypted .iso / .dec.iso",
-                app.scan.disc_ok, app.scan.disc_kind == "iso",
-                app.scan.disc_ok ? (app.scan.disc_kind == "iso" ? "ISO READY" : "READY") : "MISSING",
+                app.scan.disc_ok, app.scan.disc_kind == "iso", is_scanning,
+                is_scanning ? "SCANNING" : (app.scan.disc_ok ? (app.scan.disc_kind == "iso" ? "ISO READY" : "READY") : "MISSING"),
                 app.scan.disc_msg,
                 "FOLDER", ACT_BROWSE_DISC,
                 "ISO", ACT_BROWSE_DISC_ISO
@@ -2035,7 +2218,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             {
                 "Update 01.03 (Official PS3 Patch)",
                 "Expected: Auto-downloads from Sony CDN (or browse local .pkg / EBOOT.BIN)",
-                app.scan.eboot_ok, eb_cyan,
+                app.scan.eboot_ok, eb_cyan, is_scanning,
                 eb_badge,
                 app.scan.eboot_msg,
                 "BROWSE FILE", ACT_BROWSE_EBOOT,
@@ -2043,10 +2226,11 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             },
             {
                 "PS3 System Firmware",
-                "Expected: dev_flash/ folder with libsre.sprx & libspurs_jq.sprx (or .prx)",
-                app.scan.fw_ok, app.scan.fw_status == "encrypted",
-                app.scan.fw_status == "decrypted" ? "READY"
-                    : (app.scan.fw_status == "encrypted" ? "AUTO-DECRYPT" : "MISSING"),
+                "Expected: RPCS3 dev_flash/ with libsre.sprx, libspurs_jq.sprx (+ opt. flashMP3.pic)",
+                app.scan.fw_ok, app.scan.fw_status == "encrypted", is_scanning,
+                is_scanning ? "SCANNING"
+                    : (app.scan.fw_status == "decrypted" ? "READY"
+                       : (app.scan.fw_status == "encrypted" ? "AUTO-DECRYPT" : "MISSING")),
                 app.scan.fw_msg,
                 "BROWSE FOLDER", ACT_BROWSE_FW,
                 nullptr, ACT_NONE
@@ -2058,8 +2242,9 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
 #else
                 "Expected: rpcs3.AppImage or rpcs3 (leave blank if your files are already decrypted)",
 #endif
-                app.scan.rpcs3_ok, false,
-                !app.scan.rpcs3_needed ? "NOT NEEDED" : (app.scan.rpcs3_ok ? "READY" : "REQUIRED"),
+                app.scan.rpcs3_ok, false, is_scanning,
+                is_scanning ? "SCANNING"
+                    : (!app.scan.rpcs3_needed ? "NOT NEEDED" : (app.scan.rpcs3_ok ? "READY" : "REQUIRED")),
                 app.scan.rpcs3_msg,
                 "BROWSE RPCS3", ACT_BROWSE_RPCS3,
                 nullptr, ACT_NONE
@@ -2068,20 +2253,25 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
 
         for (int i = 0; i < 4; ++i) {
             const int ry = 156 + i * 86;
-            fill_rect(r, 36, ry, kWinW - 72, 76, kColCard);
-            draw_border(r, 36, ry, kWinW - 72, 76, rows[i].ok ? 0x2B4954FFu : 0x5B3538FFu);
-            /* Status pill */
-            uint32_t pill_col = rows[i].ok ? (rows[i].warn ? kColCyan : kColGreen) : kColRed;
-            fill_rect(r, 46, ry + 24, 118, 28, 0x0B1016FFu);
-            draw_border(r, 46, ry + 24, 118, 28, pill_col);
+            uint32_t pill_col = rows[i].scanning
+                ? kColAmber
+                : (rows[i].ok ? (rows[i].warn ? kColCyan : kColGreen) : kColRed);
+            uint32_t card_bd = rows[i].scanning
+                ? 0x5A4C2AFFu
+                : (rows[i].ok ? (rows[i].warn ? 0x2B5768FFu : 0x2A5844FFu) : 0x623438FFu);
+            draw_bevel_panel(r, 36, ry, kWinW - 72, 76, card_bd, pill_col);
+
+            /* Recessed status pill */
+            fill_rect(r, 48, ry + 24, 118, 28, 0x070B10FFu);
+            draw_border(r, 48, ry + 24, 118, 28, pill_col);
             const float bw = font.measure(rows[i].badge, 0.78f);
-            font.draw(46.0f + (118.0f - std::min(bw, 110.0f)) * 0.5f, static_cast<float>(ry + 31),
+            font.draw(48.0f + (118.0f - std::min(bw, 110.0f)) * 0.5f, static_cast<float>(ry + 31),
                       0.78f, pill_col, rows[i].badge, 110.0f);
 
-            const float text_max = static_cast<float>(kWinW - 404);
-            font.draw_clipped(178, static_cast<float>(ry + 10), 0.98f, kColText, rows[i].title, text_max);
-            font.draw_clipped(178, static_cast<float>(ry + 32), 0.84f, 0x7EC2D4FFu, rows[i].expected, text_max);
-            font.draw_clipped(178, static_cast<float>(ry + 52), 0.84f, kColTextDim, rows[i].detail, text_max);
+            const float text_max = static_cast<float>(kWinW - 406);
+            font.draw_clipped(180, static_cast<float>(ry + 10), 0.96f, kColText, rows[i].title, text_max);
+            font.draw_clipped(180, static_cast<float>(ry + 32), 0.82f, 0x84C8DCFFu, rows[i].expected, text_max);
+            font.draw_clipped(180, static_cast<float>(ry + 52), 0.82f, kColTextDim, rows[i].detail, text_max);
 
             if (rows[i].btn2 && rows[i].act2 != ACT_NONE) {
                 add_button(kWinW - 196, ry + 21, 76, 34, rows[i].btn, rows[i].act, 0, !busy);
@@ -2093,28 +2283,41 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
 
         /* Options & automatic toolchain bar */
         const int oy = 504;
-        fill_rect(r, 36, oy, kWinW - 72, 64, kColPanel);
-        draw_border(r, 36, oy, kWinW - 72, 64, kColBorder);
+        draw_bevel_panel(r, 36, oy, kWinW - 72, 66, kColBorder);
         if (!app.scan.rpcs3_save.empty()) {
-            hits.push_back({48, oy + 8, 280, 26, ACT_TOGGLE_IMPORT_SAVE});
-            fill_rect(r, 50, oy + 12, 18, 18, 0x0B1016FFu);
-            draw_border(r, 50, oy + 12, 18, 18, kColCyan);
-            if (app.import_save) fill_rect(r, 54, oy + 16, 10, 10, kColOrange);
-            font.draw(76, static_cast<float>(oy + 13), 0.88f, kColText, "Import my RPCS3 save data");
+            const int cbx = 48, cby = oy + 8, cbw = 290, cbh = 26;
+            int cb_idx = -1;
+            if (!busy) {
+                cb_idx = static_cast<int>(hits.size());
+                hits.push_back({cbx, cby, cbw, cbh, ACT_TOGGLE_IMPORT_SAVE});
+            }
+            const bool cb_pad = (cb_idx >= 0 && cb_idx == focused_idx);
+            const bool cb_hov = !busy && (cb_pad || (mx >= cbx && mx < cbx + cbw && my >= cby && my < cby + cbh));
+            if (cb_hov) {
+                fill_rect(r, cbx, cby, cbw, cbh, 0x163246AAu);
+                draw_border(r, cbx, cby, cbw, cbh, 0x5CE0FFFFu);
+            }
+            if (cb_pad) draw_focus_frame(r, cbx, cby, cbw, cbh);
+            fill_rect(r, cbx + 4, cby + 4, 18, 18, 0x070B10FFu);
+            draw_border(r, cbx + 4, cby + 4, 18, 18, cb_hov ? 0x9CF8FFFFu : kColCyan);
+            if (app.import_save) fill_rect(r, cbx + 8, cby + 8, 10, 10, kColTitleOrange);
+            font.draw(static_cast<float>(cbx + 30), static_cast<float>(cby + 5), 0.88f,
+                      busy ? kColTextDim : (cb_hov ? 0xFFFFFFFFu : kColText), "Import my RPCS3 save data");
         } else {
-            font.draw_clipped(50, static_cast<float>(oy + 13), 0.84f, kColTextDim,
+            font.draw_clipped(50, static_cast<float>(oy + 13), 0.83f, kColTextDim,
                               "Optional: RPCS3 DLC .rap & saves auto-detected.", 318.0f);
         }
         std::string dd = (env_u8("OVEREDV_PORTABLE_FALLBACK") == "1" ? "Portable folder read-only; using: " : "Data folder: ") + app.data_dir;
-        font.draw_clipped(380, static_cast<float>(oy + 13), 0.84f, kColTextDim, dd, static_cast<float>(kWinW - 430));
+        font.draw_clipped(380, static_cast<float>(oy + 13), 0.83f, kColTextDim, dd, static_cast<float>(kWinW - 430));
         std::string cinfo = "Build tools: " + app.scan.compiler_msg;
-        font.draw_clipped(50, static_cast<float>(oy + 39), 0.84f,
-                          app.scan.compiler_ok ? 0x7EC2D4FFu : kColAmber, cinfo, static_cast<float>(kWinW - 100));
+        font.draw_clipped(50, static_cast<float>(oy + 41), 0.83f,
+                          app.scan.compiler_ok ? 0x84C8DCFFu : kColAmber, cinfo, static_cast<float>(kWinW - 100));
 
         /* Bottom primary actions */
         const int by = 584;
-        add_button(36, by, 136, 48, busy ? "SCANNING..." : "RE-SCAN", ACT_RESCAN, 0, !busy);
-        add_button(184, by, 110, 48, "QUIT", ACT_QUIT, 0, true);
+        add_button(36, by, 128, 48, busy ? "SCANNING..." : "RE-SCAN", ACT_RESCAN, 0, !busy);
+        add_button(174, by, 108, 48, "RESET", ACT_RESET_OVERRIDES, 0, has_overrides && !busy);
+        add_button(292, by, 98, 48, "QUIT", ACT_QUIT, 0, true);
         if (app.scan.already_built) {
             add_button(kWinW - 442, by, 176, 48, "REBUILD GAME", ACT_START_BUILD, 0, app.scan.can_build && !busy);
             add_button(kWinW - 254, by, 218, 48, "LAUNCH OVEREDV", ACT_LAUNCH, 1, !busy);
@@ -2122,8 +2325,9 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             add_button(kWinW - 274, by, 238, 48, "BUILD & PLAY", ACT_START_BUILD, 1, app.scan.can_build && !busy);
         }
     } else if (app.mode == ViewMode::Building) {
-        font.draw(36, 108, 1.05f, kColCyan, "2. RECOMPILING ARMORED CORE V LOCALLY");
-        font.draw(36, 129, 0.85f, kColTextDim,
+        draw_section_header(r, font, 36, 102, kWinW - 72, 24,
+                            "2. RECOMPILING ARMORED CORE V LOCALLY", kColTitleOrange, 0.88f);
+        font.draw(38, 132, 0.83f, kColTextDim,
                   "This runs once on your PC (typically 2-6 minutes). Progress is cached if you cancel.");
 
         /* Left column: 7-step checklist */
@@ -2136,133 +2340,140 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             "Linking Game Module",
             "Finalizing Setup",
         };
-        fill_rect(r, 36, 158, 300, 314, kColPanel);
-        draw_border(r, 36, 158, 300, 314, kColBorder);
+        draw_bevel_panel(r, 36, 158, 300, 314, kColBorder);
         for (int i = 0; i < 7; ++i) {
-            const int sy = 172 + i * 42;
+            const int sy = 170 + i * 42;
             const bool done = (i < app.step_index);
             const bool curr = (i == app.step_index);
-            uint32_t col = done ? kColGreen : (curr ? kColOrange : kColTextDim);
+            if (curr) {
+                fill_grad_v(r, 42, sy - 6, 288, 32, 0x203546FFu, 0x101E2BFFu);
+                draw_border(r, 42, sy - 6, 288, 32, 0x3D6A86FFu);
+                fill_rect(r, 43, sy - 5, 3, 30, kColTitleOrange);
+            }
+            uint32_t col = done ? kColGreen : (curr ? kColTitleOrange : kColTextDim);
             const char* tag = done ? "[OK]" : (curr ? "[>>]" : "[  ]");
-            font.draw(50, static_cast<float>(sy), 0.88f, col, tag);
-            font.draw(94, static_cast<float>(sy), 0.90f, curr ? kColText : col, kSteps[i], 232.0f);
+            font.draw(52, static_cast<float>(sy + 2), 0.86f, col, tag);
+            font.draw(96, static_cast<float>(sy + 2), 0.88f, curr ? kColText : col, kSteps[i], 228.0f);
         }
 
         /* Right column: progress bar + live console log */
-        fill_rect(r, 352, 158, kWinW - 388, 108, kColCard);
-        draw_border(r, 352, 158, kWinW - 388, 108, kColBorder);
-        font.draw(368, 170, 1.0f, kColText, app.step_name.c_str(), 540.0f);
-        font.draw(368, 193, 0.82f, kColTextDim,
+        draw_bevel_panel(r, 352, 158, kWinW - 388, 108, kColBorderHi, kColTitleOrange);
+        font.draw(368, 170, 1.0f, kColText, app.step_name.c_str(), 440.0f);
+        font.draw(368, 194, 0.82f, kColTextDim,
                   app.progress_label.empty() ? app.step_detail.c_str() : app.progress_label.c_str(),
-                  540.0f);
+                  560.0f);
 
         const int bar_x = 368, bar_y = 224, bar_w = kWinW - 420, bar_h = 26;
-        fill_rect(r, bar_x, bar_y, bar_w, bar_h, 0x070A0EFFu);
+        fill_rect(r, bar_x, bar_y, bar_w, bar_h, 0x06090DFFu);
         draw_border(r, bar_x, bar_y, bar_w, bar_h, kColCyanDim);
         const double overall = (static_cast<double>(app.step_index) + app.progress_frac) /
                                static_cast<double>(std::max(1, app.step_total));
         const int fill_w = static_cast<int>(std::round(std::clamp(overall, 0.0, 1.0) * (bar_w - 4)));
-        fill_rect(r, bar_x + 2, bar_y + 2, fill_w, bar_h - 4, kColOrange);
+        if (fill_w > 0) {
+            const int fmid = (bar_h - 4) / 2;
+            fill_grad_v(r, bar_x + 2, bar_y + 2, fill_w, fmid, 0xFF9C42FFu, 0xC85814FFu);
+            fill_grad_v(r, bar_x + 2, bar_y + 2 + fmid, fill_w, (bar_h - 4) - fmid, 0x9E420CFFu, 0xE06E1EFFu);
+            fill_rect(r, bar_x + 2, bar_y + 2, fill_w, 1, 0xFFE6CC90u);
+        }
 
         char pct_buf[64];
         if (app.eta_s >= 1.0) {
             int m = static_cast<int>(app.eta_s) / 60;
             int s = static_cast<int>(app.eta_s) % 60;
-            std::snprintf(pct_buf, sizeof(pct_buf), "%d%%  |  ETA %dm %02ds",
+            std::snprintf(pct_buf, sizeof(pct_buf), "%d%%  |  Step ETA %dm %02ds",
                           static_cast<int>(std::round(overall * 100.0)), m, s);
         } else {
             std::snprintf(pct_buf, sizeof(pct_buf), "%d%%",
                           static_cast<int>(std::round(overall * 100.0)));
         }
-        const float pw = font.measure(pct_buf, 0.86f);
-        font.draw(static_cast<float>(bar_x + bar_w) - pw - 6.0f, 170.0f, 0.86f, kColCyan, pct_buf);
+        const float pw = font.measure(pct_buf, 0.84f);
+        font.draw(static_cast<float>(bar_x + bar_w) - pw - 6.0f, 171.0f, 0.84f, kColCyan, pct_buf);
 
-        /* Log box (word-wrapped & crisp for small handheld displays) */
-        fill_rect(r, 352, 276, kWinW - 388, 290, 0x080B0FFFu);
+        /* Log box (word-wrapped with source-line color preserved) */
+        fill_rect(r, 352, 276, kWinW - 388, 290, 0x070B10FFu);
         draw_border(r, 352, 276, kWinW - 388, 290, kColBorder);
-        font.draw(364, 285, 0.86f, kColCyan, "BUILD LOG");
-        std::vector<std::string> wrapped_build_log;
+        draw_section_header(r, font, 353, 277, kWinW - 390, 24, "BUILD LOG", kColCyan, 0.82f);
+        std::vector<std::pair<std::string, uint32_t>> wrapped_build_log;
         const float blog_w = static_cast<float>(kWinW - 418);
         const int tail_raw = std::max(0, static_cast<int>(app.logs.size()) - 24);
         for (int i = tail_raw; i < static_cast<int>(app.logs.size()); ++i) {
-            auto segs = font.wrap(app.logs[static_cast<size_t>(i)], 0.86f, blog_w);
-            for (auto& s : segs) wrapped_build_log.push_back(std::move(s));
+            const std::string& raw = app.logs[static_cast<size_t>(i)];
+            uint32_t lcol = kColTextDim;
+            if (raw.rfind("==>", 0) == 0) lcol = kColCyan;
+            else if (raw.rfind("ERROR:", 0) == 0) lcol = kColRed;
+            auto segs = font.wrap(raw, 0.85f, blog_w);
+            for (auto& s : segs) wrapped_build_log.emplace_back(std::move(s), lcol);
         }
         const int max_lines = 11;
         int start = std::max(0, static_cast<int>(wrapped_build_log.size()) - max_lines);
         for (int i = start; i < static_cast<int>(wrapped_build_log.size()); ++i) {
             const int ly = 310 + (i - start) * 22;
-            const std::string& ln = wrapped_build_log[static_cast<size_t>(i)];
-            uint32_t lcol = kColTextDim;
-            if (ln.rfind("==>", 0) == 0) lcol = kColCyan;
-            else if (ln.rfind("ERROR:", 0) == 0) lcol = kColRed;
-            font.draw(364, static_cast<float>(ly), 0.86f, lcol, ln.c_str());
+            const auto& entry = wrapped_build_log[static_cast<size_t>(i)];
+            font.draw(364, static_cast<float>(ly), 0.85f, entry.second, entry.first.c_str());
         }
 
         add_button(kWinW - 216, 584, 180, 48, "CANCEL BUILD", ACT_CANCEL_BUILD, 2, true);
     } else if (app.mode == ViewMode::Done) {
-        fill_rect(r, 64, 150, kWinW - 128, 360, kColCard);
-        draw_border(r, 64, 150, kWinW - 128, 360, kColGreen);
-        draw_brackets(r, 70, 156, kWinW - 140, 348, 22, kColGreen);
+        draw_bevel_panel(r, 64, 146, kWinW - 128, 368, kColGreen);
+        draw_brackets(r, 70, 152, kWinW - 140, 356, 22, kColGreen);
 
-        draw_acv_v_mark(r, (kWinW - 84) / 2, 178, 84, 0xF0F0F0FFu);
+        draw_acv_v_mark(r, (kWinW - 84) / 2, 174, 84, kColTitleOrange);
         const char* hdr = "OVEREDV IS READY TO PLAY";
-        font.draw((kWinW - font.measure(hdr, 1.45f)) * 0.5f, 284, 1.45f, kColGreen, hdr);
+        font.draw((kWinW - font.measure(hdr, 1.45f)) * 0.5f, 280, 1.45f, kColGreen, hdr);
         const char* sub = "Your local Armored Core V game module compiled and verified cleanly.";
-        font.draw((kWinW - font.measure(sub, 0.95f)) * 0.5f, 324, 0.95f, kColText, sub);
+        font.draw((kWinW - font.measure(sub, 0.94f)) * 0.5f, 320, 0.94f, kColText, sub);
         const char* sub2 = "Next screen: pick OVERED (Accounts / World / RPCS3), INDEPENDENT (No-Account), or Offline.";
-        font.draw((kWinW - font.measure(sub2, 0.85f)) * 0.5f, 352, 0.85f, kColCyan, sub2);
+        font.draw((kWinW - font.measure(sub2, 0.84f)) * 0.5f, 348, 0.84f, kColCyan, sub2);
         const char* sub3 = "Future launches skip setup automatically.";
-        font.draw((kWinW - font.measure(sub3, 0.82f)) * 0.5f, 374, 0.82f, kColTextDim, sub3);
+        font.draw((kWinW - font.measure(sub3, 0.82f)) * 0.5f, 370, 0.82f, kColTextDim, sub3);
         if (!app.done_module.empty()) {
             std::string m = "Game module: " + app.done_module;
-            font.draw_clipped(96, 400, 0.84f, kColCyanDim, m, static_cast<float>(kWinW - 192));
+            const float mw = std::min(font.measure(m.c_str(), 0.83f), static_cast<float>(kWinW - 192));
+            font.draw_clipped((static_cast<float>(kWinW) - mw) * 0.5f, 398, 0.83f, 0x76B8CEFFu, m, static_cast<float>(kWinW - 192));
         }
         add_button((kWinW - 280) / 2, 432, 280, 50, "LAUNCH OVEREDV", ACT_LAUNCH, 1, true);
         add_button(64, 584, 180, 48, "BACK TO SETUP", ACT_BACK_TO_SETUP, 0, true);
         add_button(kWinW - 184, 584, 120, 48, "CLOSE", ACT_QUIT, 0, true);
     } else {
         /* ViewMode::Error — large, word-wrapped, scrollable diagnostics for Steam Deck & desktop */
-        const int card_x = 36, card_y = 108, card_w = kWinW - 72, card_h = 172;
-        fill_rect(r, card_x, card_y, card_w, card_h, kColCard);
-        draw_border(r, card_x, card_y, card_w, card_h, kColRed);
-        fill_rect(r, card_x, card_y, 6, card_h, kColRed);
+        const int card_x = 36, card_y = 104, card_w = kWinW - 72, card_h = 176;
+        draw_bevel_panel(r, card_x, card_y, card_w, card_h, kColRed, kColRed);
+        fill_rect(r, card_x + 1, card_y + 1, 5, card_h - 2, kColRed);
 
-        font.draw(static_cast<float>(card_x + 20), static_cast<float>(card_y + 12), 1.22f, kColRed, "SETUP DID NOT FINISH");
+        font.draw(static_cast<float>(card_x + 20), static_cast<float>(card_y + 12), 1.20f, kColRed, "SETUP DID NOT FINISH");
         if (!app.step_name.empty()) {
             std::string st_lbl = "Failed during: " + app.step_name;
-            const float sw = font.measure(st_lbl.c_str(), 0.90f);
+            const float sw = font.measure(st_lbl.c_str(), 0.88f);
             font.draw_clipped(static_cast<float>(card_x + card_w) - std::min(sw, 440.0f) - 18.0f,
-                              static_cast<float>(card_y + 16), 0.90f, kColAmber, st_lbl, 440.0f);
+                              static_cast<float>(card_y + 16), 0.88f, kColAmber, st_lbl, 440.0f);
         }
 
         const float err_wrap_w = static_cast<float>(card_w - 40);
         int ey = card_y + 44;
         const int ey_limit = card_y + card_h - 14;
-        auto msg_lines = font.wrap(app.error_msg.empty() ? std::string("Build failed.") : app.error_msg, 1.02f, err_wrap_w);
+        auto msg_lines = font.wrap(app.error_msg.empty() ? std::string("Build failed.") : app.error_msg, 1.00f, err_wrap_w);
         for (size_t i = 0; i < msg_lines.size() && ey + 22 <= ey_limit && i < 3; ++i) {
-            font.draw(static_cast<float>(card_x + 20), static_cast<float>(ey), 1.02f, kColText, msg_lines[i].c_str());
+            font.draw(static_cast<float>(card_x + 20), static_cast<float>(ey), 1.00f, kColText, msg_lines[i].c_str());
             ey += 23;
         }
         if (!app.error_detail.empty() && ey + 20 <= ey_limit) {
             ey += 3;
-            auto det_lines = font.wrap(app.error_detail, 0.90f, err_wrap_w);
+            auto det_lines = font.wrap(app.error_detail, 0.88f, err_wrap_w);
             for (size_t i = 0; i < det_lines.size() && ey + 20 <= ey_limit; ++i) {
-                font.draw(static_cast<float>(card_x + 20), static_cast<float>(ey), 0.90f, kColAmber, det_lines[i].c_str());
+                font.draw(static_cast<float>(card_x + 20), static_cast<float>(ey), 0.88f, kColAmber, det_lines[i].c_str());
                 ey += 20;
             }
         }
 
         /* Scrollable Build Log viewport */
         const int log_x = 36, log_y = 292, log_w = kWinW - 72, log_h = 278;
-        fill_rect(r, log_x, log_y, log_w, log_h, 0x080B0FFFu);
+        fill_rect(r, log_x, log_y, log_w, log_h, 0x070B10FFu);
         draw_border(r, log_x, log_y, log_w, log_h, kColBorder);
-
-        font.draw(static_cast<float>(log_x + 14), static_cast<float>(log_y + 9), 0.88f, kColCyan, "BUILD LOG");
+        draw_section_header(r, font, log_x + 1, log_y + 1, log_w - 2, 26, "BUILD LOG", kColCyan, 0.84f);
         if (!app.error_log_path.empty()) {
             std::string lp = "Saved to: " + app.error_log_path;
-            font.draw_clipped(static_cast<float>(log_x + 116), static_cast<float>(log_y + 10),
-                              0.82f, kColTextDim, lp, static_cast<float>(log_w - 220));
+            font.draw_clipped(static_cast<float>(log_x + 120), static_cast<float>(log_y + 7),
+                              0.80f, kColTextDim, lp, static_cast<float>(log_w - 230));
         }
 
         const float log_text_w = static_cast<float>(log_w - 70);
@@ -2708,6 +2919,7 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
     };
     clear_if_launcher_owned(L"PAD_KEYS", L"ACV_LAUNCHER_PAD_KEYS");
     clear_if_launcher_owned(L"PAD_MAP",  L"ACV_LAUNCHER_PAD_MAP");
+    clear_if_launcher_owned(L"ACV_JQ_NATIVE", L"ACV_LAUNCHER_JQ_NATIVE");
     for (const wchar_t *key : {L"ACV_SKIP_MENU",    L"PAD_FILE",
                                L"ACV_AUTOPAD",      L"RPCN_PASSWORD",
                                L"RPCN_TOKEN",       L"RPCN_SERVER",
@@ -2719,7 +2931,7 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
                                L"RSX_AA",           L"RSX_OUTFILTER",
                                L"RSX_ANISO",        L"ACV_60FPS",
                                L"ACV_SP_60FPS",     L"ACV_LAUNCHER_PAD_KEYS",
-                               L"ACV_LAUNCHER_PAD_MAP"})
+                               L"ACV_LAUNCHER_PAD_MAP", L"ACV_LAUNCHER_JQ_NATIVE"})
         SetEnvironmentVariableW(key, nullptr);
     SetEnvironmentVariableW(L"ACV_SKIP_MENU", skip_menu ? L"1" : L"0");
     SetEnvironmentVariableW(L"ACV_INTERNAL_REEXEC", L"1");
@@ -2764,10 +2976,14 @@ int win_launch_host(const std::filesystem::path& host_exe,
     fs::create_directories(data_dir / "shader_cache", ec);
 
     for (const auto& kv : env_map) set_ev(kv.first.c_str(), kv.second);
+    set_ev("LC_NUMERIC", "C");
     set_ev_default("PS3_HDD0_ROOT", wide_to_utf8((gd / "dev_hdd0").wstring()));
     set_ev_default("PS3_HDD1_ROOT", wide_to_utf8((gd / "dev_hdd1").wstring()));
     set_ev_default("PS3_SAVEDATA_ROOT", wide_to_utf8((gd / "savedata").wstring()));
     set_ev_default("PS3_SHADER_CACHE", wide_to_utf8((data_dir / "shader_cache").wstring()));
+    if (fs::is_directory(gd / "dev_flash", ec)) {
+        set_ev_default("PS3_DEV_FLASH", wide_to_utf8((gd / "dev_flash").wstring()));
+    }
     set_ev_default("PS3_TITLE", "OveredV - Armored Core V");
 
     /* Required ACV BLUS30516 v01.03 runtime settings */
@@ -2786,11 +3002,27 @@ int win_launch_host(const std::filesystem::path& host_exe,
            "0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,"
            "C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F");
 
-    /* Optional DLC .rap -> PS3_RIF_KEY */
-    const fs::path rap = gd / "exdata" / "UP0700-BLUS30516_00-ACVDLC0000010000.rap";
+    /* Optional DLC .rap -> PS3_RIF_KEY (check all 3 canonical locations) */
+    const std::string rap_name = "UP0700-BLUS30516_00-ACVDLC0000010000.rap";
+    std::vector<fs::path> rap_cands = {
+        gd / "exdata" / rap_name,
+        gd / "dev_hdd0" / "home" / "00000001" / "exdata" / rap_name,
+    };
+    std::string rpcs3_dir_env = env_u8("RPCS3_DIR");
+    if (rpcs3_dir_env.empty() && env_map.count("RPCS3_DIR")) rpcs3_dir_env = env_map.at("RPCS3_DIR");
+    if (!rpcs3_dir_env.empty()) {
+        rap_cands.push_back(fs::path(utf8_to_wide(rpcs3_dir_env)) / "dev_hdd0" / "home" / "00000001" / "exdata" / rap_name);
+    }
+    fs::path rap;
+    for (const auto& c : rap_cands) {
+        if (fs::is_regular_file(c, ec)) {
+            rap = c;
+            break;
+        }
+    }
     const fs::path rap_py = src_root / "scripts" / "rap2rifkey.py";
     if (GetEnvironmentVariableW(L"PS3_RIF_KEY", nullptr, 0) == 0 &&
-        fs::is_regular_file(rap, ec) && fs::is_regular_file(rap_py, ec)) {
+        !rap.empty() && fs::is_regular_file(rap_py, ec)) {
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE rd = nullptr, wr = nullptr;
         if (CreatePipe(&rd, &wr, &sa, 0)) {
@@ -3221,7 +3453,10 @@ int main(int argc, char** argv)
                 app.bootstrap_status =
                     "No file picker (zenity/kdialog) installed - drag & drop your game folder/ISO onto this window.";
             } else if (!pr.path.empty()) {
-                target = pr.path;
+                {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    target = pr.path;
+                }
                 app.start_scan();
             }
         };
@@ -3248,12 +3483,27 @@ int main(int argc, char** argv)
             apply_pick(pick_os_path(win, false, "Select PS3 dev_flash Folder (contains libsre.sprx & libspurs_jq.sprx)"),
                        app.override_fw);
         } else if (act == ACT_BROWSE_RPCS3) {
-            apply_pick(pick_os_path(win, true, "Select RPCS3 Emulator (rpcs3.AppImage / rpcs3 / rpcs3.exe)"),
-                       app.override_rpcs3);
+            apply_pick(pick_os_path(
+                win, true,
+                "Select RPCS3 Emulator (rpcs3.AppImage / rpcs3 / rpcs3.exe)",
+                "RPCS3 (*.AppImage *rpcs3*);;All Files (*)",
+                "RPCS3 Executable | *.AppImage *rpcs3*",
+                L"RPCS3 Executable (rpcs3.exe)\0*rpcs3*.exe;*.exe\0All Files (*.*)\0*.*\0"),
+                app.override_rpcs3);
         } else if (act == ACT_TOGGLE_IMPORT_SAVE) {
             std::lock_guard<std::mutex> lk(app.mtx);
             app.import_save = !app.import_save;
         } else if (act == ACT_RESCAN) {
+            app.start_scan();
+        } else if (act == ACT_RESET_OVERRIDES) {
+            {
+                std::lock_guard<std::mutex> lk(app.mtx);
+                app.override_disc.clear();
+                app.override_eboot.clear();
+                app.override_fw.clear();
+                app.override_rpcs3.clear();
+                app.bootstrap_status.clear();
+            }
             app.start_scan();
         } else if (act == ACT_START_BUILD) {
             app.start_build();
@@ -3306,6 +3556,7 @@ int main(int argc, char** argv)
     int stick_latch_y = 0;
     int stick_latch_x = 0;
     Uint64 quit_arm_ms = 0;
+    bool quit_hint_active = false;
 
     while (running) {
         SDL_Event ev;
@@ -3355,8 +3606,11 @@ int main(int argc, char** argv)
                             fs::is_regular_file(dp / "PARAM.SFO", dec)) {
                             app.override_disc = dropped;
                         } else if (fs::is_regular_file(dp / "sys" / "external" / "libsre.sprx", dec) ||
+                                   fs::is_regular_file(dp / "sys" / "external" / "libsre.prx", dec) ||
                                    fs::is_regular_file(dp / "dev_flash" / "sys" / "external" / "libsre.sprx", dec) ||
-                                   fs::is_regular_file(dp / "libsre.sprx", dec)) {
+                                   fs::is_regular_file(dp / "dev_flash" / "sys" / "external" / "libsre.prx", dec) ||
+                                   fs::is_regular_file(dp / "libsre.sprx", dec) ||
+                                   fs::is_regular_file(dp / "libsre.prx", dec)) {
                             app.override_fw = dropped;
                         } else {
                             app.override_disc = dropped;
@@ -3364,16 +3618,25 @@ int main(int argc, char** argv)
                         accepted = true;
                     } else if (fs::is_regular_file(dp, dec)) {
                         std::lock_guard<std::mutex> lk(app.mtx);
-                        if (ends_with(".iso")) {
+                        if (ends_with(".pup")) {
+                            app.bootstrap_status =
+                                "PS3UPDAT.PUP is Sony-encrypted: install it once in RPCS3 (File -> Install Firmware), then point Firmware to dev_flash/.";
+                        } else if (ends_with(".iso")) {
                             app.override_disc = dropped;
+                            accepted = true;
                         } else if (ends_with(".pkg") || ends_with(".bin") || ends_with(".elf")) {
                             app.override_eboot = dropped;
+                            accepted = true;
+                        } else if (ends_with(".sprx") || ends_with(".prx")) {
+                            app.override_fw = path_u8(dp.parent_path());
+                            accepted = true;
                         } else if (low.find("rpcs3") != std::string::npos) {
                             app.override_rpcs3 = dropped;
+                            accepted = true;
                         } else {
                             app.override_disc = dropped;
+                            accepted = true;
                         }
-                        accepted = true;
                     }
                     if (accepted) app.start_scan();
                 }
@@ -3418,6 +3681,7 @@ int main(int argc, char** argv)
                             running = false;
                         } else {
                             quit_arm_ms = now + 3500u;
+                            quit_hint_active = true;
                             app.bootstrap_status = "Press B again within 3s to exit Setup.";
                         }
                     } else if (app.mode != ViewMode::Building) {
@@ -3438,6 +3702,7 @@ int main(int argc, char** argv)
                         running = false;
                     } else {
                         quit_arm_ms = now + 3500u;
+                        quit_hint_active = true;
                         app.bootstrap_status = "Press Esc again within 3s to exit Setup.";
                     }
                 } else if (app.mode != ViewMode::Building) {
@@ -3488,6 +3753,14 @@ int main(int argc, char** argv)
             }
         }
 
+        if (quit_hint_active && SDL_GetTicks64() > quit_arm_ms) {
+            quit_hint_active = false;
+            std::lock_guard<std::mutex> lk(app.mtx);
+            if (app.bootstrap_status == "Press B again within 3s to exit Setup." ||
+                app.bootstrap_status == "Press Esc again within 3s to exit Setup.") {
+                app.bootstrap_status.clear();
+            }
+        }
         if (!hits.empty() && focus_idx >= static_cast<int>(hits.size())) {
             focus_idx = static_cast<int>(hits.size()) - 1;
         }

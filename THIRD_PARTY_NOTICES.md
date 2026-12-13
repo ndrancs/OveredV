@@ -9,11 +9,9 @@ firmware.
 
 ### Fira Sans (SIL Open Font License 1.1)
 - **Used in:** `port/acv_font.h` (pre-baked `32x32` signed-distance-field glyph
-  atlas for the Setup Wizard, in-window D3D12 launcher, and `ESC` / `L3+R3` HUD
-  overlay) and `port/acv_glyphs_data.h` (`FiraSans-Bold` glyphs rendered into
-  procedural KB+M / Xbox / Steam Deck button prompt sheets).
-- **Upstream:** Fira Sans by Carrois Apostrophe / Mozilla (`FiraSans-Medium`,
-  `FiraSans-Bold`).
+  atlas used by the Setup Wizard, in-window D3D12 launcher, `ESC` / `L3+R3` HUD
+  overlay, and procedural KB+M / Xbox / Steam Deck button prompts).
+- **Upstream:** Fira Sans by Carrois Apostrophe / Mozilla (`FiraSans-Medium`).
 - **Copyright:** Digitized data copyright 2012-2018: The Mozilla Foundation,
   Telefonica S.A., Carrois Corporate GbR and bBox Type GmbH.
 - **License:** SIL Open Font License, Version 1.1 (`OFL-1.1`). No Reserved Font

@@ -11,7 +11,7 @@ Armored Core V splits online play across **two completely separate network plane
 | Plane | Transport & APIs | What It Powers | OveredV Status (`v0.3.4-beta`) |
 |---|---|---|---|
 | **Plane A: PSN / RPCN** | `sceNp`, `sceNp2` (`sceNpMatching2`), `sceNpScore`, `sceNpBasic`, `cellVoice`, `sys_net` `SOCK_DGRAM_P2P` (vports `7003, 7013, 6001, 6003, 6004`) | Sign-in identity, Friends/Invites, Free Battle (Ranked & Player Match), Leaderboards (Board `1`), Voice queues, P2P match transport | **Live & verified** (including live OveredV ↔ RPCS3 `0.0.43` crossplay on `v.overed.link:31313` and unlocked 60 FPS online) |
-| **Plane B: `ACVSV` Game Server** | **TCP Gate** (`50017`, length-prefixed + OpenSSL 0.9.8o RSA-2048 **OAEP / X9.31** + real RPCN ECDSA **`secp224k1` / SHA-224** ticket verification) → **UDP Game Server** (`SOCK_DGRAM` **FSDP** + **AES-128-CWC** + **zlib** + **Protobuf 2.3.0** `ACVRequestMessage` / `ACVStructMessage`) | World Mode, Teams (Squads), Team Level & Shared Bank/Shop/Emblems, Territory Ownership & Defense Customizations, Conquest / Invasion Matchmaking, Mercenaries, Co-op Rendezvous, Mock Battle, Extra / World Bosses, Dynamic Regulations | **Phase 2 & Cryptographic RPCN Tickets live** ([OveredLink](https://github.com/shameless-vibecoder/OveredLink) `overedlink` Go server + `patches/0060-rpcn-signed-ticket.patch` + opt-in launcher World Mode UI with pinned official `v.overed.link:50017` public key and automatic pre-session `GPROG.DAT` rolling backups) |
+| **Plane B: `ACVSV` Game Server** | **TCP Gate** (`50017`, length-prefixed + OpenSSL 0.9.8o RSA-2048 **OAEP / X9.31** + real RPCN ECDSA **`secp224k1` / SHA-224** ticket verification) → **UDP Game Server** (`SOCK_DGRAM` **FSDP** + **AES-128-CWC** + **zlib** + **Protobuf 2.3.0** `ACVRequestMessage` / `ACVStructMessage`) | World Mode, Teams (Squads), Team Level & Shared Bank/Shop/Emblems, Territory Ownership & Defense Customizations, Conquest / Invasion Matchmaking, Mercenaries, Co-op Rendezvous, Mock Battle, Extra / World Bosses, Dynamic Regulations | **Phases 1–3, Full v01.03 Shop & Autonomous Seasons live** ([OveredLink](https://github.com/shameless-vibecoder/OveredLink) `overedlink` Go server + `patches/0060-rpcn-signed-ticket.patch` + opt-in launcher World Mode UI with pinned official `v.overed.link:50017` public key and automatic pre-session `GPROG.DAT` rolling backups) |
 
 **Three major technical discoveries from `BLUS30516` v01.03 (verified in Phase 0):**
 
@@ -147,7 +147,7 @@ Phase 0 static analysis proved there are **no compiled-in EoS stubs** on `Scr_Is
   - `RegisterBattleNormalResult`, `RequestRegisterAchievementSubQuest`
 
 ### 4.6 Extra / World Boss Missions (~1 RPC)
-- `RequestGetAvailableBossMissionList` (`AvailableBossMissionList` / `BossMissionInfo`) — gates ACV's iconic online-only giant World Boss sorties (**Exusia**, **Type-D No.5**, **LiV**, **Raijin**, etc.) based on server availability windows!
+- `RequestGetAvailableBossMissionList` (`AvailableBossMissionList` / `BossMissionInfo`) — gates ACV's 5 retail online-only giant World Boss sorties (`3000` **Raijin**, `3001` **St. Elmo**, `3002` **Type D No. 5**, `3003` **L.L.L.**, `3004` **Exusia**) based on server availability windows! *(Note: LiV is Armored Core: Verdict Day only.)*
 
 ### 4.7 Online Shop, Parts Inventory, Junk Parts & DLC (~24 RPCs)
 - `RequestGetPartsInventorySize`, `RequestGetMyItemIDList`, `RequestGetItemDataList`, `RequestCreateItem`, `RequestGrowItemList`
@@ -190,16 +190,16 @@ Clean-room Go server (stdlib only, now hosted in the standalone [OveredLink](htt
 - **Teams, Rosters, Emblems & UGC (`OveredLink/internal/world/teams.go`):** Full squad lifecycle (`1007..1009, 1014..1025, 1036..1042, 1053..1066, 1092, 1104..1105, 1125`) including PBKDF2-HMAC-SHA256 team passwords with brute-force throttling, leader-authorized emblem/UGC management with per-player quotas, join/kick voting, leader promotion, and team comments.
 - **Mercenaries, Co-op Rendezvous & Battle/Matching Sessions (`mercenary.go`, `sessions.go`):** Mercenary live registration/search (`SearchMercenaryResultList.F8` CFG-verified), AC build inspection (`1099`), rate-limited inbox messaging (`1115..1116`), rankings (`1108, 1121..1122`), and ephemeral Game/Battle/Co-op Matching sessions (`1011..1013, 1100..1102, 1123..1124, 1132, 1160`) bridged onto `sceNpMatching2` P2P rooms on `OVERED` RPCN.
 
-### Phase 3 — Full Conquest, Territory War & Live Web World Map
-Implement the remaining ~30 territory/warfare RPCs:
-- Persistent **World / Area / District / Section / Block** database with team territory ownership, Team Points, AP/HP decay, and custom defense layouts (`RequestGetBlockLandData` / `RequestUpdateBlockLandData`).
-- **Invasion / Defense / Decisive Battle Matchmaking** (`RequestDomainMissionBattleLot`, `RequestAttackMissionBattleLot`, `RequestDefenderDecisiveBattleLot`, `RequestNpcDecisiveBattleLot`, `ArbitrationBattle*`).
-- Automated season cycles, territory victory headlines (`RequestGetHeadlineNewsList`), and a live **Conquest Territory Map** feed on `https://overed.link/`!
+### Phase 3 — Full Conquest, Territory War, Shop & Autonomous Seasons (**Live Verified**)
+Implemented across [OveredLink](https://github.com/shameless-vibecoder/OveredLink) `internal/world/`:
+- Persistent **World / Area / District / Section / Block** database (8 retail Areas / 24 territory blocks) with team territory ownership, durability/AP decay, custom defense layouts (`RequestGetBlockLandData` / `RequestUpdateBlockLandData`), and **Invasion / Defense / Decisive Battle Matchmaking & Arbitration** (`1083..1090, 1096, 1113..1114, 1119..1120, 1128..1130, 1137..1139`).
+- Full v01.03 **World Mode Shop, Parts Inventory, Used/Junk Shop, Garage Themes, Sync/Trade, Weapon Growth (`9/9`), Sub-Quest Rewards, and In-Game Server Notices / `@Welcome` Mail**.
+- Autonomous **60-day `00:00:00Z` season rollover** (pre-reset backup, Conquest-ranked Hall of Fame archive, territory reset), **8-week Flashpoint Sector + 4-day Finale**, **Mon–Fri featured Extra Mission boss + Sat–Sun UTC All-5 Surge**, territory headlines (`RequestGetHeadlineNewsList`), and the live **World War Conquest Map** on `https://overed.link/`.
 
 ---
 
 ## 6. Crossplay Compatibility Note (OveredV + RPCS3)
 
-Because `ACVSV` runs over standard `sys_net` TCP using `sys_ps3_network.properties` + `PublicKey.pem`:
-- **OveredV** players need zero manual file edits — OveredV intercepts both files in VFS memory and patches the v01.03 gate automatically at runtime.
-- **RPCS3** players can join the **exact same** [OveredLink](https://github.com/shameless-vibecoder/OveredLink) World server using a tiny RPCS3 `patch.yml` (to re-enable the v01.03 gate) plus an override `sys_ps3_network.properties` & community `PublicKey.pem` — preserving full OveredV ↔ RPCS3 crossplay across Free Battles, Teams, Mercenaries, World Bosses, and Territory War.
+Because `ACVSV` runs over standard `sys_net` TCP using the runtime login config + `PublicKey.pem`:
+- **OveredV** players need zero manual file edits — OveredV overrides the Gate host, port, and public key in memory and enables the v01.03 gate automatically at runtime.
+- **RPCS3** players can join the **exact same** [OveredLink](https://github.com/shameless-vibecoder/OveredLink) World server by importing the clean-room `overedlink_acv_world_patch.yml` (`/api/world/rpcs3-patch`, which re-enables the v01.03 gate and redirects `ACVGameServer.IP` / `Port` without touching `Network.EnvironmentID = 50011`) and replacing `PS3_GAME/USRDIR/system/publickey.pem` (`/api/world/pubkey`) — no `sys_ps3_network.properties` edit needed, preserving full OveredV ↔ RPCS3 crossplay across Free Battles, Teams, Mercenaries, World Bosses, Shop, and Territory War.
