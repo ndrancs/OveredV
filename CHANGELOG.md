@@ -3,6 +3,19 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.6-beta] - 2026-12-13
+
+### Clearer Start-Screen Save & Login Badges
+- **Pre-Boot Launcher Save Safety Clarity (`port/acv_menu.cpp`, `port/acv_menu_tooltips.h`):**
+  - Made the difference between **`OVERED`** and **`INDEPENDENT`** / **`OFFLINE`** save behavior immediately visible on the start screen so pilots don't accidentally overwrite World Mode progress:
+    - **`OVERED` blade:** Added amber `ACCOUNT LOGIN // 1 SYNCED WORLD SAVE PER ACCOUNT` hero badge (and collapsed `ACCOUNT LOGIN REQUIRED` + `1 WORLD SAVE PER ACCOUNT` pills), updated the `WORLD MODE` toggle bar to state the 1-save rule directly (`1 synced save per account - don't mix saves across PCs`), and pointed signed-out users to `CREATE` or `INDEPENDENT (no login)`.
+    - **`INDEPENDENT` blade:** Added cyan `NO LOGIN NEEDED` and `MULTIPLE SAVES OK` badges (both collapsed right next to `OVERED` and expanded) plus explicit confirmation that Independent saves & PvP-Ready clones never sync or overwrite OVERED World saves.
+    - **`OFFLINE` & `SETTINGS -> SAVES`:** Highlighted `NO LOGIN - LOCAL ONLY` + `Multiple local saves & clones` and clarified the split save rule in Save Profiles.
+    - **Contextual Help Bar:** Added hover/controller tooltips for all 4 pre-boot blades and tightened `WORLD MODE` / `SAVE PROFILES` tooltip wording.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.5-beta] - 2026-12-13
 
 ### ACV Metallic Setup Wizard Redesign, Usability Fixes & Windows Launch Parity

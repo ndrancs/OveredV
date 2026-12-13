@@ -13,7 +13,7 @@
 
 OveredV is a clean-room static recompilation of *Armored Core V* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.3.5-beta`** — Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem, FMVs, 60 FPS, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable. Supports **US `BLUS30516` v01.03 only** (`BLES01440` and `BLJM60378` are unsupported).
+**Current release:** **`v0.3.6-beta`** — Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem, FMVs, 60 FPS, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable. Supports **US `BLUS30516` v01.03 only** (`BLES01440` and `BLJM60378` are unsupported).
 
 ## Quick Start
 
