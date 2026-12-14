@@ -147,14 +147,14 @@ int main() {
     const std::string p_win1  = std::string("C") + ":\\Users\\carol\\game";
     const std::string p_win2  = std::string("C:/") + "Users/dave/game";
     const std::string fixture = p_home + " " + p_users + " " + p_media + " " + p_bare + " " + p_win1 + " " + p_win2 + "\n"
-        "2026-12-08T09:35:04Z 18:35:04 std::runtime_error acv::crash\n"
+        "2026-12-08T09:35:04Z 18:35:04 std::runtime_error acv::crash [D3D12] [DEAD] [beef]\n"
         "alice@example.org 192.168.3.8 127.0.0.1 0.0.0.0 [2001:db8::1] ::1 fe80::42%eth0\n"
         "RPCN_PASSWORD=secret-value\nAuthorization: Bearer abc123\ntoken=tok\ncookie=session\nCookie: sid=xyz\npassword: pw2\n\"password\":\"pw3\"\nPS3_RIF_KEY: key123\n"
         "https://example.org/path?secret=foo&other=bar\nPilotSecret";
     auto scrubbed = acv::scrub_diagnostic_text(fixture, {"PilotSecret"}, 3600);
     for (auto private_value : {"alice", "bob", "carol", "dave", "eve", "frank", "192.168.3.8", "2001:db8", "fe80", "::1", "secret-value", "abc123", "session", "sid=xyz", "pw2", "pw3", "key123", "secret=foo", "PilotSecret"})
         assert(scrubbed.find(private_value) == std::string::npos);
-    for (auto preserved : {"2026-12-08T09:35:04Z", "18:35:04", "std::runtime_error", "acv::crash"})
+    for (auto preserved : {"2026-12-08T09:35:04Z", "18:35:04", "std::runtime_error", "acv::crash", "[D3D12]", "[DEAD]", "[beef]"})
         assert(scrubbed.find(preserved) != std::string::npos);
     for (auto replacement : {"<HOME>/", "<EMAIL>", "<IP>", "<REDACTED>", "127.0.0.1", "0.0.0.0", "?<REDACTED>"})
         assert(scrubbed.find(replacement) != std::string::npos);

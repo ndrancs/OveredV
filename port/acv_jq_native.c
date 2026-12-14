@@ -483,11 +483,22 @@ static int jqn_start(void)
     int n = e ? atoi(e) : 0;
     if (n <= 0 || !vm_base) return 0;
     if (n > JQN_MAX_THREADS) n = JQN_MAX_THREADS;
-    if ((e = getenv("ACV_JQ_NATIVE_IMG")) != 0) s_image = atoi(e);
+    int img_override = 0;
+    if ((e = getenv("ACV_JQ_NATIVE_IMG")) != 0) { s_image = atoi(e); img_override = 1; }
     s_sync = getenv("ACV_JQ_NATIVE_SYNC") ? 1 : 0;
     if ((e = getenv("ACV_JQ_NATIVE_DEPTH")) != 0 && atoi(e) > 0) s_depth = atoi(e);
     if (s_depth > (int)JQN_RING / 2) s_depth = (int)JQN_RING / 2;
     s_entry = spu_lookup(JQN_BIN_LS, s_image);
+    if (!s_entry && !img_override) {
+        /* jq_edgegeom_a is image 103 when optional fmod_msmp3 occupies 102,
+         * and image 102 when flashMP3.pic was not present at setup time. */
+        const int alt = (s_image == 103) ? 102 : 103;
+        jqn_fn alt_entry = spu_lookup(JQN_BIN_LS, alt);
+        if (alt_entry) {
+            s_image = alt;
+            s_entry = alt_entry;
+        }
+    }
     if (!s_entry) {
         fprintf(stderr, "[acv-jqn] no lifted entry at 0x%05X in image %d: staying off\n", JQN_BIN_LS, s_image);
         return 0;

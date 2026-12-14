@@ -237,9 +237,10 @@ std::string scrub_diagnostic_text(const std::string& text, const std::vector<std
         ipout.append(s, cursor, std::string::npos); s.swap(ipout);
     } catch (const std::regex_error&) {
     }
-    // Redact bracketed IPv6, compressed (::) IPv6, and full (>=4 colon) IPv6 literals,
+    // Redact bracketed IPv6 (must contain at least one colon so tags like [D3D12] survive),
+    // compressed (::) IPv6, and full (>=4 colon) IPv6 literals,
     // without corrupting HH:MM:SS timestamps or C++ scope identifiers like std::runtime_error.
-    replace(R"(\[[0-9a-f:]+(?:%[a-z0-9._-]+)?\])", "<IP>");
+    replace(R"(\[[0-9a-f]*:[0-9a-f:]+(?:%[a-z0-9._-]+)?\])", "<IP>");
     replace(R"((^|[^A-Za-z0-9_])(?:[0-9a-f]{1,4}:){1,7}:[0-9a-f:.]*(?:%[a-z0-9._-]+)?(?=$|[^A-Za-z0-9_]))", "$1<IP>");
     replace(R"((^|[^A-Za-z0-9_])::[0-9a-f]{1,4}(?::[0-9a-f:.]*)?(?:%[a-z0-9._-]+)?(?=$|[^A-Za-z0-9_]))", "$1<IP>");
     replace(R"((^|[^A-Za-z0-9_])(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}(?:%[a-z0-9._-]+)?(?=$|[^A-Za-z0-9_]))", "$1<IP>");

@@ -115,7 +115,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
 
-      - name: Verify ps3recomp patch series (0001..0088) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0089) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -133,6 +133,9 @@ jobs:
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio -c port/tests/test_np_online_patch47.c -o /tmp/test_np47.o
           clang -std=gnu17 -w -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu -Ips3recomp/runtime/memory -Ips3recomp/runtime/syscalls -Ips3recomp/libs/network -Ips3recomp/libs/audio /tmp/test_np47.o ps3recomp/libs/network/sceNpScore.c ps3recomp/libs/network/sceNpMatching2.c ps3recomp/libs/network/sceNp.c ps3recomp/libs/audio/cellVoice.c -lpthread -o /tmp/test_np_online_patch47
           /tmp/test_np_online_patch47
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/video -c port/tests/test_rsx_shader_fixes.c -o /tmp/test_rsx_shader_fixes.o
+          clang -std=gnu17 -w -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/video /tmp/test_rsx_shader_fixes.o ps3recomp/libs/video/rsx_fp_decompiler.c ps3recomp/libs/video/rsx_vp_decompiler.c -lm -o /tmp/test_rsx_shader_fixes
+          /tmp/test_rsx_shader_fixes
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_acv_rpcn.c ps3recomp/libs/network/rpcn/rpcn.c -o /tmp/test_acv_rpcn
           /tmp/test_acv_rpcn
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_np_rpcn_lan.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_np_rpcn_lan
@@ -248,6 +251,12 @@ jobs:
           .\test_acv_jq_native.exe
           if ($LASTEXITCODE -ne 0) { throw "test_acv_jq_native (spin) failed" }
           Remove-Item Env:ACV_JQ_NATIVE_SLEEP -ErrorAction SilentlyContinue
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/video /c port/tests/test_rsx_shader_fixes.c /Fo:test_rsx_shader_fixes.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_rsx_shader_fixes failed" }
+          & $clangCl /w /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/video test_rsx_shader_fixes.obj ps3recomp/libs/video/rsx_fp_decompiler.c ps3recomp/libs/video/rsx_vp_decompiler.c /Fe:test_rsx_shader_fixes.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl link test_rsx_shader_fixes failed" }
+          .\test_rsx_shader_fixes.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_rsx_shader_fixes failed" }
 
       - name: Run Python test suites on Windows
         run: |

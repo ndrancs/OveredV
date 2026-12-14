@@ -1756,11 +1756,26 @@ static inline uint32_t edge_vm_be32(uint32_t ea)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static int acv_edge_ring_wait_on(void)
+{
+    ACV_EDGE_TLS_KNOB("ACV_EDGE_RING_WAIT", 1);
+}
+
+static int acv_edge_jq_stats_on(void)
+{
+    static SPU_THREAD_LOCAL int t_val = 0;
+    static SPU_THREAD_LOCAL unsigned t_gen = 0u;
+    const unsigned now = __atomic_load_n(&ps3_env_gen, __ATOMIC_RELAXED);
+    if (__builtin_expect(t_gen != now, 0)) {
+        t_val = getenv("ACV_JQ_NATIVE_STATS") ? 1 : 0;
+        t_gen = now;
+    }
+    return t_val;
+}
+
 static int edge_ring_wait_impl(spu_context* ctx)
 {
-    static int on = -1;
-    PS3_KNOB(on, ps3_env_int("ACV_EDGE_RING_WAIT", 1));
-    if (!on) return 0;
+    if (!acv_edge_ring_wait_on()) return 0;
     u128* r = ctx->gpr;
     /* r90 holds the record's address only when the caller is 0x09D18; the allocator's other
      * caller (0x0A078, the PUTLLUC path) has a compare mask there. Nothing below the refresh
@@ -1780,8 +1795,7 @@ static int edge_ring_wait_impl(spu_context* ctx)
     if (acv_jqn_rsx_parked(ctx)) {
         const uint32_t bound = r[13]._u32[0];
         static unsigned long long n;
-        static int say = -1;
-        if (say < 0) say = getenv("ACV_JQ_NATIVE_STATS") ? 1 : 0;
+        const int say = acv_edge_jq_stats_on();
         const unsigned long long cur_n = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
         if (say && (cur_n & (cur_n - 1)) == 0) {
             const uint32_t lbl_ea = r[24]._u32[0];
@@ -1853,11 +1867,14 @@ int acv_hook_edge_ring_wait_b(spu_context* ctx) { return edge_ring_wait_impl(ctx
  * ===========================================================================*/
 void spu_wrch_word(spu_context* ctx, uint32_t channel, uint32_t value);
 
+static int acv_edge_ring_safe_store_on(void)
+{
+    ACV_EDGE_TLS_KNOB("ACV_EDGE_RING_SAFE_STORE", 0);
+}
+
 static int edge_ring_store_impl(spu_context* ctx)
 {
-    static int on = -1;
-    PS3_KNOB(on, ps3_env_int("ACV_EDGE_RING_SAFE_STORE", 0));
-    if (!on) return 0;
+    if (!acv_edge_ring_safe_store_on()) return 0;
     u128* r = ctx->gpr;
     r[63] = spu_il(128);
     r[62] = spu_il(0);
