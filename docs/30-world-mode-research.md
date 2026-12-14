@@ -8,7 +8,7 @@
 
 Armored Core V splits online play across **two completely separate network planes**:
 
-| Plane | Transport & APIs | What It Powers | OveredV Status (`v0.3.6-beta`) |
+| Plane | Transport & APIs | What It Powers | OveredV Status (`v0.3.7-beta`) |
 |---|---|---|---|
 | **Plane A: PSN / RPCN** | `sceNp`, `sceNp2` (`sceNpMatching2`), `sceNpScore`, `sceNpBasic`, `cellVoice`, `sys_net` `SOCK_DGRAM_P2P` (vports `7003, 7013, 6001, 6003, 6004`) | Sign-in identity, Friends/Invites, Free Battle (Ranked & Player Match), Leaderboards (Board `1`), Voice queues, P2P match transport | **Live & verified** (including live OveredV ↔ RPCS3 `0.0.43` crossplay on `v.overed.link:31313` and unlocked 60 FPS online) |
 | **Plane B: `ACVSV` Game Server** | **TCP Gate** (`50017`, length-prefixed + OpenSSL 0.9.8o RSA-2048 **OAEP / X9.31** + real RPCN ECDSA **`secp224k1` / SHA-224** ticket verification) → **UDP Game Server** (`SOCK_DGRAM` **FSDP** + **AES-128-CWC** + **zlib** + **Protobuf 2.3.0** `ACVRequestMessage` / `ACVStructMessage`) | World Mode, Teams (Squads), Team Level & Shared Bank/Shop/Emblems, Territory Ownership & Defense Customizations, Conquest / Invasion Matchmaking, Mercenaries, Co-op Rendezvous, Mock Battle, Extra / World Bosses, Dynamic Regulations | **Phases 1–3, Full v01.03 Shop & Autonomous Seasons live** ([OveredLink](https://github.com/shameless-vibecoder/OveredLink) `overedlink` Go server + `patches/0060-rpcn-signed-ticket.patch` + opt-in launcher World Mode UI with pinned official `v.overed.link:50017` public key and automatic pre-session `GPROG.DAT` rolling backups) |

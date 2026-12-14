@@ -3,6 +3,23 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.7-beta] - 2026-12-14
+
+### AMD / Native Windows D3D12 3D Rendering, Shader & Async Render Fixes
+- **3D Models & Textures on AMD RDNA2 / Native Windows D3D12 (`patches/0089-rsx-d3d12-amd-native-3d-and-async-fixes.patch`, fixes [#4](https://github.com/shameless-vibecoder/OveredV/issues/4)):**
+  - **Fixed `VP_GPU_FETCH` 32-bit unsigned offset underflow on AMD RDNA2:** Indexed 3D draws previously subtracted `base_vertex * stride` into `d.x` (`0xFFFFxxxx`), which trips hardware MUBUF bounds clamping on AMD RDNA2/GFX10.3 and collapses 3D AC models and world geometry while leaving 2D menus unaffected. Base vertex index (`elo`) is now stored in `d.w` and the 16-bit frequency divider in `d.z[31:16]`, keeping all Root SRV `ByteAddressBuffer` offsets strictly non-negative (`d.x + (ei - d.w) * d.y`). Old cached fetch `.dxbc` / `pso_library.bin` entries invalidate automatically.
+  - **Fixed D3D12 `NumElements == 0` input-layout spec violation & silent non-fetch fallback:** `vp_fp_desc()` and `psj_add()` now pass `pInputElementDescs = NULL` when `NumElements == 0` (matching `pso_prebuild_one()`), failed fetch PSO draws are skipped and logged instead of binding non-fetch `vpso` against 2D `vp_vb`, and `rsx_vp_set_branch_base(vstart / 16)` is propagated into VP decompilation and shader cache hashes.
+  - **Aligned all 7 fragment-program walkers with `FP_BRANCH`:** `fp_instruction_has_constant()`, `rsx_fp_program_size()`, and `rsx_fp_texture_units()` now skip branch payloads just like `rsx_fp_decompile_internal()`, preventing branch target bits from shifting `fp_constants[]` or dropping sampled texture units under `RSX_SRV_USED=1`.
+  - **Fixed native D3D12 texture/cubemap/SRV compliance:** Padded non-multiple-of-4 BC1/BC2/BC3 texture resources and `CopyTextureRegion` footprints (avoiding `E_INVALIDARG` -> NULL SRV), aligned cubemap staging face strides to 512 bytes using `tl.block_bytes` for DXT3/DXT5, preserved `TEXTURECUBE` SRVs on NULL/unused fallback slots, and snapshotted FP bytes and texture checksums before decode to close async TOCTOU races.
+  - **Fixed async render fence, writeback, DSV, and lifetime sync:** Made D3D12 fence signaling strictly monotonic across `wait_for_gpu()`, `move_to_next_frame()`, and `swap_resize()`; enforced `RSX_WRITE_COLOR_MAX_LOCAL_PX` *before* Windows GPU-direct VRAM writeback (`wbg_record()`) and skipped GPU-direct DMA under async defer; deferred OffRT/FSR/hold/readback releases; stopped resetting monotonic `frame_count` every second in `d3d12_present()`; fixed DSV coverage tracking and `cur_rt`/`cur_z` restore after SMAA/sub-viewport capture; and locked `pso_lib_save()`.
+- **Port & Diagnostics Hardening (`port/acv_jq_native.c`, `port/acv_edge_hooks.c`, `port/acv_diagnostics.cpp`):**
+  - Auto-probes native geometry SPU image `103` then `102` when optional `flashMP3.pic` is absent.
+  - Switched remaining EdgeGeometry hook env checks to thread-local knobs.
+  - Fixed bug-report log scrubbing so `[D3D12]` tags are no longer redacted as bracketed IPv6 addresses.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.6-beta] - 2026-12-13
 
 ### Clearer Start-Screen Save & Login Badges

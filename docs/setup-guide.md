@@ -61,7 +61,7 @@ python3 scripts/acv_setup.py --dry-run --apply-patches
 
 ## 3. Patch, Lift, and Build
 
-Run the complete pipeline (applies `patches/0001..0088` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
+Run the complete pipeline (applies `patches/0001..0089` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
 
 ```bash
 python3 scripts/acv_setup.py --run --apply-patches --jobs 8

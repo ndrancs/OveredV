@@ -1,13 +1,13 @@
-# 03. Compatibility & Status (`OveredV v0.3.6-beta`)
+# 03. Compatibility & Status (`OveredV v0.3.7-beta`)
 
-**OveredV** (Armored Core V `BLUS30516` v01.03 native static recompilation, shipped as `OveredV-x86_64.AppImage` and `OveredV-win64.zip`, built atop `ps3recomp @ 9ff4bd23` + **Patches `0001..0088`** with **zero synthetic hacks** in `run.sh`) is playable end-to-end across Campaign, Order Missions, Bosses, Workshop/Assembly/Paint/Emblem/Shop, Overed Weapons, 720p FMV cinematics, **live 60 FPS offline & online PvP**, **OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink) (`https://overed.link/`), and opt-in **World Mode (Beta)** (Teams, Mercenaries, Conquest/Territory War, World Bosses, Seasons).
+**OveredV** (Armored Core V `BLUS30516` v01.03 native static recompilation, shipped as `OveredV-x86_64.AppImage` and `OveredV-win64.zip`, built atop `ps3recomp @ 9ff4bd23` + **Patches `0001..0089`** with **zero synthetic hacks** in `run.sh`) is playable end-to-end across Campaign, Order Missions, Bosses, Workshop/Assembly/Paint/Emblem/Shop, Overed Weapons, 720p FMV cinematics, **live 60 FPS offline & online PvP**, **OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink) (`https://overed.link/`), and opt-in **World Mode (Beta)** (Teams, Mercenaries, Conquest/Territory War, World Bosses, Seasons).
 
-### Current Feature & Verification Matrix (`v0.3.6-beta`)
+### Current Feature & Verification Matrix (`v0.3.7-beta`)
 
 - **UI, Launcher & Overlay (`port/acv_menu.cpp`, `port/acv_overlay_d3d12.c`, `port/acv_font.h`):**
   - Native 4-blade ACV-metallic D3D12 pre-boot launcher (`OVERED` / `INDEPENDENT` / `OFFLINE` / `SETTINGS`) + 4-page `ESC` / `L3+R3` (`F1` fallback) in-game overlay (`[ DISPLAY & AUDIO ]` | `[ CONTROLS ]` | `[ AIM & RETICLE ]` | `[ ONLINE & FRIENDS ]`) with controller-friendly option tooltips + native in-window `cellOskDialog` keyboard / toggleable On-Screen Keyboard (`Auto (Gamepad)` / `Always ON` / `OFF`) + privacy-safe `COPY BUG INFO`.
   - Pilot-named isolated **Save Profiles** (`gamedata/profiles/<name>/`, never overwrites default `gamedata/savedata/`), 1-click **`+ PVP-READY CLONE`** (`port/acv_save_pvp.*`), and automatic rolling `world_backups/` + World Mode save-parity check.
-- **Graphics, Aspect Ratio & Audio (`patches/0001..0088`, `port/acv_camera.*`, `port/acv_fps.*`, `port/acv_visual_clarity.*`):**
+- **Graphics, Aspect Ratio & Audio (`patches/0001..0089`, `port/acv_camera.*`, `port/acv_fps.*`, `port/acv_visual_clarity.*`):**
   - Live Internal Resolution (`720p` / `1080p` / `1440p` / `4K`), **16:10 Vert+ (Steam Deck)** & **21:9 / 32:9 Hor+ Ultrawide** + **Custom FOV Slider** (`-10°..+25°` with sniper-scope taper), Anti-Aliasing (`FXAA` / `SMAA`), Upscaling (`FSR 1.0` / `CAS Sharpen` / `Sharp`), `16x` AF, Visual Clarity toggles (Scan Mode tint & Boost distortion), **Mute Audio on Unfocus** (`0063`), and live-toggleable **30 / 60 FPS** verified for offline & online PvP parity.
   - Full-speed FMOD BGM/voice/SFX (`187.5 blocks/s`, `0.0%` silence) and 720p `cellSail` FMV & tutorial PiP videos.
 - **Controls & Input (`port/acv_input.*`, `port/acv_ui_mouse.*`, `port/acv_glyphs.*`):**

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish (e.g. v0.3.6-beta)'
+        description: 'Release tag to publish (e.g. v0.3.7-beta)'
         required: true
         type: string
       prerelease:
