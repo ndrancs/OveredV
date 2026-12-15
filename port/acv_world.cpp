@@ -34,6 +34,7 @@
 extern "C" {
 extern uint8_t* vm_base;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+void ps3_indirect_call(ppu_context* ctx);
 #ifndef g_trampoline_fn
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 #endif
@@ -704,6 +705,34 @@ bool backup_world_savedata(const std::string& savedata_root,
     return true;
 }
 
+bool restore_clobbered_settings_preserve_voice(
+    const uint8_t saved_ctrl[0x44],
+    const uint8_t saved_opt[0x0C],
+    const uint8_t saved_ext[0x0C],
+    uint8_t cur_ctrl[0x44],
+    uint8_t cur_opt[0x0C],
+    uint8_t cur_ext[0x0C])
+{
+    bool clobbered = (std::memcmp(cur_ctrl, saved_ctrl, 0x44u) != 0) ||
+                     (std::memcmp(cur_ext, saved_ext, 0x0Cu) != 0);
+    if (!clobbered) {
+        for (size_t i = 0; i < 0x0Cu; ++i) {
+            if (i == 6u) continue;
+            if (cur_opt[i] != saved_opt[i]) {
+                clobbered = true;
+                break;
+            }
+        }
+    }
+    if (!clobbered) return false;
+    const uint8_t safe_voice = cur_opt[6];
+    std::memcpy(cur_ctrl, saved_ctrl, 0x44u);
+    std::memcpy(cur_opt, saved_opt, 0x0Cu);
+    cur_opt[6] = safe_voice;
+    std::memcpy(cur_ext, saved_ext, 0x0Cu);
+    return true;
+}
+
 #ifndef ACV_WORLD_UNIT_TEST
 
 namespace {
@@ -717,14 +746,53 @@ void drain_trampoline(ppu_context* ctx)
     }
 }
 
-constexpr uint32_t kGuestAddrLimit        = 0xE0000000u; /* covers 0xD0000000..0xDFFFFFFF PPU stack region */
-constexpr uint32_t kGlobalFlowObjPtr      = 0x01F455D4u;
-constexpr uint32_t kAddrTitleFlowInit     = 0x006DFDACu;
-constexpr uint32_t kAddrLobbyManagerEnter = 0x0088E368u;
-constexpr uint32_t kAddrSetupJobBuilder   = 0x009890A8u;
-constexpr uint32_t kAddrServerIfaceInit   = 0x00FCF1E8u;
-constexpr uint32_t kAddrServerClientInit  = 0x016F4F2Cu;
-constexpr uint32_t kAddrLoginTick         = 0x018B3730u;
+struct PpuVolSave {
+    uint64_t gpr[13];
+    uint64_t lr;
+    uint64_t ctr;
+    uint64_t xer;
+    uint32_t fpscr;
+    uint8_t  crf[8];
+    double   fpr[14];
+    ppu_vr   vr[20];
+};
+
+void save_ppu_volatiles(const ppu_context* ctx, PpuVolSave* s)
+{
+    std::memcpy(s->gpr, ctx->gpr, sizeof(s->gpr));
+    s->lr    = ctx->lr;
+    s->ctr   = ctx->ctr;
+    s->xer   = ctx->xer;
+    s->fpscr = ctx->fpscr;
+    std::memcpy(s->crf, ctx->crf, sizeof(s->crf));
+    std::memcpy(s->fpr, ctx->fpr, sizeof(s->fpr));
+    std::memcpy(s->vr,  ctx->vr,  sizeof(s->vr));
+}
+
+void restore_ppu_volatiles(ppu_context* ctx, const PpuVolSave& s)
+{
+    std::memcpy(ctx->gpr, s.gpr, sizeof(s.gpr));
+    ctx->lr    = s.lr;
+    ctx->ctr   = s.ctr;
+    ctx->xer   = s.xer;
+    ctx->fpscr = s.fpscr;
+    std::memcpy(ctx->crf, s.crf, sizeof(s.crf));
+    std::memcpy(ctx->fpr, s.fpr, sizeof(s.fpr));
+    std::memcpy(ctx->vr,  s.vr,  sizeof(s.vr));
+}
+
+constexpr uint32_t kGuestAddrLimit           = 0xE0000000u; /* covers 0xD0000000..0xDFFFFFFF PPU stack region */
+constexpr uint32_t kGlobalFlowObjPtr         = 0x01F455D4u;
+constexpr uint32_t kGlobalDesDocPtr          = 0x01E01C00u;
+constexpr uint32_t kAddrSaveDlcValidate      = 0x001C75E0u;
+constexpr uint32_t kAddrTitleFlowInit        = 0x006DFDACu;
+constexpr uint32_t kAddrWorldSortieEnter     = 0x0082A2E4u;
+constexpr uint32_t kAddrVersusBriefingAction = 0x0087B3A8u;
+constexpr uint32_t kAddrLobbyManagerEnter    = 0x0088E368u;
+constexpr uint32_t kAddrSetupJobBuilder      = 0x009890A8u;
+constexpr uint32_t kAddrServerIfaceInit      = 0x00FCF1E8u;
+constexpr uint32_t kAddrServerClientInit     = 0x016F4F2Cu;
+constexpr uint32_t kAddrLoginTick            = 0x018B3730u;
 
 inline bool guest_range(uint64_t va, uint64_t len)
 {
@@ -750,7 +818,6 @@ std::string read_guest_dinkum_string(uint32_t str_ea)
     return std::string(reinterpret_cast<const char*>(vm_base + data_ea), len);
 }
 
-std::atomic<bool> g_flag98_enabled_once{false};
 std::atomic<uint32_t> g_last_login_state{0xFFFFFFFFu};
 
 /* Arm the v01.03 online-mode flag S+0x98 = *(u32*)0x01F455D4 + 0xA4. */
@@ -770,6 +837,142 @@ bool arm_online_flag_from_global(const char* site)
     return true;
 }
 
+/* Virtual Save DLC/Voice validation (0x001C75E0, direct_callers=0).
+ * When a save has a DLC CPU voice (>4) without local PSN DLC packages installed,
+ * func_001C75E0 shallow-copies doc+0x44 onto the stack and calls func_001B2388
+ * to get the default voice ID — inadvertently wiping the live controls (68B),
+ * options (12B: Auto-XYZ/HUD/audio), and extra options (12B) blocks because
+ * the shallow copy still holds the live pointers! Preserve all settings while
+ * allowing the validated safe CPU voice byte (opt_ea[6]) to take effect. */
+thread_local bool g_in_save_dlc_validate = false;
+
+void hook_world_sync_validate(ppu_context* ctx)
+{
+    if (g_in_save_dlc_validate) {
+        ACV_LIFTED_FN(001C75E0)(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+    g_in_save_dlc_validate = true;
+    struct Guard {
+        ~Guard() { g_in_save_dlc_validate = false; }
+    } guard;
+
+    bool have_snapshot = false;
+    uint32_t settings_ea = 0u;
+    uint32_t ctrl_ea = 0u, opt_ea = 0u, ext_ea = 0u;
+    uint8_t saved_ctrl[0x44]{};
+    uint8_t saved_opt[0x0C]{};
+    uint8_t saved_ext[0x0C]{};
+
+    const uint32_t self_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint64_t saved_sp = ctx->gpr[1];
+    if (guest_range(self_ea, 0x18u) &&
+        saved_sp >= 0x00020000ull + 0x140ull &&
+        saved_sp < kGuestAddrLimit) {
+        const uint32_t holder_ea = vm_read32(self_ea + 0x14u);
+        if (guest_range(holder_ea, 4u)) {
+            const uint32_t vt = vm_read32(holder_ea);
+            if (guest_range(vt, 4u)) {
+                const uint32_t opd = vm_read32(vt);
+                if (guest_range(opd, 8u)) {
+                    const uint32_t fn = vm_read32(opd);
+                    const uint32_t toc = vm_read32(opd + 4u);
+                    if (fn >= 0x00010000u && fn < 0x01B00000u) {
+                        PpuVolSave saved{};
+                        save_ppu_volatiles(ctx, &saved);
+                        const uint64_t new_sp = (saved_sp - 0x140ull) & ~0xFull;
+                        vm_write64(new_sp, saved_sp);
+                        ctx->gpr[1] = new_sp;
+                        ctx->gpr[2] = toc;
+                        ctx->gpr[3] = holder_ea;
+                        ctx->ctr    = fn;
+                        ctx->lr     = 0x00010000ull;
+                        ps3_indirect_call(ctx);
+                        drain_trampoline(ctx);
+                        const uint32_t doc_ea = static_cast<uint32_t>(ctx->gpr[3]);
+                        restore_ppu_volatiles(ctx, saved);
+
+                        if (guest_range(doc_ea, 0x54u)) {
+                            settings_ea = doc_ea + 0x44u;
+                            ctrl_ea = vm_read32(settings_ea + 0x04u);
+                            opt_ea  = vm_read32(settings_ea + 0x08u);
+                            ext_ea  = vm_read32(settings_ea + 0x0Cu);
+                            if (guest_range(ctrl_ea, sizeof(saved_ctrl)) &&
+                                guest_range(opt_ea,  sizeof(saved_opt)) &&
+                                guest_range(ext_ea,  sizeof(saved_ext))) {
+                                std::memcpy(saved_ctrl, vm_base + ctrl_ea, sizeof(saved_ctrl));
+                                std::memcpy(saved_opt,  vm_base + opt_ea,  sizeof(saved_opt));
+                                std::memcpy(saved_ext,  vm_base + ext_ea,  sizeof(saved_ext));
+                                have_snapshot = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ACV_LIFTED_FN(001C75E0)(ctx);
+    drain_trampoline(ctx);
+
+    if (have_snapshot &&
+        guest_range(settings_ea, 0x10u) &&
+        vm_read32(settings_ea + 0x04u) == ctrl_ea &&
+        vm_read32(settings_ea + 0x08u) == opt_ea &&
+        vm_read32(settings_ea + 0x0Cu) == ext_ea) {
+        const uint8_t old_voice = saved_opt[6];
+        const uint8_t new_voice = vm_read8(opt_ea + 6u);
+        if (restore_clobbered_settings_preserve_voice(
+                saved_ctrl, saved_opt, saved_ext,
+                vm_base + ctrl_ea, vm_base + opt_ea, vm_base + ext_ea)) {
+            std::fprintf(stderr,
+                         "[acv-world] SaveDlcValidate(0x001C75E0): preserved controls/options "
+                         "across DLC voice reset (cpu_voice %u -> %u)\n",
+                         static_cast<unsigned>(old_voice),
+                         static_cast<unsigned>(new_voice));
+        }
+    }
+}
+
+/* Virtual VersusBriefingScene::OnAction (0x0087B3A8, direct_callers=0).
+ * r4==0 (Assembly) calls func_00442598(DesDoc) to clear DesDoc+0x08, whereas
+ * r4==1 (AC Data) omits it. If DesDoc+0x08 is left non-zero from a prior visit,
+ * DesDoc::StartLoad returns 0 immediately and DesignScene hangs forever behind
+ * the loading overlay. Reset stale DesDoc before entering AC Data. */
+void hook_versus_briefing_action(ppu_context* ctx)
+{
+    if (static_cast<uint32_t>(ctx->gpr[4]) == 1u &&
+        guest_range(kGlobalDesDocPtr, 4u)) {
+        const uint32_t desdoc_ea = vm_read32(kGlobalDesDocPtr);
+        const uint64_t saved_sp  = ctx->gpr[1];
+        if (guest_range(desdoc_ea, 0x10u) &&
+            saved_sp >= 0x00020000ull + 0x140ull &&
+            saved_sp < kGuestAddrLimit) {
+            const uint32_t pre_state = vm_read32(desdoc_ea + 0x08u);
+            if (pre_state != 0u) {
+                PpuVolSave saved{};
+                save_ppu_volatiles(ctx, &saved);
+                const uint64_t new_sp = (saved_sp - 0x140ull) & ~0xFull;
+                vm_write64(new_sp, saved_sp);
+                ctx->gpr[1] = new_sp;
+                ctx->gpr[3] = desdoc_ea;
+                ctx->lr     = 0x00010000ull;
+                ACV_LIFTED_FN(00442598)(ctx);
+                drain_trampoline(ctx);
+                restore_ppu_volatiles(ctx, saved);
+                const uint32_t post_state = vm_read32(desdoc_ea + 0x08u);
+                std::fprintf(stderr,
+                             "[acv-world] VersusBriefing(0x0087B3A8, r4=1 AC Data): reset stale "
+                             "DesDoc 0x%08x (state %u -> %u)\n",
+                             desdoc_ea, pre_state, post_state);
+            }
+        }
+    }
+    ACV_LIFTED_FN(0087B3A8)(ctx);
+    drain_trampoline(ctx);
+}
+
 /* Virtual Title/Flow init (0x006DFDAC, direct_callers=0).
  * Calls 0x00777E74 -> 0x0097F5D8 which resets S+0x98=0 in v01.03.
  * Re-arm S+0x98=1 right after reset so Boot/WelcomeTips/Lobby all see online mode. */
@@ -777,9 +980,18 @@ void hook_world_title_flow_init(ppu_context* ctx)
 {
     ACV_LIFTED_FN(006DFDAC)(ctx);
     drain_trampoline(ctx);
-    if (arm_online_flag_from_global("TitleFlowInit(0x006DFDAC)")) {
-        g_flag98_enabled_once.store(true, std::memory_order_release);
-    }
+    arm_online_flag_from_global("TitleFlowInit(0x006DFDAC)");
+}
+
+/* Virtual WorldSortieScene::OnEnter (0x0082A2E4, direct_callers=0).
+ * Re-arm S+0x98=1 before Mock Battle / Sortie Briefing checks it so
+ * GetActiveDoc() stays on the active World Mode doc instead of splitting
+ * Workshop (doc08) vs Briefing Assembly (doc04) into the default midweight. */
+void hook_world_sortie_enter(ppu_context* ctx)
+{
+    arm_online_flag_from_global("WorldSortieEnter(0x0082A2E4)");
+    ACV_LIFTED_FN(0082A2E4)(ctx);
+    drain_trampoline(ctx);
 }
 
 /* Virtual LobbySceneManager::Enter (0x0088E368, direct_callers=0).
@@ -787,11 +999,7 @@ void hook_world_title_flow_init(ppu_context* ctx)
  * (selects online World Lobby vs ServerlessWorldMissionSelectScene). */
 void hook_world_lobby_enter(ppu_context* ctx)
 {
-    if (g_world_cfg.enabled && !g_flag98_enabled_once.load(std::memory_order_acquire)) {
-        if (arm_online_flag_from_global("LobbyEnter(0x0088E368)")) {
-            g_flag98_enabled_once.store(true, std::memory_order_release);
-        }
-    }
+    arm_online_flag_from_global("LobbyEnter(0x0088E368)");
     if (g_world_cfg.trace) {
         const uint32_t x_ea = guest_range(kGlobalFlowObjPtr, 4u) ? vm_read32(kGlobalFlowObjPtr) : 0u;
         const uint32_t flag = (x_ea && guest_range(x_ea, 0xACu)) ? vm_read32(x_ea + 0xA4u) : 0u;
@@ -812,8 +1020,12 @@ void hook_world_setup_job(ppu_context* ctx)
             const uint32_t s_ea = vm_read32(ctx_ea + 4u);
             if (guest_range(s_ea, 0xA0u)) {
                 const uint32_t prev = vm_read32(s_ea + 0x98u);
-                if (prev == 0u && !g_flag98_enabled_once.exchange(true)) {
+                if (prev == 0u) {
                     vm_write32(s_ea + 0x98u, 1u);
+                    std::fprintf(stderr,
+                                 "[acv-world] SetupJob(0x009890A8): re-armed online World Mode flag "
+                                 "S+0x98 (S=0x%08x, 0 -> 1)\n",
+                                 s_ea);
                 }
                 if (g_world_cfg.trace) {
                     std::fprintf(stderr,
@@ -1003,6 +1215,9 @@ void hook_world_login_tick(ppu_context* ctx)
 void world_install_hooks()
 {
     ensure_loaded();
+    /* Mode-independent EBOOT bug fixes (active in Offline, Independent, and World Mode). */
+    ppu_register_function(kAddrSaveDlcValidate,      hook_world_sync_validate);
+    ppu_register_function(kAddrVersusBriefingAction, hook_versus_briefing_action);
     if (!g_world_cfg.enabled) {
         return;
     }
@@ -1046,11 +1261,12 @@ void world_install_hooks()
                  g_world_cfg.gate_host.c_str(),
                  static_cast<unsigned>(g_world_cfg.gate_port),
                  g_world_cfg.trace ? 1 : 0);
-    ppu_register_function(kAddrTitleFlowInit,    hook_world_title_flow_init);
+    ppu_register_function(kAddrTitleFlowInit,     hook_world_title_flow_init);
+    ppu_register_function(kAddrWorldSortieEnter,  hook_world_sortie_enter);
     ppu_register_function(kAddrLobbyManagerEnter, hook_world_lobby_enter);
-    ppu_register_function(kAddrSetupJobBuilder,  hook_world_setup_job);
-    ppu_register_function(kAddrServerIfaceInit,  hook_world_interface_init);
-    ppu_register_function(kAddrServerClientInit, hook_world_client_init);
+    ppu_register_function(kAddrSetupJobBuilder,   hook_world_setup_job);
+    ppu_register_function(kAddrServerIfaceInit,   hook_world_interface_init);
+    ppu_register_function(kAddrServerClientInit,  hook_world_client_init);
     if (g_world_cfg.trace) {
         ppu_register_function(kAddrLoginTick, hook_world_login_tick);
     }

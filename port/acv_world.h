@@ -48,6 +48,19 @@ bool backup_world_savedata(const std::string& savedata_root,
                            std::string* backup_path_out = nullptr,
                            size_t max_keep = 10);
 
+/* Pure helper for the func_001C75E0 DLC-voice validation guard:
+ * When ACV resets an unowned DLC CPU voice, its shallow stack copy causes
+ * func_001B2388 to clobber live controls (0x44B), options (0x0CB), and extra
+ * options (0x0CB). If any byte other than opt[6] (cpu_voice) changed, restore
+ * all saved bytes while keeping the newly validated safe opt[6]. */
+bool restore_clobbered_settings_preserve_voice(
+    const uint8_t saved_ctrl[0x44],
+    const uint8_t saved_opt[0x0C],
+    const uint8_t saved_ext[0x0C],
+    uint8_t cur_ctrl[0x44],
+    uint8_t cur_opt[0x0C],
+    uint8_t cur_ext[0x0C]);
+
 #ifndef ACV_WORLD_UNIT_TEST
 void world_install_hooks();
 #endif

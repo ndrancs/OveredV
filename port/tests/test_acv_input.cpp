@@ -991,6 +991,19 @@ void test_stick_chord_detector()
     /* After >= 250 ms and release, second press triggers cleanly (closes overlay) */
     assert(st.update(true, 700000));
     assert(!st.update(true, 750000));
+    assert(!st.update(false, 800000));
+
+    /* Hold-duration mode (default 400ms Hold Start+Select): short taps never trigger,
+     * holding >= 400ms triggers once and stays latched until released. */
+    acv::StickChordState hst{};
+    assert(!hst.update(true,  1000000, 400000)); /* press starts */
+    assert(!hst.update(true,  1390000, 400000)); /* 390ms -> not yet */
+    assert(!hst.update(false, 1395000, 400000)); /* released early -> reset */
+    assert(!hst.update(true,  1500000, 400000)); /* new hold starts */
+    assert(!hst.update(true,  1899999, 400000)); /* 399.999ms -> not yet */
+    assert(hst.update(true,   1900000, 400000)); /* 400ms -> fires once */
+    assert(!hst.update(true,  2500000, 400000)); /* stays latched while held */
+    assert(!hst.update(false, 2600000, 400000)); /* release clears latch */
     assert(!st.update(false, 780000));
     /* Third press after another >= 250 ms triggers cleanly */
     assert(st.update(true, 1000000));

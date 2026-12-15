@@ -35,7 +35,9 @@
 
 /* Direct lifted PPU functions hooked or called by port/ */
 #define ACV_DIRECT_GAME_CALLS(X) \
+    X(001C75E0) /* Save DLC/voice validation virtual (preserves controls/options on missing DLC voice) */ \
     X(00212EE0) /* DLFrustum::BuildPerspective (projection + 6 frustum planes + VP) */ \
+    X(00442598) /* DesDoc::Reset (clears stale DesDoc+0x08 before Versus Briefing AC Data) */ \
     X(0046B6A8) /* DecalPartSelect helper Update */ \
     X(004987A0) /* CMenuSliderCtrl::SetPos */ \
     X(0049F978) /* CMenuGridCtrl::GetCursorRect */ \
@@ -48,6 +50,8 @@
     X(006F1538) /* Base scene/dialog Update (called by func_0092CE50) */ \
     X(00825E48) /* WelcomeTips::Init */ \
     X(00827E50) /* WelcomeTips owner Update */ \
+    X(0082A2E4) /* WorldSortieScene::OnEnter virtual (re-arms World Mode S+0x98 before Mock Battle/Briefing) */ \
+    X(0087B3A8) /* VersusBriefingScene::OnAction virtual (resets stale DesDoc on r4==1 AC Data) */ \
     X(0088E368) /* LobbySceneManager::Enter (online jobs & lobby gate) */ \
     X(0092CBF4) /* DecalPartSelect::SelectPart (tail-called by func_0092CE50) */ \
     X(00986250) /* Boot message task Start */ \
@@ -113,7 +117,9 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #undef ACV_GAME_CALL_DECL_
 }
 #define ACV_LIFTED_FN(HEX) acv_game_calls::f_##HEX
+#define func_001C75E0 acv_game_calls::f_001C75E0
 #define func_00212EE0 acv_game_calls::f_00212EE0
+#define func_00442598 acv_game_calls::f_00442598
 #define func_0046B6A8 acv_game_calls::f_0046B6A8
 #define func_004987A0 acv_game_calls::f_004987A0
 #define func_0049F978 acv_game_calls::f_0049F978
@@ -126,6 +132,8 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_006F1538 acv_game_calls::f_006F1538
 #define func_00825E48 acv_game_calls::f_00825E48
 #define func_00827E50 acv_game_calls::f_00827E50
+#define func_0082A2E4 acv_game_calls::f_0082A2E4
+#define func_0087B3A8 acv_game_calls::f_0087B3A8
 #define func_0088E368 acv_game_calls::f_0088E368
 #define func_0092CBF4 acv_game_calls::f_0092CBF4
 #define func_00986250 acv_game_calls::f_00986250

@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -288,12 +289,67 @@ static void test_save_backup()
     fs::remove_all(base, ec);
 }
 
+static void test_restore_clobbered_settings_preserve_voice()
+{
+    uint8_t saved_ctrl[0x44], cur_ctrl[0x44];
+    uint8_t saved_opt[0x0C],  cur_opt[0x0C];
+    uint8_t saved_ext[0x0C],  cur_ext[0x0C];
+    for (size_t i = 0; i < sizeof(saved_ctrl); ++i) {
+        saved_ctrl[i] = static_cast<uint8_t>(0x10u + i);
+        cur_ctrl[i]   = saved_ctrl[i];
+    }
+    for (size_t i = 0; i < sizeof(saved_opt); ++i) {
+        saved_opt[i] = static_cast<uint8_t>(0xA0u + i);
+        cur_opt[i]   = saved_opt[i];
+    }
+    for (size_t i = 0; i < sizeof(saved_ext); ++i) {
+        saved_ext[i] = static_cast<uint8_t>(0xC0u + i);
+        cur_ext[i]   = saved_ext[i];
+    }
+    saved_opt[6] = 9u; /* DLC voice ID */
+    cur_opt[6]   = 9u;
+
+    /* No clobber -> no-op */
+    assert(!acv::restore_clobbered_settings_preserve_voice(
+        saved_ctrl, saved_opt, saved_ext, cur_ctrl, cur_opt, cur_ext));
+
+    /* Only cpu_voice (opt[6]) changed -> still no clobber, keep safe voice */
+    cur_opt[6] = 0u;
+    assert(!acv::restore_clobbered_settings_preserve_voice(
+        saved_ctrl, saved_opt, saved_ext, cur_ctrl, cur_opt, cur_ext));
+    assert(cur_opt[6] == 0u);
+
+    /* Simulate func_001B2388 wiping live ctrl/opt/ext and setting default voice=0 */
+    std::memset(cur_ctrl, 0x18, sizeof(cur_ctrl));
+    std::memset(cur_opt,  0x50, sizeof(cur_opt));
+    cur_opt[6] = 0u;
+    std::memset(cur_ext,  0x00, sizeof(cur_ext));
+    assert(acv::restore_clobbered_settings_preserve_voice(
+        saved_ctrl, saved_opt, saved_ext, cur_ctrl, cur_opt, cur_ext));
+    assert(std::memcmp(cur_ctrl, saved_ctrl, sizeof(saved_ctrl)) == 0);
+    assert(std::memcmp(cur_ext,  saved_ext,  sizeof(saved_ext)) == 0);
+    assert(cur_opt[6] == 0u); /* validated safe voice preserved! */
+    for (size_t i = 0; i < sizeof(saved_opt); ++i) {
+        if (i == 6u) continue;
+        assert(cur_opt[i] == saved_opt[i]);
+    }
+
+    /* Clobbering only one byte in ext or non-voice opt is also caught */
+    cur_ext[3] ^= 0xFFu;
+    cur_opt[6] = 2u;
+    assert(acv::restore_clobbered_settings_preserve_voice(
+        saved_ctrl, saved_opt, saved_ext, cur_ctrl, cur_opt, cur_ext));
+    assert(cur_ext[3] == saved_ext[3]);
+    assert(cur_opt[6] == 2u);
+}
+
 int main()
 {
     test_parse_endpoint();
     test_validate_pem();
     test_env_loading();
     test_save_backup();
+    test_restore_clobbered_settings_preserve_voice();
     std::printf("[test_acv_world] all tests passed\n");
     return 0;
 }

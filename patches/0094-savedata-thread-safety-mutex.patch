@@ -1,0 +1,278 @@
+Serialize cellSaveData operations with a recursive host mutex.
+
+cellSaveData marshals guest callbacks through a single fixed bump-allocated
+scratch region (0x024E0000..+128KB) and lazily initializes s_save_root.
+When a title runs concurrent save/load threads (e.g. Armored Core V running
+GPROG.DAT AutoSave2 alongside DESDOC.DAT AutoLoad2 in Pre-Mission Briefing),
+unsynchronized scratch_reset()/scratch_alloc() calls corrupt cbResult/StatGet
+and can hang the AC Data loading screen behind an error dialog.
+
+Wrap savedata_execute, savedata_fixed, cellSaveDataListSave2/ListLoad2,
+cellSaveData_set_scratch_region, and save_root_init with a recursive host
+mutex (CRITICAL_SECTION + InitOnceExecuteOnce on Windows, PTHREAD_MUTEX_RECURSIVE
++ pthread_once on POSIX) using _locked helpers so every early return releases
+the lock.
+
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -39,6 +39,7 @@
+ #  define HOST_STAT     _stat64
+ #  define HOST_STAT_T   struct __stat64
+ #else
++#  include <pthread.h>
+ #  include <unistd.h>
+ #  include <dirent.h>
+ #  include <fcntl.h>
+@@ -49,6 +50,59 @@
+ #endif
+ 
+ /* ---------------------------------------------------------------------------
++ * Thread safety
++ *
++ * cellSaveData marshals callbacks through a single guest scratch bump region
++ * (s_scratch_base..+s_scratch_size) and shares s_save_root initialization.
++ * On PS3, sysutil savedata only permits one active operation at a time; games
++ * with background autosave + manual load threads (e.g. Armored Core V running
++ * GPROG.DAT AutoSave2 concurrently with DESDOC.DAT AutoLoad2) will corrupt
++ * cbResult/StatGet/FileSet if two calls overlap in scratch memory. Serialize
++ * all savedata operations with a recursive mutex so composed calls
++ * (List* -> savedata_execute, Fixed* -> savedata_execute, AutoSave2 -> AutoSave)
++ * remain deadlock-free and every early return cleanly releases the lock.
++ * -----------------------------------------------------------------------*/
++#ifdef _WIN32
++static INIT_ONCE s_savedata_mu_once = INIT_ONCE_STATIC_INIT;
++static CRITICAL_SECTION s_savedata_mu;
++static BOOL CALLBACK savedata_mu_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx)
++{
++    (void)once; (void)param; (void)ctx;
++    InitializeCriticalSection(&s_savedata_mu);
++    return TRUE;
++}
++static void savedata_lock(void)
++{
++    InitOnceExecuteOnce(&s_savedata_mu_once, savedata_mu_init_cb, NULL, NULL);
++    EnterCriticalSection(&s_savedata_mu);
++}
++static void savedata_unlock(void)
++{
++    LeaveCriticalSection(&s_savedata_mu);
++}
++#else
++static pthread_once_t s_savedata_mu_once = PTHREAD_ONCE_INIT;
++static pthread_mutex_t s_savedata_mu;
++static void savedata_mu_init_cb(void)
++{
++    pthread_mutexattr_t attr;
++    pthread_mutexattr_init(&attr);
++    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
++    pthread_mutex_init(&s_savedata_mu, &attr);
++    pthread_mutexattr_destroy(&attr);
++}
++static void savedata_lock(void)
++{
++    pthread_once(&s_savedata_mu_once, savedata_mu_init_cb);
++    pthread_mutex_lock(&s_savedata_mu);
++}
++static void savedata_unlock(void)
++{
++    pthread_mutex_unlock(&s_savedata_mu);
++}
++#endif
++
++/* ---------------------------------------------------------------------------
+  * Internal helpers
+  * -----------------------------------------------------------------------*/
+ 
+@@ -59,11 +113,14 @@
+  * two functions that use the root, before the first path is built. */
+ static void save_root_init(void)
+ {
++    savedata_lock();
+     static int done = 0;
+-    if (done) return;
+-    done = 1;
+-    const char* e = getenv("PS3_SAVEDATA_ROOT");
+-    if (e && *e) snprintf(s_save_root, sizeof(s_save_root), "%s", e);
++    if (!done) {
++        done = 1;
++        const char* e = getenv("PS3_SAVEDATA_ROOT");
++        if (e && *e) snprintf(s_save_root, sizeof(s_save_root), "%s", e);
++    }
++    savedata_unlock();
+ }
+ 
+ /* Ensure directory (and parents) exist */
+@@ -207,10 +264,15 @@
+  * Ports with modules at the legacy default must supply nonoverlapping space. */
+ s32 cellSaveData_set_scratch_region(u32 base, u32 size)
+ {
+-    if (!base || (base & 15) || size < 0x20000u || (u64)base + size > UINT32_MAX)
+-        return CELL_SAVEDATA_ERROR_PARAM;
+-    s_scratch_base = base; s_scratch_size = size; s_scratch_next = base;
+-    return CELL_OK;
++    savedata_lock();
++    s32 rc = CELL_OK;
++    if (!base || (base & 15) || size < 0x20000u || (u64)base + size > UINT32_MAX) {
++        rc = CELL_SAVEDATA_ERROR_PARAM;
++    } else {
++        s_scratch_base = base; s_scratch_size = size; s_scratch_next = base;
++    }
++    savedata_unlock();
++    return rc;
+ }
+ 
+ static void scratch_reset(void) { s_scratch_next = s_scratch_base; }
+@@ -876,12 +938,12 @@
+     fclose(fp);
+ }
+ 
+-/* Core save/load implementation shared by List/Fixed/Auto variants */
+-static s32 savedata_execute(const char* dirName, int is_save,
+-                             CellSaveDataSetBuf* setBuf,
+-                             CellSaveDataStatCallback funcStat,
+-                             CellSaveDataFileCallback funcFile,
+-                             void* userdata)
++/* Core save/load implementation shared by List/Fixed/Auto variants (caller holds s_savedata_mu) */
++static s32 savedata_execute_locked(const char* dirName, int is_save,
++                                   CellSaveDataSetBuf* setBuf,
++                                   CellSaveDataStatCallback funcStat,
++                                   CellSaveDataFileCallback funcFile,
++                                   void* userdata)
+ {
+     if (!save_dir_name_ok(dirName) || !funcStat)
+         return CELL_SAVEDATA_ERROR_PARAM;
+@@ -1017,16 +1079,28 @@
+     return CELL_OK;
+ }
+ 
++static s32 savedata_execute(const char* dirName, int is_save,
++                            CellSaveDataSetBuf* setBuf,
++                            CellSaveDataStatCallback funcStat,
++                            CellSaveDataFileCallback funcFile,
++                            void* userdata)
++{
++    savedata_lock();
++    s32 rc = savedata_execute_locked(dirName, is_save, setBuf, funcStat, funcFile, userdata);
++    savedata_unlock();
++    return rc;
++}
++
+ /* ---------------------------------------------------------------------------
+  * API implementations
+  * -----------------------------------------------------------------------*/
+ 
+-s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
+-                           CellSaveDataSetBuf* setBuf,
+-                           CellSaveDataListCallback funcList,
+-                           CellSaveDataStatCallback funcStat,
+-                           CellSaveDataFileCallback funcFile,
+-                           u32 container, void* userdata)
++static s32 savedata_list_save2_locked(u32 version, CellSaveDataSetList* setList,
++                                      CellSaveDataSetBuf* setBuf,
++                                      CellSaveDataListCallback funcList,
++                                      CellSaveDataStatCallback funcStat,
++                                      CellSaveDataFileCallback funcFile,
++                                      u32 container, void* userdata)
+ {
+     printf("[cellSaveData] ListSave2(version=%u)\n", version);
+ 
+@@ -1090,18 +1164,32 @@
+         return CELL_SAVEDATA_ERROR_NODATA;
+     }
+ 
+-    s32 result = savedata_execute(selectedDir, 1, setBuf, funcStat, funcFile, userdata);
++    s32 result = savedata_execute_locked(selectedDir, 1, setBuf, funcStat, funcFile, userdata);
+     free(dirList);
+     return result;
+ }
+ 
+-s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
++s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
+                            CellSaveDataSetBuf* setBuf,
+                            CellSaveDataListCallback funcList,
+                            CellSaveDataStatCallback funcStat,
+                            CellSaveDataFileCallback funcFile,
+                            u32 container, void* userdata)
+ {
++    savedata_lock();
++    s32 rc = savedata_list_save2_locked(version, setList, setBuf, funcList,
++                                        funcStat, funcFile, container, userdata);
++    savedata_unlock();
++    return rc;
++}
++
++static s32 savedata_list_load2_locked(u32 version, CellSaveDataSetList* setList,
++                                      CellSaveDataSetBuf* setBuf,
++                                      CellSaveDataListCallback funcList,
++                                      CellSaveDataStatCallback funcStat,
++                                      CellSaveDataFileCallback funcFile,
++                                      u32 container, void* userdata)
++{
+     printf("[cellSaveData] ListLoad2(version=%u)\n", version);
+ 
+     if (!setList || !setBuf || !funcList || !funcStat)
+@@ -1157,11 +1245,25 @@
+         return CELL_SAVEDATA_ERROR_NODATA;
+     }
+ 
+-    s32 result = savedata_execute(selectedDir, 0, setBuf, funcStat, funcFile, userdata);
++    s32 result = savedata_execute_locked(selectedDir, 0, setBuf, funcStat, funcFile, userdata);
+     free(dirList);
+     return result;
+ }
+ 
++s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
++                           CellSaveDataSetBuf* setBuf,
++                           CellSaveDataListCallback funcList,
++                           CellSaveDataStatCallback funcStat,
++                           CellSaveDataFileCallback funcFile,
++                           u32 container, void* userdata)
++{
++    savedata_lock();
++    s32 rc = savedata_list_load2_locked(version, setList, setBuf, funcList,
++                                        funcStat, funcFile, container, userdata);
++    savedata_unlock();
++    return rc;
++}
++
+ /* Fixed callbacks have CellSaveDataFixedSet, not CellSaveDataListSet.
+  * Marshal the PS3 layouts (32-bit pointers, big endian) and enter the guest
+  * through its OPD bridge. Layout reference: RPCS3 cellSaveData.h. */
+@@ -1178,10 +1280,10 @@
+ #define SAVEDATA_REJECT(rc, why) \
+     do { savedata_reject_log(__func__, (why), (rc)); return (rc); } while (0)
+ 
+-static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
+-                         CellSaveDataSetBuf* setBuf, CellSaveDataFixedCallback funcFixed,
+-                         CellSaveDataStatCallback funcStat, CellSaveDataFileCallback funcFile,
+-                         void* userdata)
++static s32 savedata_fixed_locked(int is_save, CellSaveDataSetList* setList,
++                                 CellSaveDataSetBuf* setBuf, CellSaveDataFixedCallback funcFixed,
++                                 CellSaveDataStatCallback funcStat, CellSaveDataFileCallback funcFile,
++                                 void* userdata)
+ {
+     if (!setList || !setBuf || !funcFixed)
+         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_PARAM, "setList/setBuf/funcFixed is NULL");
+@@ -1243,8 +1345,19 @@
+     memcpy(directory, name, len + 1);
+     printf("[cellSaveData] %s: proceeding with dir='%s' (%u listed)\n",
+            __func__, directory, listed);
+-    return savedata_execute(directory, is_save, setBuf, funcStat, funcFile,
+-                            (void*)(uintptr_t)vm_read32(cb + 16));
++    return savedata_execute_locked(directory, is_save, setBuf, funcStat, funcFile,
++                                   (void*)(uintptr_t)vm_read32(cb + 16));
++}
++
++static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
++                          CellSaveDataSetBuf* setBuf, CellSaveDataFixedCallback funcFixed,
++                          CellSaveDataStatCallback funcStat, CellSaveDataFileCallback funcFile,
++                          void* userdata)
++{
++    savedata_lock();
++    s32 rc = savedata_fixed_locked(is_save, setList, setBuf, funcFixed, funcStat, funcFile, userdata);
++    savedata_unlock();
++    return rc;
+ }
+ 
+ s32 cellSaveDataFixedSave2(u32 version, CellSaveDataSetList* setList,

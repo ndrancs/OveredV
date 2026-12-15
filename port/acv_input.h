@@ -587,24 +587,46 @@ private:
  * hardware mouse cursor (hotspot at (2, 2), RGBA byte order). */
 void generate_chevron_cursor_rgba(uint8_t* out_rgba, int size = 32);
 
-/* Edge-triggered L3+R3 (both sticks clicked together) chord detector with debounce. */
+/* Edge-triggered gamepad overlay chord detector with optional hold duration and debounce. */
 struct StickChordState {
     bool     latched = false;
+    bool     holding = false;
+    uint64_t press_start_us = 0;
     uint64_t last_toggle_us = 0;
 
-    bool update(bool both_pressed, uint64_t now_us)
+    bool update(bool chord_pressed, uint64_t now_us, uint64_t hold_us = 0)
     {
-        if (!both_pressed) {
+        if (!chord_pressed) {
             latched = false;
+            holding = false;
+            press_start_us = 0;
             return false;
         }
         if (latched) return false;
+        if (hold_us > 0) {
+            if (!holding) {
+                holding = true;
+                press_start_us = now_us;
+                return false;
+            }
+            if (now_us < press_start_us || (now_us - press_start_us) < hold_us) {
+                return false;
+            }
+        }
         latched = true;
+        holding = false;
         if (last_toggle_us != 0 && now_us >= last_toggle_us && (now_us - last_toggle_us) < 250000ull) {
             return false;
         }
         last_toggle_us = now_us;
         return true;
+    }
+
+    void reset()
+    {
+        latched = false;
+        holding = false;
+        press_start_us = 0;
     }
 };
 
@@ -617,7 +639,7 @@ bool            input_is_mouse_captured();
 AimReticleState input_get_aim_reticle();
 int             input_handle_window_msg(void* hwnd, unsigned msg, unsigned long long wp, long long lp);
 bool            input_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h);
-/* Poll physical gamepads for L3+R3 (both sticks clicked simultaneously); returns true once per press. */
+/* Poll physical gamepads for the configured overlay shortcut chord; returns true once per trigger. */
 bool            input_poll_stick_chord_toggle();
 /* Enable/disable pre-boot SDL2 game controller polling (before cellPadInit runs on Linux). */
 void            input_set_preboot_gamepad_active(bool active);

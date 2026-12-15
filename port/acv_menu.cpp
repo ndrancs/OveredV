@@ -226,6 +226,7 @@ struct MenuState {
     std::atomic<int>      visible_fast{0};
     std::atomic<uint64_t> pad_release_guard_gen{0};
     uint64_t              pad_release_guard_seq = 0;
+    std::atomic<int>      reticle_style_fast{0};
     std::atomic<int>      reticle_color_fast{0};
     std::atomic<int>    reticle_opacity_fast{65};
     std::atomic<int>    window_focused{1};
@@ -649,6 +650,8 @@ void apply_live_settings_locked()
     if (first || cur.discord_rpc != prev.discord_rpc) {
         acv::discord_set_enabled(cur.discord_rpc);
     }
+    g_menu.reticle_style_fast.store(static_cast<int>(cur.reticle_style),
+                                    std::memory_order_release);
     g_menu.reticle_color_fast.store(static_cast<int>(cur.reticle_color),
                                     std::memory_order_release);
     g_menu.reticle_opacity_fast.store(acv::effective_reticle_opacity(cur),
@@ -2176,7 +2179,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                 : "Frame Rate: 30 FPS (Native PS3 cadence)");
         } else {
             set_status_locked(g_menu.cfg.fps_60
-                ? "Frame Rate: 60 FPS (Offline, applied live)"
+                ? "Frame Rate: 60 FPS (applied live)"
                 : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
         }
         break;
@@ -2500,7 +2503,10 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         g_menu.cfg.skip_menu_on_boot = !g_menu.cfg.skip_menu_on_boot;
         save_config_locked();
         set_status_locked(g_menu.cfg.skip_menu_on_boot
-            ? "Boot menu will be skipped (ESC / L3+R3 opens overlay in-game)"
+            ? (std::string("Boot menu will be skipped (ESC / ") +
+               acv::overlay_pad_shortcut_short_hint(g_menu.cfg.overlay_pad_shortcut,
+                   g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::PlayStation) +
+               " opens overlay in-game)")
             : "Boot menu enabled on startup");
         break;
     case ACT_TOGGLE_SKIP_BOOT_NAGS:
@@ -2732,6 +2738,20 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             ? "Mouse Aim Mode: Chase Reticle (turn-target cursor pulls AC smoothly)"
             : "Mouse Aim Mode: Direct Stick (fixed low-latency velocity stick)");
         break;
+    case ACT_CYCLE_RETICLE_STYLE: {
+        const int dir = (param < 0) ? -1 : 1;
+        int next = (static_cast<int>(g_menu.cfg.reticle_style) + dir + 3) % 3;
+        g_menu.cfg.reticle_style = static_cast<acv::ReticleStyle>(next);
+        apply_live_settings_locked();
+        save_config_locked();
+        if (g_menu.cfg.reticle_style == acv::ReticleStyle::FcsBox)
+            set_status_locked("Reticle Style: FCS Box (subtle HUD frame approximates pull direction)");
+        else if (g_menu.cfg.reticle_style == acv::ReticleStyle::Crosshair)
+            set_status_locked("Reticle Style: Crosshair (classic '+' chase cursor)");
+        else
+            set_status_locked("Reticle Style: Off (OveredV mouse aim reticle hidden)");
+        break;
+    }
     case ACT_CYCLE_RETICLE_COLOR: {
         const int dir = (param < 0) ? -1 : 1;
         int next = (static_cast<int>(g_menu.cfg.reticle_color) + dir + 5) % 5;
@@ -2790,6 +2810,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     }
     case ACT_RESET_AIM_DEFAULTS:
         g_menu.cfg.mouse_aim_mode    = acv::MouseAimMode::ChaseReticle;
+        g_menu.cfg.reticle_style     = acv::ReticleStyle::FcsBox;
         g_menu.cfg.reticle_color     = acv::ReticleColor::Cyan;
         g_menu.cfg.reticle_opacity   = 65;
         g_menu.cfg.mouse_sensitivity = 100;
@@ -2832,6 +2853,16 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             set_status_locked("On-Screen Keyboard: Always ON in text modals and in-game OSK");
         else
             set_status_locked("On-Screen Keyboard: OFF (type with keyboard, or click KEYS anytime)");
+        break;
+    }
+    case ACT_CYCLE_OVERLAY_PAD_SHORTCUT: {
+        const int dir = (param < 0) ? -1 : 1;
+        int next = (static_cast<int>(g_menu.cfg.overlay_pad_shortcut) + dir + 4) % 4;
+        g_menu.cfg.overlay_pad_shortcut = static_cast<acv::OverlayPadShortcut>(next);
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(std::string("Overlay Gamepad Shortcut: ") +
+                          acv::overlay_pad_shortcut_label(g_menu.cfg.overlay_pad_shortcut));
         break;
     }
     case ACT_TOGGLE_MOUSE_MENUS:
@@ -4545,13 +4576,16 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
     d.rect(cx + 5.0f,  cy - 0.75f, 7.0f, 1.5f, 0x4EC2DC70u);
 
     const uint32_t base_rgb = reticle_base_rgb(cfg.reticle_color);
-    const uint32_t op_a     = static_cast<uint32_t>(std::lround(
-        std::clamp(cfg.reticle_opacity, 25, 100) * 2.55f));
+    const int eff_op = acv::effective_reticle_opacity(cfg);
+    const uint32_t op_a = static_cast<uint32_t>(std::lround(
+        std::clamp(eff_op, 0, 100) * 2.55f));
     const uint32_t arm_rgba = base_rgb | (op_a & 0xFFu);
 
     const bool is_chase = (cfg.mouse_aim_mode == acv::MouseAimMode::ChaseReticle);
-    if (is_chase) {
-        /* Live Elasticity pull-band ring (16-segment polygon) */
+    if (eff_op <= 0 || cfg.reticle_style == acv::ReticleStyle::Off) {
+        d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Mouse aim reticle hidden (Off)");
+    } else if (is_chase) {
+        /* Live Elasticity pull-band ring (20-segment dashed polygon) */
         const float max_r  = std::min(vw, vh) * 0.40f;
         const float el_t   = std::clamp((static_cast<float>(cfg.chase_elasticity) - 25.0f) / 175.0f, 0.0f, 1.0f);
         const float ring_r = 22.0f + el_t * (max_r - 22.0f);
@@ -4565,19 +4599,36 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
                        cx + std::cos(a1) * ring_r, cy + std::sin(a1) * ring_r, 1.2f, ring_col);
             }
         }
-        /* Sample pulled Chase Reticle crosshair + tether dots */
         const float tx = cx + ring_r * 0.78f;
         const float ty = cy - ring_r * 0.36f;
-        const uint32_t dot_rgba = base_rgb | static_cast<uint32_t>(std::lround(op_a * 0.45f));
-        for (int k = 1; k <= 3; k++) {
-            const float f = static_cast<float>(k) * 0.25f;
-            d.rect(cx + (tx - cx) * f - 1.5f, cy + (ty - cy) * f - 1.5f, 3.0f, 3.0f, dot_rgba);
+        if (cfg.reticle_style == acv::ReticleStyle::FcsBox) {
+            /* Subtle HUD-themed FCS lock square approximating pull direction */
+            const float hw = 26.0f, hh = 21.0f, bl = 8.0f;
+            const uint32_t brk_rgba = base_rgb | (static_cast<uint32_t>(std::lround(op_a * 0.65f)) & 0xFFu);
+            const uint32_t frm_rgba = base_rgb | (static_cast<uint32_t>(std::lround(op_a * 0.22f)) & 0xFFu);
+            d.border(tx - hw, ty - hh, hw * 2.0f, hh * 2.0f, 1.0f, frm_rgba);
+            d.rect(tx - hw, ty - hh, bl, 1.5f, brk_rgba);
+            d.rect(tx - hw, ty - hh, 1.5f, bl, brk_rgba);
+            d.rect(tx + hw - bl, ty - hh, bl, 1.5f, brk_rgba);
+            d.rect(tx + hw - 1.5f, ty - hh, 1.5f, bl, brk_rgba);
+            d.rect(tx - hw, ty + hh - 1.5f, bl, 1.5f, brk_rgba);
+            d.rect(tx - hw, ty + hh - bl, 1.5f, bl, brk_rgba);
+            d.rect(tx + hw - bl, ty + hh - 1.5f, bl, 1.5f, brk_rgba);
+            d.rect(tx + hw - 1.5f, ty + hh - bl, 1.5f, bl, brk_rgba);
+            d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "FCS Box = subtle pull direction frame");
+        } else {
+            /* Sample pulled Chase Reticle crosshair + tether dots */
+            const uint32_t dot_rgba = base_rgb | static_cast<uint32_t>(std::lround(op_a * 0.45f));
+            for (int k = 1; k <= 3; k++) {
+                const float f = static_cast<float>(k) * 0.25f;
+                d.rect(cx + (tx - cx) * f - 1.5f, cy + (ty - cy) * f - 1.5f, 3.0f, 3.0f, dot_rgba);
+            }
+            d.rect(tx - 0.8f, ty - 17.0f, 1.6f, 10.5f, arm_rgba);
+            d.rect(tx - 0.8f, ty + 6.5f,  1.6f, 10.5f, arm_rgba);
+            d.rect(tx - 17.0f, ty - 0.8f, 10.5f, 1.6f, arm_rgba);
+            d.rect(tx + 6.5f,  ty - 0.8f, 10.5f, 1.6f, arm_rgba);
+            d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Ring = Full-Turn Elasticity Band");
         }
-        d.rect(tx - 0.8f, ty - 17.0f, 1.6f, 10.5f, arm_rgba);
-        d.rect(tx - 0.8f, ty + 6.5f,  1.6f, 10.5f, arm_rgba);
-        d.rect(tx - 17.0f, ty - 0.8f, 10.5f, 1.6f, arm_rgba);
-        d.rect(tx + 6.5f,  ty - 0.8f, 10.5f, 1.6f, arm_rgba);
-        d.text(vx + 8.0f, vy + vh - 20.0f, 0.82f, kColTextDim, "Ring = Full-Turn Elasticity Band");
     } else {
         /* Direct Stick mode: centered Scan Mode '^' caret */
         draw_scan_caret_px(d.ui, d.px(cx), d.py(cy), d.s, 0.0f, -1.0f, arm_rgba);
@@ -4598,8 +4649,9 @@ void draw_aim_reticle_preview(const DrawCtx& d, float x, float y, float w, float
     std::snprintf(b2, sizeof(b2), "Deadzone:   %d%% (soft-axial)", cfg.mouse_deadzone);
     std::snprintf(b3, sizeof(b3), "Aim Curve:  %.2f (%s)",
                   static_cast<double>(cfg.mouse_gamma) / 100.0, acv::mouse_gamma_desc(cfg.mouse_gamma));
-    std::snprintf(b4, sizeof(b4), "Optics:     %s @ %d%% | Zoom %d%%",
-                  acv::reticle_color_label(cfg.reticle_color), cfg.reticle_opacity,
+    std::snprintf(b4, sizeof(b4), "Optics:     %s %s @ %d%% | Zoom %d%%",
+                  acv::reticle_style_label(cfg.reticle_style),
+                  acv::reticle_color_label(cfg.reticle_color), eff_op,
                   std::clamp(cfg.zoom_sensitivity, 25, 200));
 
     const float ls = 22.0f;
@@ -4625,36 +4677,39 @@ void draw_aim_reticle_rows(const DrawCtx& d, float x, float y, float w, float ro
 
     d.acv_setting_row(x, y + stride * 0, w, row_h, "Mouse Aim Mode",
                       aim_val.c_str(), ACT_TOGGLE_MOUSE_AIM_MODE);
-    d.acv_setting_row(x, y + stride * 1, w, row_h, "Reticle Color",
+    const bool online_lock = acv::is_competitive_online(cfg);
+    d.acv_setting_row(x, y + stride * 1, w, row_h, "Reticle Style",
+                      online_lock ? "Off (Comp. Lock)" : acv::reticle_style_label(cfg.reticle_style),
+                      ACT_CYCLE_RETICLE_STYLE);
+    d.acv_setting_row(x, y + stride * 2, w, row_h, "Reticle Color",
                       acv::reticle_color_label(cfg.reticle_color), ACT_CYCLE_RETICLE_COLOR,
                       -1.0f, reticle_base_rgb(cfg.reticle_color) | 0xFFu);
-    const bool online_lock = acv::is_competitive_online(cfg);
     const int eff_op = acv::effective_reticle_opacity(cfg);
     const std::string op_lbl = online_lock
-        ? std::string("OFF (Online Lock)")
+        ? std::string("OFF (Comp. Lock)")
         : (eff_op <= 0 ? std::string("OFF") : (std::to_string(eff_op) + "%"));
-    d.acv_setting_row(x, y + stride * 2, w, row_h, "Reticle Opacity",
+    d.acv_setting_row(x, y + stride * 3, w, row_h, "Reticle Opacity",
                       op_lbl.c_str(), ACT_CYCLE_RETICLE_OPACITY,
                       eff_op <= 0 ? 0.0f : (static_cast<float>(eff_op) / 100.0f));
-    d.acv_setting_row(x, y + stride * 3, w, row_h, "Mouse Sensitivity",
+    d.acv_setting_row(x, y + stride * 4, w, row_h, "Mouse Sensitivity",
                       (std::to_string(cfg.mouse_sensitivity) + "%").c_str(), ACT_CYCLE_MOUSE_SENS,
                       static_cast<float>(cfg.mouse_sensitivity - 50) / 250.0f);
-    d.acv_setting_row(x, y + stride * 4, w, row_h, "Sniper / Zoom Sens.",
+    d.acv_setting_row(x, y + stride * 5, w, row_h, "Sniper / Zoom Sens.",
                       (std::to_string(std::clamp(cfg.zoom_sensitivity, 25, 200)) + "%").c_str(), ACT_CYCLE_ZOOM_SENS,
                       static_cast<float>(std::clamp(cfg.zoom_sensitivity, 25, 150) - 25) / 125.0f);
-    d.acv_setting_row(x, y + stride * 5, w, row_h, "Mouse Vertical (Y) Scale",
+    d.acv_setting_row(x, y + stride * 6, w, row_h, "Mouse Vertical (Y) Scale",
                       (std::to_string(cfg.mouse_y_scale) + "%").c_str(), ACT_CYCLE_MOUSE_Y_SCALE,
                       static_cast<float>(cfg.mouse_y_scale - 50) / 150.0f);
-    d.acv_setting_row(x, y + stride * 6, w, row_h, "Chase Elasticity",
+    d.acv_setting_row(x, y + stride * 7, w, row_h, "Chase Elasticity",
                       (std::to_string(cfg.chase_elasticity) + "%").c_str(), ACT_CYCLE_CHASE_ELASTICITY,
                       static_cast<float>(cfg.chase_elasticity - 25) / 175.0f);
-    d.acv_setting_row(x, y + stride * 7, w, row_h, "Stick Deadzone Comp.",
+    d.acv_setting_row(x, y + stride * 8, w, row_h, "Stick Deadzone Comp.",
                       (std::to_string(cfg.mouse_deadzone) + "%").c_str(), ACT_CYCLE_MOUSE_DEADZONE,
                       static_cast<float>(cfg.mouse_deadzone - 15) / 30.0f);
-    d.acv_setting_row(x, y + stride * 8, w, row_h, "Aim Response Curve",
+    d.acv_setting_row(x, y + stride * 9, w, row_h, "Aim Response Curve",
                       gbuf, ACT_CYCLE_MOUSE_GAMMA,
                       static_cast<float>(cfg.mouse_gamma - 45) / 55.0f);
-    d.acv_setting_row(x, y + stride * 9, w, row_h, "Invert Mouse Y",
+    d.acv_setting_row(x, y + stride * 10, w, row_h, "Invert Mouse Y",
                       cfg.mouse_invert_y ? "ON" : "OFF", ACT_TOGGLE_MOUSE_INVERT_Y);
 }
 
@@ -5129,7 +5184,7 @@ void draw_blade_settings(const DrawCtx &d)
         if (g_menu.controls_subtab == 0)
         {
             auto sub_row = [&](int i, const char *label, const std::string &value, int action)
-            { d.acv_setting_row(28, 194 + 34.f * i, 632, 30, label, value.c_str(), action); };
+            { d.acv_setting_row(28, 194 + 30.5f * i, 632, 27, label, value.c_str(), action); };
             sub_row(0, "KB+M Controls", c.kbm_enabled ? "ON" : "OFF (Gamepad Only)", ACT_TOGGLE_KBM);
             sub_row(1, "Mouse-Look", c.mouse_look ? "ON" : "OFF", ACT_TOGGLE_MOUSE_LOOK);
             sub_row(2, "Mouse Menus", c.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
@@ -5140,10 +5195,12 @@ void draw_blade_settings(const DrawCtx &d)
             sub_row(6, "Button Glyphs", glyph_mode_label(c.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
             sub_row(7, "On-Screen Keyboard", acv::virtual_keyboard_mode_label(c.virtual_keyboard),
                     ACT_CYCLE_VIRTUAL_KEYBOARD);
+            sub_row(8, "Overlay Pad Shortcut", acv::overlay_pad_shortcut_label(c.overlay_pad_shortcut),
+                    ACT_CYCLE_OVERLAY_PAD_SHORTCUT);
             const char *hint = sc.builtin
                 ? "Built-in preset active. Rebinding any key/button auto-clones into a custom scheme."
                 : "Custom scheme active. All KB+M & Gamepad edits save and apply live immediately.";
-            d.text(28, 474, .82f, kOlMuted, hint, 632);
+            d.text(28, 476, .82f, kOlMuted, hint, 632);
         }
         else if (g_menu.controls_subtab == 1)
         {
@@ -5235,7 +5292,7 @@ void draw_blade_settings(const DrawCtx &d)
     }
     else if (g_menu.settings_tab == 2)
     {
-        draw_aim_reticle_rows(d, 28, 94, 372, 30, 34, c);
+        draw_aim_reticle_rows(d, 28, 94, 372, 29, 33, c);
         draw_aim_reticle_preview(d, 412, 94, 248, 248, c);
         d.acv_button(412, 350, 248, 36, "RESET AIM DEFAULTS", ACT_RESET_AIM_DEFAULTS, 0, 0, .85f);
     }
@@ -5308,7 +5365,11 @@ void draw_blade_settings(const DrawCtx &d)
                           ACT_TOGGLE_CHECK_UPDATES);
         draw_update_pill(d, 450, 364, 210, 30);
         d.text(28, 404, .78f, kOlMuted, "Steam Deck: Add AppImage as Non-Steam Game (native Linux, not Proton)", 632);
-        d.text(28, 424, .78f, kOlMuted, "L3+R3 opens In-Game Overlay  |  Gamepad + Trackpad  |  Auto SteamOS Keyboard", 632);
+        const std::string deck_hint = std::string("Overlay: ") +
+            acv::overlay_pad_shortcut_short_hint(c.overlay_pad_shortcut,
+                c.button_glyphs == acv::ButtonGlyphMode::PlayStation) +
+            " / ESC / F1  |  Gamepad + Trackpad  |  Auto SteamOS Keyboard";
+        d.text(28, 424, .78f, kOlMuted, deck_hint.c_str(), 632);
         d.text(28, 444, .78f, kOlDim, "Hover or focus any option for live details in the help strip below.", 632);
         d.acv_button(28, 472, 200, 30, "REPORT A BUG", ACT_REPORT_BUG, 0, 0, .85f);
     }
@@ -6481,13 +6542,13 @@ void draw_ingame_controls_page_locked(const DrawCtx& d, float px, float pw, floa
         const float col_w = 544.0f;
         const float lx = bx;
         const float rx = bx + col_w + 16.0f;
-        const float grp_top_h = 204.0f;
+        const float grp_top_h = 208.0f;
 
         d.acv_bracket_group(lx, body_y, col_w, grp_top_h);
         d.acv_section_header(lx + 10, body_y + 6, col_w - 20, 22, "INPUT & PROMPTS (LIVE)", kColTitleOrange, 0.82f);
-        const float r0 = body_y + 36.0f;
-        const float rs = 40.0f;
-        const float rh = 32.0f;
+        const float r0 = body_y + 34.0f;
+        const float rs = 33.5f;
+        const float rh = 29.0f;
         d.acv_setting_row(lx + 12, r0 + rs * 0, col_w - 24, rh, "KB+M Controls",
                           c.kbm_enabled ? "ON" : "OFF (Gamepad Only)", ACT_TOGGLE_KBM);
         d.acv_setting_row(lx + 12, r0 + rs * 1, col_w - 24, rh, "Mouse-Look Camera",
@@ -6496,6 +6557,8 @@ void draw_ingame_controls_page_locked(const DrawCtx& d, float px, float pw, floa
                           c.mouse_menus ? "ON" : "OFF", ACT_TOGGLE_MOUSE_MENUS);
         d.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, rh, "Button Glyphs",
                           glyph_mode_label(c.button_glyphs), ACT_CYCLE_BUTTON_GLYPHS);
+        d.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, rh, "Overlay Pad Shortcut",
+                          acv::overlay_pad_shortcut_label(c.overlay_pad_shortcut), ACT_CYCLE_OVERLAY_PAD_SHORTCUT);
 
         d.acv_bracket_group(rx, body_y, col_w, grp_top_h);
         d.acv_section_header(rx + 10, body_y + 6, col_w - 20, 22, "IMU GYRO & ON-SCREEN KEYBOARD (LIVE)", kColCyan, 0.82f);
@@ -6638,10 +6701,14 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     d.text(px + 38.0f, 46.0f, 0.96f, 0xF4FAFFFFu, "OVEREDV // SYSTEM OVERLAY", 280.0f);
 
     const bool ps_g = (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::PlayStation);
-    float kx = 594.0f;
+    const std::string pad_hint = acv::overlay_pad_shortcut_short_hint(g_menu.cfg.overlay_pad_shortcut, ps_g);
+    const std::string close_kc = (g_menu.cfg.overlay_pad_shortcut == acv::OverlayPadShortcut::Off)
+        ? (ps_g ? "O / ESC / F1" : "B / ESC / F1")
+        : ((ps_g ? "O / ESC / " : "B / ESC / ") + pad_hint);
+    float kx = 564.0f;
     kx += d.acv_keycap(kx, 44.0f, ps_g ? "L1/R1" : "LB/RB", "Page");
     kx += d.acv_keycap(kx, 44.0f, ps_g ? "X / Sq" : "A / X", "Adjust");
-    d.acv_keycap(kx, 44.0f, ps_g ? "O / ESC / L3+R3" : "B / ESC / L3+R3", "Close");
+    d.acv_keycap(kx, 44.0f, close_kc.c_str(), "Close");
 
     /* Main tabbed content frame */
     d.grad(px, 118.0f, pw, 486.0f, 0x0F1722F2u, 0x080C12F6u);
@@ -6772,7 +6839,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
 
         d.acv_bracket_group(lx, top_y, lw, grp_h);
         d.acv_section_header(lx + 10, top_y + 6, lw - 20, 22, "AIM, ZOOM, ELASTICITY & RETICLE OPTICS (LIVE)", kColTitleOrange, 0.82f);
-        draw_aim_reticle_rows(d, lx + 12.0f, top_y + 34.0f, lw - 24.0f, 30.0f, 35.5f, g_menu.cfg);
+        draw_aim_reticle_rows(d, lx + 12.0f, top_y + 34.0f, lw - 24.0f, 28.0f, 32.0f, g_menu.cfg);
 
         draw_aim_reticle_preview(d, pv_x, top_y, pv_w, grp_h - 46.0f, g_menu.cfg);
         d.acv_button(pv_x, top_y + grp_h - 38.0f, pv_w, 38.0f, "RESET AIM & RETICLE DEFAULTS",
@@ -6798,9 +6865,11 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
     const char* fb1 = (g_menu.overlay_page == acv::kOverlayPageOnline)
         ? "Invites and friend requests never pause gameplay - manage or JOIN lobbies here anytime."
         : "Hover with mouse or move focus with D-Pad / Stick / Arrow keys for live option descriptions.";
+    const std::string fb2_pad = ps_g
+        ? ("D-PAD Move  |  [X] Select/Next  [Sq] Prev  |  L1/R1 Switch Page  |  O / " + pad_hint + " Close")
+        : ("D-PAD Move  |  [A] Select/Next  [X] Prev  |  LB/RB Switch Page  |  B / " + pad_hint + " Close");
     const char* fb2 = g_menu.nav.pad_focus_active()
-        ? (ps_g ? "D-PAD Move  |  [X] Select/Next  [Sq] Prev  |  L1/R1 Switch Page  |  O / L3+R3 Close"
-                : "D-PAD Move  |  [A] Select/Next  [X] Prev  |  LB/RB Switch Page  |  B / L3+R3 Close")
+        ? fb2_pad.c_str()
         : "Click < / > or press Enter/Backspace to adjust  |  Tab / PgUp / PgDn switches pages  |  ESC closes";
     draw_contextual_help_bar(d, px + 16.0f, 536.0f, pw - 32.0f, 58.0f, true, fb1, fb2);
 
@@ -6891,8 +6960,11 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
     static bool     s_caret_rest  = true;
     static uint64_t s_caret_us    = 0u;
 
+    const auto rstyle = static_cast<acv::ReticleStyle>(
+        std::clamp(g_menu.reticle_style_fast.load(std::memory_order_acquire), 0, 2));
     const int op_raw = g_menu.reticle_opacity_fast.load(std::memory_order_acquire);
-    const bool draw_ret = ret.visible && (op_raw > 0) && !ret.sniper_mode && !ret.zoomed;
+    const bool draw_ret = ret.visible && (op_raw > 0) && (rstyle != acv::ReticleStyle::Off) &&
+                          !ret.sniper_mode && !ret.zoomed;
 
     if (!draw_ret || !ret.scan_mode) {
         s_caret_angle = -kHalfPi;
@@ -6921,12 +6993,12 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
         const uint32_t dot_rgba = base_rgb | (dot_a & 0xFFu);
 
         /* Subtle translucent tether dots from ACV's live targeting reticle toward tx/ty
-         * (shown only on wider pulls >= 22 vpx and never backward if ACV turn-lead overtook tx/ty). */
+         * (classic Crosshair style only; omitted in FCS Box mode so there is no pinpoint line). */
         const float vx = tx - ret.reticle_x;
         const float vy = ty - ret.reticle_y;
         const float dist = std::hypot(vx, vy);
         const float forward_dot = vx * ret.x + vy * ret.y;
-        if (dot_a > 0u && dist >= 22.0f && forward_dot > 0.0f) {
+        if (rstyle == acv::ReticleStyle::Crosshair && dot_a > 0u && dist >= 22.0f && forward_dot > 0.0f) {
             for (int k = 1; k <= 3; k++) {
                 float f = static_cast<float>(k) * 0.25f;
                 float dx = ret.reticle_x + vx * f;
@@ -6965,6 +7037,41 @@ void draw_hud_cursors(AcvUiDraw* ui, unsigned width, unsigned height,
                 s_caret_rest = !pulling;
                 draw_scan_caret_px(ui, cx, cy, s,
                                    std::cos(s_caret_angle), std::sin(s_caret_angle), arm_rgba);
+            } else if (rstyle == acv::ReticleStyle::FcsBox) {
+                /* Subtle HUD-themed transparent FCS lock square: conveys mouse pull
+                 * direction at FCS scale without giving a pinpoint sniper predictor. */
+                const float hw = 58.0f * s;
+                const float hh = 48.0f * s;
+                const float bl = 16.0f * s;
+                const float th = std::max(1.3f, 1.5f * s);
+                const float tk = 4.5f * s;
+                const uint32_t brk_a = static_cast<uint32_t>(std::lround(255.0f * alpha_f * 0.62f));
+                const uint32_t frm_a = static_cast<uint32_t>(std::lround(255.0f * alpha_f * 0.20f));
+                const uint32_t tck_a = static_cast<uint32_t>(std::lround(255.0f * alpha_f * 0.42f));
+                const uint32_t brk_rgba = base_rgb | (brk_a & 0xFFu);
+                const uint32_t frm_rgba = base_rgb | (frm_a & 0xFFu);
+                const uint32_t tck_rgba = base_rgb | (tck_a & 0xFFu);
+                if (frm_a > 0u) {
+                    acv_ui_border(ui, cx - hw, cy - hh, hw * 2.0f, hh * 2.0f, std::max(1.0f, 1.0f * s), frm_rgba);
+                }
+                if (brk_a > 0u) {
+                    /* Four corner L-brackets */
+                    acv_ui_rect(ui, cx - hw,      cy - hh,      bl, th, brk_rgba);
+                    acv_ui_rect(ui, cx - hw,      cy - hh,      th, bl, brk_rgba);
+                    acv_ui_rect(ui, cx + hw - bl, cy - hh,      bl, th, brk_rgba);
+                    acv_ui_rect(ui, cx + hw - th, cy - hh,      th, bl, brk_rgba);
+                    acv_ui_rect(ui, cx - hw,      cy + hh - th, bl, th, brk_rgba);
+                    acv_ui_rect(ui, cx - hw,      cy + hh - bl, th, bl, brk_rgba);
+                    acv_ui_rect(ui, cx + hw - bl, cy + hh - th, bl, th, brk_rgba);
+                    acv_ui_rect(ui, cx + hw - th, cy + hh - bl, th, bl, brk_rgba);
+                }
+                if (tck_a > 0u) {
+                    /* Subtle outer mid-edge orientation ticks */
+                    acv_ui_rect(ui, cx - th * 0.5f, cy - hh - tk, th, tk, tck_rgba);
+                    acv_ui_rect(ui, cx - th * 0.5f, cy + hh,      th, tk, tck_rgba);
+                    acv_ui_rect(ui, cx - hw - tk,   cy - th * 0.5f, tk, th, tck_rgba);
+                    acv_ui_rect(ui, cx + hw,        cy - th * 0.5f, tk, th, tck_rgba);
+                }
             } else {
                 /* Translucent customizable '+' crosshair matching ACV's targeting reticle geometry. */
                 const float gap = 6.5f * s;
@@ -7323,7 +7430,10 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
             auto px = [&](float x) { return ox + x * s; };
             auto py = [&](float y) { return oy + y * s; };
             const bool use_pad_hint = !g_menu.cfg.kbm_enabled || acv::input_has_connected_gamepad(false);
-            const char* hint_key = use_pad_hint ? "L3+R3" : "ESC";
+            const bool ps_hint = (g_menu.cfg.button_glyphs == acv::ButtonGlyphMode::PlayStation);
+            const char* hint_key = (use_pad_hint && g_menu.cfg.overlay_pad_shortcut != acv::OverlayPadShortcut::Off)
+                ? acv::overlay_pad_shortcut_short_hint(g_menu.cfg.overlay_pad_shortcut, ps_hint)
+                : "ESC";
 
             if (show_toast) {
                 const bool is_fr = (ssnap.toast.kind == acv::SocialToastKind::FriendRequest);
@@ -7580,6 +7690,8 @@ extern "C" void acv_launcher_options_init(void)
     g_menu.indep_submode = initial_mode == acv::NetMode::Custom ? 1 : 0;
     g_menu.play_blade_since_ms = now_steady_ms();
     // First check starts after the active play blade has settled (Offline stays silent).
+    g_menu.reticle_style_fast.store(static_cast<int>(g_menu.cfg.reticle_style),
+                                    std::memory_order_release);
     g_menu.reticle_color_fast.store(static_cast<int>(g_menu.cfg.reticle_color),
                                     std::memory_order_release);
     g_menu.reticle_opacity_fast.store(acv::effective_reticle_opacity(g_menu.cfg),
@@ -7695,6 +7807,8 @@ extern "C" void acv_launcher_prework(void)
             acv::visual_clarity_set_modes(
                 static_cast<acv::ScanTintMode>(acv::effective_scan_tint(g_menu.cfg)),
                 static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+            g_menu.reticle_style_fast.store(static_cast<int>(g_menu.cfg.reticle_style),
+                                            std::memory_order_release);
             g_menu.reticle_opacity_fast.store(acv::effective_reticle_opacity(g_menu.cfg),
                                               std::memory_order_release);
             acv::input_apply_config(g_menu.cfg);
@@ -7775,6 +7889,8 @@ extern "C" void acv_launcher_prework(void)
             acv::visual_clarity_set_modes(
                 static_cast<acv::ScanTintMode>(acv::effective_scan_tint(g_menu.cfg)),
                 static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+            g_menu.reticle_style_fast.store(static_cast<int>(g_menu.cfg.reticle_style),
+                                            std::memory_order_release);
             g_menu.reticle_opacity_fast.store(acv::effective_reticle_opacity(g_menu.cfg),
                                               std::memory_order_release);
             acv::input_apply_config(g_menu.cfg);

@@ -78,6 +78,7 @@ enum MenuActionId : int {
     ACT_TOGGLE_KBM,
     ACT_TOGGLE_MOUSE_LOOK,
     ACT_TOGGLE_MOUSE_AIM_MODE,
+    ACT_CYCLE_RETICLE_STYLE,
     ACT_CYCLE_RETICLE_COLOR,
     ACT_CYCLE_RETICLE_OPACITY,
     ACT_CYCLE_CHASE_ELASTICITY,
@@ -86,6 +87,7 @@ enum MenuActionId : int {
     ACT_RESET_AIM_DEFAULTS,
     ACT_CYCLE_BUTTON_GLYPHS,
     ACT_CYCLE_VIRTUAL_KEYBOARD,
+    ACT_CYCLE_OVERLAY_PAD_SHORTCUT,
     ACT_TOGGLE_MOUSE_MENUS,
     ACT_CYCLE_MOUSE_SENS,
     ACT_CYCLE_ZOOM_SENS,
@@ -211,12 +213,12 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Menus, HUD, Sniper scope, and cutscenes stay unstretched at native 16:9.", false, true };
     case ACT_CYCLE_FOV_OFFSET:
         return { "LIVE", "FIELD OF VIEW (FOV)",
-                 "Adjusts 3D gameplay camera FOV (-10 to +25 deg; 0 = vanilla PS3, Offline only).",
-                 "Locked to 0 deg (Vanilla) Online for fair play. Sniper zoom FOV is always preserved.", false, true };
+                 "Adjusts 3D gameplay camera FOV (-10 to +25 deg; 0 = vanilla PS3).",
+                 "Applied live across all modes; sniper zoom FOV is always preserved.", false, true };
     case ACT_TOGGLE_60FPS:
         return { "LIVE", "FRAME RATE",
-                 "Toggles native PS3 30 FPS and 60 FPS gameplay mode (Offline only).",
-                 "Hard-locked to 30 FPS Online for PS3/RPCS3 physics & crossplay parity.", false, true };
+                 "Toggles native PS3 30 FPS and 60 FPS gameplay mode (applied live).",
+                 "Includes experimental 60 FPS kick-physics parity fixes; 30 FPS matches vanilla PS3.", false, true };
     case ACT_TOGGLE_VSYNC:
         return { "LIVE", "VSYNC",
                  "Locks frame presentation to display refresh to eliminate screen tearing.",
@@ -247,8 +249,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Negative values increase detail; positive values reduce shimmer on 800p screens.", false, true };
     case ACT_CYCLE_SCAN_TINT:
         return { "LIVE", "SCAN MODE FILTER",
-                 "Scan Mode grading (Offline): Vanilla, Subtle (35%), Clean, or Monochrome (Beta UAV).",
-                 "Locked to Vanilla Online for fair play. Preserves enemy outlines & Recon rings.", false, true };
+                 "Scan Mode grading: Vanilla, Subtle (35%), Clean (Neutral), or Monochrome (Beta UAV).",
+                 "Applied live; preserves enemy scan outlines & Recon rings.", false, true };
     case ACT_CYCLE_DISTORTION:
         return { "LIVE", "BOOST SCREEN DISTORTION",
                  "Controls High-Boost / Overed Weapon screen-edge warp: Vanilla, Reduced, or Off.",
@@ -333,6 +335,10 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "LIVE", "ON-SCREEN KEYBOARD",
                  "Controls built-in virtual key grid in text prompts: Auto, Always On, or Off.",
                  "Auto opens for gamepad/Steam Deck and stays hidden for PC keyboard users.", false, true };
+    case ACT_CYCLE_OVERLAY_PAD_SHORTCUT:
+        return { "LIVE", "OVERLAY GAMEPAD SHORTCUT",
+                 "Controller chord to open the in-game overlay (Hold Start+Select default).",
+                 "Set to Off (ESC / F1 Only) or Hold L3+R3 to avoid Scan/Glide collisions.", false, true };
     case ACT_REBIND_KEY:
         return { "REBIND", "REBIND KB+M ACTION",
                  "Select to capture any keyboard key or Mouse button for this ACV action.",
@@ -359,14 +365,18 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "LIVE", "MOUSE AIM MODE",
                  "Chase Reticle pulls the AC smoothly toward a cursor; Direct Stick is raw velocity.",
                  "Scan Mode automatically switches to a centered pull-directional caret.", false, true };
+    case ACT_CYCLE_RETICLE_STYLE:
+        return { "LIVE", "RETICLE STYLE",
+                 "FCS Box (subtle HUD lock square), Crosshair ('+' with tether dots), or Off.",
+                 "FCS Box approximates mouse pull direction without a pinpoint sniper predictor.", false, true };
     case ACT_CYCLE_RETICLE_COLOR:
         return { "LIVE", "RETICLE COLOR",
                  "Changes the OveredV mouse aim reticle & Scan caret color (Cyan/Blue/Green/Orange/White).",
                  "Preview updates live in the FCS Optics panel on the right.", false, true };
     case ACT_CYCLE_RETICLE_OPACITY:
         return { "LIVE", "RETICLE OPACITY",
-                 "Sets mouse aim reticle transparency: OFF (0%) or 25%..100% (Offline only).",
-                 "Hidden Online & in Sniper/Zoom for controller fair play. Lower keeps FCS clear.", false, true };
+                 "Sets mouse aim reticle transparency: OFF (0%) or 25%..100%.",
+                 "Always auto-hidden in Sniper/Zoom mode. Lower keeps the native FCS HUD clean.", false, true };
     case ACT_CYCLE_MOUSE_SENS:
         return { "LIVE", "MOUSE SENSITIVITY",
                  "Scales overall mouse-look turning speed from 50% to 300%.",
@@ -416,7 +426,7 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_TOGGLE_SKIP_MENU:
         return { "NEXT LAUNCH", "SKIP LAUNCHER ON BOOT",
                  "Boots straight into ACV using your saved mode and profile next launch.",
-                 "World Mode save safety guards still prompt if needed. Open overlay via ESC/L3+R3.", true, true };
+                 "World Mode save safety guards still prompt if needed. Open overlay via ESC/F1 or pad chord.", true, true };
     case ACT_TOGGLE_SKIP_BOOT_NAGS:
         return { "LIVE", "SKIP BOOT NAGS",
                  "Skips the 3 offline PS3 PSN sign-in pop-ups straight to the FromSoftware logo.",
@@ -461,7 +471,7 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_INGAME_RESUME:
         return { "ACTION", "RESUME GAME",
                  "Closes the OveredV overlay and returns control immediately to Armored Core V.",
-                 "Shortcut: B / Circle / ESC / L3+R3.", false, false };
+                 "Shortcut: B / Circle / ESC / F1 (or your configured pad chord).", false, false };
     case ACT_INGAME_RESTART_MENU:
         return { "RESTART", "RETURN TO LAUNCHER MENU",
                  "Saves settings and restarts OveredV into the Pre-Boot Launcher (switch mode/save).",
@@ -533,7 +543,7 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_LAUNCH:
         return { "ACTION", "LAUNCH ARMORED CORE V",
                  "Saves all settings and boots Armored Core V in the selected network mode.",
-                 "Press ESC or L3+R3 anytime in-game to open Live Settings & Controls.", false, false };
+                 "Press ESC, F1, or your gamepad shortcut anytime in-game for Live Settings.", false, false };
     case ACT_OPEN_MOTD:
         return { "ACTION", "SERVER ANNOUNCEMENT",
                  "Opens the full server notice from OveredLink (events, boss surges, maintenance).",

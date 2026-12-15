@@ -1934,18 +1934,21 @@ FnXInputGetStateRaw get_xinput_get_state()
 }
 #endif
 
-bool poll_physical_both_sticks_pressed()
+bool poll_physical_chord_pressed(OverlayPadShortcut mode)
 {
-    if (host_no_user_input() || !cellPad_host_pads_on()) {
+    if (mode == OverlayPadShortcut::Off || host_no_user_input() || !cellPad_host_pads_on()) {
         return false;
     }
+    const bool use_start_select = (mode == OverlayPadShortcut::HoldStartSelect);
 #ifdef _WIN32
     auto fn = get_xinput_get_state();
     if (fn) {
-        constexpr WORD kBothThumbs = 0x0040u | 0x0080u; /* XINPUT_GAMEPAD_LEFT_THUMB | RIGHT_THUMB */
+        const WORD want_xi = use_start_select
+            ? static_cast<WORD>(0x0010u | 0x0020u) /* XINPUT_GAMEPAD_START | BACK */
+            : static_cast<WORD>(0x0040u | 0x0080u); /* XINPUT_GAMEPAD_LEFT_THUMB | RIGHT_THUMB */
         for (DWORD u = 0; u < 4; u++) {
             XInputStateRaw xs{};
-            if (fn(u, &xs) == ERROR_SUCCESS && (xs.Gamepad.wButtons & kBothThumbs) == kBothThumbs) {
+            if (fn(u, &xs) == ERROR_SUCCESS && (xs.Gamepad.wButtons & want_xi) == want_xi) {
                 return true;
             }
         }
@@ -1956,9 +1959,11 @@ bool poll_physical_both_sticks_pressed()
      * off the SDL event thread (which races with sdl2-compat's JoystickList). */
     PadHidSonyState hid[4]{};
     const int nhid = pad_hid_sony_poll(hid, 4);
-    constexpr uint16_t kSonyBothSticks = 0x0002u | 0x0004u;
+    const uint16_t want_cell = use_start_select
+        ? static_cast<uint16_t>(0x0001u | 0x0008u) /* CELL_PAD_CTRL_SELECT | START */
+        : static_cast<uint16_t>(0x0002u | 0x0004u); /* CELL_PAD_CTRL_L3 | R3 */
     for (int k = 0; k < nhid; k++) {
-        if ((hid[k].buttons & kSonyBothSticks) == kSonyBothSticks) {
+        if ((hid[k].buttons & want_cell) == want_cell) {
             return true;
         }
     }
@@ -1967,6 +1972,7 @@ bool poll_physical_both_sticks_pressed()
 
 std::mutex      g_stick_chord_mtx;
 StickChordState g_stick_chord;
+std::atomic<int> g_overlay_pad_shortcut{static_cast<int>(OverlayPadShortcut::HoldStartSelect)};
 std::atomic<void (*)()> g_pad_release_guard_hook{nullptr};
 
 bool poll_physical_gamepad_activity(GlyphScheme* out_scheme)
@@ -2286,6 +2292,7 @@ void input_init(const LauncherConfig& cfg)
     ensure_input_locked();
     ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
     sync_glyphs_from_config(cfg);
+    g_overlay_pad_shortcut.store(static_cast<int>(cfg.overlay_pad_shortcut), std::memory_order_release);
     g_input->set_config(make_mouselook_cfg(cfg));
     g_mouse_captured_fast.store(g_input->mouse_captured(), std::memory_order_release);
 }
@@ -2296,6 +2303,7 @@ void input_apply_config(const LauncherConfig& cfg)
     ensure_input_locked();
     ui_mouse_set_enabled(cfg.kbm_enabled && cfg.mouse_menus);
     sync_glyphs_from_config(cfg);
+    g_overlay_pad_shortcut.store(static_cast<int>(cfg.overlay_pad_shortcut), std::memory_order_release);
     g_input->set_config(make_mouselook_cfg(cfg));
     g_mouse_captured_fast.store(g_input->mouse_captured(), std::memory_order_release);
 }
@@ -2348,9 +2356,17 @@ bool input_query_window_size(void* hwnd, unsigned* out_w, unsigned* out_h)
 
 bool input_poll_stick_chord_toggle()
 {
-    const bool both = poll_physical_both_sticks_pressed();
+    const auto mode = static_cast<OverlayPadShortcut>(
+        std::clamp(g_overlay_pad_shortcut.load(std::memory_order_acquire), 0, 3));
+    if (mode == OverlayPadShortcut::Off) {
+        std::lock_guard<std::mutex> lk(g_stick_chord_mtx);
+        g_stick_chord.reset();
+        return false;
+    }
+    const bool pressed = poll_physical_chord_pressed(mode);
+    const uint64_t hold_us = (mode == OverlayPadShortcut::TapL3R3) ? 0ull : 400000ull;
     std::lock_guard<std::mutex> lk(g_stick_chord_mtx);
-    return g_stick_chord.update(both, host_now_us());
+    return g_stick_chord.update(pressed, host_now_us(), hold_us);
 }
 
 void input_set_preboot_gamepad_active(bool active)

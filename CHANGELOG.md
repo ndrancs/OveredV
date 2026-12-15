@@ -3,6 +3,25 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.9-beta] - 2026-12-15
+
+### Mock Battle / Briefing Fixes, Start+Select Overlay Shortcut, FCS Box Reticle & Online Toggles
+- **Mock Battle & Pre-Mission Briefing Fixes (`port/acv_world.cpp`, `port/acv_game_calls.h`, `patches/0094-savedata-thread-safety-mutex.patch`):**
+  - **Controls / Auto-XYZ / HUD reset fixed:** Guarded ACV's save DLC-voice validator (`0x001C75E0`) so missing local PSN DLC voices safely fall back to the default CPU voice without `func_001B2388` wiping live controls (68B), options (12B), and extra options (12B) through FromSoft's shallow stack copy.
+  - **Default junk midweight in Mock Battle / Briefing Assembly fixed:** Removed the one-shot `g_flag98_enabled_once` gate and added a `WorldSortieScene::OnEnter` (`0x0082A2E4`) hook so `S+0x98` stays armed across Lobby, SetupJob, and Mock Battle transitions instead of splitting Workshop and Briefing AC slots.
+  - **Infinite loading screen opening `AC Data` in Briefing fixed:** Added a `VersusBriefingScene::OnAction` (`0x0087B3A8`) hook resetting stale `DesDoc+0x08` via `DesDoc::Reset` (`0x00442598`) on `r4 == 1`, plus a recursive host mutex in `cellSaveData.c` (`patches/0094`) preventing concurrent `GPROG.DAT` autosaves and `DESDOC.DAT` loads from corrupting the shared `0x024E0000` callback scratch window.
+- **Configurable Gamepad Overlay Shortcut (`port/acv_input.cpp`, `port/acv_config.cpp`, `port/acv_menu.cpp`):**
+  - Replaced the default `L3+R3` overlay chord (which collided with Scan Mode + Glide Boost binds) with **Hold Start+Select (0.4s)** by default, configurable to `Off (ESC / F1 Only)`, `Hold L3+R3 (0.4s)`, or `L3+R3 (Tap)` across XInput and SDL/Sony gamepads.
+- **Abstract `FCS Box` Mouse Reticle Style (`port/acv_config.cpp`, `port/acv_menu.cpp`):**
+  - Added `Reticle Style`: **FCS Box** (default — subtle HUD-themed translucent corner brackets indicating mouse pull direction without a pinpoint center `+` sniper predictor), **Crosshair**, or **Off**. Scan Mode continues to show the centered directional caret unless `Off`.
+- **All Options Togglable Online (`port/acv_config.cpp`, `port/acv_menu.cpp`):**
+  - Re-enabled user toggles for **60 FPS**, **FOV**, **Scan Mode filter**, and **Mouse Reticle** across both Online and Offline modes for community testing while keeping enforcement hooks wired for future Competitive rulesets.
+- **Companion OveredLink Server Update (live on `v.overed.link`):**
+  - Automatically normalizes legacy persisted `OwnedPart` inventory/junk categories (`9/14/15/16` → `13/12/10`) on server startup.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.8-beta] - 2026-12-15
 
 ### Online Stability, AMD GPU Fetch & HUD Lines, Output Filter Live Swaps, Fair-Play Locks & 60 FPS Kick Fixes

@@ -542,18 +542,30 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
-        /* Competitive Online fair-play lock: switching to Online / Custom Server or
-         * online_without_psnr hard-locks 60 FPS -> 30 FPS, FOV -> 0, Scan -> Vanilla,
-         * and Reticle Opacity -> 0 (OFF) while preserving offline preferences in cfg. */
+        /* All gameplay options remain user-togglable in Online / Custom Server by default
+         * until formal competitive rulesets arm competitive_rules_locked. */
         cfg.fov_offset = 15;
         cfg.scan_tint = 3; // Monochrome UAV
+        cfg.reticle_style = acv::ReticleStyle::FcsBox;
         cfg.reticle_opacity = 85;
         assert(!acv::is_competitive_online(cfg));
+        assert(acv::effective_60fps(cfg));
         assert(acv::effective_fov_offset(cfg) == 15);
         assert(acv::effective_scan_tint(cfg) == 3);
         assert(acv::effective_reticle_opacity(cfg) == 85);
 
         cfg.active_server_idx = 1;
+        assert(!acv::is_competitive_online(cfg));
+        assert(acv::effective_60fps(cfg));
+        assert(acv::effective_fov_offset(cfg) == 15);
+        assert(acv::effective_scan_tint(cfg) == 3);
+        assert(acv::effective_reticle_opacity(cfg) == 85);
+        acv::config_apply_env(cfg);
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
+
+        /* Future competitive ruleset gate still enforces all 4 locks cleanly when armed. */
+        cfg.competitive_rules_locked = true;
         assert(acv::is_competitive_online(cfg));
         assert(!acv::effective_60fps(cfg));
         assert(acv::effective_fov_offset(cfg) == 0);
@@ -571,15 +583,24 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(g_set_env["ACV_60FPS"] == "0");
         assert(g_set_env["ACV_SP_60FPS"] == "0");
 
-        /* Offline reticle opacity 0 (OFF) and scan_tint=3 (Monochrome) round-trip cleanly. */
+        /* ReticleStyle::Off forces opacity 0; new reticle_style & overlay_pad_shortcut round-trip cleanly. */
+        cfg.competitive_rules_locked = false;
         cfg.online_without_psnr = false;
+        cfg.reticle_style = acv::ReticleStyle::Off;
+        assert(acv::effective_reticle_opacity(cfg) == 0);
+        cfg.reticle_style = acv::ReticleStyle::Crosshair;
         cfg.reticle_opacity = 0;
         assert(acv::effective_reticle_opacity(cfg) == 0);
+        cfg.overlay_pad_shortcut = acv::OverlayPadShortcut::Off;
         assert(acv::config_save(cfg));
         acv::LauncherConfig cfg_rt;
         acv::config_init(cfg_rt, cfg.default_savedata_dir.c_str());
+        assert(cfg_rt.reticle_style == acv::ReticleStyle::Crosshair);
         assert(cfg_rt.reticle_opacity == 0);
         assert(cfg_rt.scan_tint == 3);
+        assert(cfg_rt.overlay_pad_shortcut == acv::OverlayPadShortcut::Off);
+        assert(std::string(acv::reticle_style_label(acv::ReticleStyle::FcsBox)) == "FCS Box");
+        assert(std::string(acv::overlay_pad_shortcut_label(acv::OverlayPadShortcut::HoldStartSelect)) == "Hold Start+Select");
     }
     /* Legacy sp_60fps_test INI key and ACV_SP_60FPS env alias remain backward-compatible;
      * explicit ACV_60FPS takes precedence over legacy ACV_SP_60FPS. */
@@ -698,7 +719,7 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         cfg.rpcn_email = "enkidu@example.com";
         cfg.rpcn_token = "tok_abc123";
         cfg.fps_60 = true;
-        assert(!acv::effective_60fps(cfg)); // hard-locked to 30 FPS in Online/OVERED mode
+        assert(acv::effective_60fps(cfg)); // user-togglable in Online/OVERED mode by default
         assert(acv::config_save(cfg));
 
         /* CRITICAL PRIVACY CHECK: acv_launcher.ini MUST NEVER contain RPCN password, email, or token! */
@@ -744,8 +765,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["RPCN_INSECURE_TLS"] == "0");
         assert(g_set_env["PSNR_SERVER"] == "");
         assert(g_set_env["PS3_NP_ONLINE_ID"] == "EnkiduV");
-        assert(g_set_env["ACV_60FPS"] == "0");
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
 
         /* Switching to INDEPENDENT clears all RPCN_* secrets and sets PSNR_SERVER */
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Independent);
@@ -755,8 +776,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["ACV_NET_MODE"] == "independent");
         assert(g_set_env["RPCN_SERVER"] == "");
         assert(g_set_env["RPCN_PASSWORD"] == "");
-        assert(g_set_env["ACV_60FPS"] == "0");
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
 
         /* CUSTOM / LAN with RPCN auto-enables insecure_tls=1 for loopback/RFC1918 hosts */
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Custom);
@@ -1186,26 +1207,26 @@ static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
     assert(summary.find("Platform: Linux x86_64 (Desktop)") != std::string::npos);
     assert(summary.find("1440p") != std::string::npos);
     assert(summary.find("Aspect=21:9") != std::string::npos);
-    assert(summary.find("FOV=+0deg") != std::string::npos); // Online fair-play lock
+    assert(summary.find("FOV=+15deg") != std::string::npos); // Togglable online by default
     assert(summary.find("AA=SMAA") != std::string::npos);
     assert(summary.find("Filter=FSR 1.0") != std::string::npos);
     assert(summary.find("AF=16x") != std::string::npos);
-    assert(summary.find("FPS=30") != std::string::npos);    // Online fair-play lock
-    assert(summary.find("ScanTint=Vanilla") != std::string::npos);
+    assert(summary.find("FPS=60") != std::string::npos);     // Togglable online by default
+    assert(summary.find("ScanTint=Subtle") != std::string::npos);
     assert(summary.find("MuteUnfocused=ON") != std::string::npos);
     assert(summary.find("Mode=CUSTOM") != std::string::npos);
     assert(summary.find("WorldMode=ON") != std::string::npos);
     assert(summary.find("SaveSlot=INDEP") != std::string::npos);
 
-    /* Switching to Offline restores custom FOV, 60 FPS, and ScanTint in summary. */
+    /* Arming competitive_rules_locked enforces vanilla FOV, 30 FPS, and ScanTint in summary. */
     {
-        acv::LauncherConfig off_cfg = reloaded;
-        off_cfg.active_server_idx = 0;
-        const std::string off_sum = acv::build_bug_report_summary(
-            off_cfg, "v0.2.6-beta", "Linux x86_64 (Desktop)");
-        assert(off_sum.find("FOV=+15deg") != std::string::npos);
-        assert(off_sum.find("FPS=60") != std::string::npos);
-        assert(off_sum.find("ScanTint=Subtle") != std::string::npos);
+        acv::LauncherConfig comp_cfg = reloaded;
+        comp_cfg.competitive_rules_locked = true;
+        const std::string comp_sum = acv::build_bug_report_summary(
+            comp_cfg, "v0.2.6-beta", "Linux x86_64 (Desktop)");
+        assert(comp_sum.find("FOV=+0deg") != std::string::npos);
+        assert(comp_sum.find("FPS=30") != std::string::npos);
+        assert(comp_sum.find("ScanTint=Vanilla") != std::string::npos);
     }
 
     /* PRIVACY INVARIANT: must NEVER leak hostnames, IPs, credentials, Online IDs, pilot names, or paths */

@@ -97,6 +97,19 @@ enum class ReticleColor : int {
     White  = 4,
 };
 
+enum class ReticleStyle : int {
+    FcsBox    = 0, // Subtle HUD-themed FCS lock square (approximates pull without pinpoint aim)
+    Crosshair = 1, // Classic translucent '+' chase crosshair + tether dots
+    Off       = 2, // Hidden (no OveredV mouse aim reticle)
+};
+
+enum class OverlayPadShortcut : int {
+    HoldStartSelect = 0, // Hold Start+Select (0.4s) — default, zero conflict with Scan/Glide
+    Off             = 1, // Disabled on gamepad (Keyboard ESC / F1 only)
+    HoldL3R3        = 2, // Hold L3+R3 (0.4s)
+    TapL3R3         = 3, // Legacy instant L3+R3 tap
+};
+
 struct SaveProfileInfo {
     std::string id;            // "default" or sanitized directory name under <gamedata>/profiles/
     std::string display_name;  // Pilot Name (from GPROG.DAT) or "Default" / id
@@ -174,7 +187,7 @@ struct LauncherConfig {
     int         shadow_scale = 100;      // shadow atlas resolution percent: 50, 100, 200
     int         mip_bias = 0;            // texture LOD bias in hundredths: -100..+100 step 25 (+ = blurrier)
     int         perf_overlay = 0;        // 0=Off, 1=FPS, 2=Compact, 3=Detailed
-    bool        fps_60 = false;          // 60 FPS gameplay mode (Offline only; locked to 30 FPS Online)
+    bool        fps_60 = false;          // 60 FPS gameplay mode (togglable; kick-physics parity fixes active)
     int         audio_lag_blocks = 2;    // 1..4
     bool        mute_unfocused = false;  // Mute audio when game window loses focus
     int         spurs_boost = 4;         // 0 or 4
@@ -188,6 +201,7 @@ struct LauncherConfig {
     bool        discord_rpc = true;      // optional local Discord IPC Rich Presence (silent no-op if absent)
     bool        share_map_region = true; // opt-in coarse regional dot on live server tactical map
     bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
+    bool        competitive_rules_locked = false; // runtime-only: reserved for future server/community rulesets
     bool        user_rsx_aspect_override = false; // runtime-only: preserve explicit RSX_ASPECT env var
 
     // Keyboard, mouse & gyro controls (persisted in acv_launcher.ini)
@@ -198,8 +212,9 @@ struct LauncherConfig {
     std::vector<ControlScheme> control_schemes;             // 3 built-in presets + up to 16 custom schemes
     bool         mouse_look = true;       // relative mouse -> right analog stick (click or F2 to capture)
     MouseAimMode mouse_aim_mode = MouseAimMode::ChaseReticle;
+    ReticleStyle reticle_style = ReticleStyle::FcsBox;
     ReticleColor reticle_color = ReticleColor::Cyan;
-    int          reticle_opacity = 65;    // 0 (OFF) or 25..100 percent HUD crosshair opacity (OFF Online)
+    int          reticle_opacity = 65;    // 0 (OFF) or 25..100 percent HUD mouse aim reticle opacity
     int          chase_elasticity = 100;  // 25..200 percent Chase Reticle pull band / leash elasticity
     int          mouse_deadzone = 30;     // 15..45 percent right-stick inner deadzone compensation
     int          mouse_gamma = 62;        // 40..100 (0.40..1.00) aim response curve exponent
@@ -213,6 +228,7 @@ struct LauncherConfig {
     bool         gyro_invert_y = false;
     ButtonGlyphMode     button_glyphs = ButtonGlyphMode::Auto;
     VirtualKeyboardMode virtual_keyboard = VirtualKeyboardMode::Auto;
+    OverlayPadShortcut  overlay_pad_shortcut = OverlayPadShortcut::HoldStartSelect;
     bool                user_pad_keys_override = false; // runtime-only: preserve explicit PAD_KEYS env var
     bool                user_pad_map_override  = false; // runtime-only: preserve explicit PAD_MAP env var
 
@@ -347,21 +363,25 @@ void apply_graphics_preset(LauncherConfig& cfg, int preset);
 // Preset whose values match cfg's aniso / shadow scale / mip bias exactly, else Custom.
 int  detect_graphics_preset(const LauncherConfig& cfg);
 const char* reticle_color_label(ReticleColor c);
+const char* reticle_style_label(ReticleStyle s);
+const char* overlay_pad_shortcut_label(OverlayPadShortcut mode);
+const char* overlay_pad_shortcut_short_hint(OverlayPadShortcut mode, bool ps_glyphs);
 const char* virtual_keyboard_mode_label(VirtualKeyboardMode mode);
 const char* chase_elasticity_desc(int pct);
 const char* mouse_gamma_desc(int gamma_100);
 // Step cleanly to the next sorted preset strictly above (dir > 0) or below (dir < 0) `cur`,
 // wrapping only at the endpoints (handles arbitrary persisted non-preset INI values safely).
 int step_preset_int(int cur, const int* steps, int count, int dir);
-// Competitive Online Fair-Play policy: true in OVERED, INDEPENDENT, CUSTOM/LAN, or raw online mode.
+// Competitive Online Ruleset gate: currently false unless cfg.competitive_rules_locked is armed
+// (all options remain user-togglable until formal community/server rulesets are introduced).
 bool is_competitive_online(const LauncherConfig& cfg);
-// True when 60 FPS gameplay mode is active (Offline only; hard-locked to 30 FPS Online for parity).
+// Effective 60 FPS gameplay mode (user-togglable; locked to 30 FPS only under competitive rules).
 bool effective_60fps(const LauncherConfig& cfg);
-// Effective 3D FOV offset (Offline: -10..+25 deg; Online: hard-locked to 0 deg Vanilla).
+// Effective 3D FOV offset (-10..+25 deg; locked to 0 deg only under competitive rules).
 int effective_fov_offset(const LauncherConfig& cfg);
-// Effective Scan Mode filter (Offline: 0..3 incl. Monochrome UAV; Online: hard-locked to 0 Vanilla).
+// Effective Scan Mode filter (0..3 incl. Monochrome UAV; locked to 0 only under competitive rules).
 int effective_scan_tint(const LauncherConfig& cfg);
-// Effective mouse aim reticle opacity (Offline: 0..100; Online: hard-locked to 0 OFF for parity).
+// Effective mouse aim reticle opacity (0 when Off or under competitive rules, else 25..100).
 int effective_reticle_opacity(const LauncherConfig& cfg);
 
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).

@@ -1378,6 +1378,38 @@ const char* reticle_color_label(ReticleColor c)
     }
 }
 
+const char* reticle_style_label(ReticleStyle s)
+{
+    switch (s) {
+    case ReticleStyle::Crosshair: return "Crosshair";
+    case ReticleStyle::Off:       return "Off";
+    case ReticleStyle::FcsBox:
+    default:                      return "FCS Box";
+    }
+}
+
+const char* overlay_pad_shortcut_label(OverlayPadShortcut mode)
+{
+    switch (mode) {
+    case OverlayPadShortcut::Off:      return "Off (ESC / F1 Only)";
+    case OverlayPadShortcut::HoldL3R3: return "Hold L3+R3";
+    case OverlayPadShortcut::TapL3R3:  return "L3+R3 (Tap)";
+    case OverlayPadShortcut::HoldStartSelect:
+    default:                           return "Hold Start+Select";
+    }
+}
+
+const char* overlay_pad_shortcut_short_hint(OverlayPadShortcut mode, bool ps_glyphs)
+{
+    switch (mode) {
+    case OverlayPadShortcut::Off:      return "ESC / F1";
+    case OverlayPadShortcut::HoldL3R3: return ps_glyphs ? "Hold L3+R3" : "Hold LS+RS";
+    case OverlayPadShortcut::TapL3R3:  return ps_glyphs ? "L3+R3" : "LS+RS";
+    case OverlayPadShortcut::HoldStartSelect:
+    default:                           return ps_glyphs ? "Hold START+SEL" : "Hold MENU+VIEW";
+    }
+}
+
 const char* virtual_keyboard_mode_label(VirtualKeyboardMode mode)
 {
     switch (mode) {
@@ -1419,6 +1451,7 @@ int step_preset_int(int cur, const int* steps, int count, int dir)
 
 bool is_competitive_online(const LauncherConfig& cfg)
 {
+    if (!cfg.competitive_rules_locked) return false;
     if (cfg.online_without_psnr) return true;
     return active_server_endpoint(cfg).mode != NetMode::Offline;
 }
@@ -1444,6 +1477,7 @@ int effective_scan_tint(const LauncherConfig& cfg)
 int effective_reticle_opacity(const LauncherConfig& cfg)
 {
     if (is_competitive_online(cfg)) return 0;
+    if (cfg.reticle_style == ReticleStyle::Off) return 0;
     if (cfg.reticle_opacity <= 0) return 0;
     return std::clamp(cfg.reticle_opacity, 25, 100);
 }
@@ -2714,6 +2748,11 @@ bool config_load(LauncherConfig& cfg)
             std::string lv = to_lower_ascii(val);
             if (lv == "direct" || lv == "1") cfg.mouse_aim_mode = MouseAimMode::DirectStick;
             else cfg.mouse_aim_mode = MouseAimMode::ChaseReticle;
+        } else if (key == "reticle_style") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "crosshair" || lv == "cross" || lv == "1") cfg.reticle_style = ReticleStyle::Crosshair;
+            else if (lv == "off" || lv == "none" || lv == "2") cfg.reticle_style = ReticleStyle::Off;
+            else cfg.reticle_style = ReticleStyle::FcsBox;
         } else if (key == "reticle_color") {
             std::string lv = to_lower_ascii(val);
             if (lv == "blue" || lv == "1") cfg.reticle_color = ReticleColor::Blue;
@@ -2724,6 +2763,12 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "reticle_opacity") {
             int ro = std::atoi(val.c_str());
             if (ro == 0 || (ro >= 25 && ro <= 100)) cfg.reticle_opacity = ro;
+        } else if (key == "overlay_pad_shortcut") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "off" || lv == "none" || lv == "1") cfg.overlay_pad_shortcut = OverlayPadShortcut::Off;
+            else if (lv == "l3_r3_hold" || lv == "hold_l3_r3" || lv == "2") cfg.overlay_pad_shortcut = OverlayPadShortcut::HoldL3R3;
+            else if (lv == "l3_r3_tap" || lv == "l3_r3" || lv == "3") cfg.overlay_pad_shortcut = OverlayPadShortcut::TapL3R3;
+            else cfg.overlay_pad_shortcut = OverlayPadShortcut::HoldStartSelect;
         } else if (key == "chase_elasticity") {
             int ce = std::atoi(val.c_str());
             if (ce >= 25 && ce <= 200) cfg.chase_elasticity = ce;
@@ -2921,6 +2966,10 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     }
     oss << "mouse_look=" << (cfg.mouse_look ? 1 : 0) << "\n";
     oss << "mouse_aim_mode=" << (cfg.mouse_aim_mode == MouseAimMode::DirectStick ? "direct" : "chase") << "\n";
+    const char* rstyle_str = "fcs_box";
+    if (cfg.reticle_style == ReticleStyle::Crosshair) rstyle_str = "crosshair";
+    else if (cfg.reticle_style == ReticleStyle::Off) rstyle_str = "off";
+    oss << "reticle_style=" << rstyle_str << "\n";
     const char* rcol_str = "cyan";
     if (cfg.reticle_color == ReticleColor::Blue) rcol_str = "blue";
     else if (cfg.reticle_color == ReticleColor::Green) rcol_str = "green";
@@ -2928,6 +2977,11 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     else if (cfg.reticle_color == ReticleColor::White) rcol_str = "white";
     oss << "reticle_color=" << rcol_str << "\n";
     oss << "reticle_opacity=" << cfg.reticle_opacity << "\n";
+    const char* pad_sc_str = "start_select_hold";
+    if (cfg.overlay_pad_shortcut == OverlayPadShortcut::Off) pad_sc_str = "off";
+    else if (cfg.overlay_pad_shortcut == OverlayPadShortcut::HoldL3R3) pad_sc_str = "l3_r3_hold";
+    else if (cfg.overlay_pad_shortcut == OverlayPadShortcut::TapL3R3) pad_sc_str = "l3_r3_tap";
+    oss << "overlay_pad_shortcut=" << pad_sc_str << "\n";
     oss << "chase_elasticity=" << cfg.chase_elasticity << "\n";
     oss << "mouse_deadzone=" << cfg.mouse_deadzone << "\n";
     oss << "mouse_gamma=" << cfg.mouse_gamma << "\n";
@@ -3298,9 +3352,11 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
     oss << "Controls: KB+M=" << (cfg.user_pad_keys_override ? "ENV" : (cfg.kbm_enabled ? preset_lbl : "OFF"))
         << " | MouseLook=" << (cfg.mouse_look ? "ON" : "OFF")
         << " (" << (cfg.mouse_aim_mode == MouseAimMode::DirectStick ? "Direct" : "Chase")
+        << ", Reticle=" << reticle_style_label(cfg.reticle_style)
         << ", Zoom=" << std::clamp(cfg.zoom_sensitivity, 25, 200) << "%)"
         << " | Gyro=" << gyro_lbl
         << " | Menus=" << (cfg.mouse_menus ? "ON" : "OFF")
+        << " | OverlayPad=" << overlay_pad_shortcut_label(cfg.overlay_pad_shortcut)
         << " | Glyphs=" << glyph_lbl << "\n";
     oss << "Online: Mode=" << ep.mode_tag
         << " | WorldMode=" << (world_armed ? "ON" : "OFF")
