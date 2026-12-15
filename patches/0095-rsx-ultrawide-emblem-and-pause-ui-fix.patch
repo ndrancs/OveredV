@@ -1,0 +1,99 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -341,6 +341,7 @@
+     u32                   gpu_dst;     /* used == 3: the GPU stored it at this guest address */
+     int                   gpu_check;   /* RSX_WB_GPU=2: the CPU store goes to a scratch copy to compare */
+     u64                   color_write_gen; /* monotonic seq of last GPU color write/clear (c2d sync) */
++    uint8_t               is_nv3089_tex;   /* 1 when populated by NV3089 GPU blit (e.g. baked emblem) */
+ } OffRT;
+ #define MAX_OFF_RTS  128 /* titles reuse VRAM offsets + NV3089 GPU-blitted targets */
+ #define RT_SRV_BASE  5   /* SRV heap slots 5..132 hold offscreen-RT SRVs */
+@@ -10782,6 +10783,7 @@
+     r->used = 1;
+     r->gsum_ok = 0;
+     r->color_write_gen = 0;
++    r->is_nv3089_tex = 0;
+ 
+     /* Populate the new RT from guest memory: titles CPU-initialise their
+      * render-target buffers (wave fills the height fields with texels of
+@@ -13949,11 +13951,19 @@
+ }
+ 
+ /* A draw that reads a render target or a depth surface: a copy or a post
+- * pass, not the 2D layer (ui_tall_batch). */
++ * pass, not the 2D layer (ui_tall_batch). Square <=512px NV3089-baked
++ * textures (e.g. player/team emblems) are regular UI sprites, not scene RTs,
++ * so sampling them must NOT disable 2D UI aspect unstretching. */
+ static int ui_samples_target(const D3D12DrawRecord* dr)
+ {
+-    for (int u = 0; u < RSX_FP_UNITS; u++)
+-        if (dr->tex_rt[u] >= 0 || dr->tex_z[u] >= 0) return 1;
++    for (int u = 0; u < RSX_FP_UNITS; u++) {
++        if (dr->tex_z[u] >= 0) return 1;
++        if (dr->tex_rt[u] >= 0) {
++            const OffRT* r = &s_d3d.off_rt[dr->tex_rt[u]];
++            if (r->is_nv3089_tex && r->w == r->h && r->w <= 512u) continue;
++            return 1;
++        }
++    }
+     return 0;
+ }
+ 
+@@ -13986,7 +13996,12 @@
+     u32 depth_draws = 0, last_3d = 0;
+     for (u32 d = 0; d < n; d++) {
+         const D3D12DrawRecord* dr = &s_rf_draws[d];
+-        if (dr->is_vp && !dr->is_clear && (dr->depth & 1u) && dr->ctgt != 0) {
++        /* Only color-writing, non-square 3D draws count as the main 3D scene;
++         * depth-only / square shadow passes (e.g. 640x640 cmask=0) issued after
++         * early 2D pause/overlay draws must not push last_3d past the 2D UI. */
++        if (dr->is_vp && !dr->is_clear && (dr->depth & 1u) && dr->ctgt != 0 &&
++            (dr->cmask & 7u) != 0 &&
++            (dr->rt_w == 0 || dr->rt_h == 0 || dr->rt_w != dr->rt_h)) {
+             depth_draws++;
+             last_3d = d;
+         }
+@@ -14017,7 +14032,8 @@
+                    *from, s_rf_draw_count, (double)rx);
+         }
+     }
+-    if (lb || !has_3d) return 0.0f;
++    if (lb) return 0.0f;
++    if (!has_3d) *from = 0; /* keep 2D pause/overlay unstretched during the 2-frame !has_3d->lb grace window */
+     if (r > 0.0f) {
+         *t = 0;
+         return r;
+@@ -14573,6 +14589,7 @@
+                     s_d3d.off_rt[ds].gfmt   = dst_gfmt;
+                     s_d3d.off_rt[ds].gpitch = dr->rt_pitch[0];
+                     s_d3d.off_rt[ds].gdma   = dr->rt_dma[0];
++                    s_d3d.off_rt[ds].is_nv3089_tex = 1;
+                     dr->rt_slot = ds;
+                 }
+             }
+@@ -14601,6 +14618,7 @@
+                 s_d3d.off_rt[_s].gfmt = dr->rt_fmt;
+                 s_d3d.off_rt[_s].gpitch = dr->rt_pitch[_m];
+                 s_d3d.off_rt[_s].gdma = dr->rt_dma[_m];
++                s_d3d.off_rt[_s].is_nv3089_tex = 0;
+                 if (_m == 0) dr->rt_slot = _s;
+                 else         dr->rt_mrt_slot[_m - 1] = _s;
+             }
+@@ -15753,8 +15771,15 @@
+                         if (dsc.right < dsc.left) dsc.right = dsc.left;
+                         if (dsc.bottom < dsc.top) dsc.bottom = dsc.top;
+                     }
++                    /* Never shift/squeeze offscreen sub-viewport texture bakes (e.g. 64x64/128x128/256x256
++                     * emblem bakes into 640x360 scratch RT 0x01B00000): shifting by band pushes a 64x64
++                     * bake completely outside (0,0,64,64) so NV3089 copies blank pixels on 21:9/32:9. */
++                    const int is_subvp_bake = (cur_rt >= 0 &&
++                                               (dvp_w < tw * 0.9f || dvp_h < th * 0.9f) &&
++                                               (tw < (float)s_d3d.width ||
++                                                (dvp_w == dvp_h && dvp_x == 0.0f && dvp_y == 0.0f && dvp_w <= 256.0f)));
+                     if ((ui_r > 0.0f || ui_rx > 0.0f) && d >= ui_from && !cur_nocol && !(dr->depth & 1u) &&
+-                        !ui_samples_target(dr) && th > 0.0f &&
++                        !is_subvp_bake && !ui_samples_target(dr) && th > 0.0f &&
+                         fabsf((tw / th) - ((float)s_d3d.width / (float)s_d3d.height)) < 0.05f) {
+                         if (ui_r > 0.0f) {
+                             /* the 2D layer on a taller display: into the centred vertical band of the frame's own shape */

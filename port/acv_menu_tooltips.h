@@ -178,6 +178,19 @@ enum MenuActionId : int {
     ACT_PASTE_AC_CODE,
     ACT_COPY_EMBLEM_CODE,
     ACT_PASTE_EMBLEM_CODE,
+    ACT_HUB_SELECT_GAME,
+    ACT_PREBOOT_SCREEN,
+    ACT_PLAY_OVERED,
+    ACT_PLAY_INDEP_SAVE,
+    ACT_CYCLE_INDEP_NET,
+    ACT_RPCN_LOGOUT,
+    ACT_RUN_SETUP_WIZARD,
+    ACT_IMPORT_RPCS3_SAVE,
+    ACT_INDEP_SCROLL,
+    ACT_OPEN_RPCN_AUTH,
+    ACT_MODAL_WORLD_FORCE_UPLOAD_OPEN,
+    ACT_MODAL_WORLD_FORCE_UPLOAD_RUN,
+    ACT_SAVE_FORCE_UPLOAD_WORLD,
 };
 
 struct MenuTooltip {
@@ -270,13 +283,13 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
 
     /* ---- Controls, Schemes, Gyro & Rebinding ---- */
     case ACT_CYCLE_CONTROL_SCHEME:
-        return { "LIVE", "CONTROL SCHEME",
-                 "Switches between built-in presets (Classic, AC6, IJKL) and custom schemes.",
-                 "Applies both KB+M keybindings and Gamepad button swaps live immediately.", false, true };
+        return { "LIVE", "KB+M CONTROL SCHEME",
+                 "Switches KB+M presets (Classic, AC6, IJKL) & custom layouts. Expects ACV Type A.",
+                 "For gamepad combat controls, use ACV's in-game Options -> Key Assign.", false, true };
     case ACT_NEW_CONTROL_SCHEME:
         return { "ACTION", "NEW CONTROL SCHEME",
                  "Creates a fresh editable custom control scheme based on the active preset.",
-                 "Custom schemes store both KB+M keybinds and physical Gamepad button swaps.", false, false };
+                 "Stores custom KB+M keybindings and optional raw gamepad button swaps.", false, false };
     case ACT_CLONE_CONTROL_SCHEME:
         return { "ACTION", "CLONE CONTROL SCHEME",
                  "Duplicates the active preset or custom scheme under a new name.",
@@ -297,12 +310,12 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         }
         if (param == 1) {
             return { "TAB", "KB+M KEYBINDINGS",
-                     "View and remap all 17 keyboard & mouse gameplay actions live.",
+                     "Remap all 17 keyboard & mouse actions live (expects ACV in-game Control Type A).",
                      "Editing a built-in preset automatically clones it into a custom scheme.", false, false };
         }
-        return { "TAB", "GAMEPAD BUTTON REMAP",
-                 "Remap any of the 16 physical controller buttons/triggers live (PAD_MAP).",
-                 "Press Start+Select or ESC to cancel during capture. Reflects in prompts.", false, false };
+        return { "TAB", "HARDWARE PAD SWAP (RAW)",
+                 "Raw physical-to-virtual PS3 controller button swapper (accessibility remap).",
+                 "For normal ACV combat controls, use ACV's in-game Options -> Key Assign instead.", false, false };
     case ACT_TOGGLE_KBM:
         return { "LIVE", "KB+M CONTROLS",
                  "Enables or disables keyboard & mouse gameplay input (OFF = Gamepad Only).",
@@ -348,13 +361,13 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Clears custom keyboard/mouse overrides back to the active scheme's base preset.",
                  "Leaves gamepad button remaps untouched.", false, false };
     case ACT_REBIND_GAMEPAD:
-        return { "REBIND", "REBIND GAMEPAD BUTTON",
-                 "Select, then press any physical controller button/trigger to remap this action.",
-                 "Hold Start+Select or press ESC to cancel. Prompts update live automatically.", false, false };
+        return { "REBIND", "SWAP PHYSICAL PAD BUTTON",
+                 "Rewires which physical controller button drives this virtual PS3 button.",
+                 "For combat actions (Boost/Scan/Fire), use ACV's in-game Options -> Key Assign.", false, false };
     case ACT_RESET_GAMEPAD_BINDS:
-        return { "LIVE", "RESET GAMEPAD BINDS",
-                 "Clears all custom gamepad button swaps back to the 1:1 stock controller layout.",
-                 "Leaves KB+M keybindings untouched.", false, false };
+        return { "LIVE", "RESET HARDWARE PAD SWAPS",
+                 "Clears all raw hardware button swaps back to 1:1 PS3 controller mapping.",
+                 "Leaves KB+M keybindings and ACV in-game Key Assign untouched.", false, false };
     case ACT_CONTROL_SCROLL:
         return { "ACTION", "SCROLL BINDINGS",
                  "Page through the binding list (mouse wheel and D-pad also scroll directly).",
@@ -538,8 +551,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Select to expand full launcher settings.", false, false };
     case ACT_TOGGLE_WORLD_MODE:
         return { "NEXT LAUNCH", "WORLD MODE",
-                 "Teams, Conquest & World Bosses. Binds 1 server-synced [WORLD] save per account.",
-                 "Don't share 1 account across different local saves; clone to [INDEP] to experiment.", true, false };
+                 "Teams, Conquest & World Bosses (1 server-synced [WORLD] save per account).",
+                 "Local GPROG keeps Story/ACs/Emblems; Server owns Online Au, Grown stats & Team.", true, false };
     case ACT_LAUNCH:
         return { "ACTION", "LAUNCH ARMORED CORE V",
                  "Saves all settings and boots Armored Core V in the selected network mode.",
@@ -582,10 +595,77 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "No region names or IPs are shown; pauses immediately when switched OFF.", false, true };
     case ACT_SETTINGS_TAB:
         if (param == 0) return { "TAB", "DISPLAY SETTINGS", "Window mode, monitor, resolution, aspect, FOV, graphics presets, VSync & audio.", "", false, false };
-        if (param == 1) return { "TAB", "CONTROLS SETTINGS", "Control schemes, KB+M, Gyro, Button Glyphs, and live key/gamepad rebinding.", "", false, false };
+        if (param == 1) return { "TAB", "CONTROLS SETTINGS", "KB+M schemes, Gyro, Button Glyphs, and optional raw gamepad hardware swaps.", "", false, false };
         if (param == 2) return { "TAB", "AIM & RETICLE", "Mouse aim mode, reticle style, sensitivity, zoom, elasticity, deadzone & curve.", "", false, false };
-        if (param == 3) return { "TAB", "SAVE PROFILES", "OVERED World = 1 synced save/account. Independent & Offline = unlimited local saves.", "Clone, backup (.zip), create PvP saves, and import/export AC & Emblem codes.", false, false };
-        return { "TAB", "SYSTEM SETTINGS", "Portable mode, Geometry Job Threads, SPURS, file folders, updates & bug reports.", "", false, false };
+        if (param == 3) return { "TAB", "SAVE PROFILES", "OVERED World = 1 synced save/account. Independent & Offline = unlimited local saves.", "Clone, backup (.zip), RPCS3 import, PvP saves, and AC/Emblem share codes.", false, false };
+        return { "TAB", "SYSTEM SETTINGS", "Setup/Install wizard, Portable mode, Geometry threads, SPURS, folders & updates.", "", false, false };
+    case ACT_HUB_SELECT_GAME:
+        if (param == 1) {
+            return { "SOON", "ARMORED CORE VERDICT DAY",
+                     "Armored Core: Verdict Day support (OveredVD) is currently in development.",
+                     "Select Armored Core V on the left to play now.", false, false };
+        }
+        return { "PLAY", "ARMORED CORE V",
+                 "Open Armored Core V play modes: OveredV Online/World or Independent multi-save.",
+                 "Supports RPCS3 crossplay, World Mode, and unlimited local save profiles.", false, false };
+    case ACT_PREBOOT_SCREEN:
+        if (param == 0) return { "NAV", "BACK TO GAMES", "Return to the main Overed game hub screen.", "", false, false };
+        if (param == 1) return { "NAV", "PLAY MODES", "Choose OveredV Online/World Mode or Independent local saves.", "", false, false };
+        if (param == 2) return { "NAV", "OPTIONS", "Configure Display, Controls, Aim/Reticle, Saves, Setup & System settings.", "", false, false };
+        if (param == 3) return { "NAV", "NEWS & PATCH NOTES", "View live OveredLink server notices, boss rotation info, and OveredV patch notes.", "", false, false };
+        if (param == 4) return { "NAV", "FRIENDS & ONLINE HUB", "View your OveredLink friends list, incoming friend requests, and server status.", "", false, false };
+        return { "NAV", "MANAGE SAVES", "Create, clone, backup (.zip), import RPCS3 saves, or share AC & Emblem codes.", "", false, false };
+    case ACT_PLAY_OVERED:
+        return { "PLAY", "PLAY OVEREDV (ONLINE)",
+                 "Launch Armored Core V signed into OveredLink (World Mode + RPCS3 crossplay).",
+                 "Uses your isolated [WORLD] slot; local Independent saves are never modified.", false, false };
+    case ACT_PLAY_INDEP_SAVE:
+        return { "PLAY", "PLAY THIS SAVE",
+                 "Launch Armored Core V immediately with this save (no account login required).",
+                 "Independent & Offline saves never sync to or overwrite your OveredV World save.", false, false };
+    case ACT_CYCLE_INDEP_NET:
+        return { "MODE", "INDEPENDENT NETWORK MODE",
+                 "Switch between Official Relay (no login), Offline (zero network), or Custom/LAN.",
+                 "All three modes let you freely switch between unlimited local save slots.", false, true };
+    case ACT_RPCN_LOGOUT:
+        return { "ACTION", "LOG OUT OF OVEREDV",
+                 "Signs out of the current OveredLink account so you can sign in with another.",
+                 "Your local save files are never deleted when logging out.", false, false };
+    case ACT_RUN_SETUP_WIZARD:
+        return { "ACTION", "SETUP & INSTALL MANAGER",
+                 "Opens the OveredV Setup screen (ISO install, 01.03 update, RPCS3 & PS3 firmware).",
+                 "Use anytime to reinstall, switch disc files, or import RPCS3 data.", true, false };
+    case ACT_IMPORT_RPCS3_SAVE:
+        return { "ACTION", "IMPORT RPCS3 SAVE",
+                 "Imports your existing ACV save (GPROG + PAINT emblems) from RPCS3 as a new slot.",
+                 "Creates an isolated profile and never overwrites your existing OveredV saves.", false, false };
+    case ACT_INDEP_SCROLL:
+        return { "ACTION", "SCROLL SAVE SLOTS",
+                 "Scroll through your local save slots (mouse wheel and D-pad also scroll directly).",
+                 "", false, false };
+    case ACT_OPEN_RPCN_AUTH:
+        if (param == 1) {
+            return { "ACCOUNT", "CREATE OVEREDLINK ACCOUNT",
+                     "Register a free OveredLink account for World Mode, Friends & RPCS3 crossplay.",
+                     "Your Independent saves remain separate and require no account.", false, false };
+        }
+        if (param == 2) {
+            return { "ACCOUNT", "RECOVER ACCOUNT PASSWORD",
+                     "Reset your OveredLink password using your registered email address.",
+                     "", false, false };
+        }
+        return { "ACCOUNT", "SIGN IN TO OVEREDV",
+                 "Open the OveredLink Sign In / Account dialog (World Mode, Friends & Crossplay).",
+                 "Automatically switches your connection mode to OVERED.", false, false };
+    case ACT_MODAL_WORLD_FORCE_UPLOAD_OPEN:
+    case ACT_SAVE_FORCE_UPLOAD_WORLD:
+        return { "DANGER", "FORCE UPLOAD LOCAL SAVE -> WORLD",
+                 "Wipes your server World record (Au, grown weapon stats, team) and uploads a copy.",
+                 "Creates an automatic server backup first; your local source save is never altered.", true, false };
+    case ACT_MODAL_WORLD_FORCE_UPLOAD_RUN:
+        return { "DANGER", "CONFIRM SERVER WIPE & UPLOAD",
+                 "Authenticates with OveredLink, clears server World data, and uploads your local copy.",
+                 "Server-side grown/tuned weapon stats and team progress will be replaced.", true, false };
     default:
         return {};
     }

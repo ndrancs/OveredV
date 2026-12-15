@@ -3,6 +3,25 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.10-beta] - 2026-12-15
+
+### 60 FPS Performance Fix, Redesigned 3-Screen Overed Hub Launcher, World Save Sync Overhaul & UI Audit
+- **2× Story Mission 00 Performance Regression Fixed (`patches/0096-posix-env-cache-and-sync-perf.patch`, `port/acv_jq_native.c`, `port/CMakeLists.txt`):**
+  - Replaced the fixed 2,048-slot POSIX `getenv()` cache (which saturated on Vulkan/NVIDIA/vkd3d init probes and serialized all 6 native JQ workers + RSX FIFO behind a global mutex) with an 8,192-slot frozen lock-free snapshot, guarded hot `SPU_ARGWATCH`/`BLENDDBG`/`SPURS_TRACE` lookups with `PS3_KNOB`, and demand-synced GCM jump-park drains. Restores Story Mission 00 from `25.3 FPS` back to **`51–59 FPS`** (`0` frames over `36.3 ms`).
+  - Aligned CMake PPU module optimization (`-O2`) with the release builder.
+- **Redesigned 3-Screen Overed Hub Launcher (`port/acv_menu.cpp`, `port/acv_emblem_tex.{h,cpp}`, `port/overed_hub_manifest.{h,cpp}`):**
+  - Clean 3-screen flow (**Game Hub → Play Mode Select → Options / Save Manager / News / Friends**) with anti-aliased graphics, frame-rate-independent transitions, delayed floating hover tooltips, and live rendered pilot emblems.
+  - Modularized shared core (`OVERED_CORE_SOURCES`) vs thin ACV title adapter (`OVERED_ACV_SOURCES`) with clean-room runtime sibling title manifest discovery (`docs/hub-architecture.md`).
+- **World Mode Save Sync Clarity & Authenticated "Force Upload Local Save → Replace Server" (`port/acv_config.cpp`, `port/acv_tactical_map.cpp`, `port/acv_menu.cpp`):**
+  - Live `/api/pilot` server probe directly on Play Select and in the redesigned side-by-side **World Save Sync** dialog (`LOCAL SAVE ON THIS PC` vs `OVEREDLINK WORLD SERVER RECORD`) with a plain-English breakdown of what lives in local `GPROG.DAT` vs on the server.
+  - Added a 2-step crimson **Force Upload Local Save → Replace Server** workflow (both in the World Save Sync prompt and Manage Saves) backed by OveredLink's authenticated `POST /api/rpcn/world/reset-save` endpoint — takes an automatic server backup, explicitly warns about server-side grown/tuned weapon stats and team reset, clones your local save into an isolated World slot with cleared `sync_ts`, and never modifies your original local save.
+- **Multi-Model UI/UX Audit Fixes (`port/acv_menu.cpp`, `port/overedv_setup_gui.cpp`):**
+  - Fixed modal action filtering so all buttons/fields inside the **OveredLink Sign In / Create / Recover** modal respond cleanly to mouse and gamepad.
+  - Added Enter/Start safety guards on destructive & World sync dialogs, fixed Independent Custom/LAN inheriting `world_mode`, fixed logout credential/probe cleanup, fixed News `"Open GitHub Releases"` URL, fixed gamepad hover-tooltip arming, added AA outlines to the Scan Mode caret, and fixed Setup GUI `AUTO-DOWNLOAD` cyan pill width/color and key-repeat guards.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.9-beta] - 2026-12-15
 
 ### Mock Battle / Briefing Fixes, Start+Select Overlay Shortcut, FCS Box Reticle & Online Toggles

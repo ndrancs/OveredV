@@ -34,6 +34,19 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max
                          uint32_t rgba, const char* text);
 float acv_ui_text_width(const char* text, float scale);
 
+/* RGBA8 texture slots (1..63; 0 is reserved for the SDF font atlas).
+ * Pass slot < 0 to allocate a fresh slot, or an existing slot (1..63) to update it.
+ * Returns slot id (1..63) on success, or 0 on failure. */
+int  acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
+                             const uint8_t* rgba);
+void acv_ui_tex_free(AcvUiDraw* ui, int slot);
+void acv_ui_image(AcvUiDraw* ui, int tex_id, float x, float y, float w, float h,
+                  float u0, float v0, float u1, float v1, uint32_t tint_rgba);
+
+/* Scissor clip stack (in window pixels, intersected with parent clip). */
+void acv_ui_scissor_push(AcvUiDraw* ui, int x, int y, int w, int h);
+void acv_ui_scissor_pop(AcvUiDraw* ui);
+
 /* Submit batched 2D UI draw call onto back_buffer[index] (entered & exited in PRESENT state). */
 void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
                            unsigned win_w, unsigned win_h);

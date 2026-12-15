@@ -75,7 +75,7 @@ float fps_equivalent_euler_drag_60(float c, float dt);
  * by 1 per frame with no dt (arming kick/attack hitshapes in 33 ms instead of
  * 67 ms at 60 FPS). */
 struct FpsDamageDelayTracker {
-    static constexpr int kMaxObjects = 128;
+    static constexpr int kMaxObjects = 256;
     struct Entry {
         uint32_t obj_va   = 0u;
         float    accum    = 0.0f;
@@ -85,11 +85,37 @@ struct FpsDamageDelayTracker {
     Entry    entries[kMaxObjects]{};
     uint32_t gen = 0u;
 
-    /* Returns true when this 60 Hz tick should suppress the raw per-frame
-     * decrement of *(obj + 0x29A) so the countdown advances at 30 Hz. */
-    bool should_suppress_decrement(uint32_t obj_va, int8_t cur_delay, float dt, bool fps60_active);
+    /* Returns true when this 60 Hz tick should suppress a raw per-frame
+     * decrement so the countdown advances at 30 Hz. */
+    bool should_suppress_decrement(uint32_t obj_va, int32_t cur_delay, float dt, bool fps60_active);
     void on_completed(uint32_t obj_va);
     void reset();
+};
+
+/* Pure 60 Hz -> 30 Hz multiplicative decay conversion:
+ * Given a per-frame 30 Hz retention factor r30 in (0, 1) (e.g. 0.80f),
+ * returns r60 = sqrt(r30) so two 60 Hz steps equal one 30 Hz step. */
+float fps_equivalent_decay_60(float r30);
+
+/* Pure zero-desync Overed Weapon per-tick charge call tracker for
+ * func_00B34A40 -> r4->vt[+0xC]() (0x001FDD08, vtbl 0x01B541C0).
+ * Within a single tick (same flip_gen, ow_ctrl, param_obj, sp), the 1st call
+ * feeds dt-scaled AP drain (scale = 1.0f), while the 2nd call feeds un-dt'd
+ * charge buildup (scale = clamp(dt * 30.0f, 0.25f, 1.0f)). */
+struct FpsOwChargeTracker {
+    static constexpr int kMaxCtrls = 16;
+    struct Entry {
+        uint32_t ow_ctrl   = 0u;
+        uint32_t param_obj = 0u;
+        uint32_t sp        = 0u;
+        uint64_t flip_gen  = 0u;
+        bool     used      = false;
+    };
+    Entry entries[kMaxCtrls]{};
+
+    float scale_for_call(uint32_t ow_ctrl, uint32_t param_obj, uint32_t sp,
+                         uint64_t flip_gen, float dt, bool fps60_active);
+    void  reset();
 };
 
 /* Install PPU hooks on flip controllers + offline 60 FPS kick physics/hitbox

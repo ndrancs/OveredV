@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.3.9
+    VERSION 0.3.10
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -209,31 +209,43 @@ else()
     endif()
 endif()
 
-add_executable(${PROJECT_NAME}
-    ${PRX_SOURCES}
-    "${PS3RECOMP_DIR}/runtime/ppu/tests/boot_main.cpp"   # the instrumented harness, not the template main.cpp
-    stubs.cpp
-    acv_camera.cpp
+# Layer 1: Shared title-agnostic Overed Hub / UI / Config / Network core
+set(OVERED_CORE_SOURCES
     acv_config.cpp
-    acv_decal_fix.cpp
     acv_diagnostics.cpp
-    acv_fps.cpp
-    acv_mo_sync.cpp
     acv_input.cpp
     acv_ui_mouse.cpp
     acv_glyphs.cpp
-    acv_welcome.cpp
-    acv_world.cpp
     acv_updater.cpp
-    acv_visual_clarity.cpp
     acv_discord.cpp
     acv_tactical_map.cpp
+    acv_emblem_tex.cpp
     acv_social.cpp
+    overed_hub_manifest.cpp
     acv_menu.cpp
     acv_save_pvp.cpp
     acv_save_backup.cpp
     acv_share_codes.cpp
     acv_overlay_d3d12.c
+)
+
+# Layer 2: Thin Armored Core V (BLUS30516 v01.03) title adapter
+set(OVERED_ACV_SOURCES
+    stubs.cpp
+    acv_camera.cpp
+    acv_decal_fix.cpp
+    acv_fps.cpp
+    acv_mo_sync.cpp
+    acv_welcome.cpp
+    acv_world.cpp
+    acv_visual_clarity.cpp
+)
+
+add_executable(${PROJECT_NAME}
+    ${PRX_SOURCES}
+    "${PS3RECOMP_DIR}/runtime/ppu/tests/boot_main.cpp"   # the instrumented harness, not the template main.cpp
+    ${OVERED_CORE_SOURCES}
+    ${OVERED_ACV_SOURCES}
     ${ACV_SPLIT_HOST_SOURCES}
     ${ACV_SPU_HOOK_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
@@ -488,14 +500,14 @@ endif()
 if(MSVC)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
-            COMPILE_OPTIONS "/w;/bigobj;/clang:-ffp-contract=off;/O1;/clang:-msse4.1;/clang:-fwrapv;/clang:-fno-strict-aliasing")
+            COMPILE_OPTIONS "/w;/bigobj;/clang:-ffp-contract=off;/O2;/clang:-msse4.1;/clang:-fwrapv;/clang:-fno-strict-aliasing")
     else()
         set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
             COMPILE_OPTIONS "/w;/bigobj")
     endif()
 else()
     set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "-w;-ffp-contract=off;-O1;-msse4.1;-fwrapv;-fno-strict-aliasing")
+        COMPILE_OPTIONS "-w;-ffp-contract=off;-O2;-msse4.1;-fwrapv;-fno-strict-aliasing")
 endif()
 
 # ---------------------------------------------------------------------------

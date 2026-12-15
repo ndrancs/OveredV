@@ -32,9 +32,11 @@ if not defined PS3_DEV_FLASH (
     )
 )
 
-set "EXE=%DIR%\build\OveredV.exe"
-if not exist "%EXE%" (
-    echo ERROR: %EXE% not found.
+set "EXE="
+if exist "%DIR%\work\build_host\OveredV.exe" if exist "%DIR%\work\build_host\overedv_game.dll" set "EXE=%DIR%\work\build_host\OveredV.exe"
+if not defined EXE if exist "%DIR%\build\OveredV.exe" set "EXE=%DIR%\build\OveredV.exe"
+if not defined EXE (
+    echo ERROR: Neither %DIR%\work\build_host\OveredV.exe nor %DIR%\build\OveredV.exe found.
     echo Run: python scripts\acv_setup.py --run --apply-patches
     exit /b 1
 )
@@ -73,6 +75,8 @@ if not defined GCM_JUMP_PARK_WAIT_MS set "GCM_JUMP_PARK_WAIT_MS=3000"
 if not defined RSX_WRITE_COLOR_MAX_LOCAL_PX set "RSX_WRITE_COLOR_MAX_LOCAL_PX=65536"
 set "LIBSRE_LLE=1"
 set "LIBSRE_LLE_ONLY=0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F"
+if not defined PS3_LIBSRE_IMAGE if exist "%DIR%\work\libsre\libsre_image.bin" set "PS3_LIBSRE_IMAGE=%DIR%\work\libsre\libsre_image.bin"
+if not defined PS3_LIBSPURS_JQ_IMAGE if exist "%DIR%\work\libspurs_jq\libspurs_jq_image.bin" set "PS3_LIBSPURS_JQ_IMAGE=%DIR%\work\libspurs_jq\libspurs_jq_image.bin"
 
 rem Optional DLC RAP -> PS3_RIF_KEY
 set "RAP="

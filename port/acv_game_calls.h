@@ -36,6 +36,7 @@
 /* Direct lifted PPU functions hooked or called by port/ */
 #define ACV_DIRECT_GAME_CALLS(X) \
     X(001C75E0) /* Save DLC/voice validation virtual (preserves controls/options on missing DLC voice) */ \
+    X(001FDD08) /* OveredWeapon param vt[+0xC] charge-rate getter (60 FPS OW charge parity) */ \
     X(00212EE0) /* DLFrustum::BuildPerspective (projection + 6 frustum planes + VP) */ \
     X(00442598) /* DesDoc::Reset (clears stale DesDoc+0x08 before Versus Briefing AC Data) */ \
     X(0046B6A8) /* DecalPartSelect helper Update */ \
@@ -65,10 +66,19 @@
     X(00A51A30) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
     X(00A8B6F0) /* AcMoveCtrl::PostUpdate virtual (60 FPS kick vertical Euler drag fix) */ \
     X(00A8C4D8) /* AcMoveCtrl::KickMove virtual (ACV_FPS_TRACE kick telemetry) */ \
+    X(00A92F9C) /* Enemy/Sub-MoveCtrl Update virtual (60 FPS +0x170 countdown pacer) */ \
     X(00B01680) /* BodyCol::Entry virtual (ACV_FPS_TRACE kick impact telemetry) */ \
+    X(00B4E098) /* AC Action/TAE helper virtual (60 FPS [r11+0x8] countdown pacer) */ \
+    X(00B7C194) /* AcBehavior +0xDC4 3-frame timer setter virtual (60 FPS 3->6 window) */ \
+    X(00BAD7D8) /* Enemy/Blade behavior Update virtual (60 FPS +0x4EC countdown pacer) */ \
+    X(00BB943C) /* Enemy behavior Update virtual (60 FPS +0x49C countdown pacer) */ \
+    X(00BE3134) /* Enemy/Weapon 2-frame trigger Update virtual (60 FPS +0x10 countdown pacer) */ \
+    X(00C5CF18) /* Enemy/Blade behavior Update virtual (60 FPS +0xC countdown pacer) */ \
     X(00C895E0) /* DamageObj::Update virtual (60 FPS 2-frame hitshape activation delay fix) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
     X(00DC3BF8) /* CamDesc::GetViewMatrix (camera aspect & FOV hook) */ \
+    X(00DC9EC8) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
+    X(00DCA0AC) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
     X(00FCF1E8) /* AcvServerInterface::Initialize */ \
     X(010D3640) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \
     X(0117ABE0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
@@ -118,6 +128,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 }
 #define ACV_LIFTED_FN(HEX) acv_game_calls::f_##HEX
 #define func_001C75E0 acv_game_calls::f_001C75E0
+#define func_001FDD08 acv_game_calls::f_001FDD08
 #define func_00212EE0 acv_game_calls::f_00212EE0
 #define func_00442598 acv_game_calls::f_00442598
 #define func_0046B6A8 acv_game_calls::f_0046B6A8
@@ -147,10 +158,19 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00A51A30 acv_game_calls::f_00A51A30
 #define func_00A8B6F0 acv_game_calls::f_00A8B6F0
 #define func_00A8C4D8 acv_game_calls::f_00A8C4D8
+#define func_00A92F9C acv_game_calls::f_00A92F9C
 #define func_00B01680 acv_game_calls::f_00B01680
+#define func_00B4E098 acv_game_calls::f_00B4E098
+#define func_00B7C194 acv_game_calls::f_00B7C194
+#define func_00BAD7D8 acv_game_calls::f_00BAD7D8
+#define func_00BB943C acv_game_calls::f_00BB943C
+#define func_00BE3134 acv_game_calls::f_00BE3134
+#define func_00C5CF18 acv_game_calls::f_00C5CF18
 #define func_00C895E0 acv_game_calls::f_00C895E0
 #define func_00CF16D0 acv_game_calls::f_00CF16D0
 #define func_00DC3BF8 acv_game_calls::f_00DC3BF8
+#define func_00DC9EC8 acv_game_calls::f_00DC9EC8
+#define func_00DCA0AC acv_game_calls::f_00DCA0AC
 #define func_00FCF1E8 acv_game_calls::f_00FCF1E8
 #define func_010D3640 acv_game_calls::f_010D3640
 #define func_0117ABE0 acv_game_calls::f_0117ABE0

@@ -1945,6 +1945,166 @@ static void test_display_and_graphics_settings(const fs::path& tmp)
     std::printf("  [PASS] test_display_and_graphics_settings\n");
 }
 
+static void test_rpcs3_save_import(const fs::path& tmp)
+{
+    fs::path gd = tmp / "rpcs3_imp_gd";
+    fs::path save_dir = gd / "savedata";
+    fs::path src_rpcs3 = tmp / "fake_rpcs3" / "dev_hdd0" / "home" / "00000001" / "savedata";
+    fs::create_directories(save_dir);
+    fs::create_directories(src_rpcs3 / "BLUS30516GAMEDAT0C8");
+    fs::create_directories(src_rpcs3 / "BLUS30516PAINT014");
+
+    /* Write synthetic GPROG.DAT (0x38510 bytes) + PAINT.DAT (128 bytes) */
+    {
+        std::vector<uint8_t> gprog(0x38510u, 0u);
+        const char* name = "RavenV";
+        for (size_t i = 0; name[i]; ++i) {
+            gprog[0x27728u + i * 2u] = 0u;
+            gprog[0x27728u + i * 2u + 1u] = static_cast<uint8_t>(name[i]);
+        }
+        gprog[0x27768u + 3u] = 0x7Bu; /* 123 Au */
+        std::ofstream f(src_rpcs3 / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(gprog.data()), static_cast<std::streamsize>(gprog.size()));
+    }
+    {
+        std::ofstream f(src_rpcs3 / "BLUS30516PAINT014" / "PAINT.DAT", std::ios::binary);
+        const char payload[16] = "EMBLEM_TEST_OK!";
+        f.write(payload, sizeof(payload));
+    }
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, save_dir.string().c_str());
+
+    setenv("RPCS3_DIR", (tmp / "fake_rpcs3").string().c_str(), 1);
+    const auto cands = acv::discover_rpcs3_saves(cfg);
+    unsetenv("RPCS3_DIR");
+    assert(!cands.empty());
+    bool found_fake = false;
+    for (const auto& c : cands) {
+        if (c.savedata_root == src_rpcs3.string()) {
+            assert(c.pilot_name == "RavenV");
+            assert(c.money_au == 123u);
+            assert(c.has_paint);
+            found_fake = true;
+        }
+    }
+    assert(found_fake);
+
+    std::string created_id, err;
+    assert(acv::import_rpcs3_save_profile(cfg, src_rpcs3.string(), "RavenV_rpcs3", &created_id, &err));
+    assert(created_id == "RavenV_rpcs3");
+    assert(cfg.active_profile == "RavenV_rpcs3");
+
+    const fs::path dst_prof = fs::path(cfg.profiles_root) / "RavenV_rpcs3";
+    assert(fs::is_regular_file(dst_prof / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
+    assert(fs::is_regular_file(dst_prof / "BLUS30516PAINT014" / "PAINT.DAT"));
+
+    /* Refuses to overwrite existing profile */
+    assert(!acv::import_rpcs3_save_profile(cfg, src_rpcs3.string(), "RavenV_rpcs3", &created_id, &err));
+    std::printf("  [PASS] test_rpcs3_save_import\n");
+}
+
+static void test_world_force_upload_and_gprog_online_summary(const fs::path& tmp)
+{
+    clear_net_env();
+    fs::path gd = tmp / "force_upload_gd";
+    fs::path save_dir = gd / "savedata";
+    fs::create_directories(save_dir);
+
+    /* Create local default save with BOTH offline & online blocks and a non-zero sync_ts @ 0x1D028 */
+    const fs::path def_gprog = save_dir / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+    fs::create_directories(def_gprog.parent_path());
+    std::vector<uint8_t> buf(0x38510u, 0u);
+    const std::string off_name = "Gilgamesh";
+    for (size_t i = 0; i < off_name.size(); ++i) buf[0x27728u + i * 2u + 1u] = static_cast<uint8_t>(off_name[i]);
+    const uint32_t off_au = 302904u;
+    buf[0x27768u] = static_cast<uint8_t>((off_au >> 24) & 0xFFu);
+    buf[0x27769u] = static_cast<uint8_t>((off_au >> 16) & 0xFFu);
+    buf[0x2776Au] = static_cast<uint8_t>((off_au >> 8) & 0xFFu);
+    buf[0x2776Bu] = static_cast<uint8_t>(off_au & 0xFFu);
+    const float off_pt = 3120.0f;
+    uint32_t pt_bits = 0;
+    std::memcpy(&pt_bits, &off_pt, 4);
+    buf[0x27770u] = static_cast<uint8_t>((pt_bits >> 24) & 0xFFu);
+    buf[0x27771u] = static_cast<uint8_t>((pt_bits >> 16) & 0xFFu);
+    buf[0x27772u] = static_cast<uint8_t>((pt_bits >> 8) & 0xFFu);
+    buf[0x27773u] = static_cast<uint8_t>(pt_bits & 0xFFu);
+    const std::string on_name = "GilgOnline";
+    for (size_t i = 0; i < on_name.size(); ++i) buf[0x074B0u + i * 2u + 1u] = static_cast<uint8_t>(on_name[i]);
+    const uint32_t on_au = 777000u;
+    buf[0x074F0u] = static_cast<uint8_t>((on_au >> 24) & 0xFFu);
+    buf[0x074F1u] = static_cast<uint8_t>((on_au >> 16) & 0xFFu);
+    buf[0x074F2u] = static_cast<uint8_t>((on_au >> 8) & 0xFFu);
+    buf[0x074F3u] = static_cast<uint8_t>(on_au & 0xFFu);
+    /* Non-zero sync_ts at 0x1D028..0x1D02F */
+    buf[0x1D028u] = 0x12u;
+    buf[0x1D02Fu] = 0x99u;
+    {
+        std::ofstream out(def_gprog, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, save_dir.string().c_str());
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+    cfg.world_mode = true;
+    cfg.rpcn_username = "Gilgamesh";
+    cfg.rpcn_verified = true;
+
+    assert(cfg.profiles.size() == 1);
+    assert(cfg.profiles[0].has_save);
+    assert(cfg.profiles[0].pilot_name == "Gilgamesh");
+    assert(cfg.profiles[0].money_au == 302904u);
+    assert(cfg.profiles[0].online_pilot_name == "GilgOnline");
+    assert(cfg.profiles[0].online_money_au == 777000u);
+    assert(cfg.profiles[0].gprog_world_bound);
+
+    /* Create an EMPTY World slot for Gilgamesh (reproducing the accidental Start Fresh scenario) */
+    std::string iso_id, err;
+    assert(acv::ensure_isolated_world_profile(cfg, "", &iso_id, &err));
+    assert(iso_id == "world_Gilgamesh");
+    assert(cfg.active_profile == "world_Gilgamesh");
+    const int widx = acv::active_profile_index(cfg);
+    assert(widx >= 0 && !cfg.profiles[static_cast<size_t>(widx)].has_save);
+
+    /* Empty World slot + existing local save MUST trigger NewMachineServerOverwrite (NOT Allow!) */
+    const auto g1 = acv::evaluate_world_save_launch_guard(cfg, /*server_record_known_found=*/true);
+    assert(g1.kind == acv::WorldSaveGuardKind::NewMachineServerOverwrite);
+
+    /* Stray junk file in empty World slot must NOT trick has_save into true */
+    {
+        std::ofstream junk(fs::path(cfg.profiles_root) / iso_id / "stray_note.txt");
+        junk << "not a save";
+    }
+    acv::profiles_refresh(cfg);
+    assert(!cfg.profiles[static_cast<size_t>(acv::active_profile_index(cfg))].has_save);
+
+    /* Force upload copies default -> world_Gilgamesh, clears sync_ts ONLY on copy, leaves default byte-identical */
+    std::string out_id;
+    assert(acv::prepare_world_slot_for_force_upload(cfg, "default", &out_id, &err));
+    assert(out_id == "world_Gilgamesh");
+    assert(cfg.active_profile == "world_Gilgamesh");
+    const fs::path w_gprog = fs::path(cfg.profiles_root) / "world_Gilgamesh" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+    assert(fs::is_regular_file(w_gprog));
+
+    /* Verify world copy has sync_ts cleared to 0, while default source still has original bytes untouched */
+    std::vector<uint8_t> w_bytes(0x38510u, 0u), d_bytes(0x38510u, 0u);
+    {
+        std::ifstream wi(w_gprog, std::ios::binary);
+        wi.read(reinterpret_cast<char*>(w_bytes.data()), static_cast<std::streamsize>(w_bytes.size()));
+        std::ifstream di(def_gprog, std::ios::binary);
+        di.read(reinterpret_cast<char*>(d_bytes.data()), static_cast<std::streamsize>(d_bytes.size()));
+    }
+    for (size_t k = 0; k < 8u; ++k) assert(w_bytes[0x1D028u + k] == 0u);
+    assert(d_bytes[0x1D028u] == 0x12u && d_bytes[0x1D02Fu] == 0x99u);
+    assert(d_bytes == buf);
+
+    /* Populated World slot now allows clean launch */
+    const auto g2 = acv::evaluate_world_save_launch_guard(cfg, /*server_record_known_found=*/false);
+    assert(g2.kind == acv::WorldSaveGuardKind::Allow);
+    std::printf("  [PASS] test_world_force_upload_and_gprog_online_summary\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
@@ -1965,6 +2125,8 @@ int main()
     test_pilot_names_world_sync_and_ascii_ui(tmp);
     test_mute_unfocused_and_bug_report_summary(tmp);
     test_display_and_graphics_settings(tmp);
+    test_rpcs3_save_import(tmp);
+    test_world_force_upload_and_gprog_online_summary(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

@@ -329,8 +329,104 @@ class Json {
         out = std::move(a);
         return true;
     }
+    bool parse_bool(bool& out) {
+        if (skip_literal("true")) { out = true; return true; }
+        if (skip_literal("false")) { out = false; return true; }
+        return false;
+    }
+    bool parse_reset_result_obj(WorldResetSaveResult& out) {
+        if (skip_literal("null")) return true;
+        if (!take('{')) return false;
+        if (take('}')) return true;
+        do {
+            std::string key;
+            if (!string(key) || !take(':')) return false;
+            if (key == "existed") {
+                if (!parse_bool(out.existed)) return false;
+            } else if (key == "prev_money") {
+                if (!count(out.prev_money)) return false;
+            } else if (key == "prev_parts_count") {
+                if (!count(out.prev_parts_count)) return false;
+            } else if (key == "prev_grown_parts") {
+                if (!count(out.prev_grown_parts)) return false;
+            } else if (key == "prev_team_name") {
+                if (!string(out.prev_team_name)) return false;
+            } else if (key == "team_dissolved") {
+                if (!parse_bool(out.team_dissolved)) return false;
+            } else {
+                if (!skip_value(1)) return false;
+            }
+            if (take('}')) return true;
+        } while (take(','));
+        return false;
+    }
 public:
     explicit Json(std::string_view text) : text_(text) {}
+    bool parse_pilot_probe(WorldPilotProbe& out) {
+        out = {};
+        if (!take('{')) return false;
+        if (take('}')) { whitespace(); return pos_ == text_.size(); }
+        do {
+            std::string key;
+            if (!string(key) || !take(':')) return false;
+            if (key == "found") {
+                if (!parse_bool(out.found)) return false;
+            } else if (key == "pilot" || key == "name") {
+                if (!string(out.name)) return false;
+            } else if (key == "team_name") {
+                if (!string(out.team_name)) return false;
+            } else if (key == "rank") {
+                if (!count(out.rank)) return false;
+            } else if (key == "parts_count") {
+                if (!count(out.parts_count)) return false;
+            } else if (key == "grown_parts") {
+                if (!count(out.grown_parts)) return false;
+            } else if (key == "last_seen_unix") {
+                if (!count(out.last_seen_unix)) return false;
+            } else {
+                if (!skip_value(1)) return false;
+            }
+            if (take('}')) {
+                whitespace();
+                if (pos_ != text_.size()) return false;
+                if (has_control_char(out.name) || out.name.size() > 64) out.name.clear();
+                if (has_control_char(out.team_name) || out.team_name.size() > 64) out.team_name.clear();
+                out.checked = true;
+                out.ok = true;
+                return true;
+            }
+        } while (take(','));
+        return false;
+    }
+    bool parse_reset_save(WorldResetSaveResult& out) {
+        out = {};
+        if (!take('{')) return false;
+        if (take('}')) { whitespace(); return pos_ == text_.size(); }
+        do {
+            std::string key;
+            if (!string(key) || !take(':')) return false;
+            if (key == "ok") {
+                if (!parse_bool(out.ok)) return false;
+            } else if (key == "message") {
+                if (!string(out.message)) return false;
+            } else if (key == "error") {
+                if (!string(out.error)) return false;
+            } else if (key == "result") {
+                if (!parse_reset_result_obj(out)) return false;
+            } else {
+                if (!skip_value(1)) return false;
+            }
+            if (take('}')) {
+                whitespace();
+                if (pos_ != text_.size()) return false;
+                if (has_control_char(out.message) || out.message.size() > 240) out.message.clear();
+                if (has_control_char(out.error) || out.error.size() > 240) out.error.clear();
+                if (has_control_char(out.prev_team_name) || out.prev_team_name.size() > 64) out.prev_team_name.clear();
+                return true;
+            }
+        } while (take(','));
+        return false;
+    }
     bool parse_world_status(ServerAnnouncement& out, int64_t now_unix) {
         out = {};
         if (!take('{')) return false;
@@ -423,8 +519,15 @@ bool fetch(const std::string& url, std::string& body, const std::atomic<bool>& s
     parts.dwStructSize = sizeof(parts);
     parts.dwHostNameLength = static_cast<DWORD>(-1);
     parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
     if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts)) return false;
     const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    std::wstring req_path_w;
+    if (parts.lpszUrlPath && parts.dwUrlPathLength > 0)
+        req_path_w.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.lpszExtraInfo && parts.dwExtraInfoLength > 0)
+        req_path_w.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    if (req_path_w.empty()) req_path_w = L"/";
     HINTERNET raw = WinHttpOpen(L"OveredV-TacticalMap", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (!raw) raw = WinHttpOpen(L"OveredV-TacticalMap", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -439,10 +542,7 @@ bool fetch(const std::string& url, std::string& body, const std::atomic<bool>& s
     const auto completion = std::make_shared<HttpCompletion>();
     if (!completion->event) return false;
     // Declared after completion, so it closes before the worker's state reference.
-    const wchar_t* req_path = url.ends_with("/api/world/status") ? L"/api/world/status"
-                            : url.ends_with("?v=2")               ? L"/api/map?v=2"
-                                                                  : L"/api/map";
-    InternetHandle request(WinHttpOpenRequest(connection.handle, L"GET", req_path, nullptr,
+    InternetHandle request(WinHttpOpenRequest(connection.handle, L"GET", req_path_w.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
         parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
     if (!request.handle) return false;
@@ -488,6 +588,88 @@ bool fetch(const std::string& url, std::string& body, const std::atomic<bool>& s
         if (!bytes) return true;
         if (bytes > max_response - body.size()) return false;
         body.append(completion->buffer.data(), bytes);
+    }
+}
+bool http_post_json(const std::string& url, const std::string& json_body,
+                    int& out_status, std::string& out_body) {
+    out_status = 0;
+    out_body.clear();
+    const auto deadline = Clock::now() + std::chrono::seconds(8);
+    const std::wstring wide(url.begin(), url.end());
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts)) return false;
+    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    std::wstring req_path_w;
+    if (parts.lpszUrlPath && parts.dwUrlPathLength > 0)
+        req_path_w.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.lpszExtraInfo && parts.dwExtraInfoLength > 0)
+        req_path_w.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    if (req_path_w.empty()) req_path_w = L"/";
+    HINTERNET raw = WinHttpOpen(L"OveredV-WorldClient", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    if (!raw) raw = WinHttpOpen(L"OveredV-WorldClient", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    InternetHandle session(raw);
+    if (!session.handle || !WinHttpSetTimeouts(session.handle, 6000, 6000, 6000, 8000)) return false;
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    if (!WinHttpSetOption(session.handle, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) return false;
+    InternetHandle connection(WinHttpConnect(session.handle, host.c_str(), parts.nPort, 0));
+    if (!connection.handle) return false;
+    const auto completion = std::make_shared<HttpCompletion>();
+    if (!completion->event) return false;
+    InternetHandle request(WinHttpOpenRequest(connection.handle, L"POST", req_path_w.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
+    if (!request.handle) return false;
+    DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return false;
+    DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+    if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof(autologon))) return false;
+    auto callback_owner = std::make_unique<std::shared_ptr<HttpCompletion>>(completion);
+    DWORD_PTR context = reinterpret_cast<DWORD_PTR>(callback_owner.get());
+    if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context))) return false;
+    if (WinHttpSetStatusCallback(request.handle, http_complete,
+        WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+        0) == WINHTTP_INVALID_STATUS_CALLBACK) return false;
+    callback_owner.release();
+    const auto wait = [&](DWORD expected) {
+        while (Clock::now() < deadline) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+            const DWORD timeout = static_cast<DWORD>(std::clamp<int64_t>(left, 1, 25));
+            const DWORD result = WaitForSingleObject(completion->event, timeout);
+            if (result == WAIT_OBJECT_0) return completion->status.load() == expected;
+            if (result != WAIT_TIMEOUT) return false;
+        }
+        return false;
+    };
+    const auto started = [](BOOL result) { return result || GetLastError() == ERROR_IO_PENDING; };
+    const DWORD body_len = static_cast<DWORD>(json_body.size());
+    std::string body_copy = json_body;
+    const bool sent = started(WinHttpSendRequest(request.handle,
+        L"Content-Type: application/json\r\nAccept: application/json\r\nCache-Control: no-store\r\n",
+        static_cast<DWORD>(-1L),
+        body_len ? static_cast<LPVOID>(body_copy.data()) : WINHTTP_NO_REQUEST_DATA,
+        body_len, body_len, context)) &&
+        wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE);
+    std::fill(body_copy.begin(), body_copy.end(), '\0');
+    if (!sent || !started(WinHttpReceiveResponse(request.handle, nullptr)) ||
+        !wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE)) return false;
+    DWORD status = 0, size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) return false;
+    out_status = static_cast<int>(status);
+    for (;;) {
+        if (!started(WinHttpReadData(request.handle, completion->buffer.data(),
+                static_cast<DWORD>(completion->buffer.size()), nullptr)) ||
+            !wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE)) return false;
+        const DWORD bytes = completion->bytes.load();
+        if (!bytes) return true;
+        if (bytes > max_response - out_body.size()) return false;
+        out_body.append(completion->buffer.data(), bytes);
     }
 }
 #else
@@ -604,6 +786,100 @@ bool fetch(const std::string& url, std::string& body, const std::atomic<bool>& s
     }
     return ok && !stop.load() && eof && reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+bool http_post_json(const std::string& url, const std::string& json_body,
+                    int& out_status, std::string& out_body) {
+    out_status = 0;
+    out_body.clear();
+    HostEnvironment environment;
+    int in_fds[2], out_fds[2];
+    if (!make_pipe(in_fds)) return false;
+    if (!make_pipe(out_fds)) { close(in_fds[0]); close(in_fds[1]); return false; }
+    const int null_fd = private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+    if (null_fd < 0) {
+        close(in_fds[0]); close(in_fds[1]); close(out_fds[0]); close(out_fds[1]);
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(in_fds[1]);
+        close(out_fds[0]);
+        if (!redirect_fd(in_fds[0], STDIN_FILENO) ||
+            !redirect_fd(out_fds[1], STDOUT_FILENO) ||
+            !redirect_fd(null_fd, STDERR_FILENO))
+            _exit(127);
+        if (in_fds[0] > STDERR_FILENO) close(in_fds[0]);
+        if (out_fds[1] > STDERR_FILENO) close(out_fds[1]);
+        if (null_fd > STDERR_FILENO) close(null_fd);
+        environ = environment.pointers.data();
+        const char* args[] = {"curl", "-q", "-sS", "-X", "POST", "--proto", "=http,https",
+            "--connect-timeout", "6", "--max-time", "8", "--max-filesize", "65536",
+            "-A", "OveredV-WorldClient",
+            "-H", "Content-Type: application/json",
+            "-H", "Accept: application/json",
+            "-H", "Cache-Control: no-store",
+            "--data-binary", "@-",
+            "-w", "\n%{http_code}", "--", url.c_str(), nullptr};
+        execvp(args[0], const_cast<char* const*>(args));
+        _exit(127);
+    }
+    close(in_fds[0]);
+    close(out_fds[1]);
+    close(null_fd);
+    if (pid < 0) { close(in_fds[1]); close(out_fds[0]); return false; }
+    // Deliver JSON payload over stdin pipe (never argv) and close write end.
+    size_t written = 0;
+    while (written < json_body.size()) {
+        const ssize_t n = write(in_fds[1], json_body.data() + written, json_body.size() - written);
+        if (n > 0) { written += static_cast<size_t>(n); continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(in_fds[1]);
+    bool ok = (written == json_body.size()) && (fcntl(out_fds[0], F_SETFL, O_NONBLOCK) != -1);
+    bool eof = false, reaped = false, owned = true;
+    int status = 0;
+    const auto deadline = Clock::now() + std::chrono::seconds(9);
+    std::array<char, 4096> buffer{};
+    std::string raw;
+    while (ok && Clock::now() < deadline) {
+        if (!eof) {
+            pollfd descriptor{out_fds[0], POLLIN, 0};
+            const int ready = poll(&descriptor, 1, 25);
+            if (ready < 0 && errno != EINTR) { ok = false; break; }
+            if (ready > 0) {
+                const ssize_t count = read(out_fds[0], buffer.data(), buffer.size());
+                if (count > 0) {
+                    const auto bytes = static_cast<std::size_t>(count);
+                    if (bytes > max_response - raw.size()) { ok = false; break; }
+                    raw.append(buffer.data(), bytes);
+                } else if (count == 0) eof = true;
+                else if (errno != EINTR && errno != EAGAIN) { ok = false; break; }
+            }
+        } else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!reaped) {
+            const pid_t result = wait_child(pid, &status, WNOHANG);
+            if (result == pid) reaped = true;
+            else if (result < 0) { owned = false; ok = false; break; }
+        }
+        if (eof && reaped) break;
+    }
+    close(out_fds[0]);
+    if (!reaped && owned) {
+        kill(pid, SIGKILL);
+        reaped = wait_child(pid, &status, 0) == pid;
+    }
+    if (!ok || !eof || !reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+    const size_t nl = raw.rfind('\n');
+    if (nl == std::string::npos) return false;
+    const std::string code_str = raw.substr(nl + 1);
+    int http_code = 0;
+    const auto cr = std::from_chars(code_str.data(), code_str.data() + code_str.size(), http_code);
+    if (cr.ec != std::errc{} || cr.ptr != code_str.data() + code_str.size() || http_code < 100 || http_code > 599)
+        return false;
+    out_status = http_code;
+    out_body = raw.substr(0, nl);
+    return true;
+}
 #endif
 
 struct Client {
@@ -687,6 +963,93 @@ struct AnnouncementClient {
     }
 };
 AnnouncementClient& ann_client() { static AnnouncementClient value; return value; }
+
+struct PilotProbeClient {
+    std::mutex mutex;
+    std::condition_variable cv;
+    WorldPilotProbe snapshot;
+    std::map<std::string, Clock::time_point> attempts;
+    std::string selected, pending, pending_host, pending_callsign;
+    uint64_t generation = 0;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+    void run() {
+        std::unique_lock lock(mutex);
+        while (!stop.load()) {
+            cv.wait(lock, [&] { return stop.load() || !pending.empty(); });
+            if (stop.load()) break;
+            const auto url = std::exchange(pending, {});
+            const auto host = pending_host;
+            const auto callsign = pending_callsign;
+            const auto ticket = generation;
+            attempts[url] = Clock::now();
+            lock.unlock();
+            WorldPilotProbe result;
+            result.host = host;
+            result.callsign = callsign;
+            try {
+                std::string body;
+                if (!fetch(url, body, stop)) {
+                    result.checked = true;
+                    result.ok = false;
+                    result.error = "Could not reach server";
+                } else if (!world_pilot_probe_parse_json(body, result)) {
+                    result = {};
+                    result.host = host;
+                    result.callsign = callsign;
+                    result.checked = true;
+                    result.ok = false;
+                    result.error = "Unexpected server response";
+                } else {
+                    result.host = host;
+                    result.callsign = callsign;
+                }
+            } catch (...) {
+                result = {};
+                result.host = host;
+                result.callsign = callsign;
+                result.checked = true;
+                result.ok = false;
+                result.error = "Server probe failed";
+            }
+            lock.lock();
+            if (generation == ticket) snapshot = std::move(result);
+        }
+    }
+    ~PilotProbeClient() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop.store(true);
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+};
+PilotProbeClient& pilot_probe_client() { static PilotProbeClient value; return value; }
+
+bool valid_callsign_query(const std::string& s) {
+    if (s.size() < 3 || s.size() > 16) return false;
+    for (unsigned char ch : s) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string json_escape_string(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    out.push_back('"');
+    for (unsigned char c : in) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c < 0x20 || c == 0x7f) continue;
+        else out.push_back(static_cast<char>(c));
+    }
+    out.push_back('"');
+    return out;
+}
 
 bool build_validated_url(const std::string& host, int port, bool https, const char* path, std::string& out) {
     // Copy first so callers may use the same string for input and output.
@@ -910,6 +1273,129 @@ ServerAnnouncement server_announcement_snapshot() {
     return snap;
 }
 
+bool world_pilot_probe_build_url(const std::string& host, int port, bool https,
+                                 const std::string& callsign, std::string& out) {
+    out.clear();
+    if (!valid_callsign_query(callsign)) return false;
+    const std::string path = "/api/pilot?name=" + callsign;
+    return build_validated_url(host, port, https, path.c_str(), out);
+}
+
+bool world_pilot_probe_parse_json(const std::string& text, WorldPilotProbe& out) {
+    WorldPilotProbe parsed;
+    const bool ok = text.size() <= max_response && Json(text).parse_pilot_probe(parsed);
+    out = ok ? std::move(parsed) : WorldPilotProbe{};
+    return ok;
+}
+
+void world_pilot_probe_start(const std::string& host, int port, bool https,
+                             const std::string& callsign, bool force) {
+    std::string url;
+    const bool valid = world_pilot_probe_build_url(host, port, https, callsign, url);
+    auto& state = pilot_probe_client();
+    std::lock_guard lock(state.mutex);
+    if (!valid) {
+        ++state.generation;
+        state.selected.clear();
+        state.pending.clear();
+        state.snapshot = {};
+        return;
+    }
+    if (state.selected != url) {
+        ++state.generation;
+        state.selected = url;
+        state.pending.clear();
+        state.snapshot = {};
+        state.snapshot.host = host;
+        state.snapshot.callsign = callsign;
+    }
+    const auto now = Clock::now();
+    for (auto it = state.attempts.begin(); it != state.attempts.end();) {
+        if (now - it->second >= std::chrono::seconds(30)) it = state.attempts.erase(it);
+        else ++it;
+    }
+    if (!force && state.attempts.contains(url)) return;
+    if (state.attempts.size() >= 128) state.attempts.clear();
+    state.attempts[url] = now;
+    ++state.generation;
+    state.pending = url;
+    state.pending_host = host;
+    state.pending_callsign = callsign;
+    state.snapshot.loading = true;
+    state.snapshot.error.clear();
+    try {
+        if (!state.worker.joinable()) state.worker = std::thread([&state] { state.run(); });
+        state.cv.notify_one();
+    } catch (...) {
+        state.pending.clear();
+        state.snapshot.loading = false;
+        state.snapshot.checked = true;
+        state.snapshot.ok = false;
+        state.snapshot.error = "Cannot start probe worker";
+    }
+}
+
+void world_pilot_probe_clear() {
+    auto& state = pilot_probe_client();
+    std::lock_guard lock(state.mutex);
+    ++state.generation;
+    state.selected.clear();
+    state.pending.clear();
+    state.snapshot = {};
+}
+
+WorldPilotProbe world_pilot_probe_snapshot() {
+    auto& state = pilot_probe_client();
+    std::lock_guard lock(state.mutex);
+    return state.snapshot;
+}
+
+bool world_reset_save_parse_json(const std::string& text, WorldResetSaveResult& out) {
+    WorldResetSaveResult parsed;
+    const bool ok = text.size() <= max_response && Json(text).parse_reset_save(parsed);
+    out = ok ? std::move(parsed) : WorldResetSaveResult{};
+    return ok;
+}
+
+bool world_reset_server_save(const std::string& host, int port, bool https,
+                             const std::string& username, const std::string& password,
+                             const std::string& confirm_username, WorldResetSaveResult& out) {
+    out = {};
+    std::string url;
+    if (!build_validated_url(host, port, https, "/api/rpcn/world/reset-save", url)) {
+        out.error = "Invalid World server host or port";
+        return false;
+    }
+    std::string payload = "{\"username\":" + json_escape_string(username) +
+                          ",\"password\":" + json_escape_string(password) +
+                          ",\"confirm_username\":" + json_escape_string(confirm_username) + "}";
+    int http_code = 0;
+    std::string resp_body;
+    const bool transport_ok = http_post_json(url, payload, http_code, resp_body);
+    std::fill(payload.begin(), payload.end(), '\0');
+    if (!transport_ok) {
+        out.error = "Failed to contact server (check connection or server version)";
+        return false;
+    }
+    WorldResetSaveResult parsed;
+    if (world_reset_save_parse_json(resp_body, parsed)) {
+        out = std::move(parsed);
+        if (http_code == 200 && out.ok) return true;
+        if (out.error.empty()) {
+            out.error = "Server rejected reset (HTTP " + std::to_string(http_code) + ")";
+        }
+        out.ok = false;
+        return false;
+    }
+    out.ok = false;
+    if (http_code == 404) {
+        out.error = "This server does not support save reset yet (update OveredLink)";
+    } else {
+        out.error = "Unexpected server response (HTTP " + std::to_string(http_code) + ")";
+    }
+    return false;
+}
+
 namespace {
 // Earth coastlines derived from Natural Earth 110m (Public Domain / CC0).
 // Simplified with Douglas-Peucker (0.75 deg) for crisp D3D12 vector rendering.
@@ -1061,5 +1547,142 @@ static constexpr MapPolyline outlines[] = {
 const MapPolyline* tactical_map_world_outlines(size_t& out_count) {
     out_count = sizeof(outlines) / sizeof(outlines[0]);
     return outlines;
+}
+
+bool tactical_map_rasterize_grey_earth(int w, int h, std::vector<uint8_t>& out_rgba) {
+    if (w < 64 || h < 32 || w > 4096 || h > 2048) return false;
+    out_rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+
+    constexpr double kLatMin = -56.0;
+    constexpr double kLatMax =  84.0;
+    const size_t n_rings = sizeof(outlines) / sizeof(outlines[0]);
+
+    struct Edge { double x0, y0, x1, y1; };
+    std::vector<Edge> edges;
+    edges.reserve(2048);
+    for (size_t r = 0; r < n_rings; ++r) {
+        const MapPolyline& pl = outlines[r];
+        if (!pl.pts || pl.count < 3) continue;
+        for (size_t i = 0; i < pl.count; ++i) {
+            const MapPolyPoint& a = pl.pts[i];
+            const MapPolyPoint& b = pl.pts[(i + 1) % pl.count];
+            /* Skip antimeridian wrap jumps */
+            if (std::fabs(static_cast<double>(b.lon) - static_cast<double>(a.lon)) > 170.0) continue;
+            const double x0 = ((std::clamp(static_cast<double>(a.lon), -180.0, 180.0) + 180.0) / 360.0) * w;
+            const double y0 = ((kLatMax - std::clamp(static_cast<double>(a.lat), kLatMin, kLatMax)) / (kLatMax - kLatMin)) * h;
+            const double x1 = ((std::clamp(static_cast<double>(b.lon), -180.0, 180.0) + 180.0) / 360.0) * w;
+            const double y1 = ((kLatMax - std::clamp(static_cast<double>(b.lat), kLatMin, kLatMax)) / (kLatMax - kLatMin)) * h;
+            edges.push_back({x0, y0, x1, y1});
+        }
+    }
+
+    /* 4x vertical x exact fractional horizontal coverage anti-aliased scanline fill */
+    std::vector<float> cov(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
+    std::vector<double> xs;
+    xs.reserve(64);
+    for (int y = 0; y < h; ++y) {
+        float* row = cov.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int sub = 0; sub < 4; ++sub) {
+            const double sy = static_cast<double>(y) + (static_cast<double>(sub) + 0.5) * 0.25;
+            xs.clear();
+            for (const Edge& e : edges) {
+                if ((e.y0 <= sy && e.y1 > sy) || (e.y1 <= sy && e.y0 > sy)) {
+                    const double t = (sy - e.y0) / (e.y1 - e.y0);
+                    xs.push_back(e.x0 + t * (e.x1 - e.x0));
+                }
+            }
+            if (xs.size() < 2) continue;
+            std::sort(xs.begin(), xs.end());
+            for (size_t k = 0; k + 1 < xs.size(); k += 2) {
+                const double x0 = std::clamp(xs[k], 0.0, static_cast<double>(w));
+                const double x1 = std::clamp(xs[k + 1], 0.0, static_cast<double>(w));
+                if (x1 <= x0) continue;
+                const int ix0 = std::clamp(static_cast<int>(std::floor(x0)), 0, w - 1);
+                const int ix1 = std::clamp(static_cast<int>(std::floor(x1)), 0, w - 1);
+                if (ix0 == ix1) {
+                    row[ix0] += static_cast<float>(x1 - x0) * 0.25f;
+                } else {
+                    row[ix0] += static_cast<float>(static_cast<double>(ix0 + 1) - x0) * 0.25f;
+                    for (int x = ix0 + 1; x < ix1; ++x) {
+                        row[x] += 0.25f;
+                    }
+                    const double tail = x1 - static_cast<double>(ix1);
+                    if (tail > 0.0) row[ix1] += static_cast<float>(tail) * 0.25f;
+                }
+            }
+        }
+    }
+
+    /* Softly smooth coverage slightly (1px Gaussian blur) for silky anti-aliased coastlines */
+    std::vector<float> smooth_cov(cov.size(), 0.0f);
+    for (int y = 0; y < h; ++y) {
+        const int ym = std::max(0, y - 1);
+        const int yp = std::min(h - 1, y + 1);
+        for (int x = 0; x < w; ++x) {
+            const int xm = std::max(0, x - 1);
+            const int xp = std::min(w - 1, x + 1);
+            const float c0 = cov[static_cast<size_t>(y) * w + x] * 4.0f;
+            const float c1 = (cov[static_cast<size_t>(y) * w + xm] + cov[static_cast<size_t>(y) * w + xp] +
+                              cov[static_cast<size_t>(ym) * w + x] + cov[static_cast<size_t>(yp) * w + x]) * 2.0f;
+            const float c2 = cov[static_cast<size_t>(ym) * w + xm] + cov[static_cast<size_t>(ym) * w + xp] +
+                             cov[static_cast<size_t>(yp) * w + xm] + cov[static_cast<size_t>(yp) * w + xp];
+            smooth_cov[static_cast<size_t>(y) * w + x] = (c0 + c1 + c2) * (1.0f / 16.0f);
+        }
+    }
+
+    /* Composite matte gunmetal-grey ACVD-style tactical atlas + smooth anti-aliased coastline rim */
+    for (int y = 0; y < h; ++y) {
+        const double ny = (static_cast<double>(y) / static_cast<double>(h)) - 0.5;
+        const double lat = kLatMax - (static_cast<double>(y) / static_cast<double>(h)) * (kLatMax - kLatMin);
+        const double lat_mod = std::fabs(std::fmod(lat + 180.0 + 15.0, 30.0) - 15.0);
+        const float lat_grid = std::clamp(1.0f - static_cast<float>(lat_mod / (160.0 / h)), 0.0f, 1.0f) * 0.45f;
+        for (int x = 0; x < w; ++x) {
+            const double nx = (static_cast<double>(x) / static_cast<double>(w)) - 0.5;
+            const double vig = std::clamp(1.0 - (nx * nx * 1.10 + ny * ny * 1.40), 0.36, 1.0);
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            const float land = std::clamp(smooth_cov[idx], 0.0f, 1.0f);
+
+            /* Smooth gradient coastline rim (zero 1-bit pixel stair-stepping) */
+            float edge = 0.0f;
+            if (x > 0 && x + 1 < w && y > 0 && y + 1 < h) {
+                const float gx = smooth_cov[idx + 1] - smooth_cov[idx - 1];
+                const float gy = smooth_cov[idx + w] - smooth_cov[idx - w];
+                edge = std::clamp(std::sqrt(gx * gx + gy * gy) * 1.25f, 0.0f, 1.0f);
+            }
+
+            float r = 10.0f, g = 13.0f, b = 17.0f;
+            if (land > 0.001f) {
+                const float lr = 43.0f;
+                const float lg = 48.0f;
+                const float lb = 55.0f;
+                r = r * (1.0f - land) + lr * land;
+                g = g * (1.0f - land) + lg * land;
+                b = b * (1.0f - land) + lb * land;
+            }
+            if (edge > 0.001f) {
+                const float ea = edge * 0.52f;
+                r = r * (1.0f - ea) + 96.0f * ea;
+                g = g * (1.0f - ea) + 106.0f * ea;
+                b = b * (1.0f - ea) + 118.0f * ea;
+            }
+            const double lon = (static_cast<double>(x) / static_cast<double>(w)) * 360.0 - 180.0;
+            const double lon_mod = std::fabs(std::fmod(lon + 180.0 + 15.0, 30.0) - 15.0);
+            const float lon_grid = std::clamp(1.0f - static_cast<float>(lon_mod / (380.0 / w)), 0.0f, 1.0f) * 0.45f;
+            const float grid = std::max(lat_grid, lon_grid);
+            if (grid > 0.001f) {
+                r += 7.0f * grid; g += 9.0f * grid; b += 11.0f * grid;
+            }
+            r = std::clamp(r * static_cast<float>(vig), 0.0f, 255.0f);
+            g = std::clamp(g * static_cast<float>(vig), 0.0f, 255.0f);
+            b = std::clamp(b * static_cast<float>(vig), 0.0f, 255.0f);
+
+            uint8_t* p = out_rgba.data() + idx * 4u;
+            p[0] = static_cast<uint8_t>(r);
+            p[1] = static_cast<uint8_t>(g);
+            p[2] = static_cast<uint8_t>(b);
+            p[3] = 255u;
+        }
+    }
+    return true;
 }
 } // namespace acv

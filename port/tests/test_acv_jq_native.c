@@ -11,6 +11,8 @@
 /* Host runtime symbols expected by acv_jq_native.c */
 uint8_t* vm_base = NULL;
 uint32_t g_gcm_park_ea = 0;
+uint32_t g_gcm_park_sync_req = 0;
+uint32_t g_gcm_park_synced = 0;
 
 static uint8_t s_guest_mem[0x01A40000u];
 
@@ -43,12 +45,14 @@ static void fake_edge_job(spu_context* ctx)
     const unsigned pos = s_order_count++;
     assert(pos < 512u);
     s_order_log[pos] = tag;
-    /* Verify RSX-parked detection while holding the ring transaction lock */
+    /* Verify RSX-parked demand-sync handshake while holding the ring transaction lock */
     if (tag == 42u) {
+        __atomic_store_n(&g_gcm_park_synced, hole, __ATOMIC_RELEASE);
         __atomic_store_n(&g_gcm_park_ea, hole, __ATOMIC_RELEASE);
         assert(acv_jqn_rsx_parked(ctx) == 1);
         s_parked_seen = 1;
         __atomic_store_n(&g_gcm_park_ea, hole + 0x100u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_gcm_park_synced, 0u, __ATOMIC_RELEASE);
         assert(acv_jqn_rsx_parked(ctx) == 0);
         s_unparked_seen = 1;
         __atomic_store_n(&g_gcm_park_ea, 0u, __ATOMIC_RELEASE);

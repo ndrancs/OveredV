@@ -120,8 +120,12 @@ struct SaveProfileInfo {
     std::string world_account; // Validated bound callsign; empty for legacy markers.
     std::string world_host;    // Lowercase bound World host; empty for legacy markers.
     bool        world_synced = false; // True if profile has joined World Mode (marker or world_backups/)
-    uint32_t    money_au = 0;         // In-game Au from GPROG.DAT (0x27768)
-    float       playtime_sec = 0.0f;  // In-game playtime seconds from GPROG.DAT (0x27770)
+    bool        gprog_world_bound = false; // True if GPROG.DAT sync_ts (0x1D028) != 0
+    uint32_t    money_au = 0;         // Effective Au shown in UI (online block for bound World saves, else offline)
+    float       playtime_sec = 0.0f;  // Effective playtime seconds shown in UI
+    std::string online_pilot_name;    // Online pilot name decoded from GPROG.DAT (0x074B0)
+    uint32_t    online_money_au = 0;  // Online Au from GPROG.DAT (0x074F0)
+    float       online_playtime_sec = 0.0f; // Online playtime seconds from GPROG.DAT (0x074F8)
     uint32_t    file_count = 0;
     uint64_t    total_bytes = 0;
     std::time_t mtime = 0;
@@ -253,6 +257,8 @@ struct WorldSaveGuardResult {
     std::string existing_world_profile_id;
     std::string existing_world_profile_name;
     bool active_profile_has_save = false;
+    bool existing_world_has_save = false;
+    bool server_record_known_found = false;
 };
 
 // Display-only badge and atomic, validated marker persistence (empty fields preserve bindings).
@@ -274,8 +280,15 @@ std::string world_profile_id_for(const std::string& account, const std::string& 
 // without mutating "default" or any existing local save.
 bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_profile_id = "",
                                    std::string* out_id = nullptr, std::string* err = nullptr);
+// Prepare an isolated World slot seeded from src_profile_id for a clean offline->online upload
+// after the user has explicitly reset their server World record. Never mutates src_profile_id;
+// backs up any existing World slot first, clears GPROG.DAT sync_ts (0x1D028) ONLY on the new
+// World slot copy, and mirrors online pilot/Au into the offline block if offline is blank.
+bool prepare_world_slot_for_force_upload(LauncherConfig& cfg, const std::string& src_profile_id,
+                                         std::string* out_id = nullptr, std::string* err = nullptr);
 // Pure launch decision: foreign, bound, duplicate, legacy, server overwrite, first bind.
-WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg);
+WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg,
+                                                      bool server_record_known_found = false);
 
 // Strict validation for custom profile names:
 // 1..32 chars, [A-Za-z0-9_-], cannot start with '-' or '_', cannot be "default"
@@ -388,8 +401,24 @@ int effective_reticle_opacity(const LauncherConfig& cfg);
 // Loads acv_launcher.ini if present and scans save profiles.
 void config_init(LauncherConfig& cfg, const char* base_savedata_dir);
 
-// Decode ACV pilot name (0x27728, UTF-16BE), Au (0x27768, BE u32), and playtime (0x27770, BE f32)
+struct GprogSaveSummary {
+    bool        valid = false;
+    bool        world_bound = false;     // sync_ts @ 0x1D028 != 0
+    uint64_t    sync_ts = 0;
+    std::string offline_pilot;           // 0x27728 (UTF-16BE)
+    uint32_t    offline_au = 0;          // 0x27768 (BE u32)
+    float       offline_playtime = 0.0f; // 0x27770 (BE f32)
+    std::string online_pilot;            // 0x074B0 (UTF-16BE)
+    uint32_t    online_au = 0;           // 0x074F0 (BE u32)
+    float       online_playtime = 0.0f;  // 0x074F8 (BE f32)
+};
+
+// Decode both offline (0x27728) and online (0x074B0) pilot blocks + World sync timestamp (0x1D028)
 // from <profile_dir>/BLUS30516GAMEDAT0C8/GPROG.DAT without following symlinks.
+bool read_gprog_save_summary(const std::string& profile_dir, GprogSaveSummary& out);
+
+// Decode ACV pilot name, Au, and playtime from GPROG.DAT (prefers online block when World-bound
+// and offline block is blank or behind online playtime).
 bool read_gprog_pilot_info(const std::string& profile_dir, std::string& pilot_name,
                            uint32_t& money_au, float& playtime_sec);
 
@@ -415,6 +444,26 @@ bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err
 // <gamedata>/backups/default_pre_reset_<timestamp>/ first when backup_first is true).
 bool profile_reset_default(LauncherConfig& cfg, bool backup_first = true,
                            std::string* backup_path_out = nullptr, std::string* err = nullptr);
+
+struct Rpcs3SaveCandidate {
+    std::string savedata_root; // directory containing BLUS30516GAMEDAT0C8/
+    std::string pilot_name;
+    uint32_t    money_au = 0;
+    float       playtime_sec = 0.0f;
+    bool        has_paint = false;
+};
+
+// Discover existing ACV (BLUS30516GAMEDAT0C8) saves in RPCS3 installations
+// (RPCS3_DIR, acv_paths.env, standard Linux/Flatpak/EmuDeck/Windows paths).
+std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg);
+
+// Import an RPCS3 save (both BLUS30516GAMEDAT0C8 and sibling BLUS30516PAINT014 if present)
+// into a fresh isolated profile (never overwrites existing profiles).
+bool import_rpcs3_save_profile(LauncherConfig& cfg,
+                               const std::string& src_savedata_root,
+                               const std::string& dst_name,
+                               std::string* created_id_out = nullptr,
+                               std::string* err = nullptr);
 
 // Custom Control Scheme management (3 built-in presets + up to 16 user schemes).
 bool validate_control_scheme_name(const std::string& name, std::string* err = nullptr);

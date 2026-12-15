@@ -32,6 +32,9 @@
 
 #define ACV_UI_MAX_BUFFERS 4
 #define ACV_UI_MAX_VERTS   (16384 * 6) /* 16,384 quads per frame */
+#define ACV_UI_MAX_TEX     64          /* slot 0 = SDF font atlas, 1..63 = RGBA8 images */
+#define ACV_UI_MAX_RUNS    512
+#define ACV_UI_MAX_SCISSOR 16
 #define ACV_UI_ATLAS_W     512
 #define ACV_UI_ATLAS_H     256
 #define ACV_UI_WHITE_U     (504.0f / 512.0f)
@@ -44,6 +47,24 @@ typedef struct {
     float r, g, b, a;
 } AcvUiVert;
 
+typedef struct {
+    ID3D12Resource* tex;
+    ID3D12Resource* up;
+    unsigned        w;
+    unsigned        h;
+    UINT            row_pitch;
+    int             in_use;
+    int             dirty;
+    int             state_is_srv;
+} AcvUiTexSlot;
+
+typedef struct {
+    uint32_t   start;
+    uint32_t   count;
+    int        tex_id;
+    D3D12_RECT scissor;
+} AcvUiRun;
+
 struct AcvUiDraw {
     ID3D12Device*              dev;
     ID3D12CommandQueue*        queue;
@@ -52,15 +73,19 @@ struct AcvUiDraw {
     ID3D12RootSignature*       rs;
     ID3D12PipelineState*       pso_rgba8;
     ID3D12PipelineState*       pso_fp16;
+    ID3D12PipelineState*       pso_tex_rgba8;
+    ID3D12PipelineState*       pso_tex_fp16;
 
     ID3D12DescriptorHeap*      rtv_heap;
     UINT                       rtv_inc;
     ID3D12Resource*            rt_seen[ACV_UI_MAX_BUFFERS];
 
     ID3D12DescriptorHeap*      srv_heap;
+    UINT                       srv_inc;
     ID3D12Resource*            font_tex;
     ID3D12Resource*            font_up;
     int                        font_uploaded;
+    AcvUiTexSlot               tex[ACV_UI_MAX_TEX];
 
     ID3D12CommandAllocator*    alloc[ACV_UI_MAX_BUFFERS];
     ID3D12GraphicsCommandList* cl;
@@ -75,6 +100,10 @@ struct AcvUiDraw {
     /* Current frame staging (CPU-side before copying into slot slice) */
     AcvUiVert*                 cpu_verts;
     uint32_t                   vert_n;
+    AcvUiRun                   runs[ACV_UI_MAX_RUNS];
+    uint32_t                   run_n;
+    D3D12_RECT                 scissor_stack[ACV_UI_MAX_SCISSOR];
+    int                        scissor_sp;
     unsigned                   cur_w, cur_h;
 };
 
@@ -100,13 +129,41 @@ static const char s_ui_ps[] =
     "    return (c <= 0.04045) ? (c / 12.92) : pow(max((c + 0.055) / 1.055, 0.0), 2.4);\n"
     "}\n"
     "float4 main(PSIn i) : SV_Target {\n"
-    "    float d = atlas.SampleLevel(smp, i.uv, 0);\n"
-    "    float w = clamp(fwidth(d) * 0.65, 0.014, 0.24);\n"
-    "    float cov = smoothstep(0.502 - w, 0.502 + w, d);\n"
+    "    float2 du = ddx(i.uv) * 0.25;\n"
+    "    float2 dv = ddy(i.uv) * 0.25;\n"
+    "    float d = 0.25 * (\n"
+    "        atlas.SampleLevel(smp, i.uv + du * 0.5 + dv * 1.5, 0) +\n"
+    "        atlas.SampleLevel(smp, i.uv - du * 0.5 - dv * 1.5, 0) +\n"
+    "        atlas.SampleLevel(smp, i.uv + du * 1.5 - dv * 0.5, 0) +\n"
+    "        atlas.SampleLevel(smp, i.uv - du * 1.5 + dv * 0.5, 0));\n"
+    "    float w = clamp(fwidth(d) * 0.96, 0.048, 0.28);\n"
+    "    float cov = (d > 0.995) ? 1.0 : smoothstep(0.500 - w, 0.500 + w, d);\n"
     "    float3 rgb = i.col.rgb;\n"
     "    if (hdr_mode > 1.5) rgb = srgb_to_lin(rgb) * ui_scale;\n"
     "    else if (hdr_mode > 0.5) rgb = pow(max(rgb, 0.0), 2.2) * ui_scale;\n"
     "    return float4(rgb, i.col.a * cov);\n"
+    "}\n";
+
+static const char s_ui_tex_ps[] =
+    "Texture2D<float4> img : register(t0);\n"
+    "SamplerState smp : register(s0);\n"
+    "cbuffer UiCB : register(b0) { float2 inv_size; float ui_scale; float hdr_mode; };\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float3 srgb_to_lin(float3 c) {\n"
+    "    return (c <= 0.04045) ? (c / 12.92) : pow(max((c + 0.055) / 1.055, 0.0), 2.4);\n"
+    "}\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    float2 du = ddx(i.uv) * 0.35;\n"
+    "    float2 dv = ddy(i.uv) * 0.35;\n"
+    "    float4 s = 0.25 * (\n"
+    "        img.SampleLevel(smp, i.uv + du * 0.375 + dv * 0.875, 0) +\n"
+    "        img.SampleLevel(smp, i.uv - du * 0.375 - dv * 0.875, 0) +\n"
+    "        img.SampleLevel(smp, i.uv + du * 0.875 - dv * 0.375, 0) +\n"
+    "        img.SampleLevel(smp, i.uv - du * 0.875 + dv * 0.375, 0)) * i.col;\n"
+    "    float3 rgb = s.rgb;\n"
+    "    if (hdr_mode > 1.5) rgb = srgb_to_lin(rgb) * ui_scale;\n"
+    "    else if (hdr_mode > 0.5) rgb = pow(max(rgb, 0.0), 2.2) * ui_scale;\n"
+    "    return float4(rgb, s.a);\n"
     "}\n";
 
 static int acv_ui_wait_fence(AcvUiDraw* ui, uint64_t val, DWORD timeout_ms)
@@ -128,12 +185,43 @@ static void acv_ui_unpack_rgba(uint32_t rgba, float out[4])
     out[3] = (float)((rgba >>  0) & 0xFFu) / 255.0f;
 }
 
-static void acv_ui_push_quad(AcvUiDraw* ui,
-                             float x0, float y0, float x1, float y1,
-                             float u0, float v0, float u1, float v1,
-                             const float ct[4], const float cb[4])
+static D3D12_RECT acv_ui_cur_scissor(const AcvUiDraw* ui)
 {
-    if (!ui || !ui->cpu_verts || ui->vert_n + 6 > ACV_UI_MAX_VERTS) return;
+    if (ui && ui->scissor_sp > 0) return ui->scissor_stack[ui->scissor_sp - 1];
+    D3D12_RECT r = { 0, 0, (LONG)(ui ? ui->cur_w : 1280u), (LONG)(ui ? ui->cur_h : 720u) };
+    return r;
+}
+
+static int acv_ui_reserve_run(AcvUiDraw* ui, int tex_id, uint32_t add_verts)
+{
+    if (!ui || !ui->cpu_verts || ui->vert_n + add_verts > ACV_UI_MAX_VERTS) return 0;
+    const D3D12_RECT sc = acv_ui_cur_scissor(ui);
+    if (sc.right <= sc.left || sc.bottom <= sc.top) return 0;
+    if (ui->run_n > 0) {
+        AcvUiRun* cur = &ui->runs[ui->run_n - 1];
+        if (cur->tex_id == tex_id &&
+            cur->scissor.left == sc.left && cur->scissor.top == sc.top &&
+            cur->scissor.right == sc.right && cur->scissor.bottom == sc.bottom &&
+            cur->start + cur->count == ui->vert_n) {
+            cur->count += add_verts;
+            return 1;
+        }
+    }
+    if (ui->run_n >= ACV_UI_MAX_RUNS) return 0;
+    AcvUiRun* r = &ui->runs[ui->run_n++];
+    r->start = ui->vert_n;
+    r->count = add_verts;
+    r->tex_id = tex_id;
+    r->scissor = sc;
+    return 1;
+}
+
+static void acv_ui_push_quad_tex(AcvUiDraw* ui, int tex_id,
+                                 float x0, float y0, float x1, float y1,
+                                 float u0, float v0, float u1, float v1,
+                                 const float ct[4], const float cb[4])
+{
+    if (!acv_ui_reserve_run(ui, tex_id, 6)) return;
     AcvUiVert* v = &ui->cpu_verts[ui->vert_n];
     v[0] = (AcvUiVert){ x0, y0, u0, v0, ct[0], ct[1], ct[2], ct[3] };
     v[1] = (AcvUiVert){ x1, y0, u1, v0, ct[0], ct[1], ct[2], ct[3] };
@@ -144,15 +232,28 @@ static void acv_ui_push_quad(AcvUiDraw* ui,
     ui->vert_n += 6;
 }
 
+static void acv_ui_push_quad(AcvUiDraw* ui,
+                             float x0, float y0, float x1, float y1,
+                             float u0, float v0, float u1, float v1,
+                             const float ct[4], const float cb[4])
+{
+    acv_ui_push_quad_tex(ui, 0, x0, y0, x1, y1, u0, v0, u1, v1, ct, cb);
+}
+
 static int acv_ui_build_pipelines(AcvUiDraw* ui)
 {
-    ID3DBlob *vb = NULL, *pb = NULL, *rsb = NULL, *err = NULL;
+    ID3DBlob *vb = NULL, *pb = NULL, *pb_tex = NULL, *rsb = NULL, *err = NULL;
     HRESULT hr = D3DCompile(s_ui_vs, sizeof(s_ui_vs) - 1, "acv_ui_vs", NULL, NULL,
                             "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vb, &err);
     if (SUCCEEDED(hr)) {
         if (err) { err->lpVtbl->Release(err); err = NULL; }
         hr = D3DCompile(s_ui_ps, sizeof(s_ui_ps) - 1, "acv_ui_ps", NULL, NULL,
                         "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb, &err);
+    }
+    if (SUCCEEDED(hr)) {
+        if (err) { err->lpVtbl->Release(err); err = NULL; }
+        hr = D3DCompile(s_ui_tex_ps, sizeof(s_ui_tex_ps) - 1, "acv_ui_tex_ps", NULL, NULL,
+                        "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb_tex, &err);
     }
     if (FAILED(hr)) {
         fprintf(stderr, "[ACV-UI] shader compile failed: %s\n",
@@ -237,8 +338,22 @@ static int acv_ui_build_pipelines(AcvUiDraw* ui)
         ui->pso_fp16 = NULL;
     }
 
+    pd.PS.pShaderBytecode = pb_tex->lpVtbl->GetBufferPointer(pb_tex);
+    pd.PS.BytecodeLength  = pb_tex->lpVtbl->GetBufferSize(pb_tex);
+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    hr = ui->dev->lpVtbl->CreateGraphicsPipelineState(ui->dev, &pd,
+        &IID_ID3D12PipelineState, (void**)&ui->pso_tex_rgba8);
+    if (FAILED(hr)) goto fail;
+
+    pd.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (FAILED(ui->dev->lpVtbl->CreateGraphicsPipelineState(ui->dev, &pd,
+            &IID_ID3D12PipelineState, (void**)&ui->pso_tex_fp16))) {
+        ui->pso_tex_fp16 = NULL;
+    }
+
     vb->lpVtbl->Release(vb);
     pb->lpVtbl->Release(pb);
+    pb_tex->lpVtbl->Release(pb_tex);
     rsb->lpVtbl->Release(rsb);
     if (err) err->lpVtbl->Release(err);
     return 1;
@@ -246,6 +361,7 @@ static int acv_ui_build_pipelines(AcvUiDraw* ui)
 fail:
     if (vb) vb->lpVtbl->Release(vb);
     if (pb) pb->lpVtbl->Release(pb);
+    if (pb_tex) pb_tex->lpVtbl->Release(pb_tex);
     if (rsb) rsb->lpVtbl->Release(rsb);
     if (err) err->lpVtbl->Release(err);
     return 0;
@@ -329,12 +445,14 @@ static int acv_ui_build_font_atlas(AcvUiDraw* ui)
 
     D3D12_DESCRIPTOR_HEAP_DESC shd;
     memset(&shd, 0, sizeof shd);
-    shd.NumDescriptors = 1;
+    shd.NumDescriptors = ACV_UI_MAX_TEX;
     shd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(ui->dev->lpVtbl->CreateDescriptorHeap(ui->dev, &shd,
             &IID_ID3D12DescriptorHeap, (void**)&ui->srv_heap)))
         return 0;
+    ui->srv_inc = ui->dev->lpVtbl->GetDescriptorHandleIncrementSize(
+        ui->dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     D3D12_SHADER_RESOURCE_VIEW_DESC sv;
     memset(&sv, 0, sizeof sv);
@@ -435,10 +553,16 @@ void acv_ui_destroy(AcvUiDraw* ui)
             if (ui->vb_mapped) ui->vb->lpVtbl->Unmap(ui->vb, 0, NULL);
             ui->vb->lpVtbl->Release(ui->vb);
         }
+        for (int i = 1; i < ACV_UI_MAX_TEX; i++) {
+            if (ui->tex[i].up)  ui->tex[i].up->lpVtbl->Release(ui->tex[i].up);
+            if (ui->tex[i].tex) ui->tex[i].tex->lpVtbl->Release(ui->tex[i].tex);
+        }
         if (ui->font_up)   ui->font_up->lpVtbl->Release(ui->font_up);
         if (ui->font_tex)  ui->font_tex->lpVtbl->Release(ui->font_tex);
         if (ui->srv_heap)  ui->srv_heap->lpVtbl->Release(ui->srv_heap);
         if (ui->rtv_heap)  ui->rtv_heap->lpVtbl->Release(ui->rtv_heap);
+        if (ui->pso_tex_fp16)  ui->pso_tex_fp16->lpVtbl->Release(ui->pso_tex_fp16);
+        if (ui->pso_tex_rgba8) ui->pso_tex_rgba8->lpVtbl->Release(ui->pso_tex_rgba8);
         if (ui->pso_fp16)  ui->pso_fp16->lpVtbl->Release(ui->pso_fp16);
         if (ui->pso_rgba8) ui->pso_rgba8->lpVtbl->Release(ui->pso_rgba8);
         if (ui->rs)        ui->rs->lpVtbl->Release(ui->rs);
@@ -456,8 +580,152 @@ void acv_ui_begin(AcvUiDraw* ui, unsigned win_w, unsigned win_h)
 {
     if (!ui) return;
     ui->vert_n = 0;
+    ui->run_n = 0;
     ui->cur_w = win_w ? win_w : 1280u;
     ui->cur_h = win_h ? win_h : 720u;
+    ui->scissor_stack[0] = (D3D12_RECT){ 0, 0, (LONG)ui->cur_w, (LONG)ui->cur_h };
+    ui->scissor_sp = 1;
+}
+
+void acv_ui_scissor_push(AcvUiDraw* ui, int x, int y, int w, int h)
+{
+    if (!ui || ui->scissor_sp >= ACV_UI_MAX_SCISSOR) return;
+    const D3D12_RECT parent = acv_ui_cur_scissor(ui);
+    LONG l = (LONG)x;
+    LONG t = (LONG)y;
+    LONG r = (LONG)(x + (w > 0 ? w : 0));
+    LONG b = (LONG)(y + (h > 0 ? h : 0));
+    if (l < parent.left)   l = parent.left;
+    if (t < parent.top)    t = parent.top;
+    if (r > parent.right)  r = parent.right;
+    if (b > parent.bottom) b = parent.bottom;
+    if (r < l) r = l;
+    if (b < t) b = t;
+    ui->scissor_stack[ui->scissor_sp++] = (D3D12_RECT){ l, t, r, b };
+}
+
+void acv_ui_scissor_pop(AcvUiDraw* ui)
+{
+    if (!ui || ui->scissor_sp <= 1) return;
+    ui->scissor_sp--;
+}
+
+int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
+                            const uint8_t* rgba)
+{
+    if (!ui || !ui->dev || !ui->srv_heap || !rgba || w == 0 || h == 0 || w > 4096 || h > 4096)
+        return 0;
+
+    int idx = slot;
+    if (idx < 0) {
+        for (int i = 1; i < ACV_UI_MAX_TEX; i++) {
+            if (!ui->tex[i].in_use) { idx = i; break; }
+        }
+        if (idx <= 0) return 0;
+    } else if (idx == 0 || idx >= ACV_UI_MAX_TEX) {
+        return 0;
+    }
+
+    AcvUiTexSlot* ts = &ui->tex[idx];
+    const UINT row_pitch = ((w * 4u) + 255u) & ~255u;
+
+    /* Ensure any prior GPU command list referencing this slot has retired before
+     * modifying its upload staging buffer or recreating the texture resource. */
+    if (ui->fence_seq > 0 && ts->in_use) {
+        if (!acv_ui_wait_fence(ui, ui->fence_seq, 5000)) return 0;
+    }
+
+    if (!ts->tex || !ts->up || ts->w != w || ts->h != h) {
+        if (ts->up)  { ts->up->lpVtbl->Release(ts->up);   ts->up = NULL; }
+        if (ts->tex) { ts->tex->lpVtbl->Release(ts->tex); ts->tex = NULL; }
+        ts->state_is_srv = 0;
+
+        D3D12_HEAP_PROPERTIES hp;
+        memset(&hp, 0, sizeof hp);
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td;
+        memset(&td, 0, sizeof td);
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = w;
+        td.Height = h;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        if (FAILED(ui->dev->lpVtbl->CreateCommittedResource(ui->dev, &hp, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&ts->tex))) {
+            ts->in_use = 0;
+            return 0;
+        }
+
+        D3D12_HEAP_PROPERTIES hu;
+        memset(&hu, 0, sizeof hu);
+        hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd;
+        memset(&bd, 0, sizeof bd);
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = (UINT64)row_pitch * h;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(ui->dev->lpVtbl->CreateCommittedResource(ui->dev, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&ts->up))) {
+            ts->tex->lpVtbl->Release(ts->tex);
+            ts->tex = NULL;
+            ts->in_use = 0;
+            return 0;
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv;
+        memset(&sv, 0, sizeof sv);
+        sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE sh;
+        ui->srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(ui->srv_heap, &sh);
+        sh.ptr += (SIZE_T)idx * ui->srv_inc;
+        ui->dev->lpVtbl->CreateShaderResourceView(ui->dev, ts->tex, &sv, sh);
+
+        ts->w = w;
+        ts->h = h;
+        ts->row_pitch = row_pitch;
+    }
+
+    void* mp = NULL;
+    D3D12_RANGE nr = { 0, 0 };
+    if (FAILED(ts->up->lpVtbl->Map(ts->up, 0, &nr, &mp)) || !mp) return 0;
+    for (unsigned y = 0; y < h; y++) {
+        memcpy((uint8_t*)mp + (size_t)y * row_pitch,
+               rgba + (size_t)y * (size_t)w * 4u, (size_t)w * 4u);
+    }
+    ts->up->lpVtbl->Unmap(ts->up, 0, NULL);
+    ts->in_use = 1;
+    ts->dirty = 1;
+    return idx;
+}
+
+void acv_ui_tex_free(AcvUiDraw* ui, int slot)
+{
+    if (!ui || slot <= 0 || slot >= ACV_UI_MAX_TEX) return;
+    AcvUiTexSlot* ts = &ui->tex[slot];
+    if (!ts->in_use && !ts->tex && !ts->up) return;
+    if (ui->fence_seq > 0) acv_ui_wait_fence(ui, ui->fence_seq, 5000);
+    if (ts->up)  { ts->up->lpVtbl->Release(ts->up);   ts->up = NULL; }
+    if (ts->tex) { ts->tex->lpVtbl->Release(ts->tex); ts->tex = NULL; }
+    memset(ts, 0, sizeof *ts);
+}
+
+void acv_ui_image(AcvUiDraw* ui, int tex_id, float x, float y, float w, float h,
+                  float u0, float v0, float u1, float v1, uint32_t tint_rgba)
+{
+    if (!ui || tex_id <= 0 || tex_id >= ACV_UI_MAX_TEX || !ui->tex[tex_id].in_use) return;
+    float c[4];
+    acv_ui_unpack_rgba(tint_rgba, c);
+    acv_ui_push_quad_tex(ui, tex_id, x, y, x + w, y + h, u0, v0, u1, v1, c, c);
 }
 
 void acv_ui_rect(AcvUiDraw* ui, float x, float y, float w, float h, uint32_t rgba)
@@ -481,7 +749,7 @@ void acv_ui_rect_grad_v(AcvUiDraw* ui, float x, float y, float w, float h,
 void acv_ui_rect_grad_h(AcvUiDraw* ui, float x, float y, float w, float h,
                         uint32_t left_rgba, uint32_t right_rgba)
 {
-    if (!ui || !ui->cpu_verts || ui->vert_n + 6 > ACV_UI_MAX_VERTS) return;
+    if (!acv_ui_reserve_run(ui, 0, 6)) return;
     float cl[4], cr[4];
     acv_ui_unpack_rgba(left_rgba, cl);
     acv_ui_unpack_rgba(right_rgba, cr);
@@ -500,7 +768,7 @@ void acv_ui_rect_grad_h(AcvUiDraw* ui, float x, float y, float w, float h,
 void acv_ui_tri(AcvUiDraw* ui, float x0, float y0, float x1, float y1,
                 float x2, float y2, uint32_t rgba)
 {
-    if (!ui || !ui->cpu_verts || ui->vert_n + 3 > ACV_UI_MAX_VERTS) return;
+    if (!acv_ui_reserve_run(ui, 0, 3)) return;
     float c[4];
     acv_ui_unpack_rgba(rgba, c);
     const float u = ACV_UI_WHITE_U, v = ACV_UI_WHITE_V;
@@ -514,24 +782,45 @@ void acv_ui_tri(AcvUiDraw* ui, float x0, float y0, float x1, float y1,
 void acv_ui_line(AcvUiDraw* ui, float x0, float y0, float x1, float y1,
                  float thickness, uint32_t rgba)
 {
-    if (!ui || !ui->cpu_verts || ui->vert_n + 6 > ACV_UI_MAX_VERTS || thickness <= 0.0f) return;
+    if (!ui || thickness <= 0.0f) return;
     const float dx = x1 - x0;
     const float dy = y1 - y0;
     const float len = sqrtf(dx * dx + dy * dy);
     if (len < 1e-4f) return;
-    const float nx = (-dy / len) * (thickness * 0.5f);
-    const float ny = ( dx / len) * (thickness * 0.5f);
+    /* 3-strip analytical anti-aliased line: solid core + 1.25px feathered alpha fringes. */
+    if (!acv_ui_reserve_run(ui, 0, 18)) return;
+    const float ux = -dy / len;
+    const float uy =  dx / len;
+    const float core_half = (thickness > 1.0f) ? (thickness * 0.5f - 0.35f) : (thickness * 0.35f);
+    const float aa_half   = core_half + 1.25f;
+    const float nx0 = ux * core_half, ny0 = uy * core_half;
+    const float nx1 = ux * aa_half,   ny1 = uy * aa_half;
     float c[4];
     acv_ui_unpack_rgba(rgba, c);
     const float u = ACV_UI_WHITE_U, v = ACV_UI_WHITE_V;
     AcvUiVert* out = &ui->cpu_verts[ui->vert_n];
-    out[0] = (AcvUiVert){ x0 + nx, y0 + ny, u, v, c[0], c[1], c[2], c[3] };
-    out[1] = (AcvUiVert){ x1 + nx, y1 + ny, u, v, c[0], c[1], c[2], c[3] };
-    out[2] = (AcvUiVert){ x1 - nx, y1 - ny, u, v, c[0], c[1], c[2], c[3] };
-    out[3] = (AcvUiVert){ x0 + nx, y0 + ny, u, v, c[0], c[1], c[2], c[3] };
-    out[4] = (AcvUiVert){ x1 - nx, y1 - ny, u, v, c[0], c[1], c[2], c[3] };
-    out[5] = (AcvUiVert){ x0 - nx, y0 - ny, u, v, c[0], c[1], c[2], c[3] };
-    ui->vert_n += 6;
+    /* Outer positive fringe (alpha 0 -> c[3]) */
+    out[0]  = (AcvUiVert){ x0 + nx1, y0 + ny1, u, v, c[0], c[1], c[2], 0.0f };
+    out[1]  = (AcvUiVert){ x1 + nx1, y1 + ny1, u, v, c[0], c[1], c[2], 0.0f };
+    out[2]  = (AcvUiVert){ x1 + nx0, y1 + ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[3]  = (AcvUiVert){ x0 + nx1, y0 + ny1, u, v, c[0], c[1], c[2], 0.0f };
+    out[4]  = (AcvUiVert){ x1 + nx0, y1 + ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[5]  = (AcvUiVert){ x0 + nx0, y0 + ny0, u, v, c[0], c[1], c[2], c[3] };
+    /* Solid core */
+    out[6]  = (AcvUiVert){ x0 + nx0, y0 + ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[7]  = (AcvUiVert){ x1 + nx0, y1 + ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[8]  = (AcvUiVert){ x1 - nx0, y1 - ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[9]  = (AcvUiVert){ x0 + nx0, y0 + ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[10] = (AcvUiVert){ x1 - nx0, y1 - ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[11] = (AcvUiVert){ x0 - nx0, y0 - ny0, u, v, c[0], c[1], c[2], c[3] };
+    /* Outer negative fringe (c[3] -> alpha 0) */
+    out[12] = (AcvUiVert){ x0 - nx0, y0 - ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[13] = (AcvUiVert){ x1 - nx0, y1 - ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[14] = (AcvUiVert){ x1 - nx1, y1 - ny1, u, v, c[0], c[1], c[2], 0.0f };
+    out[15] = (AcvUiVert){ x0 - nx0, y0 - ny0, u, v, c[0], c[1], c[2], c[3] };
+    out[16] = (AcvUiVert){ x1 - nx1, y1 - ny1, u, v, c[0], c[1], c[2], 0.0f };
+    out[17] = (AcvUiVert){ x0 - nx1, y0 - ny1, u, v, c[0], c[1], c[2], 0.0f };
+    ui->vert_n += 18;
 }
 
 void acv_ui_border(AcvUiDraw* ui, float x, float y, float w, float h,
@@ -670,6 +959,46 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
         uploading_font = 1;
     }
 
+    int uploaded_tex[ACV_UI_MAX_TEX];
+    int uploaded_tex_n = 0;
+    for (int i = 1; i < ACV_UI_MAX_TEX; i++) {
+        AcvUiTexSlot* ts = &ui->tex[i];
+        if (!ts->in_use || !ts->dirty || !ts->tex || !ts->up) continue;
+        if (ts->state_is_srv) {
+            D3D12_RESOURCE_BARRIER tb;
+            memset(&tb, 0, sizeof tb);
+            tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            tb.Transition.pResource = ts->tex;
+            tb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            tb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &tb);
+        }
+        D3D12_TEXTURE_COPY_LOCATION dloc, sloc;
+        memset(&dloc, 0, sizeof dloc);
+        memset(&sloc, 0, sizeof sloc);
+        dloc.pResource = ts->tex;
+        dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        sloc.pResource = ts->up;
+        sloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        sloc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sloc.PlacedFootprint.Footprint.Width = ts->w;
+        sloc.PlacedFootprint.Footprint.Height = ts->h;
+        sloc.PlacedFootprint.Footprint.Depth = 1;
+        sloc.PlacedFootprint.Footprint.RowPitch = ts->row_pitch;
+        ui->cl->lpVtbl->CopyTextureRegion(ui->cl, &dloc, 0, 0, 0, &sloc, NULL);
+
+        D3D12_RESOURCE_BARRIER tb;
+        memset(&tb, 0, sizeof tb);
+        tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        tb.Transition.pResource = ts->tex;
+        tb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        tb.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &tb);
+        uploaded_tex[uploaded_tex_n++] = i;
+    }
+
     D3D12_RESOURCE_BARRIER br;
     memset(&br, 0, sizeof br);
     br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -680,9 +1009,10 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
     ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
 
     const unsigned fmt = rsx_d3d12_back_buffer_format();
-    ID3D12PipelineState* pso = (fmt == (unsigned)DXGI_FORMAT_R16G16B16A16_FLOAT)
-                             ? ui->pso_fp16 : ui->pso_rgba8;
-    if (!pso) {
+    const int is_fp16 = (fmt == (unsigned)DXGI_FORMAT_R16G16B16A16_FLOAT);
+    ID3D12PipelineState* pso_sdf = is_fp16 ? ui->pso_fp16 : ui->pso_rgba8;
+    ID3D12PipelineState* pso_tex = is_fp16 ? ui->pso_tex_fp16 : ui->pso_tex_rgba8;
+    if (!pso_sdf) {
         br.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         br.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
@@ -700,17 +1030,11 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
     };
 
     const D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)win_w, (float)win_h, 0.0f, 1.0f };
-    const D3D12_RECT sc = { 0, 0, (LONG)win_w, (LONG)win_h };
     ui->cl->lpVtbl->OMSetRenderTargets(ui->cl, 1, &rtv, FALSE, NULL);
     ui->cl->lpVtbl->RSSetViewports(ui->cl, 1, &vp);
-    ui->cl->lpVtbl->RSSetScissorRects(ui->cl, 1, &sc);
     ui->cl->lpVtbl->SetGraphicsRootSignature(ui->cl, ui->rs);
-    ui->cl->lpVtbl->SetPipelineState(ui->cl, pso);
     ui->cl->lpVtbl->SetDescriptorHeaps(ui->cl, 1, &ui->srv_heap);
     ui->cl->lpVtbl->SetGraphicsRoot32BitConstants(ui->cl, 0, 4, cb, 0);
-    D3D12_GPU_DESCRIPTOR_HANDLE gh;
-    ui->srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(ui->srv_heap, &gh);
-    ui->cl->lpVtbl->SetGraphicsRootDescriptorTable(ui->cl, 1, gh);
 
     D3D12_VERTEX_BUFFER_VIEW vbv;
     vbv.BufferLocation = ui->vb->lpVtbl->GetGPUVirtualAddress(ui->vb)
@@ -719,7 +1043,37 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
     vbv.StrideInBytes = (UINT)sizeof(AcvUiVert);
     ui->cl->lpVtbl->IASetVertexBuffers(ui->cl, 0, 1, &vbv);
     ui->cl->lpVtbl->IASetPrimitiveTopology(ui->cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ui->cl->lpVtbl->DrawInstanced(ui->cl, ui->vert_n, 1, 0, 0);
+
+    D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
+    ui->srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(ui->srv_heap, &gh_base);
+
+    ID3D12PipelineState* bound_pso = NULL;
+    int bound_tex = -1;
+    D3D12_RECT bound_sc = { -1, -1, -1, -1 };
+    for (uint32_t ri = 0; ri < ui->run_n; ri++) {
+        const AcvUiRun* run = &ui->runs[ri];
+        if (run->count == 0 ||
+            run->scissor.right <= run->scissor.left ||
+            run->scissor.bottom <= run->scissor.top) continue;
+        ID3D12PipelineState* want_pso = (run->tex_id > 0) ? pso_tex : pso_sdf;
+        if (!want_pso) continue;
+        if (want_pso != bound_pso) {
+            ui->cl->lpVtbl->SetPipelineState(ui->cl, want_pso);
+            bound_pso = want_pso;
+        }
+        if (run->tex_id != bound_tex) {
+            D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
+            gh.ptr += (UINT64)(unsigned)run->tex_id * ui->srv_inc;
+            ui->cl->lpVtbl->SetGraphicsRootDescriptorTable(ui->cl, 1, gh);
+            bound_tex = run->tex_id;
+        }
+        if (run->scissor.left != bound_sc.left || run->scissor.top != bound_sc.top ||
+            run->scissor.right != bound_sc.right || run->scissor.bottom != bound_sc.bottom) {
+            ui->cl->lpVtbl->RSSetScissorRects(ui->cl, 1, &run->scissor);
+            bound_sc = run->scissor;
+        }
+        ui->cl->lpVtbl->DrawInstanced(ui->cl, run->count, 1, run->start, 0);
+    }
 
     br.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     br.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -729,6 +1083,11 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
         ID3D12CommandList* lists[1] = { (ID3D12CommandList*)ui->cl };
         ui->queue->lpVtbl->ExecuteCommandLists(ui->queue, 1, lists);
         if (uploading_font) ui->font_uploaded = 1;
+        for (int k = 0; k < uploaded_tex_n; k++) {
+            int ti = uploaded_tex[k];
+            ui->tex[ti].dirty = 0;
+            ui->tex[ti].state_is_srv = 1;
+        }
         const uint64_t next_seq = ui->fence_seq + 1;
         if (SUCCEEDED(ui->queue->lpVtbl->Signal(ui->queue, ui->fence, next_seq))) {
             ui->fence_seq = next_seq;
@@ -758,6 +1117,15 @@ void acv_ui_border(AcvUiDraw* ui, float x, float y, float w, float h, float t, u
 void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float s, float m, uint32_t c, const char* t)
 { (void)ui; (void)x; (void)y; (void)s; (void)m; (void)c; (void)t; }
 float acv_ui_text_width(const char* t, float s) { (void)t; (void)s; return 0.0f; }
+int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int s, unsigned w, unsigned h, const uint8_t* p)
+{ (void)ui; (void)s; (void)w; (void)h; (void)p; return 0; }
+void acv_ui_tex_free(AcvUiDraw* ui, int s) { (void)ui; (void)s; }
+void acv_ui_image(AcvUiDraw* ui, int t, float x, float y, float w, float h,
+                  float u0, float v0, float u1, float v1, uint32_t c)
+{ (void)ui; (void)t; (void)x; (void)y; (void)w; (void)h; (void)u0; (void)v0; (void)u1; (void)v1; (void)c; }
+void acv_ui_scissor_push(AcvUiDraw* ui, int x, int y, int w, int h)
+{ (void)ui; (void)x; (void)y; (void)w; (void)h; }
+void acv_ui_scissor_pop(AcvUiDraw* ui) { (void)ui; }
 void acv_ui_end_and_submit(AcvUiDraw* ui, void* bb, unsigned i, unsigned w, unsigned h)
 { (void)ui; (void)bb; (void)i; (void)w; (void)h; }
 #endif

@@ -1,0 +1,432 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index c75727c7..74bfac7f 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1004,8 +1004,13 @@ static u32 gcm_ea2io(u32 ea);   /* defined with the wrap callback below */
+ static u32 s_fifo_getoff  = 0;
+ /* Guest address of the park (a JUMP to itself) the FIFO walker is waiting on to be patched,
+  * 0 when it is not waiting on one. Whoever is to fill that hole can tell from this that
+- * the RSX has run everything before it and will run nothing more until the hole is filled. */
++ * the RSX has run everything before it and will run nothing more until the hole is filled.
++ * When an Edge Geometry worker actually needs to wrap a full output ring while parked, it
++ * bumps g_gcm_park_sync_req so this FIFO thread drains vpj/VF_ONCE on demand and publishes
++ * g_gcm_park_synced == g_gcm_park_ea — avoiding 3,000+ needless VF_ONCE flushes/sec. */
+ u32 g_gcm_park_ea = 0;
++u32 g_gcm_park_sync_req = 0;
++u32 g_gcm_park_synced = 0;
+ static u32 s_last_ring_off = 0;   /* last offset the walker actually consumed */
+ static u32 s_fifo_calloff = 0;
+ 
+@@ -2171,15 +2176,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                           const u64 limit_ns = (u64)s_park_wait * 1000000ULL;
+                           u64 elapsed_ns = 0;
+                           unsigned spins = 0;
+-                          /* Drain queued vertex/span copy jobs and end the VF_ONCE
+-                           * stretch BEFORE publishing g_gcm_park_ea: Edge Geometry
+-                           * workers watch g_gcm_park_ea != 0 as their signal that RSX
+-                           * has finished reading the Edge output ring and immediately
+-                           * overwrite it. */
+-                          GCM_RSX_SYNC();
++                          /* Publish g_gcm_park_ea without flushing VF_ONCE on every park
++                           * (~3,500/sec in ACV). Only when an Edge Geometry worker actually
++                           * hits a full output ring and sets g_gcm_park_sync_req do we run
++                           * GCM_RSX_SYNC() on this FIFO thread and publish g_gcm_park_synced. */
++                          int park_synced = 0;
++                          __atomic_store_n(&g_gcm_park_synced, 0u, __ATOMIC_RELEASE);
+                           __atomic_store_n(&g_gcm_park_ea, pea, __ATOMIC_RELEASE);
+                           while (pea) {
+                               if (vm_read32(pea) != w) { patched = 1; break; }
++                              if (!park_synced &&
++                                  __atomic_load_n(&g_gcm_park_sync_req, __ATOMIC_ACQUIRE) != 0u) {
++                                  GCM_RSX_SYNC();
++                                  park_synced = 1;
++                                  __atomic_store_n(&g_gcm_park_synced, pea, __ATOMIC_RELEASE);
++                              }
+                               elapsed_ns = get_timestamp_ns() - ns0;
+                               if (elapsed_ns >= limit_ns) break;
+                               if (s_park_sleep) {
+@@ -2205,6 +2216,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                               }
+                           }
+                           __atomic_store_n(&g_gcm_park_ea, 0u, __ATOMIC_RELEASE);
++                          __atomic_store_n(&g_gcm_park_synced, 0u, __ATOMIC_RELEASE);
+                           elapsed_ns = get_timestamp_ns() - ns0;
+                           if (s_park_prof) {
+                               static u64 s_pwin0 = 0, s_pns = 0, s_pmax = 0, s_pcnt = 0, s_pto = 0;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index bd6870cb..756396b4 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -17834,17 +17834,37 @@ static void vpj_run(LONG j)
+         memcpy(&J->out[i * 16], tmp, sizeof tmp);
+     }
+ }
++static inline u64 vpj_load64(const volatile LONG64* p)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    u64 v = (u64)(*p);
++    _ReadWriteBarrier();
++    return v;
++#else
++    return (u64)__atomic_load_n(p, __ATOMIC_ACQUIRE);
++#endif
++}
++static inline LONG vpj_load32(const volatile LONG* p)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    LONG v = *p;
++    _ReadWriteBarrier();
++    return v;
++#else
++    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
++#endif
++}
+ static int vpj_has_work(void)
+ {
+-    const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
+-    const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++    const u64 pub = vpj_load64(&s_vpj_pub64);
++    const u64 cur = vpj_load64(&s_vpj_next64);
+     return (pub >> 32) == (cur >> 32) && (u32)cur < (u32)pub;
+ }
+ static LONG vpj_claim(void)
+ {
+     for (;;) {
+-        const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
+-        const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++        const u64 pub = vpj_load64(&s_vpj_pub64);
++        const u64 cur = vpj_load64(&s_vpj_next64);
+         const u32 pub_ep = (u32)(pub >> 32), cur_ep = (u32)(cur >> 32);
+         const u32 pub_n  = (u32)pub,         cur_n  = (u32)cur;
+         if (pub_n == 0 || cur_ep != pub_ep || cur_n >= pub_n) return -1;
+@@ -17892,7 +17912,7 @@ static void vpj_sync(void)
+     if (!s_vpj_pub_n) return;
+     LONG j;
+     while ((j = vpj_claim()) >= 0) { vpj_run(j); InterlockedIncrement(&s_vpj_done); }
+-    while (InterlockedCompareExchange(&s_vpj_done, 0, 0) < s_vpj_pub_n) YieldProcessor();
++    while (vpj_load32(&s_vpj_done) < s_vpj_pub_n) YieldProcessor();
+     /* Advance epoch before resetting indices/done so any preempted worker with
+      * an old (epoch, idx) fails its 64-bit CAS and cannot steal Batch+1[0]. */
+     s_vpj_epoch++;
+@@ -19654,12 +19674,14 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                      ((s_d3d.current_rsx_state->blend_sfactor & 0xFFFFu) == 0x8004u) ||
+                      ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8003u) ||
+                      ((s_d3d.current_rsx_state->blend_dfactor & 0xFFFFu) == 0x8004u))) ? 1u : 0u;
+-                if (getenv("BLENDDBG")) { static u32 seen[32]; static int ns=0;
++                { static int _bdbg = -1;
++                  PS3_KNOB(_bdbg, getenv("BLENDDBG") ? 1 : 0);
++                  if (_bdbg) { static u32 seen[32]; static int ns=0;
+                     u32 k = (dr->blend ? 0x80000000u : 0u) | dr->blend_key;
+                     int f=0; for (int i=0;i<ns;i++) if (seen[i]==k) f=1;
+                     if (!f && ns<32) { seen[ns++]=k;
+                         fprintf(stderr, "[BLEND] enable=%d key=0x%X%c",
+-                                dr->blend, dr->blend_key, 10); } }
++                                dr->blend, dr->blend_key, 10); } } }
+                 dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt);
+                 dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
+                 rt_pitch_record(dr);
+diff --git a/libs/video/rsxcore/rsxc_vertex.inc b/libs/video/rsxcore/rsxc_vertex.inc
+index 8387949e..26b62a9a 100644
+--- a/libs/video/rsxcore/rsxc_vertex.inc
++++ b/libs/video/rsxcore/rsxc_vertex.inc
+@@ -359,17 +359,37 @@ static void vpj_run(LONG j)
+         memcpy(&J->out[i * 16], tmp, sizeof tmp);
+     }
+ }
++static inline u64 vpj_load64(const volatile LONG64* p)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    u64 v = (u64)(*p);
++    _ReadWriteBarrier();
++    return v;
++#else
++    return (u64)__atomic_load_n(p, __ATOMIC_ACQUIRE);
++#endif
++}
++static inline LONG vpj_load32(const volatile LONG* p)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    LONG v = *p;
++    _ReadWriteBarrier();
++    return v;
++#else
++    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
++#endif
++}
+ static int vpj_has_work(void)
+ {
+-    const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
+-    const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++    const u64 pub = vpj_load64(&s_vpj_pub64);
++    const u64 cur = vpj_load64(&s_vpj_next64);
+     return (pub >> 32) == (cur >> 32) && (u32)cur < (u32)pub;
+ }
+ static LONG vpj_claim(void)
+ {
+     for (;;) {
+-        const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
+-        const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++        const u64 pub = vpj_load64(&s_vpj_pub64);
++        const u64 cur = vpj_load64(&s_vpj_next64);
+         const u32 pub_ep = (u32)(pub >> 32), cur_ep = (u32)(cur >> 32);
+         const u32 pub_n  = (u32)pub,         cur_n  = (u32)cur;
+         if (pub_n == 0 || cur_ep != pub_ep || cur_n >= pub_n) return -1;
+@@ -417,7 +437,7 @@ static void vpj_sync(void)
+     if (!s_vpj_pub_n) return;
+     LONG j;
+     while ((j = vpj_claim()) >= 0) { vpj_run(j); InterlockedIncrement(&s_vpj_done); }
+-    while (InterlockedCompareExchange(&s_vpj_done, 0, 0) < s_vpj_pub_n) YieldProcessor();
++    while (vpj_load32(&s_vpj_done) < s_vpj_pub_n) YieldProcessor();
+     s_vpj_epoch++;
+     const LONG64 empty_ep = (LONG64)((u64)s_vpj_epoch << 32);
+     InterlockedExchange64(&s_vpj_pub64, empty_ep);
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 9004f545..b0c4bbc7 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -124,8 +124,11 @@ void     ps3_title_window_only_init(void) {}
+  * a slot's key is published last, after its value.
+  * ponytail: 1024 open-addressed slots, fixed; names past that fall back to the OS lookup. */
+ namespace {
++constexpr unsigned kWinEnvSlots = 8192u;
++constexpr unsigned kWinEnvMask  = kWinEnvSlots - 1u;
+ struct EnvSlot { const char* volatile key; const char* val; };
+-EnvSlot  s_env[1024];
++EnvSlot  s_env[kWinEnvSlots];
++unsigned s_env_used = 0;
+ SRWLOCK  s_env_lock = SRWLOCK_INIT;
+ 
+ unsigned env_hash(const char* s)
+@@ -147,7 +150,7 @@ const char* env_lookup_os(const char* name)
+ char* __cdecl cached_getenv(const char* name)
+ {
+     if (!name || !*name) return NULL;
+-    const unsigned mask = 1023, h = env_hash(name);
++    const unsigned mask = kWinEnvMask, h = env_hash(name);
+     for (unsigned i = h & mask, n = 0; n <= mask; n++, i = (i + 1) & mask) {
+         const char* k = s_env[i].key;
+         MemoryBarrier();
+@@ -157,7 +160,7 @@ char* __cdecl cached_getenv(const char* name)
+             static int st = -1;
+             if (st < 0) st = env_lookup_os("GETENV_STATS") ? 1 : 0;
+             if (st) {
+-                static unsigned cnt[1024]; static void* ra[1024]; static unsigned long long tot;
++                static unsigned cnt[kWinEnvSlots]; static void* ra[kWinEnvSlots]; static unsigned long long tot;
+                 cnt[i]++; ra[i] = _ReturnAddress();
+                 if ((++tot & ((1u << 22) - 1)) == 0) {
+                     const uintptr_t exe = (uintptr_t)GetModuleHandleA(NULL);
+@@ -184,10 +187,13 @@ char* __cdecl cached_getenv(const char* name)
+     }
+     if (!found) {
+         val = env_lookup_os(name);
+-        if (n <= mask) {
++        /* Never let driver probes of unset env vars fill the open-addressing table:
++         * keep load factor <= 50% for negative entries while always caching real values. */
++        if (n <= mask && (val != NULL || s_env_used < (kWinEnvSlots / 2u))) {
+             s_env[i].val = val;
+             MemoryBarrier();
+             s_env[i].key = _strdup(name);
++            s_env_used++;
+         }
+     }
+     ReleaseSRWLockExclusive(&s_env_lock);
+@@ -203,13 +209,14 @@ void cached_setenv(const char* name, const char* value)
+     const char* want = (value && *value) ? value : NULL;
+     int changed = 0;
+     AcquireSRWLockExclusive(&s_env_lock);
+-    unsigned i = env_hash(name) & 1023, n = 0;
+-    for (; n <= 1023; n++, i = (i + 1) & 1023) {
++    unsigned i = env_hash(name) & kWinEnvMask, n = 0;
++    for (; n <= kWinEnvMask; n++, i = (i + 1) & kWinEnvMask) {
+         if (!s_env[i].key) {
+             const char* v = want ? _strdup(want) : NULL;
+             s_env[i].val = v;
+             MemoryBarrier();
+             s_env[i].key = _strdup(name);
++            s_env_used++;
+             changed = 1;
+             break;
+         }
+@@ -820,10 +827,12 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+          * it's never posted (producer signals a condvar, never enqueues). Inject a q3
+          * event periodically to test whether delivering the completion advances the
+          * game's state machine to instantiate + display the (force-parsed) menu movie. */
+-        if (getenv("YDKJ_INJECT_Q3")) {
+-            static int s_q3=0; const char* qe=getenv("YDKJ_INJECT_Q3"); uint32_t qid=(uint32_t)strtoul(qe,0,0); if(qid==0||qid==1) qid=3;
+-            if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
+-              static int _n=0; if(_n<12 && ++_n) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } }
++        { static int s_inj_q3 = -1;
++          PS3_KNOB(s_inj_q3, getenv("YDKJ_INJECT_Q3") ? 1 : 0);
++          if (s_inj_q3) {
++              static int s_q3=0; const char* qe=getenv("YDKJ_INJECT_Q3"); uint32_t qid=qe?(uint32_t)strtoul(qe,0,0):3; if(qid==0||qid==1) qid=3;
++              if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
++                static int _n=0; if(_n<12 && ++_n) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } } }
+         if (rsx_ok) {
+             /* The player closed the window: that is quitting the game. Only
+              * stopping the presents left the title running headless, a
+@@ -835,7 +844,9 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+                 fflush(stdout); fflush(stderr);
+                 TerminateProcess(GetCurrentProcess(), 0);
+             }
+-            if (getenv("YDKJ_PACETRACE")) {
++            static int s_pacetrace = -1;
++            PS3_KNOB(s_pacetrace, getenv("YDKJ_PACETRACE") ? 1 : 0);
++            if (s_pacetrace) {
+                 static ULONGLONG s_win=0; static int s_pf=0, s_pres=0; static ULONGLONG s_presms=0;
+                 s_pf += fired; s_pres++;
+                 ULONGLONG t0=GetTickCount64(); rsx_present_frame(); ULONGLONG t1=GetTickCount64();
+@@ -2630,13 +2641,19 @@ int main(int argc, char** argv)
+ /* Thread-safe lock-free getenv/ps3_setenv cache on POSIX (mirrors Windows'
+  * cached_getenv/cached_setenv). glibc setenv() is MT-Unsafe and reallocates
+  * `environ` while render/SPU/vkd3d threads read getenv(); once worker threads
+- * start (posix_env_freeze), ps3_setenv() updates only this cache so `environ`
+- * stays immutable and no thread ever sees a torn read. */
++ * start (posix_env_freeze), we snapshot all existing OS `environ` entries into
++ * s_penv once and freeze `environ`. From that point onward:
++ *  - Every set variable lives in s_penv (~150 entries in 8192 slots: <2% load).
++ *  - Unset driver/diagnostic probes (Vulkan/NVIDIA probe >2,500 unset keys!)
++ *    NEVER insert NULL entries into s_penv and NEVER take s_penv_lock, so
++ *    every hit and every miss is strictly O(1) lock-free. */
+ #include <pthread.h>
+ extern char** environ;
+ namespace {
++constexpr unsigned kPosixEnvSlots = 8192u;
++constexpr unsigned kPosixEnvMask  = kPosixEnvSlots - 1u;
+ struct PosixEnvEntry { const char* key; const char* val; };
+-static PosixEnvEntry   s_penv[2048];
++static PosixEnvEntry   s_penv[kPosixEnvSlots];
+ static pthread_mutex_t s_penv_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int             s_penv_frozen = 0;
+ 
+@@ -2647,6 +2664,13 @@ static unsigned penv_hash(const char* s)
+     return h;
+ }
+ 
++static unsigned penv_hash_n(const char* s, size_t n)
++{
++    unsigned h = 2166136261u;
++    for (size_t i = 0; i < n; ++i) { h ^= (unsigned char)s[i]; h *= 16777619u; }
++    return h;
++}
++
+ static const char* penv_lookup_os(const char* name)
+ {
+     if (!environ || !name) return NULL;
+@@ -2661,29 +2685,30 @@ static const char* penv_lookup_os(const char* name)
+ static char* posix_cached_getenv(const char* name)
+ {
+     if (!name || !*name) return NULL;
+-    const unsigned mask = 2047u, h = penv_hash(name);
+-    for (unsigned i = h & mask, n = 0; n <= mask; n++, i = (i + 1u) & mask) {
++    const unsigned h = penv_hash(name);
++    for (unsigned i = h & kPosixEnvMask, n = 0; n <= kPosixEnvMask; n++, i = (i + 1u) & kPosixEnvMask) {
+         const char* k = __atomic_load_n(&s_penv[i].key, __ATOMIC_ACQUIRE);
+         if (!k) break;
+         if (strcmp(k, name) == 0)
+             return (char*)__atomic_load_n(&s_penv[i].val, __ATOMIC_ACQUIRE);
+     }
++    /* After posix_env_freeze(), every OS environ key has been snapshotted into
++     * s_penv and every subsequent ps3_setenv() updates s_penv. A miss here is
++     * guaranteed unset — return NULL immediately with zero lock/malloc traffic. */
++    if (__atomic_load_n(&s_penv_frozen, __ATOMIC_ACQUIRE))
++        return NULL;
++    /* Before freeze (single-threaded init): consult OS environ without inserting
++     * negative cache misses into s_penv so driver init probes never bloat it. */
+     pthread_mutex_lock(&s_penv_lock);
+     const char* val = NULL;
+     int found = 0;
+-    unsigned i = h & mask, n = 0;
+-    for (; n <= mask; n++, i = (i + 1u) & mask) {
++    for (unsigned i = h & kPosixEnvMask, n = 0; n <= kPosixEnvMask; n++, i = (i + 1u) & kPosixEnvMask) {
+         const char* k = s_penv[i].key;
+         if (!k) break;
+         if (strcmp(k, name) == 0) { val = s_penv[i].val; found = 1; break; }
+     }
+     if (!found) {
+-        const char* os_val = penv_lookup_os(name);
+-        val = os_val ? strdup(os_val) : NULL;
+-        if (n <= mask) {
+-            __atomic_store_n(&s_penv[i].val, val, __ATOMIC_RELEASE);
+-            __atomic_store_n(&s_penv[i].key, strdup(name), __ATOMIC_RELEASE);
+-        }
++        val = penv_lookup_os(name);
+     }
+     pthread_mutex_unlock(&s_penv_lock);
+     return (char*)val;
+@@ -2693,7 +2718,32 @@ static char* posix_cached_getenv(const char* name)
+ static void posix_env_freeze(void)
+ {
+     pthread_mutex_lock(&s_penv_lock);
+-    s_penv_frozen = 1;
++    if (!s_penv_frozen && environ) {
++        for (char** ep = environ; *ep; ep++) {
++            const char* eq = strchr(*ep, '=');
++            if (!eq || eq == *ep) continue;
++            const size_t klen = (size_t)(eq - *ep);
++            const unsigned h = penv_hash_n(*ep, klen);
++            for (unsigned i = h & kPosixEnvMask, n = 0; n <= kPosixEnvMask; n++, i = (i + 1u) & kPosixEnvMask) {
++                const char* k = s_penv[i].key;
++                if (!k) {
++                    char* kdup = (char*)malloc(klen + 1u);
++                    if (kdup) {
++                        memcpy(kdup, *ep, klen);
++                        kdup[klen] = '\0';
++                        __atomic_store_n(&s_penv[i].val, strdup(eq + 1), __ATOMIC_RELEASE);
++                        __atomic_store_n(&s_penv[i].key, kdup, __ATOMIC_RELEASE);
++                    }
++                    break;
++                }
++                if (strncmp(k, *ep, klen) == 0 && k[klen] == '\0') {
++                    /* Already populated by an earlier ps3_setenv(); keep it. */
++                    break;
++                }
++            }
++        }
++    }
++    __atomic_store_n(&s_penv_frozen, 1, __ATOMIC_RELEASE);
+     pthread_mutex_unlock(&s_penv_lock);
+ }
+ 
+@@ -2709,9 +2759,8 @@ extern "C" void ps3_setenv(const char* name, const char* value)
+         if (want) setenv(name, want, 1);
+         else unsetenv(name);
+     }
+-    const unsigned mask = 2047u;
+-    unsigned i = penv_hash(name) & mask, n = 0;
+-    for (; n <= mask; n++, i = (i + 1u) & mask) {
++    unsigned i = penv_hash(name) & kPosixEnvMask, n = 0;
++    for (; n <= kPosixEnvMask; n++, i = (i + 1u) & kPosixEnvMask) {
+         const char* k = s_penv[i].key;
+         if (!k) {
+             const char* v = want ? strdup(want) : NULL;
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 03a95796..0989feca 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -427,8 +427,9 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+               spu_interp_run(ctx, ie);
+           } else
+               entry(ctx); }
+-        { static int _e = 0;
+-          if (getenv("SPU_ARGWATCH") && _e < 8) { _e++;
++        { static int _e = 0, _aw = -1;
++          PS3_KNOB(_aw, getenv("SPU_ARGWATCH") ? 1 : 0);
++          if (_aw && _e < 8) { _e++;
+               fprintf(stderr, "[argwatch] after entry(): img=%d pc=0x%05X "
+                       "r2=0x%08X r3=0x%08X r4=0x%08X\n", ctx->image_id,
+                       (uint32_t)ctx->pc & SPU_LS_MASK, ctx->gpr[2]._u32[0],
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 50d8aa58..ce29f66a 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -692,7 +692,9 @@ static void ts_guest_state(uint32_t ea, uint32_t task, int state)
+ 
+ static void ts_bitset_trace(uint32_t ea, uint32_t task, const char* transition)
+ {
+-    if (!getenv("SPURS_TRACE")) return;
++    static int s_st = -1;
++    PS3_KNOB(s_st, getenv("SPURS_TRACE") ? 1 : 0);
++    if (!s_st) return;
+     fprintf(stderr, "[spurs-bitsets] taskset=0x%08X task=%u %s\n",
+             ea, task, transition);
+     /* SPURS_LFQ_DUMP=<tasksetEA>:<queueEA> : on each traced transition of that

@@ -167,6 +167,37 @@ int main()
         dt.reset();
     }
 
+    /* 60 Hz equivalent multiplicative decay (OW charge decay 0.8f, enemy drag, recoil damp). */
+    {
+        const float r60 = acv::fps_equivalent_decay_60(0.80f);
+        assert(std::fabs(r60 * r60 - 0.80f) < 1e-5f);
+        assert(std::fabs(r60 - 0.8944272f) < 1e-5f);
+        assert(std::fabs((1.0f - acv::fps_equivalent_decay_60(0.99f)) - 0.005012563f) < 1e-6f);
+        assert(std::fabs((1.0f - acv::fps_equivalent_decay_60(0.97f)) - 0.015114220f) < 1e-6f);
+        assert(std::fabs((1.0f - acv::fps_equivalent_decay_60(0.65f)) - 0.1937742f) < 1e-6f);
+        assert(std::fabs((1.0f - acv::fps_equivalent_decay_60(0.80f)) - 0.10557281f) < 1e-6f);
+    }
+
+    /* Zero-desync Overed Weapon per-tick charge call tracker (AP drain vs un-dt'd charge add). */
+    {
+        acv::FpsOwChargeTracker ow{};
+        const uint32_t ctrl = 0x31001000u, param = 0x31002000u, sp = 0xD001F400u;
+        const float dt60 = 1.0f / 60.0f;
+
+        /* Frame 1 (not charging): only Call 1 fires -> scale 1.0f (AP drain untouched). */
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 10ull, dt60, true) - 1.0f) < 1e-6f);
+
+        /* Frame 2 (charging): Call 1 returns 1.0f, Call 2 (same flip_gen+sp) returns 0.5f!
+         * Note: Frame 1's unmatched single call MUST NOT desync Frame 2! */
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 11ull, dt60, true) - 1.0f) < 1e-6f);
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 11ull, dt60, true) - 0.5f) < 1e-4f);
+
+        /* 30 FPS or 60 FPS disabled always returns 1.0f. */
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 12ull, 1.0f / 30.0f, true) - 1.0f) < 1e-6f);
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 12ull, dt60, false) - 1.0f) < 1e-6f);
+        ow.reset();
+    }
+
     std::printf("ALL acv_fps TESTS PASSED\n");
     return 0;
 }

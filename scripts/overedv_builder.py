@@ -264,7 +264,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.3.9",
+            "-U", "OveredV-Setup/0.3.10",
             "-O", dl_tmp.name,
             url,
         ]
@@ -276,7 +276,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.3.9",
+            "-A", "OveredV-Setup/0.3.10",
             "-o", dl_tmp.name,
             url,
         ]
@@ -375,7 +375,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.3.9"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.3.10"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -893,7 +893,7 @@ def ensure_update_0103_pkg(
                         else:
                             req = urllib.request.Request(
                                 UPDATE_0103_PKG_URL,
-                                headers={"User-Agent": "OveredV-Setup/0.3.9"},
+                                headers={"User-Agent": "OveredV-Setup/0.3.10"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
@@ -3226,6 +3226,10 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         if not (sv_dst / "GPROG.DAT").is_file():
             em.emit("log", line=f"Importing RPCS3 save from {sv_src}...")
             shutil.copytree(sv_src, sv_dst, dirs_exist_ok=True)
+            paint_src = sv_src.parent / "BLUS30516PAINT014"
+            paint_dst = sv_dst.parent / "BLUS30516PAINT014"
+            if paint_src.is_dir() and not paint_dst.exists():
+                shutil.copytree(paint_src, paint_dst, dirs_exist_ok=True)
 
     em.emit("progress", fraction=1.0, done=1, total=1, label="Inputs verified")
 

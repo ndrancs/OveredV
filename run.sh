@@ -53,9 +53,44 @@ if [ -z "${PS3_DEV_FLASH:-}" ]; then
     done
 fi
 
-if [ ! -x "$DIR/build/OveredV" ]; then
-    echo "ERROR: $DIR/build/OveredV not found." >&2
-    echo "Build first with: python3 scripts/acv_setup.py --run --apply-patches" >&2
+# Auto-select the newest available OveredV binary (preferring split-host work/build_host/OveredV
+# when present alongside overedv_game.so, falling back to monolithic build/OveredV).
+OVEREDV_BIN="${OVEREDV_BIN:-}"
+if [ -z "$OVEREDV_BIN" ]; then
+    SPLIT_BIN="$DIR/work/build_host/OveredV"
+    MONO_BIN="$DIR/build/OveredV"
+    HAS_SPLIT=0
+    if [ -x "$SPLIT_BIN" ] && { [ -r "$DIR/work/build_host/overedv_game.so" ] || [ -r "$DIR/overedv_game.so" ]; }; then
+        HAS_SPLIT=1
+    fi
+    if [ "$HAS_SPLIT" = "1" ] && { [ ! -x "$MONO_BIN" ] || [ "$SPLIT_BIN" -nt "$MONO_BIN" ]; }; then
+        OVEREDV_BIN="$SPLIT_BIN"
+    elif [ -x "$MONO_BIN" ]; then
+        OVEREDV_BIN="$MONO_BIN"
+    elif [ "$HAS_SPLIT" = "1" ]; then
+        OVEREDV_BIN="$SPLIT_BIN"
+    fi
+fi
+
+# Allow `./run.sh --setup` to launch the sibling graphical Setup & Recompiler Wizard directly.
+if [ $# -gt 0 ] && { [ "$1" = "--setup" ] || [ "$1" = "--reconfigure" ]; }; then
+    SETUP_BIN=""
+    for cand in "$(dirname "${OVEREDV_BIN:-$DIR/work/build_host/OveredV}")/overedv-setup" \
+                "$DIR/work/build_host/overedv-setup" \
+                "$DIR/build/overedv-setup"; do
+        if [ -x "$cand" ]; then
+            SETUP_BIN="$cand"
+            break
+        fi
+    done
+    if [ -n "$SETUP_BIN" ]; then
+        exec "$SETUP_BIN" "$@"
+    fi
+fi
+
+if [ -z "$OVEREDV_BIN" ] || [ ! -x "$OVEREDV_BIN" ]; then
+    echo "ERROR: No OveredV binary found in $DIR/work/build_host/OveredV or $DIR/build/OveredV." >&2
+    echo "Build first with: cmake --build work/build_host --target OveredV" >&2
     exit 1
 fi
 if [ ! -r "$DIR/work/game/EBOOT.elf" ]; then
@@ -95,6 +130,12 @@ export GCM_JUMP_PARK_WAIT_MS="${GCM_JUMP_PARK_WAIT_MS-3000}"
 export RSX_WRITE_COLOR_MAX_LOCAL_PX="${RSX_WRITE_COLOR_MAX_LOCAL_PX-65536}"
 export LIBSRE_LLE=1
 export LIBSRE_LLE_ONLY=0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F
+if [ -r "$DIR/work/libsre/libsre_image.bin" ]; then
+    export PS3_LIBSRE_IMAGE="${PS3_LIBSRE_IMAGE:-$DIR/work/libsre/libsre_image.bin}"
+fi
+if [ -r "$DIR/work/libspurs_jq/libspurs_jq_image.bin" ]; then
+    export PS3_LIBSPURS_JQ_IMAGE="${PS3_LIBSPURS_JQ_IMAGE:-$DIR/work/libspurs_jq/libspurs_jq_image.bin}"
+fi
 
 # Optional DLC license: derive PS3_RIF_KEY from the player's own RAP so the 01.03 update's .edat params open.
 if [ -n "${PS3_RIF_KEY:-}" ]; then
@@ -122,6 +163,7 @@ if [ -n "$PS3_SHADER_CACHE" ] && [ "$PS3_SHADER_CACHE" != "0" ]; then
 fi
 : > "$PS3_DEBUG"
 LOG="$DIR/work/runs/run-$(date +%Y%m%d-%H%M%S).log"
+echo "bin: $OVEREDV_BIN"
 echo "log: $LOG"
 
 # A real controller is read through SDL; KB+M is enabled by default via the launcher.
@@ -137,13 +179,13 @@ fi
 if [ -n "${ACV_GDB:-}" ]; then
     if [ -n "${ACV_GDB_SCRIPT:-}" ]; then
         gdb -q -batch -ex "handle SIGINT stop print" -ex run -x "$ACV_GDB_SCRIPT" \
-             --args "$DIR/build/OveredV" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
+             --args "$OVEREDV_BIN" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
         exit "${PIPESTATUS[0]}"
     fi
     gdb -q -batch -ex "handle SIGINT stop print" -ex run -ex "thread apply all bt 14" -ex continue -ex "thread apply all bt 14" \
-         --args "$DIR/build/OveredV" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
+         --args "$OVEREDV_BIN" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
     exit "${PIPESTATUS[0]}"
 fi
 
-"$DIR/build/OveredV" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
+"$OVEREDV_BIN" "$DIR/work/game/EBOOT.elf" "$@" 2>&1 | tee "$LOG"
 exit "${PIPESTATUS[0]}"

@@ -719,13 +719,27 @@ void acv_jqn_alloc_done(spu_context* ctx)
  * the descriptor at 0x74. 0 for any context that is not one of this runner's. */
 int acv_jqn_rsx_parked(spu_context* ctx)
 {
-    extern uint32_t g_gcm_park_ea;   /* cellGcmSys.c: where the FIFO walker waits for a patch */
+    extern uint32_t g_gcm_park_ea;       /* cellGcmSys.c: where the FIFO walker waits for a patch */
+    extern uint32_t g_gcm_park_sync_req; /* cellGcmSys.c: demand-sync request from full-ring worker */
+    extern uint32_t g_gcm_park_synced;   /* cellGcmSys.c: park EA after FIFO ran GCM_RSX_SYNC() */
     const int mode = __atomic_load_n(&s_mode, __ATOMIC_ACQUIRE);
     if (mode <= 0) return 0;
     for (int t = 0; t < mode; t++) {
         if (__atomic_load_n(&s_ctxs[t], __ATOMIC_ACQUIRE) != ctx) continue;
         const uint32_t hole = jqn_be32(s_cur[t] + 0x74);
-        return hole >= 0x10000u && __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) == hole;
+        if (hole < 0x10000u || __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) != hole)
+            return 0;
+        if (__atomic_load_n(&g_gcm_park_synced, __ATOMIC_ACQUIRE) == hole)
+            return 1;
+        /* Ask the parked FIFO thread to drain vpj/VF_ONCE before we overwrite the Edge ring. */
+        __atomic_add_fetch(&g_gcm_park_sync_req, 1u, __ATOMIC_ACQ_REL);
+        while (__atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) == hole &&
+               __atomic_load_n(&g_gcm_park_synced, __ATOMIC_ACQUIRE) != hole) {
+            jqn_yield();
+        }
+        const int ok = (__atomic_load_n(&g_gcm_park_synced, __ATOMIC_ACQUIRE) == hole);
+        __atomic_sub_fetch(&g_gcm_park_sync_req, 1u, __ATOMIC_RELEASE);
+        return ok;
     }
     return 0;
 }

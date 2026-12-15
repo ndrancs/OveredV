@@ -47,3 +47,4 @@ port/overedv.ico
 shader_cache/
 world-keys/
 PrivateKey.pem
+*.manifest.json

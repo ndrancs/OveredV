@@ -297,6 +297,28 @@ void runtime_tests() {
            motd.url == "https://overed.link/");
     server_announcement_clear();
     assert(!server_announcement_snapshot().active);
+
+    // Runtime test: world_reset_server_save passes password via stdin (--data-binary @-), NEVER in argv!
+    {
+        std::ofstream file(script);
+        file << "#!/bin/sh\n"
+                "printf '%s\\n' \"$@\" > \"$MAP_TEST_DIR/reset_args\"\n"
+                "/bin/cat > \"$MAP_TEST_DIR/reset_body\"\n"
+                "printf '%s\\n200' '{\"ok\":true,\"result\":{\"existed\":true,\"prev_money\":302904,\"prev_parts_count\":12,\"prev_grown_parts\":4,\"prev_team_name\":\"RAVEN\",\"team_dissolved\":true},\"message\":\"Server World record cleared.\"}'\n";
+    }
+    assert(chmod(script.c_str(), 0700) == 0);
+    WorldResetSaveResult rres;
+    assert(world_reset_server_save("v.overed.link", 443, true, "Gilgamesh", "SuperSecretPass!99", "Gilgamesh", rres));
+    assert(rres.ok && rres.existed && rres.prev_money == 302904u && rres.prev_parts_count == 12 &&
+           rres.prev_grown_parts == 4 && rres.prev_team_name == "RAVEN" && rres.team_dissolved);
+    const auto rargs = read_file(dir / "reset_args");
+    const auto rbody = read_file(dir / "reset_body");
+    assert(rargs.find("SuperSecretPass!99") == std::string::npos);
+    assert(rargs.find("--data-binary\n@-\n") != std::string::npos);
+    assert(rargs.find("https://v.overed.link/api/rpcn/world/reset-save\n") != std::string::npos);
+    assert(rbody.find("\"username\":\"Gilgamesh\"") != std::string::npos);
+    assert(rbody.find("\"password\":\"SuperSecretPass!99\"") != std::string::npos);
+    assert(rbody.find("\"confirm_username\":\"Gilgamesh\"") != std::string::npos);
 }
 #endif
 
@@ -341,9 +363,43 @@ void announcement_tests() {
     // Malformed JSON fails closed
     assert(!server_announcement_parse_json("{bad json", a, 100) && !a.active);
 }
+
+void world_probe_and_reset_tests() {
+    std::string url;
+    assert(world_pilot_probe_build_url("v.overed.link", 443, true, "Gilgamesh", url) &&
+           url == "https://v.overed.link/api/pilot?name=Gilgamesh");
+    assert(world_pilot_probe_build_url("127.0.0.1", 36101, false, "Ace_01", url) &&
+           url == "http://127.0.0.1:36101/api/pilot?name=Ace_01");
+    assert(!world_pilot_probe_build_url("bad host", 443, true, "Gilgamesh", url));
+    assert(!world_pilot_probe_build_url("v.overed.link", 443, true, "", url));
+
+    WorldPilotProbe p;
+    assert(world_pilot_probe_parse_json(
+        R"({"found":true,"pilot":"Gilgamesh","team_name":"URUK","rank":5,"parts_count":42,"grown_parts":9,"last_seen_unix":1797300000})",
+        p));
+    assert(p.ok && p.found && p.name == "Gilgamesh" && p.team_name == "URUK" &&
+           p.rank == 5 && p.parts_count == 42 && p.grown_parts == 9 && p.last_seen_unix == 1797300000);
+
+    WorldPilotProbe p2;
+    assert(world_pilot_probe_parse_json(R"({"found":false,"pilot":"Ghost"})", p2));
+    assert(p2.ok && !p2.found && p2.name == "Ghost");
+    assert(!world_pilot_probe_parse_json("{broken", p2));
+
+    WorldResetSaveResult r;
+    assert(world_reset_save_parse_json(
+        R"({"ok":true,"result":{"existed":true,"prev_money":50000,"prev_parts_count":8,"prev_grown_parts":2,"prev_team_name":"SOLO","team_dissolved":true},"message":"Reset complete"})",
+        r));
+    assert(r.ok && r.existed && r.prev_money == 50000u && r.prev_parts_count == 8 &&
+           r.prev_grown_parts == 2 && r.prev_team_name == "SOLO" && r.team_dissolved &&
+           r.message == "Reset complete");
+
+    WorldResetSaveResult r_err;
+    assert(world_reset_save_parse_json(R"({"ok":false,"error":"invalid credentials"})", r_err));
+    assert(!r_err.ok && r_err.error == "invalid credentials");
+}
 } // namespace
 int main() {
-    parser_tests(); url_tests(); geometry_tests(); announcement_tests();
+    parser_tests(); url_tests(); geometry_tests(); announcement_tests(); world_probe_and_reset_tests();
 #ifndef _WIN32
     runtime_tests();
 #endif

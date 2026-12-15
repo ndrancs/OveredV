@@ -81,9 +81,22 @@ int main()
         ACT_COPY_EMBLEM_CODE, ACT_PASTE_EMBLEM_CODE, ACT_TOGGLE_INDEP_MAP,
         ACT_TOGGLE_SKIP_MENU, ACT_TOGGLE_SKIP_BOOT_NAGS, ACT_TOGGLE_DISCORD_RPC,
         ACT_TOGGLE_CHECK_UPDATES, ACT_OPEN_FOLDER, ACT_UPDATE_ACTION,
+        ACT_HUB_SELECT_GAME, ACT_PREBOOT_SCREEN, ACT_PLAY_OVERED,
+        ACT_PLAY_INDEP_SAVE, ACT_CYCLE_INDEP_NET, ACT_RPCN_LOGOUT,
+        ACT_RUN_SETUP_WIZARD, ACT_IMPORT_RPCS3_SAVE, ACT_INDEP_SCROLL,
+        ACT_OPEN_RPCN_AUTH,
+        ACT_MODAL_WORLD_FORCE_UPLOAD_OPEN, ACT_MODAL_WORLD_FORCE_UPLOAD_RUN,
+        ACT_SAVE_FORCE_UPLOAD_WORLD,
     };
     for (int a : other_actions) {
         check_tip(a, 0, false);
+    }
+    check_tip(ACT_MODAL_WORLD_FORCE_UPLOAD_OPEN, 0, false, "DANGER");
+    check_tip(ACT_MODAL_WORLD_FORCE_UPLOAD_RUN, 0, false, "DANGER");
+    check_tip(ACT_SAVE_FORCE_UPLOAD_WORLD, 0, false, "DANGER");
+    check_tip(ACT_HUB_SELECT_GAME, 1, false, "SOON");
+    for (int ps = 0; ps <= 5; ++ps) {
+        check_tip(ACT_PREBOOT_SCREEN, ps, false, "NAV");
     }
     for (int st = 0; st < 5; ++st) {
         check_tip(ACT_SETTINGS_TAB, st, false, "TAB");

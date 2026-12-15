@@ -1897,6 +1897,10 @@ struct SetupApp {
         if (worker_running.exchange(true)) return;
         join_worker();
         {
+            std::lock_guard<std::mutex> lk(mtx);
+            scan.loaded = false;
+        }
+        {
             std::lock_guard<std::mutex> plk(proc_mtx);
             cancel_requested.store(false);
         }
@@ -2152,7 +2156,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.3.9-beta"
+#  define OVEREDV_VERSION_STR "v0.3.10-beta"
 #endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
@@ -2207,8 +2211,8 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
 
         RowCard rows[4] = {
             {
-                "Armored Core V Game (US BLUS30516)",
-                "Expected: Extracted PS3_GAME/ folder OR decrypted .iso / .dec.iso",
+                "ISO / Disc Install (US BLUS30516)",
+                "Expected: Extracted PS3_GAME/ folder OR .dec.iso (extensible for future JP/region ISOs)",
                 app.scan.disc_ok, app.scan.disc_kind == "iso", is_scanning,
                 is_scanning ? "SCANNING" : (app.scan.disc_ok ? (app.scan.disc_kind == "iso" ? "ISO READY" : "READY") : "MISSING"),
                 app.scan.disc_msg,
@@ -2216,7 +2220,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                 "ISO", ACT_BROWSE_DISC_ISO
             },
             {
-                "Update 01.03 (Official PS3 Patch)",
+                "Update 01.03 Install (Official PS3 Patch)",
                 "Expected: Auto-downloads from Sony CDN (or browse local .pkg / EBOOT.BIN)",
                 app.scan.eboot_ok, eb_cyan, is_scanning,
                 eb_badge,
@@ -2225,7 +2229,21 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                 nullptr, ACT_NONE
             },
             {
-                "PS3 System Firmware",
+                "RPCS3 Stuff (Decryption & Optional Save Import)",
+#ifdef _WIN32
+                "Expected: rpcs3.exe (optional if already decrypted; auto-detects RPCS3 saves below)",
+#else
+                "Expected: rpcs3.AppImage or rpcs3 (optional if already decrypted; detects RPCS3 saves)",
+#endif
+                app.scan.rpcs3_ok, false, is_scanning,
+                is_scanning ? "SCANNING"
+                    : (!app.scan.rpcs3_needed ? "OPTIONAL" : (app.scan.rpcs3_ok ? "READY" : "REQUIRED")),
+                app.scan.rpcs3_msg,
+                "BROWSE RPCS3", ACT_BROWSE_RPCS3,
+                nullptr, ACT_NONE
+            },
+            {
+                "PS3 Firmware Install",
                 "Expected: RPCS3 dev_flash/ with libsre.sprx, libspurs_jq.sprx (+ opt. flashMP3.pic)",
                 app.scan.fw_ok, app.scan.fw_status == "encrypted", is_scanning,
                 is_scanning ? "SCANNING"
@@ -2235,43 +2253,29 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
                 "BROWSE FOLDER", ACT_BROWSE_FW,
                 nullptr, ACT_NONE
             },
-            {
-                "RPCS3 Emulator (Only if your files are still encrypted)",
-#ifdef _WIN32
-                "Expected: rpcs3.exe (leave blank if your files are already decrypted)",
-#else
-                "Expected: rpcs3.AppImage or rpcs3 (leave blank if your files are already decrypted)",
-#endif
-                app.scan.rpcs3_ok, false, is_scanning,
-                is_scanning ? "SCANNING"
-                    : (!app.scan.rpcs3_needed ? "NOT NEEDED" : (app.scan.rpcs3_ok ? "READY" : "REQUIRED")),
-                app.scan.rpcs3_msg,
-                "BROWSE RPCS3", ACT_BROWSE_RPCS3,
-                nullptr, ACT_NONE
-            },
         };
 
         for (int i = 0; i < 4; ++i) {
             const int ry = 156 + i * 86;
             uint32_t pill_col = rows[i].scanning
                 ? kColAmber
-                : (rows[i].ok ? (rows[i].warn ? kColCyan : kColGreen) : kColRed);
+                : (rows[i].warn ? kColCyan : (rows[i].ok ? kColGreen : kColRed));
             uint32_t card_bd = rows[i].scanning
                 ? 0x5A4C2AFFu
-                : (rows[i].ok ? (rows[i].warn ? 0x2B5768FFu : 0x2A5844FFu) : 0x623438FFu);
+                : (rows[i].warn ? 0x2B5768FFu : (rows[i].ok ? 0x2A5844FFu : 0x623438FFu));
             draw_bevel_panel(r, 36, ry, kWinW - 72, 76, card_bd, pill_col);
 
-            /* Recessed status pill */
-            fill_rect(r, 48, ry + 24, 118, 28, 0x070B10FFu);
-            draw_border(r, 48, ry + 24, 118, 28, pill_col);
+            /* Recessed status pill (132px wide so AUTO-DOWNLOAD & AUTO-DECRYPT fit unclipped) */
+            fill_rect(r, 48, ry + 24, 132, 28, 0x070B10FFu);
+            draw_border(r, 48, ry + 24, 132, 28, pill_col);
             const float bw = font.measure(rows[i].badge, 0.78f);
-            font.draw(48.0f + (118.0f - std::min(bw, 110.0f)) * 0.5f, static_cast<float>(ry + 31),
-                      0.78f, pill_col, rows[i].badge, 110.0f);
+            font.draw(48.0f + (132.0f - std::min(bw, 124.0f)) * 0.5f, static_cast<float>(ry + 31),
+                      0.78f, pill_col, rows[i].badge, 124.0f);
 
-            const float text_max = static_cast<float>(kWinW - 406);
-            font.draw_clipped(180, static_cast<float>(ry + 10), 0.96f, kColText, rows[i].title, text_max);
-            font.draw_clipped(180, static_cast<float>(ry + 32), 0.82f, 0x84C8DCFFu, rows[i].expected, text_max);
-            font.draw_clipped(180, static_cast<float>(ry + 52), 0.82f, kColTextDim, rows[i].detail, text_max);
+            const float text_max = static_cast<float>(kWinW - 420);
+            font.draw_clipped(194, static_cast<float>(ry + 10), 0.96f, kColText, rows[i].title, text_max);
+            font.draw_clipped(194, static_cast<float>(ry + 32), 0.82f, 0x84C8DCFFu, rows[i].expected, text_max);
+            font.draw_clipped(194, static_cast<float>(ry + 52), 0.82f, kColTextDim, rows[i].detail, text_max);
 
             if (rows[i].btn2 && rows[i].act2 != ACT_NONE) {
                 add_button(kWinW - 196, ry + 21, 76, 34, rows[i].btn, rows[i].act, 0, !busy);
@@ -3131,6 +3135,14 @@ int win_launch_host(const std::filesystem::path& host_exe,
     GetExitCodeProcess(pi.hProcess, &ec_host);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (ec_host == 46)
+    {
+        std::vector<std::string> setup_args = extra_args;
+        setup_args.push_back("--setup");
+        return win_relaunch_updated_setup(host_exe.parent_path().parent_path(), false, setup_args)
+                   ? 0
+                   : 1;
+    }
     if (ec_host == 44 || ec_host == 45)
     {
         return win_relaunch_updated_setup(host_exe.parent_path().parent_path(), ec_host == 45, extra_args)
@@ -3694,7 +3706,7 @@ int main(int argc, char** argv)
                 const Uint32 fl = SDL_GetWindowFlags(win);
                 if (fl & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(win);
                 else SDL_MaximizeWindow(win);
-            } else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) {
+            } else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE && ev.key.repeat == 0) {
                 std::lock_guard<std::mutex> lk(app.mtx);
                 if (app.mode == ViewMode::Configure) {
                     const Uint64 now = SDL_GetTicks64();
@@ -3731,7 +3743,7 @@ int main(int argc, char** argv)
                     move_focus(-1);
                 } else if (sym == SDLK_DOWN || sym == SDLK_RIGHT) {
                     move_focus(+1);
-                } else if (sym == SDLK_RETURN || sym == SDLK_SPACE) {
+                } else if ((sym == SDLK_RETURN || sym == SDLK_SPACE) && ev.key.repeat == 0) {
                     if (!hits.empty()) {
                         focus_active = true;
                         focus_idx = std::clamp(focus_idx, 0, static_cast<int>(hits.size()) - 1);

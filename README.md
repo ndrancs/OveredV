@@ -13,7 +13,7 @@
 
 OveredV is a clean-room static recompilation of *Armored Core V* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.3.8-beta`** — Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem, FMVs, 60 FPS (Offline), Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable. Supports **US `BLUS30516` v01.03 only** (`BLES01440` and `BLJM60378` are unsupported).
+**Current release:** **`v0.3.10-beta`** — Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem, FMVs, 60 FPS, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable. Supports **US `BLUS30516` v01.03 only** (`BLES01440` and `BLJM60378` are unsupported).
 
 ## Quick Start
 
@@ -31,7 +31,7 @@ No terminal, Python, or C++ compiler install required — Setup downloads portab
 
 - **Graphics & Performance:** Live **30 / 60 FPS** toggle (offline & online), **720p–4K** scaling, native **16:10 / 21:9 / 32:9** aspect ratios + FOV slider, **FXAA / SMAA**, **FSR 1.0 / CAS**, 16× AF, Visual Clarity toggles, and Mute on Unfocus.
 - **Controls:** Full **Keyboard + Mouse** (`Type-A` & `AC6 Modern` presets, custom saveable schemes, Chase Reticle / Direct Stick aim, mouse menus, Workshop orbit drag), **Steam Deck / DualSense Gyro** (Linux), dynamic **KB+M / PS / Xbox / Steam Deck** button prompts, and an optional On-Screen Keyboard.
-- **Saves & Overlay:** Press **`ESC`** or **`L3 + R3`** anytime for the live 4-page overlay with controller tooltips. Includes isolated **Save Profiles**, 1-click **PvP-Ready Clone**, and **AC Schematic / Emblem Share Codes**.
+- **Saves & Overlay:** Press **`ESC`**, **`F1`**, or **`Hold Start + Select`** (configurable) anytime for the live 4-page overlay with controller tooltips. Includes isolated **Save Profiles**, RPCS3 save/emblem import, 1-click **PvP-Ready Clone**, and **AC Schematic / Emblem Share Codes**.
 - **Online & Crossplay ([`overed.link`](https://overed.link/)):**
   - **`OVERED`:** Dedicated community server with **OveredV ↔ RPCS3 crossplay**, Free Battle, Friends, Invites, Leaderboards, and persistent **World Mode** (Teams, Conquest, 60-day autonomous seasons, 5 World Bosses, v01.03 Shop).
   - **`INDEPENDENT`:** Zero-account, IP-masked forced-relay Free Battle lobbies (OveredV-only).

@@ -49,6 +49,9 @@ void tactical_map_fit_viewport(float x, float y, float w, float h,
 void tactical_map_project_viewport(float lon, float lat, float x, float y, float w, float h,
                                    float& out_x, float& out_y);
 const MapPolyline* tactical_map_world_outlines(size_t& out_count);
+// Rasterizes the CC0 Natural Earth 110m rings into a gunmetal-grey RGBA8 world map
+// matching tactical_map_project_viewport() (lon [-180,+180], lat [-56,+84]).
+bool tactical_map_rasterize_grey_earth(int w, int h, std::vector<uint8_t>& out_rgba);
 // One background worker, latest requested URL wins. Never joins on UI calls.
 // Same-URL attempts (including failures) are limited to once per 15 seconds.
 void tactical_map_start_fetch(const std::string& host, int http_port = 36101,
@@ -80,4 +83,45 @@ void server_announcement_start_fetch(const std::string& host, int http_port = 36
                                      bool use_https = false);
 void server_announcement_clear();
 ServerAnnouncement server_announcement_snapshot();
+
+struct WorldPilotProbe {
+    bool        checked = false;
+    bool        loading = false;
+    bool        ok = false;
+    bool        found = false;
+    std::string host;
+    std::string callsign;
+    std::string name;
+    std::string team_name;
+    int         rank = 0;
+    int         parts_count = 0;
+    int         grown_parts = 0;
+    int64_t     last_seen_unix = 0;
+    std::string error;
+};
+
+bool world_pilot_probe_build_url(const std::string& host, int http_port, bool use_https,
+                                 const std::string& callsign, std::string& out_url);
+bool world_pilot_probe_parse_json(const std::string& pilot_json, WorldPilotProbe& out);
+void world_pilot_probe_start(const std::string& host, int http_port, bool use_https,
+                             const std::string& callsign, bool force = false);
+void world_pilot_probe_clear();
+WorldPilotProbe world_pilot_probe_snapshot();
+
+struct WorldResetSaveResult {
+    bool        ok = false;
+    bool        existed = false;
+    uint64_t    prev_money = 0;
+    int         prev_parts_count = 0;
+    int         prev_grown_parts = 0;
+    std::string prev_team_name;
+    bool        team_dissolved = false;
+    std::string message;
+    std::string error;
+};
+
+bool world_reset_save_parse_json(const std::string& resp_json, WorldResetSaveResult& out);
+bool world_reset_server_save(const std::string& host, int http_port, bool use_https,
+                             const std::string& username, const std::string& password,
+                             const std::string& confirm_username, WorldResetSaveResult& out);
 } // namespace acv

@@ -203,8 +203,12 @@ void inspect_profile_dir(SaveProfileInfo& info)
     info.world_account.clear();
     info.world_host.clear();
     info.pilot_name.clear();
+    info.gprog_world_bound = false;
     info.money_au = 0;
     info.playtime_sec = 0.0f;
+    info.online_pilot_name.clear();
+    info.online_money_au = 0;
+    info.online_playtime_sec = 0.0f;
     info.file_count = 0;
     info.total_bytes = 0;
     info.mtime = 0;
@@ -267,7 +271,7 @@ void inspect_profile_dir(SaveProfileInfo& info)
                     std::time_t mt = file_time_to_time_t(wt);
                     if (mt > info.mtime) info.mtime = mt;
                 }
-                if (fn == "gprog.dat" || fn == "param.sfo" || fn.find(".dat") != std::string::npos || (!st_ec && sz > 0)) {
+                if (fn == "gprog.dat" || fn == "param.sfo" || (fn.size() >= 4 && fn.compare(fn.size() - 4, 4, ".dat") == 0)) {
                     info.has_save = true;
                 }
             }
@@ -276,7 +280,26 @@ void inspect_profile_dir(SaveProfileInfo& info)
     }
     if (info.has_save) {
         info.mtime_str = format_time(info.mtime);
-        read_gprog_pilot_info(info.path, info.pilot_name, info.money_au, info.playtime_sec);
+        GprogSaveSummary gs;
+        if (read_gprog_save_summary(info.path, gs) && gs.valid) {
+            info.gprog_world_bound = gs.world_bound;
+            info.online_pilot_name = gs.online_pilot;
+            info.online_money_au = gs.online_au;
+            info.online_playtime_sec = gs.online_playtime;
+            const bool use_online =
+                (gs.world_bound && !gs.online_pilot.empty() &&
+                 (gs.offline_pilot.empty() || info.world_synced || gs.online_playtime >= gs.offline_playtime)) ||
+                (gs.offline_pilot.empty() && !gs.online_pilot.empty());
+            if (use_online) {
+                info.pilot_name = gs.online_pilot;
+                info.money_au = gs.online_au;
+                info.playtime_sec = gs.online_playtime;
+            } else {
+                info.pilot_name = gs.offline_pilot;
+                info.money_au = gs.offline_au;
+                info.playtime_sec = gs.offline_playtime;
+            }
+        }
     }
     if (!info.pilot_name.empty()) {
         if (info.is_default || to_lower_ascii(info.id) == to_lower_ascii(info.pilot_name)) {
@@ -616,13 +639,19 @@ int find_world_profile_for_account(const LauncherConfig& cfg, const std::string&
                                    const std::string& host)
 {
     if (account.empty()) return -1;
+    const std::string want_acct = to_lower_ascii(account);
+    const std::string want_host = to_lower_ascii(host);
+    int legacy_match = -1;
     for (size_t i = 0; i < cfg.profiles.size(); ++i) {
         const auto& p = cfg.profiles[i];
-        if (p.world_synced && to_lower_ascii(p.world_account) == to_lower_ascii(account) &&
-            (host.empty() || p.world_host.empty() || to_lower_ascii(p.world_host) == to_lower_ascii(host)))
-            return static_cast<int>(i);
+        if (!p.world_synced || to_lower_ascii(p.world_account) != want_acct) continue;
+        const std::string phost = to_lower_ascii(p.world_host);
+        if (!want_host.empty() && phost == want_host) return static_cast<int>(i);
+        if (want_host.empty() || phost.empty()) {
+            if (legacy_match < 0) legacy_match = static_cast<int>(i);
+        }
     }
-    return -1;
+    return legacy_match;
 }
 
 bool auto_select_world_profile_for_account(LauncherConfig& cfg)
@@ -703,8 +732,10 @@ bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_
     }
     if (!ok) return false;
     const int tidx = active_profile_index(cfg);
-    if (tidx >= 0 && tidx < static_cast<int>(cfg.profiles.size())) {
-        write_profile_world_marker(cfg.profiles[static_cast<size_t>(tidx)].path, acct, host);
+    if (tidx < 0 || tidx >= static_cast<int>(cfg.profiles.size()) ||
+        !write_profile_world_marker(cfg.profiles[static_cast<size_t>(tidx)].path, acct, host)) {
+        if (err) *err = "Failed to bind World Mode marker for profile '" + target + "'";
+        return false;
     }
     profiles_refresh(cfg);
     cfg.active_profile = target;
@@ -712,13 +743,250 @@ bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_
     return true;
 }
 
-WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg)
+namespace {
+bool find_gprog_file_in_profile(const fs::path& root, fs::path& out_gprog)
+{
+    out_gprog.clear();
+    std::error_code ec;
+    const auto root_st = fs::symlink_status(root, ec);
+    if (ec || !fs::exists(root_st) || fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
+        return false;
+    }
+    auto check_save_file = [&](const fs::path& dir, const fs::path& file) -> bool {
+        std::error_code sec;
+        const auto dst = fs::symlink_status(dir, sec);
+        if (sec || !fs::exists(dst) || fs::is_symlink(dst) || !fs::is_directory(dst)) return false;
+        const auto fst = fs::symlink_status(file, sec);
+        if (sec || !fs::exists(fst) || fs::is_symlink(fst) || !fs::is_regular_file(fst)) return false;
+        const auto sz = fs::file_size(file, sec);
+        return !sec && sz >= 0x38510u && sz <= 16u * 1024u * 1024u;
+    };
+    fs::path gprog = root / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+    if (check_save_file(root / "BLUS30516GAMEDAT0C8", gprog)) {
+        out_gprog = gprog;
+        return true;
+    }
+    for (const auto& entry : fs::directory_iterator(root, ec)) {
+        if (ec) break;
+        std::error_code sec;
+        const auto st = entry.symlink_status(sec);
+        if (sec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+        const std::string dname = to_lower_ascii(path_to_u8(entry.path().filename()));
+        if (dname == "world_backups") continue;
+        fs::path cand = entry.path() / "GPROG.DAT";
+        if (check_save_file(entry.path(), cand)) {
+            out_gprog = cand;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool prepare_gprog_for_offline_to_online_upload(const fs::path& gprog_path, std::string* err)
+{
+    std::error_code ec;
+    const auto st = fs::symlink_status(gprog_path, ec);
+    if (ec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_regular_file(st)) {
+        if (err) *err = "GPROG.DAT not found in target World slot";
+        return false;
+    }
+    const auto sz = fs::file_size(gprog_path, ec);
+    if (ec || sz < 0x38510u || sz > 16u * 1024u * 1024u) {
+        if (err) *err = "GPROG.DAT size out of expected bounds";
+        return false;
+    }
+    std::vector<unsigned char> data(static_cast<size_t>(sz));
+    {
+        std::ifstream in(gprog_path, std::ios::in | std::ios::binary);
+        if (!in.is_open() || !in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(sz))) {
+            if (err) *err = "Failed reading GPROG.DAT for upload preparation";
+            return false;
+        }
+    }
+    // 1. Clear the 8-byte World sync timestamp @ 0x1D028..0x1D02F so ACV treats this copy
+    //    as an unsynced local save ready for offline->online upload (1073 -> 1145 -> 1144).
+    std::memset(data.data() + 0x1D028u, 0, 8u);
+
+    // 2. If the offline pilot block (0x27728) has an empty name while the online block
+    //    (0x074B0) holds pilot data, mirror name (64 B), Au (4 B), and playtime (4 B) into
+    //    the offline block so ACV uploads the real pilot name & Au instead of blanks.
+    const bool off_name_empty = (data[0x27728u] == 0u && data[0x27729u] == 0u);
+    const bool on_name_present = (data[0x074B0u] != 0u || data[0x074B1u] != 0u);
+    if (off_name_empty && on_name_present) {
+        std::memcpy(data.data() + 0x27728u, data.data() + 0x074B0u, 64u);
+        std::memcpy(data.data() + 0x27768u, data.data() + 0x074F0u, 4u);
+        std::memcpy(data.data() + 0x27770u, data.data() + 0x074F8u, 4u);
+    }
+
+    const fs::path tmp = gprog_path.parent_path() / "GPROG.DAT.tmp";
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!out.is_open() || !out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(sz))) {
+            if (err) *err = "Failed writing prepared World GPROG.DAT";
+            fs::remove(tmp, ec);
+            return false;
+        }
+    }
+    fs::rename(tmp, gprog_path, ec);
+    if (ec) {
+        fs::remove(gprog_path, ec);
+        ec.clear();
+        fs::rename(tmp, gprog_path, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            if (err) *err = "Failed replacing prepared World GPROG.DAT";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool backup_profile_save_files(const fs::path& src_root, const fs::path& backup_dir, std::string* err)
+{
+    std::error_code ec;
+    fs::create_directories(backup_dir, ec);
+    if (ec) {
+        if (err) *err = "Failed creating World backup folder";
+        return false;
+    }
+    for (const auto& entry : fs::recursive_directory_iterator(
+             src_root, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code sec;
+        const auto st = entry.symlink_status(sec);
+        if (sec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+        const fs::path rel = fs::relative(entry.path(), src_root, sec);
+        if (sec || rel.empty()) continue;
+        const std::string first_comp = to_lower_ascii(path_to_u8(rel.begin()->filename()));
+        const std::string fn = to_lower_ascii(path_to_u8(entry.path().filename()));
+        if (first_comp == "world_backups" || fn == "world_synced.marker") continue;
+        const fs::path dst = backup_dir / rel;
+        fs::create_directories(dst.parent_path(), sec);
+        fs::copy_file(entry.path(), dst, fs::copy_options::overwrite_existing, sec);
+        if (sec) {
+            if (err) *err = "Failed backing up existing World save";
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool prepare_world_slot_for_force_upload(LauncherConfig& cfg, const std::string& src_profile_id,
+                                         std::string* out_id, std::string* err)
+{
+    if (out_id) out_id->clear();
+    const std::string acct = active_world_account(cfg);
+    const std::string host = active_world_host(cfg);
+    if (acct.empty() || host.empty()) {
+        if (err) *err = "Sign in to an OveredV/World account first";
+        return false;
+    }
+    int src_idx = -1;
+    for (size_t i = 0; i < cfg.profiles.size(); ++i) {
+        if (cfg.profiles[i].id == src_profile_id) {
+            src_idx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (src_idx < 0) {
+        if (err) *err = "Source save profile '" + src_profile_id + "' not found";
+        return false;
+    }
+    const fs::path src_root = u8_to_path(cfg.profiles[static_cast<size_t>(src_idx)].path);
+    fs::path src_gprog;
+    if (!find_gprog_file_in_profile(src_root, src_gprog)) {
+        if (err) *err = "Selected save profile has no GPROG.DAT to upload";
+        return false;
+    }
+
+    const int existing = find_world_profile_for_account(cfg, acct, host);
+    std::string target_id;
+    fs::path target_root;
+
+    if (existing < 0) {
+        // Fresh isolated World slot cloned from src_profile_id (src stays 100% untouched).
+        if (!ensure_isolated_world_profile(cfg, src_profile_id, &target_id, err)) return false;
+        const int tidx = active_profile_index(cfg);
+        if (tidx < 0 || tidx >= static_cast<int>(cfg.profiles.size())) {
+            if (err) *err = "Isolated World profile vanished after creation";
+            return false;
+        }
+        target_root = u8_to_path(cfg.profiles[static_cast<size_t>(tidx)].path);
+    } else {
+        target_id = cfg.profiles[static_cast<size_t>(existing)].id;
+        target_root = u8_to_path(cfg.profiles[static_cast<size_t>(existing)].path);
+        const bool same_slot = (target_id == src_profile_id);
+
+        // Always back up the existing World slot before replacing/modifying it.
+        const std::time_t now_t = std::time(nullptr);
+        char ts[32];
+        std::snprintf(ts, sizeof(ts), "%lld", static_cast<long long>(now_t));
+        const fs::path backup_dir = target_root / "world_backups" / (std::string("pre_force_upload_") + ts);
+        fs::path existing_gprog;
+        if (find_gprog_file_in_profile(target_root, existing_gprog)) {
+            if (!backup_profile_save_files(target_root, backup_dir, err)) return false;
+        }
+
+        if (!same_slot) {
+            // Clear existing save files inside the isolated World slot (preserving world_backups/),
+            // then copy src_profile_id's save files in cleanly (src stays completely untouched).
+            std::error_code ec;
+            for (const auto& entry : fs::directory_iterator(target_root, ec)) {
+                if (ec) break;
+                const std::string name = to_lower_ascii(path_to_u8(entry.path().filename()));
+                if (name == "world_backups" || name == "world_synced.marker") continue;
+                std::error_code rec;
+                fs::remove_all(entry.path(), rec);
+            }
+            for (const auto& entry : fs::recursive_directory_iterator(
+                     src_root, fs::directory_options::skip_permission_denied, ec)) {
+                if (ec) break;
+                std::error_code sec;
+                const auto st = entry.symlink_status(sec);
+                if (sec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+                const fs::path rel = fs::relative(entry.path(), src_root, sec);
+                if (sec || rel.empty()) continue;
+                const std::string first_comp = to_lower_ascii(path_to_u8(rel.begin()->filename()));
+                const std::string fn = to_lower_ascii(path_to_u8(entry.path().filename()));
+                if (first_comp == "world_backups" || fn == "world_synced.marker") continue;
+                const fs::path dst = target_root / rel;
+                fs::create_directories(dst.parent_path(), sec);
+                fs::copy_file(entry.path(), dst, fs::copy_options::overwrite_existing, sec);
+                if (sec) {
+                    if (err) *err = "Failed copying local save into World slot";
+                    return false;
+                }
+            }
+        }
+        if (!write_profile_world_marker(path_to_u8(target_root), acct, host)) {
+            if (err) *err = "Failed writing World Mode marker";
+            return false;
+        }
+    }
+
+    fs::path target_gprog;
+    if (!find_gprog_file_in_profile(target_root, target_gprog)) {
+        if (err) *err = "Prepared World slot is missing GPROG.DAT";
+        return false;
+    }
+    if (!prepare_gprog_for_offline_to_online_upload(target_gprog, err)) return false;
+
+    profiles_refresh(cfg);
+    cfg.active_profile = target_id;
+    if (out_id) *out_id = target_id;
+    return true;
+}
+
+WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg,
+                                                      bool server_record_known_found)
 {
     WorldSaveGuardResult r;
     const auto mode = active_server_endpoint(cfg).mode;
     if (!cfg.world_mode || mode == NetMode::Offline || mode == NetMode::Independent) return r;
     r.active_account = active_world_account(cfg);
     r.active_world_host = active_world_host(cfg);
+    r.server_record_known_found = server_record_known_found;
     const int idx = active_profile_index(cfg);
     const SaveProfileInfo empty;
     const auto& p = idx >= 0 ? cfg.profiles[static_cast<size_t>(idx)] : empty;
@@ -727,10 +995,19 @@ WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg)
     const int existing = find_world_profile_for_account(cfg, r.active_account, r.active_world_host);
     auto set_existing = [&]() {
         if (existing >= 0) {
-            r.existing_world_profile_id = cfg.profiles[static_cast<size_t>(existing)].id;
-            r.existing_world_profile_name = cfg.profiles[static_cast<size_t>(existing)].display_name;
+            const auto& ep = cfg.profiles[static_cast<size_t>(existing)];
+            r.existing_world_profile_id = ep.id;
+            r.existing_world_profile_name = ep.display_name;
+            r.existing_world_has_save = ep.has_save;
         }
     };
+    const bool any_other_local_save = [&]() {
+        for (size_t i = 0; i < cfg.profiles.size(); ++i) {
+            if (static_cast<int>(i) == idx) continue;
+            if (cfg.profiles[i].has_save && !cfg.profiles[i].world_synced) return true;
+        }
+        return false;
+    }();
     if (p.world_synced && !p.world_account.empty() &&
         (r.active_account.empty() || to_lower_ascii(p.world_account) != to_lower_ascii(r.active_account) ||
          (!p.world_host.empty() && !r.active_world_host.empty() &&
@@ -741,18 +1018,35 @@ WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg)
                to_lower_ascii(p.world_account) == to_lower_ascii(r.active_account) &&
                (p.world_host.empty() || r.active_world_host.empty() ||
                 to_lower_ascii(p.world_host) == to_lower_ascii(r.active_world_host))) {
+        if (!p.has_save && (server_record_known_found || any_other_local_save)) {
+            /* Bound World slot exists on disk but has NO GPROG.DAT yet (empty slot from
+             * an aborted setup or fresh machine): never silently drop the player into a
+             * blank Lv1 save when they have a local save or an existing server record. */
+            r.kind = WorldSaveGuardKind::NewMachineServerOverwrite;
+            set_existing();
+        }
         return r;
     } else if (existing >= 0 && existing != idx) {
-        r.kind = WorldSaveGuardKind::SwitchToExistingWorldSave;
         set_existing();
+        if (!r.existing_world_has_save && p.has_save && !p.world_synced) {
+            /* Existing bound World slot is empty while active slot has a real local save:
+             * give the user explicit Copy / Force Upload / Blank choices instead of blindly
+             * switching to an empty slot. */
+            r.kind = WorldSaveGuardKind::FirstBindFromIndep;
+        } else {
+            r.kind = WorldSaveGuardKind::SwitchToExistingWorldSave;
+        }
     } else if (p.world_synced && p.world_account.empty()) {
         return r;
     } else if (p.has_save && !p.world_synced) {
         /* Existing offline/RPCS3/[INDEP] save: NEVER silently overwrite or bind in-place;
-         * offer isolated per-account World slot creation (fresh or cloned copy) so the
-         * user's local/default save remains completely untouched. */
+         * offer isolated per-account World slot creation (fresh, copy, or force upload)
+         * so the user's local/default save remains completely untouched. */
         r.kind = WorldSaveGuardKind::FirstBindFromIndep;
-    } else if (mode == NetMode::Overed && cfg.rpcn_verified && !r.active_account.empty() && p.has_save) {
+    } else if (!p.has_save && !r.active_account.empty() &&
+               (server_record_known_found || any_other_local_save)) {
+        /* No local GPROG.DAT in active profile, but either the server already holds a World
+         * record for this account (new PC) or another local profile has save data. */
         r.kind = WorldSaveGuardKind::NewMachineServerOverwrite;
     }
     return r;
@@ -765,92 +1059,92 @@ bool is_steam_deck_env()
     return gs && gs[0] != '\0';
 }
 
+bool read_gprog_save_summary(const std::string& profile_dir, GprogSaveSummary& out)
+{
+    out = {};
+    if (profile_dir.empty()) return false;
+
+    fs::path gprog;
+    if (!find_gprog_file_in_profile(u8_to_path(profile_dir), gprog)) return false;
+
+    std::ifstream in(gprog, std::ios::in | std::ios::binary);
+    if (!in.is_open()) return false;
+
+    auto read_block = [&](std::streamoff base_off, std::string& name_out,
+                          uint32_t& au_out, float& pt_out) -> bool {
+        constexpr size_t kChunkLen = 0x4C;
+        unsigned char buf[kChunkLen] = {};
+        in.clear();
+        in.seekg(base_off, std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(kChunkLen)) ||
+            in.gcount() != static_cast<std::streamsize>(kChunkLen)) {
+            return false;
+        }
+        std::string name;
+        for (size_t i = 0; i < 64u; i += 2u) {
+            const uint16_t ch = static_cast<uint16_t>((static_cast<uint16_t>(buf[i]) << 8) | buf[i + 1u]);
+            if (ch == 0u) break;
+            if (ch >= 0x20u && ch <= 0x7Eu) {
+                name.push_back(static_cast<char>(ch));
+            } else if (ch >= 0xFF01u && ch <= 0xFF5Eu) {
+                name.push_back(static_cast<char>(ch - 0xFEE0u));
+            } else if (ch == 0x3000u) {
+                name.push_back(' ');
+            }
+        }
+        name_out = trim_ascii(name);
+        au_out = (static_cast<uint32_t>(buf[0x40]) << 24) |
+                 (static_cast<uint32_t>(buf[0x41]) << 16) |
+                 (static_cast<uint32_t>(buf[0x42]) << 8)  |
+                  static_cast<uint32_t>(buf[0x43]);
+        const uint32_t pt_bits = (static_cast<uint32_t>(buf[0x48]) << 24) |
+                                 (static_cast<uint32_t>(buf[0x49]) << 16) |
+                                 (static_cast<uint32_t>(buf[0x4A]) << 8)  |
+                                  static_cast<uint32_t>(buf[0x4B]);
+        float pt = 0.0f;
+        std::memcpy(&pt, &pt_bits, sizeof(pt));
+        pt_out = (std::isfinite(pt) && pt > 0.0f && pt < 1.0e9f) ? pt : 0.0f;
+        return true;
+    };
+
+    // Offline block (0x27728..0x27774) and Online block (0x074B0..0x074FC).
+    if (!read_block(0x27728, out.offline_pilot, out.offline_au, out.offline_playtime)) return false;
+    (void)read_block(0x074B0, out.online_pilot, out.online_au, out.online_playtime);
+
+    // World sync timestamp @ 0x1D028 (BE u64).
+    unsigned char ts_buf[8] = {};
+    in.clear();
+    in.seekg(0x1D028, std::ios::beg);
+    if (in.read(reinterpret_cast<char*>(ts_buf), 8) && in.gcount() == 8) {
+        uint64_t ts = 0;
+        for (int i = 0; i < 8; ++i) ts = (ts << 8) | static_cast<uint64_t>(ts_buf[i]);
+        out.sync_ts = ts;
+        out.world_bound = (ts != 0u);
+    }
+    out.valid = true;
+    return true;
+}
+
 bool read_gprog_pilot_info(const std::string& profile_dir, std::string& pilot_name,
                            uint32_t& money_au, float& playtime_sec)
 {
     pilot_name.clear();
     money_au = 0;
     playtime_sec = 0.0f;
-    if (profile_dir.empty()) return false;
-
-    std::error_code ec;
-    const fs::path root = u8_to_path(profile_dir);
-    const auto root_st = fs::symlink_status(root, ec);
-    if (ec || !fs::exists(root_st) || fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
-        return false;
-    }
-
-    fs::path gprog = root / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
-    auto check_save_file = [&](const fs::path& dir, const fs::path& file) -> bool {
-        std::error_code sec;
-        const auto dst = fs::symlink_status(dir, sec);
-        if (sec || !fs::exists(dst) || fs::is_symlink(dst) || !fs::is_directory(dst)) return false;
-        const auto fst = fs::symlink_status(file, sec);
-        if (sec || !fs::exists(fst) || fs::is_symlink(fst) || !fs::is_regular_file(fst)) return false;
-        const auto sz = fs::file_size(file, sec);
-        return !sec && sz >= 0x38510u && sz <= 16u * 1024u * 1024u;
-    };
-
-    if (!check_save_file(root / "BLUS30516GAMEDAT0C8", gprog)) {
-        gprog.clear();
-        for (const auto& entry : fs::directory_iterator(root, ec)) {
-            if (ec) break;
-            std::error_code sec;
-            const auto st = entry.symlink_status(sec);
-            if (sec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
-            const std::string dname = to_lower_ascii(path_to_u8(entry.path().filename()));
-            if (dname == "world_backups") continue;
-            fs::path cand = entry.path() / "GPROG.DAT";
-            if (check_save_file(entry.path(), cand)) {
-                gprog = cand;
-                break;
-            }
-        }
-        if (gprog.empty()) return false;
-    }
-
-    // Read offsets 0x27728..0x27774 (76 bytes):
-    //   +0x00 (64 B): Pilot Name (UTF-16BE, max 31 BMP chars + NUL)
-    //   +0x40 (4 B):  Money / Au (big-endian uint32)
-    //   +0x48 (4 B):  Playtime seconds (big-endian float32)
-    constexpr std::streamoff kBaseOff = 0x27728;
-    constexpr size_t kChunkLen = 0x4C;
-    unsigned char buf[kChunkLen] = {};
-    std::ifstream in(gprog, std::ios::in | std::ios::binary);
-    if (!in.is_open()) return false;
-    in.seekg(kBaseOff, std::ios::beg);
-    if (!in.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(kChunkLen)) ||
-        in.gcount() != static_cast<std::streamsize>(kChunkLen)) {
-        return false;
-    }
-
-    std::string name;
-    for (size_t i = 0; i < 64u; i += 2u) {
-        const uint16_t ch = static_cast<uint16_t>((static_cast<uint16_t>(buf[i]) << 8) | buf[i + 1u]);
-        if (ch == 0u) break;
-        if (ch >= 0x20u && ch <= 0x7Eu) {
-            name.push_back(static_cast<char>(ch));
-        } else if (ch >= 0xFF01u && ch <= 0xFF5Eu) {
-            name.push_back(static_cast<char>(ch - 0xFEE0u));
-        } else if (ch == 0x3000u) {
-            name.push_back(' ');
-        }
-    }
-    pilot_name = trim_ascii(name);
-
-    money_au = (static_cast<uint32_t>(buf[0x40]) << 24) |
-               (static_cast<uint32_t>(buf[0x41]) << 16) |
-               (static_cast<uint32_t>(buf[0x42]) << 8)  |
-                static_cast<uint32_t>(buf[0x43]);
-
-    const uint32_t pt_bits = (static_cast<uint32_t>(buf[0x48]) << 24) |
-                             (static_cast<uint32_t>(buf[0x49]) << 16) |
-                             (static_cast<uint32_t>(buf[0x4A]) << 8)  |
-                              static_cast<uint32_t>(buf[0x4B]);
-    float pt = 0.0f;
-    std::memcpy(&pt, &pt_bits, sizeof(pt));
-    if (std::isfinite(pt) && pt > 0.0f && pt < 1.0e9f) {
-        playtime_sec = pt;
+    GprogSaveSummary gs;
+    if (!read_gprog_save_summary(profile_dir, gs) || !gs.valid) return false;
+    const bool use_online =
+        (gs.world_bound && !gs.online_pilot.empty() &&
+         (gs.offline_pilot.empty() || gs.online_playtime >= gs.offline_playtime)) ||
+        (gs.offline_pilot.empty() && !gs.online_pilot.empty());
+    if (use_online) {
+        pilot_name = gs.online_pilot;
+        money_au = gs.online_au;
+        playtime_sec = gs.online_playtime;
+    } else {
+        pilot_name = gs.offline_pilot;
+        money_au = gs.offline_au;
+        playtime_sec = gs.offline_playtime;
     }
     return true;
 }
@@ -2210,6 +2504,161 @@ bool profile_reset_default(LauncherConfig& cfg, bool backup_first,
         }
     }
     profiles_refresh(cfg);
+    return true;
+}
+
+std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg)
+{
+    std::vector<fs::path> rpcs3_roots;
+    auto push_root = [&](const fs::path& p) {
+        std::error_code ec;
+        if (p.empty() || !fs::is_directory(p, ec)) return;
+        const fs::path canon = fs::weakly_canonical(p, ec);
+        const fs::path key = ec ? p : canon;
+        for (const auto& ex : rpcs3_roots) {
+            if (ex == key) return;
+        }
+        rpcs3_roots.push_back(key);
+    };
+
+    if (const char* env_r = std::getenv("RPCS3_DIR"); env_r && env_r[0]) {
+        push_root(u8_to_path(env_r));
+    }
+    if (!cfg.gamedata_root.empty()) {
+        std::ifstream ef(u8_to_path(cfg.gamedata_root) / "acv_paths.env");
+        std::string line;
+        while (std::getline(ef, line)) {
+            if (line.rfind("RPCS3_DIR=", 0) == 0) {
+                std::string val = line.substr(10);
+                while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.pop_back();
+                if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\''))) {
+                    val = val.substr(1, val.size() - 2);
+                }
+                if (!val.empty()) push_root(u8_to_path(val));
+            }
+        }
+    }
+#ifdef _WIN32
+    if (const char* app = std::getenv("APPDATA"); app && app[0]) push_root(u8_to_path(app) / "rpcs3");
+    if (const char* up = std::getenv("USERPROFILE"); up && up[0]) {
+        push_root(u8_to_path(up) / "Documents" / "rpcs3");
+        push_root(u8_to_path(up) / "Desktop" / "rpcs3");
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home && home[0]) {
+        const fs::path h = u8_to_path(home);
+        push_root(h / ".config" / "rpcs3");
+        push_root(h / ".var" / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3");
+    }
+#endif
+
+    std::vector<Rpcs3SaveCandidate> out;
+    std::vector<fs::path> seen_dirs;
+    for (const auto& r : rpcs3_roots) {
+        const fs::path home_dir = r / "dev_hdd0" / "home";
+        std::error_code ec;
+        if (!fs::is_directory(home_dir, ec)) continue;
+        for (fs::directory_iterator it(home_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            if (!it->is_directory(ec)) continue;
+            const fs::path sv_root = it->path() / "savedata";
+            const fs::path gprog = sv_root / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+            if (!fs::is_regular_file(gprog, ec)) continue;
+            const fs::path canon = fs::weakly_canonical(sv_root, ec);
+            const fs::path key = ec ? sv_root : canon;
+            bool dup = false;
+            for (const auto& s : seen_dirs) {
+                if (s == key) { dup = true; break; }
+            }
+            if (dup) continue;
+            seen_dirs.push_back(key);
+
+            Rpcs3SaveCandidate cand;
+            cand.savedata_root = path_to_u8(sv_root);
+            read_gprog_pilot_info(cand.savedata_root, cand.pilot_name, cand.money_au, cand.playtime_sec);
+            cand.has_paint = fs::is_directory(sv_root / "BLUS30516PAINT014", ec);
+            out.push_back(std::move(cand));
+        }
+    }
+    return out;
+}
+
+bool import_rpcs3_save_profile(LauncherConfig& cfg,
+                               const std::string& src_savedata_root,
+                               const std::string& dst_name,
+                               std::string* created_id_out,
+                               std::string* err)
+{
+    if (created_id_out) created_id_out->clear();
+    if (src_savedata_root.empty()) {
+        if (err) *err = "No RPCS3 savedata source directory provided";
+        return false;
+    }
+    fs::path src_root = u8_to_path(src_savedata_root);
+    std::error_code ec;
+    if (src_root.filename() == "BLUS30516GAMEDAT0C8") {
+        src_root = src_root.parent_path();
+    }
+    const fs::path src_game = src_root / "BLUS30516GAMEDAT0C8";
+    const fs::path src_gprog = src_game / "GPROG.DAT";
+    if (!fs::is_regular_file(src_gprog, ec) || fs::is_symlink(src_gprog, ec)) {
+        if (err) *err = "Selected RPCS3 folder does not contain BLUS30516GAMEDAT0C8/GPROG.DAT";
+        return false;
+    }
+    const auto gprog_sz = fs::file_size(src_gprog, ec);
+    if (ec || gprog_sz != 0x38510u) {
+        if (err) *err = "RPCS3 GPROG.DAT has unexpected size (expected 230672 bytes)";
+        return false;
+    }
+
+    std::string target_name = dst_name;
+    if (target_name.empty()) {
+        std::string pname;
+        uint32_t au = 0;
+        float pt = 0.0f;
+        read_gprog_pilot_info(path_to_u8(src_root), pname, au, pt);
+        target_name = make_unique_profile_name(cfg, pname.empty() ? std::string("rpcs3") : pname, "rpcs3");
+    }
+    if (!validate_profile_name(target_name, err)) {
+        return false;
+    }
+    const fs::path dst_dir = u8_to_path(cfg.profiles_root) / u8_to_path(target_name);
+    if (fs::exists(dst_dir, ec)) {
+        if (err) *err = "Profile already exists: " + target_name;
+        return false;
+    }
+    fs::create_directories(dst_dir, ec);
+    if (ec) {
+        if (err) *err = "Failed to create destination profile directory";
+        return false;
+    }
+
+    auto copy_slot_dir = [&](const char* slot_name) -> bool {
+        const fs::path sdir = src_root / slot_name;
+        std::error_code sec;
+        const auto sst = fs::symlink_status(sdir, sec);
+        if (sec || !fs::exists(sst) || fs::is_symlink(sst) || !fs::is_directory(sst)) return true;
+        const fs::path ddir = dst_dir / slot_name;
+        fs::create_directories(ddir, sec);
+        if (sec) return false;
+        for (fs::directory_iterator it(sdir, sec); !sec && it != fs::directory_iterator(); it.increment(sec)) {
+            std::error_code fe;
+            const auto fst = it->symlink_status(fe);
+            if (fe || fs::is_symlink(fst) || !fs::is_regular_file(fst)) continue;
+            fs::copy_file(it->path(), ddir / it->path().filename(),
+                          fs::copy_options::overwrite_existing, fe);
+            if (fe) return false;
+        }
+        return !sec;
+    };
+
+    if (!copy_slot_dir("BLUS30516GAMEDAT0C8") || !copy_slot_dir("BLUS30516PAINT014")) {
+        fs::remove_all(dst_dir, ec);
+        if (err) *err = "Failed copying RPCS3 save files into new profile";
+        return false;
+    }
+    profiles_refresh(cfg);
+    cfg.active_profile = target_name;
+    if (created_id_out) *created_id_out = target_name;
     return true;
 }
 
