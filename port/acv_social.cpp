@@ -2,7 +2,9 @@
 #include "acv_config.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 #ifndef _WIN32
@@ -159,9 +162,37 @@ struct SocialState {
     uint64_t    last_presence_query_ms = 0;
     bool        presence_dirty = true;
     bool        hooks_installed = false;
+
+    /* Fast HUD / render-thread caches: NEVER locked across network or disk I/O. */
+    std::atomic<bool>     has_pending_gui{false};
+    std::atomic<bool>     overlay_open{false};
+    std::atomic<uint64_t> hud_toast_until_ms{0};
+    std::atomic<size_t>   hud_unread_total{0};
+    std::atomic<bool>     hud_psnr_connected{false};
+
+    std::mutex      net_mu;
+    SocialNetStatus cached_net;
+
+    /* Background social/presence poller (keeps blocking TLS/RLOCK/disk I/O off RSX Submit thread). */
+    std::mutex              worker_mu;
+    std::condition_variable worker_cv;
+    std::thread             worker_thread;
+    bool                    worker_started = false;
+    bool                    worker_stop = false;
 };
 
 SocialState g_soc;
+
+void publish_hud_atomics_locked()
+{
+    const size_t ui = std::min(g_soc.unread_invites, g_soc.invites.size());
+    const size_t ur = std::min(g_soc.unread_friend_requests, g_soc.friend_requests.size());
+    g_soc.hud_unread_total.store(ui + ur, std::memory_order_release);
+    const uint64_t until = (!g_soc.toast_title.empty() || !g_soc.toast_queue.empty())
+                               ? (g_soc.toast_until_ms ? g_soc.toast_until_ms : ~0ull)
+                               : 0ull;
+    g_soc.hud_toast_until_ms.store(until, std::memory_order_release);
+}
 
 bool contains_ci(const std::vector<std::string>& v, const std::string& id)
 {
@@ -288,6 +319,7 @@ void advance_toast_locked(uint64_t now)
         g_soc.toast_detail.clear();
         g_soc.toast_until_ms = 0;
     }
+    publish_hud_atomics_locked();
 }
 
 void enqueue_toast_locked(SocialToastKind kind, const std::string& title, const std::string& detail, uint64_t now)
@@ -302,12 +334,14 @@ void enqueue_toast_locked(SocialToastKind kind, const std::string& title, const 
         if (g_soc.toast_queue.size() < kMaxToastQueue) {
             g_soc.toast_queue.push_back({kind, title, detail});
         }
+        publish_hud_atomics_locked();
         return;
     }
     g_soc.toast_kind = kind;
     g_soc.toast_title = title;
     g_soc.toast_detail = detail;
     g_soc.toast_until_ms = now + kToastDurationMs;
+    publish_hud_atomics_locked();
 }
 
 #ifndef ACV_SOCIAL_UNIT_TEST
@@ -324,6 +358,7 @@ void on_np_profile_gui(const char* online_id)
         g_soc.pending_gui.kind = PendingNpGuiKind::Profile;
         g_soc.pending_gui.target_online_id = id;
         g_soc.pending_gui.room_id = g_soc.room.room_id;
+        g_soc.has_pending_gui.store(true, std::memory_order_release);
         g_soc.active_gui_kind = PendingNpGuiKind::Profile;
         g_soc.presence_dirty = true;
         wake_cb = g_soc.wake_overlay_cb;
@@ -339,6 +374,7 @@ void on_np_invite_gui(const NpGuiInviteRequest* req)
         g_soc.pending_gui.kind = PendingNpGuiKind::Invite;
         g_soc.pending_gui.target_online_id.clear();
         g_soc.pending_gui.room_id = (req && req->room_id) ? req->room_id : g_soc.room.room_id;
+        g_soc.has_pending_gui.store(true, std::memory_order_release);
         g_soc.pending_invite_payload.clear();
         if (req && req->data_size > 0) {
             const size_t n = std::min<size_t>(req->data_size, sizeof(req->data));
@@ -635,8 +671,11 @@ void social_record_recent(const std::string& online_id)
 
 void social_request_presence_now()
 {
-    std::lock_guard<std::mutex> lk(g_soc.mu);
-    g_soc.presence_dirty = true;
+    {
+        std::lock_guard<std::mutex> lk(g_soc.mu);
+        g_soc.presence_dirty = true;
+    }
+    g_soc.worker_cv.notify_one();
 }
 
 void social_mark_notifications_read()
@@ -644,6 +683,7 @@ void social_mark_notifications_read()
     std::lock_guard<std::mutex> lk(g_soc.mu);
     g_soc.unread_invites = 0;
     g_soc.unread_friend_requests = 0;
+    publish_hud_atomics_locked();
 }
 
 bool social_receive_invite_wire(const uint8_t* data, size_t len)
@@ -681,21 +721,58 @@ bool social_receive_invite_wire(const uint8_t* data, size_t len)
     return true;
 }
 
-void social_tick(bool overlay_open)
-{
 #ifndef ACV_SOCIAL_UNIT_TEST
-    // 1. Refresh room snapshot and record teammates/opponents into recent pilots
-    NpMatching2RoomSnapshot rs;
+void social_poll_once_bg()
+{
+    /* Run ALL blocking/locked network queries (sceNpMatching2 LOCK, np_rpcn RLOCK,
+     * TLS presence RPCs) OFF the RSX Submit thread and OUTSIDE g_soc.mu. */
+    SocialNetStatus nst;
+    nst.enabled = (np_rpcn_enabled() != 0);
+    if (nst.enabled) {
+        np_rpcn_net_status raw{};
+        np_rpcn_get_net_status(&raw);
+        nst.connected     = (raw.connected != 0);
+        nst.reconnecting  = (raw.reconnecting != 0);
+        nst.link_suspect  = (raw.link_suspect != 0);
+        nst.rtt_ms        = raw.rtt_ms;
+        nst.reply_age_ms  = raw.reply_age_ms;
+        nst.direct_peers  = raw.direct_peers;
+        nst.relayed_peers = raw.relayed_peers;
+    }
+    {
+        std::lock_guard<std::mutex> nlk(g_soc.net_mu);
+        g_soc.cached_net = nst;
+    }
+
+    const bool psnr_conn = (np_psnr_connected() != 0);
+    g_soc.hud_psnr_connected.store(psnr_conn, std::memory_order_release);
+    const char* oid_ptr = np_psnr_online_id();
+    const std::string oid_str = (oid_ptr && *oid_ptr) ? std::string(oid_ptr) : std::string();
+
+    NpMatching2RoomSnapshot rs{};
     const bool in_room = (np_matching2_get_room_snapshot(&rs) != 0);
+
+    const bool is_rpcn_conn = (np_psnr_is_rpcn() != 0) && psnr_conn;
+    rpcn_friend_entry rf[RPCN_MAX_FRIENDS];
+    int nrf = 0;
+    char reqs[RPCN_MAX_FRIENDS][17];
+    int nreq = 0;
+    if (is_rpcn_conn) {
+        nrf = np_rpcn_get_friends(rf, RPCN_MAX_FRIENDS);
+        nreq = np_rpcn_get_friend_requests(reqs, RPCN_MAX_FRIENDS);
+    }
+
     std::vector<std::string> query_names;
     bool should_query = false;
     const uint64_t now = now_ms();
+    const bool overlay_open = g_soc.overlay_open.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lk(g_soc.mu);
-        if (const char* oid = np_psnr_online_id(); oid && *oid) {
-            g_soc.self_id = oid;
+        if (!oid_str.empty()) {
+            g_soc.self_id = oid_str;
         }
         g_soc.room = {};
+        bool need_save = false;
         if (in_room) {
             g_soc.room.in_room = true;
             g_soc.room.room_id = rs.room_id;
@@ -703,7 +780,6 @@ void social_tick(bool overlay_open)
             g_soc.room.owner_member_id = rs.owner_member_id;
             g_soc.room.max_members = rs.max_members;
             g_soc.room.flags = rs.flags;
-            bool recent_changed = false;
             for (int i = 0; i < rs.member_count; i++) {
                 std::string nm(rs.member_names[i]);
                 if (nm.empty()) continue;
@@ -711,32 +787,25 @@ void social_tick(bool overlay_open)
                 if (to_lower_ascii(nm) != to_lower_ascii(g_soc.self_id) &&
                     !contains_ci(g_soc.recent, nm)) {
                     record_recent_locked(nm);
-                    recent_changed = true;
+                    need_save = true;
                 }
             }
-            if (recent_changed) save_locked();
         }
 
-        if (np_psnr_is_rpcn() && np_psnr_connected()) {
-            rpcn_friend_entry rf[RPCN_MAX_FRIENDS];
-            const int nrf = np_rpcn_get_friends(rf, RPCN_MAX_FRIENDS);
-            bool friends_changed = false;
+        if (is_rpcn_conn) {
             for (int i = 0; i < nrf; i++) {
                 std::string fn(rf[i].npid);
                 if (fn.empty() || !validate_online_id(fn)) continue;
                 if (!contains_ci(g_soc.friends, fn) && g_soc.friends.size() < kMaxFriends) {
                     g_soc.friends.push_back(fn);
-                    friends_changed = true;
+                    need_save = true;
                 }
                 PilotPresenceInfo pi;
                 pi.online_id = fn;
                 pi.status = rf[i].online ? PilotPresenceStatus::Online : PilotPresenceStatus::Offline;
                 g_soc.presence_by_lower[to_lower_ascii(fn)] = std::move(pi);
             }
-            if (friends_changed) save_locked();
 
-            char reqs[RPCN_MAX_FRIENDS][17];
-            const int nreq = np_rpcn_get_friend_requests(reqs, RPCN_MAX_FRIENDS);
             g_soc.friend_requests.clear();
             for (int i = 0; i < nreq; i++) {
                 reqs[i][16] = '\0';
@@ -761,9 +830,11 @@ void social_tick(bool overlay_open)
         } else {
             g_soc.friend_requests.clear();
         }
+        if (need_save) save_locked();
+        publish_hud_atomics_locked();
 
         const uint64_t interval_ms = overlay_open ? 4000ull : 15000ull;
-        if (np_psnr_connected() &&
+        if (psnr_conn &&
             (g_soc.presence_dirty || now - g_soc.last_presence_query_ms >= interval_ms)) {
             for (const auto& f : g_soc.friends) {
                 if (query_names.size() < 64) query_names.push_back(f);
@@ -790,6 +861,55 @@ void social_tick(bool overlay_open)
         }
         np_psnr_request(PSNR_QUERY_PRESENCE, body.data(), static_cast<uint32_t>(body.size()),
                         on_presence_reply, nullptr);
+    }
+}
+
+struct SocialWorkerGuard {
+    ~SocialWorkerGuard()
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_soc.worker_mu);
+            g_soc.worker_stop = true;
+        }
+        g_soc.worker_cv.notify_all();
+        if (g_soc.worker_thread.joinable()) {
+            g_soc.worker_thread.join();
+        }
+    }
+};
+SocialWorkerGuard g_social_worker_guard;
+
+void ensure_social_worker_started()
+{
+    static std::atomic<bool> s_started_fast{false};
+    if (s_started_fast.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_soc.worker_mu);
+    if (g_soc.worker_started || g_soc.worker_stop) {
+        s_started_fast.store(true, std::memory_order_release);
+        return;
+    }
+    g_soc.worker_started = true;
+    g_soc.worker_thread = std::thread([]() {
+        for (;;) {
+            social_poll_once_bg();
+            std::unique_lock<std::mutex> wlk(g_soc.worker_mu);
+            if (g_soc.worker_stop) break;
+            g_soc.worker_cv.wait_for(wlk, std::chrono::milliseconds(250),
+                                     []() { return g_soc.worker_stop; });
+            if (g_soc.worker_stop) break;
+        }
+    });
+    s_started_fast.store(true, std::memory_order_release);
+}
+#endif
+
+void social_tick(bool overlay_open)
+{
+#ifndef ACV_SOCIAL_UNIT_TEST
+    const bool prev = g_soc.overlay_open.exchange(overlay_open, std::memory_order_acq_rel);
+    ensure_social_worker_started();
+    if (overlay_open && !prev) {
+        g_soc.worker_cv.notify_one();
     }
 #else
     (void)overlay_open;
@@ -923,6 +1043,7 @@ bool social_join_invite(size_t index, std::string* err)
             g_soc.invites.erase(g_soc.invites.begin() + static_cast<ptrdiff_t>(index));
         }
         g_soc.unread_invites = 0;
+        publish_hud_atomics_locked();
         g_soc.last_feedback = "Joining " + inv.from_name + "'s Room #" + std::to_string(inv.room_id) + "...";
         g_soc.last_feedback_err = false;
     }
@@ -935,14 +1056,19 @@ void social_dismiss_invite(size_t index)
     if (index < g_soc.invites.size()) {
         g_soc.invites.erase(g_soc.invites.begin() + static_cast<ptrdiff_t>(index));
         if (g_soc.unread_invites > g_soc.invites.size()) g_soc.unread_invites = g_soc.invites.size();
+        publish_hud_atomics_locked();
     }
 }
 
 PendingNpGuiEvent social_take_pending_gui_open()
 {
+    if (!g_soc.has_pending_gui.load(std::memory_order_acquire)) {
+        return {};
+    }
     std::lock_guard<std::mutex> lk(g_soc.mu);
     PendingNpGuiEvent ev = g_soc.pending_gui;
     g_soc.pending_gui = {};
+    g_soc.has_pending_gui.store(false, std::memory_order_release);
     return ev;
 }
 
@@ -985,13 +1111,26 @@ PilotPresenceInfo social_lookup_pilot(const std::string& online_id)
     return out;
 }
 
+bool social_has_hud_alert()
+{
+    if (g_soc.hud_unread_total.load(std::memory_order_acquire) > 0u) return true;
+    const uint64_t until = g_soc.hud_toast_until_ms.load(std::memory_order_acquire);
+    return until != 0ull && now_ms() < until;
+}
+
+SocialNetStatus social_get_net_status()
+{
+    std::lock_guard<std::mutex> lk(g_soc.net_mu);
+    return g_soc.cached_net;
+}
+
 SocialSnapshot social_get_snapshot()
 {
     SocialSnapshot snap;
     const uint64_t now = now_ms();
     std::lock_guard<std::mutex> lk(g_soc.mu);
 #ifndef ACV_SOCIAL_UNIT_TEST
-    snap.psnr_connected = (np_psnr_connected() != 0);
+    snap.psnr_connected = g_soc.hud_psnr_connected.load(std::memory_order_acquire);
 #endif
     snap.self_online_id = g_soc.self_id;
     snap.room = g_soc.room;

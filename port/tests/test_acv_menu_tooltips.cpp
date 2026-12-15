@@ -94,7 +94,7 @@ int main()
     check_tip(ACT_MODAL_WORLD_FORCE_UPLOAD_OPEN, 0, false, "DANGER");
     check_tip(ACT_MODAL_WORLD_FORCE_UPLOAD_RUN, 0, false, "DANGER");
     check_tip(ACT_SAVE_FORCE_UPLOAD_WORLD, 0, false, "DANGER");
-    check_tip(ACT_HUB_SELECT_GAME, 1, false, "SOON");
+    check_tip(ACT_HUB_SELECT_GAME, 0, false, "PLAY");
     for (int ps = 0; ps <= 5; ++ps) {
         check_tip(ACT_PREBOOT_SCREEN, ps, false, "NAV");
     }

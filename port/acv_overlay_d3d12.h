@@ -39,6 +39,13 @@ float acv_ui_text_width(const char* text, float scale);
  * Returns slot id (1..63) on success, or 0 on failure. */
 int  acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
                              const uint8_t* rgba);
+/* Bind an externally-owned D3D12 Texture2D (must stay in PIXEL_SHADER_RESOURCE
+ * state during acv_ui_end_and_submit) to slot (1..63). Non-owning; caller must
+ * call acv_ui_tex_free(ui, slot) or rebind before releasing d3d12_resource. */
+int  acv_ui_tex_bind_external_srv(AcvUiDraw* ui, int slot, void* d3d12_resource,
+                                  unsigned w, unsigned h);
+/* Wait for all pending UI GPU submissions to complete (returns 1 if idle or device removed). */
+int  acv_ui_wait_idle(AcvUiDraw* ui);
 void acv_ui_tex_free(AcvUiDraw* ui, int slot);
 void acv_ui_image(AcvUiDraw* ui, int tex_id, float x, float y, float w, float h,
                   float u0, float v0, float u1, float v1, uint32_t tint_rgba);

@@ -8,7 +8,6 @@ namespace acv {
 
 enum class HeroAcArtKind : int {
     AcvHeadBust = 0,
-    AcvdHeadBust = 1,
     AcvFullBody = 2,
 };
 
@@ -40,7 +39,18 @@ void render_hero_ac_card_art(HeroAcArtKind kind,
                              const std::string& gamedata_root = {});
 
 /* Render a 4x4 supersampled anti-aliased white-on-transparent Armored Core "V"
- * chevron texture (tinted dynamically at draw time via acv_ui_image). */
+ * chevron texture (fallback when game files are not mounted yet). */
 void render_v_chevron_rgba8(int w, int h, std::vector<uint8_t>& out_rgba);
+
+/* Load the official Armored Core V logo ("V + ARMORED CORE" or standalone "V")
+ * at runtime from the player's own mounted ACV game files
+ * (USRDIR/lang/<lang>/nowload/tex/04_t.bnd with ICON0.PNG fallback), keyed
+ * cleanly to white-on-transparent RGBA8 for tinting at draw time.
+ * Zero copyrighted assets are bundled in the binary or repository. */
+bool load_official_acv_logo_rgba8(bool v_only,
+                                  int& out_w, int& out_h,
+                                  std::vector<uint8_t>& out_rgba,
+                                  const std::string& gamedata_root = {},
+                                  const std::string& app_dir = {});
 
 } // namespace acv

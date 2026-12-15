@@ -1,10 +1,13 @@
 #include "acv_emblem_tex.h"
+#include "acv_ac_loadout.h"
+#include "acv_flver_loader.h"
 #include "acv_save_pvp.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -741,9 +744,9 @@ void render_hero_ac_card_art(HeroAcArtKind kind, int w, int h, std::vector<uint8
         for (int x = 0; x < w; ++x) {
             const float tx = static_cast<float>(x) / static_cast<float>(w) - 0.5f;
             const float glow = std::exp(-(tx * tx * 5.0f + (ty - 0.55f) * (ty - 0.55f) * 3.8f));
-            float r = (14.0f + glow * (kind == HeroAcArtKind::AcvdHeadBust ? 28.0f : 24.0f)) * scan;
-            float g = (17.0f + glow * (kind == HeroAcArtKind::AcvdHeadBust ? 14.0f : 20.0f)) * scan;
-            float b = (22.0f + glow * (kind == HeroAcArtKind::AcvdHeadBust ? 16.0f : 22.0f)) * scan;
+            float r = (14.0f + glow * 24.0f) * scan;
+            float g = (17.0f + glow * 20.0f) * scan;
+            float b = (22.0f + glow * 22.0f) * scan;
             uint8_t* p = out_rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
             p[0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 255.0f));
             p[1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 255.0f));
@@ -789,31 +792,6 @@ void render_hero_ac_card_art(HeroAcArtKind kind, int w, int h, std::vector<uint8
         draw_poly_shaded(out_rgba, w, h, head_base, 8, 0.21f, 0.24f, 0.28f, 1.0f, 0.78f, 0.82f, 0.88f, 2.0f);
         draw_poly_shaded(out_rgba, w, h, head_crown, 5, 0.27f, 0.30f, 0.35f, 1.0f, 0.88f, 0.90f, 0.94f, 1.8f);
         draw_glow_polyline(out_rgba, w, h, visor, 4, 2.6f, 12.0f, 0.98f, 0.32f, 0.12f, 0.98f);
-    } else if (kind == HeroAcArtKind::AcvdHeadBust) {
-        /* Verdict Day sleek swept visor crest & tall twin shoulder shields */
-        static const Pt2 shoulder_shield[] = {
-            {0.04f, 0.46f}, {0.22f, 0.46f}, {0.28f, 0.68f}, {0.24f, 0.96f}, {0.04f, 0.96f}
-        };
-        static const Pt2 torso[] = {
-            {0.24f, 0.66f}, {0.42f, 0.59f}, {0.58f, 0.59f}, {0.76f, 0.66f},
-            {0.80f, 0.96f}, {0.20f, 0.96f}
-        };
-        static const Pt2 head_wide[] = {
-            {0.31f, 0.45f}, {0.40f, 0.31f}, {0.60f, 0.31f}, {0.69f, 0.45f},
-            {0.62f, 0.60f}, {0.50f, 0.65f}, {0.38f, 0.60f}
-        };
-        static const Pt2 head_crest[] = {
-            {0.43f, 0.27f}, {0.57f, 0.27f}, {0.61f, 0.40f}, {0.50f, 0.45f}, {0.39f, 0.40f}
-        };
-        static const Pt2 visor[] = {
-            {0.35f, 0.48f}, {0.50f, 0.55f}, {0.65f, 0.48f}
-        };
-
-        draw_mirrored_poly(out_rgba, w, h, shoulder_shield, 5, 0.14f, 0.16f, 0.19f, 1.0f, 0.52f, 0.55f, 0.60f, 1.8f);
-        draw_poly_shaded(out_rgba, w, h, torso, 6, 0.13f, 0.15f, 0.18f, 1.0f, 0.45f, 0.48f, 0.54f, 1.6f);
-        draw_poly_shaded(out_rgba, w, h, head_wide, 7, 0.22f, 0.24f, 0.28f, 1.0f, 0.76f, 0.80f, 0.85f, 2.0f);
-        draw_poly_shaded(out_rgba, w, h, head_crest, 5, 0.28f, 0.30f, 0.34f, 1.0f, 0.86f, 0.88f, 0.92f, 1.8f);
-        draw_glow_polyline(out_rgba, w, h, visor, 3, 2.5f, 11.0f, 0.94f, 0.18f, 0.20f, 0.95f);
     } else {
         /* Full-body 5th-gen Armored Core hangar silhouette (tall left hero card) */
         /* Subtle hangar floor reflection grid at bottom */
@@ -963,6 +941,186 @@ void render_v_chevron_rgba8(int w, int h, std::vector<uint8_t>& out_rgba)
             }
         }
     }
+}
+
+namespace {
+
+bool key_white_logo_crop(const uint8_t* src_rgba, unsigned src_w, unsigned src_h,
+                         unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                         float min_floor,
+                         int& out_w, int& out_h, std::vector<uint8_t>& out_rgba)
+{
+    if (!src_rgba || x1 <= x0 || y1 <= y0 || x1 > src_w || y1 > src_h) return false;
+    const unsigned cw = x1 - x0;
+    const unsigned ch = y1 - y0;
+    out_rgba.assign(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4u, 0u);
+    size_t lit_px = 0;
+    for (unsigned y = 0; y < ch; ++y) {
+        const unsigned sy = y0 + y;
+        /* Sample outer 4px margins on both sides of this scanline to subtract smooth bg gradient. */
+        float bg_l = 0.0f, bg_r = 0.0f;
+        const unsigned edge_n = std::min(4u, cw);
+        for (unsigned k = 0; k < edge_n; ++k) {
+            const uint8_t* pl = src_rgba + (static_cast<size_t>(sy) * src_w + (x0 + k)) * 4u;
+            const uint8_t* pr = src_rgba + (static_cast<size_t>(sy) * src_w + (x1 - 1u - k)) * 4u;
+            bg_l += (static_cast<float>(pl[0]) + pl[1] + pl[2]) * (1.0f / 3.0f);
+            bg_r += (static_cast<float>(pr[0]) + pr[1] + pr[2]) * (1.0f / 3.0f);
+        }
+        const float bg = std::min(bg_l, bg_r) / static_cast<float>(edge_n);
+        const float floor_v = std::max(bg + 12.0f, min_floor);
+        const float inv_span = 1.0f / std::max(1.0f, 232.0f - floor_v);
+        for (unsigned x = 0; x < cw; ++x) {
+            const uint8_t* sp = src_rgba + (static_cast<size_t>(sy) * src_w + (x0 + x)) * 4u;
+            const float lum = (static_cast<float>(sp[0]) + sp[1] + sp[2]) * (1.0f / 3.0f);
+            float a = std::clamp((lum - floor_v) * inv_span, 0.0f, 1.0f);
+            if (a < 0.02f) a = 0.0f;
+            uint8_t* dp = out_rgba.data() + (static_cast<size_t>(y) * cw + x) * 4u;
+            dp[0] = 255u;
+            dp[1] = 255u;
+            dp[2] = 255u;
+            dp[3] = static_cast<uint8_t>(std::clamp(a * 255.0f + 0.5f, 0.0f, 255.0f));
+            if (dp[3] > 200u) ++lit_px;
+        }
+    }
+    if (lit_px < 100u) {
+        out_rgba.clear();
+        return false;
+    }
+    out_w = static_cast<int>(cw);
+    out_h = static_cast<int>(ch);
+    return true;
+}
+
+bool try_extract_nowload_04_logo(const fs::path& bnd_path, bool v_only,
+                                 int& out_w, int& out_h, std::vector<uint8_t>& out_rgba)
+{
+    std::ifstream f(bnd_path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const std::streamoff sz = f.tellg();
+    if (sz < 64 || sz > 4 * 1024 * 1024) return false;
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
+
+    /* BND3 container (big-endian PS3 flags=0x26): 1 zlib-compressed TPF payload at entry 0. */
+    if (std::memcmp(buf.data(), "BND3", 4) != 0) return false;
+    const uint32_t cnt = rd_be32(buf.data() + 16);
+    if (cnt < 1u || cnt > 64u || buf.size() < 52u) return false;
+    const uint32_t esz  = rd_be32(buf.data() + 36);
+    const uint32_t eoff = rd_be32(buf.data() + 40);
+    if (esz == 0u || static_cast<size_t>(eoff) + esz > buf.size()) return false;
+
+    std::vector<uint8_t> tpf_bytes;
+    const uint8_t* payload = buf.data() + eoff;
+    size_t payload_sz = esz;
+    if (esz >= 4u && std::memcmp(payload, "TPF\0", 4) != 0) {
+        if (!inflate_zlib(payload, esz, &tpf_bytes, 4u * 1024u * 1024u)) return false;
+        payload = tpf_bytes.data();
+        payload_sz = tpf_bytes.size();
+    }
+    unsigned tw = 0, th = 0;
+    std::vector<uint8_t> raw_rgba;
+    if (!decode_tpf_rgba8(payload, payload_sz, tw, th, raw_rgba)) return false;
+    if (tw != 1024u || th != 1024u) return false;
+
+    /* High-res official ARMORED CORE V logo in nowload/tex/04_t.bnd (centered on V apex x=640):
+     *   Full V + ARMORED CORE lockup: x=[414, 866) (452px), y=[152, 566) (414px)
+     *   Standalone V emblem:          x=[456, 824) (368px), y=[152, 512) (360px) */
+    if (v_only) {
+        return key_white_logo_crop(raw_rgba.data(), tw, th, 456u, 152u, 824u, 512u, 28.0f, out_w, out_h, out_rgba);
+    }
+    return key_white_logo_crop(raw_rgba.data(), tw, th, 414u, 152u, 866u, 566u, 28.0f, out_w, out_h, out_rgba);
+}
+
+} // namespace
+
+bool load_official_acv_logo_rgba8(bool v_only,
+                                  int& out_w, int& out_h,
+                                  std::vector<uint8_t>& out_rgba,
+                                  const std::string& gamedata_root,
+                                  const std::string& app_dir)
+{
+    out_w = 0;
+    out_h = 0;
+    out_rgba.clear();
+
+    /* 1. Highest quality: official 452x414 logo inside USRDIR/lang/<lang>/nowload/tex/04_t.bnd */
+    std::vector<fs::path> usrdirs;
+    auto push_usr = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!p.empty() && fs::is_directory(p, ec)) {
+            for (const auto& ex : usrdirs) {
+                if (ex == p) return;
+            }
+            usrdirs.push_back(p);
+        }
+    };
+    const fs::path disc_usr = discover_acv_usrdir(gamedata_root, app_dir);
+    if (!disc_usr.empty()) push_usr(disc_usr);
+    for (const auto& img_root : discover_image_roots(gamedata_root)) {
+        push_usr(img_root.parent_path());
+    }
+
+    static const char* const kLangs[] = { "en", "jp", "fr", "ge", "it", "sp", "kr", "cn" };
+    for (const auto& udir : usrdirs) {
+        for (const char* lang : kLangs) {
+            const fs::path bnd = udir / "lang" / lang / "nowload" / "tex" / "04_t.bnd";
+            std::error_code ec;
+            if (fs::is_regular_file(bnd, ec) &&
+                try_extract_nowload_04_logo(bnd, v_only, out_w, out_h, out_rgba)) {
+                return true;
+            }
+        }
+    }
+
+    /* 2. Fallback: official 320x176 white-on-black ACV logo in PS3_GAME/ICON0.PNG or update ICON0.PNG */
+#ifndef ACV_EMBLEM_TEX_NO_STBI
+    std::vector<fs::path> icon_cands;
+    auto push_icon = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!p.empty() && fs::is_regular_file(p, ec)) {
+            for (const auto& ex : icon_cands) {
+                if (ex == p) return;
+            }
+            icon_cands.push_back(p);
+        }
+    };
+    for (const auto& udir : usrdirs) {
+        push_icon(udir.parent_path() / "ICON0.PNG");
+        push_icon(udir / "saveicon" / "icon_gameprogress.png");
+    }
+    if (!gamedata_root.empty()) {
+        const fs::path gd(reinterpret_cast<const char8_t*>(gamedata_root.c_str()));
+        push_icon(gd / "dev_hdd0" / "game" / "BLUS30516" / "ICON0.PNG");
+    }
+    push_icon(fs::path("gamedata") / "dev_hdd0" / "game" / "BLUS30516" / "ICON0.PNG");
+
+    for (const auto& ic : icon_cands) {
+        std::ifstream f(ic, std::ios::binary | std::ios::ate);
+        if (!f) continue;
+        const std::streamoff sz = f.tellg();
+        if (sz < 256 || sz > 2 * 1024 * 1024) continue;
+        f.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
+        int iw = 0, ih = 0, ic_ch = 0;
+        unsigned char* pix = stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &iw, &ih, &ic_ch, 4);
+        if (!pix) continue;
+        bool ok = false;
+        if (iw == 320 && ih == 176) {
+            /* Strip the 1px outer grey border of PS3 ICON0.PNG */
+            const unsigned x0 = v_only ? 84u : 64u;
+            const unsigned x1 = v_only ? 236u : 256u;
+            const unsigned y0 = 5u;
+            const unsigned y1 = v_only ? 148u : 171u;
+            ok = key_white_logo_crop(pix, static_cast<unsigned>(iw), static_cast<unsigned>(ih),
+                                     x0, y0, x1, y1, 20.0f, out_w, out_h, out_rgba);
+        }
+        stbi_image_free(pix);
+        if (ok) return true;
+    }
+#endif
+    return false;
 }
 
 } // namespace acv

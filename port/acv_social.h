@@ -68,6 +68,17 @@ struct SocialToast {
     size_t          queued_more = 0;
 };
 
+struct SocialNetStatus {
+    bool enabled      = false;
+    bool connected    = false;
+    bool reconnecting = false;
+    bool link_suspect = false;
+    int  rtt_ms       = -1;
+    int  reply_age_ms = 0;
+    int  direct_peers = 0;
+    int  relayed_peers = 0;
+};
+
 struct SocialSnapshot {
     bool                           psnr_connected = false;
     std::string                    self_online_id;
@@ -116,8 +127,10 @@ PendingNpGuiEvent social_take_pending_gui_open();
 void              social_finish_active_gui(bool invite_sent);
 bool              social_has_active_gui();
 
-/* Thread-safe UI snapshot & helpers */
+/* Thread-safe UI snapshot & lock-free/non-blocking HUD helpers (safe for RSX Submit thread) */
 SocialSnapshot    social_get_snapshot();
+bool              social_has_hud_alert();
+SocialNetStatus   social_get_net_status();
 PilotPresenceInfo social_lookup_pilot(const std::string& online_id);
 std::string       social_format_room_share_text(const SocialRoomSnapshot& room, const std::string& self_id,
                                                 const std::string& server_host, int server_port);

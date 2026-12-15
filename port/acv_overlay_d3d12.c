@@ -56,6 +56,7 @@ typedef struct {
     int             in_use;
     int             dirty;
     int             state_is_srv;
+    int             is_external;
 } AcvUiTexSlot;
 
 typedef struct {
@@ -555,7 +556,9 @@ void acv_ui_destroy(AcvUiDraw* ui)
         }
         for (int i = 1; i < ACV_UI_MAX_TEX; i++) {
             if (ui->tex[i].up)  ui->tex[i].up->lpVtbl->Release(ui->tex[i].up);
-            if (ui->tex[i].tex) ui->tex[i].tex->lpVtbl->Release(ui->tex[i].tex);
+            if (ui->tex[i].tex && !ui->tex[i].is_external) {
+                ui->tex[i].tex->lpVtbl->Release(ui->tex[i].tex);
+            }
         }
         if (ui->font_up)   ui->font_up->lpVtbl->Release(ui->font_up);
         if (ui->font_tex)  ui->font_tex->lpVtbl->Release(ui->font_tex);
@@ -635,9 +638,11 @@ int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
         if (!acv_ui_wait_fence(ui, ui->fence_seq, 5000)) return 0;
     }
 
-    if (!ts->tex || !ts->up || ts->w != w || ts->h != h) {
+    if (ts->is_external || !ts->tex || !ts->up || ts->w != w || ts->h != h) {
         if (ts->up)  { ts->up->lpVtbl->Release(ts->up);   ts->up = NULL; }
-        if (ts->tex) { ts->tex->lpVtbl->Release(ts->tex); ts->tex = NULL; }
+        if (ts->tex && !ts->is_external) { ts->tex->lpVtbl->Release(ts->tex); }
+        ts->tex = NULL;
+        ts->is_external = 0;
         ts->state_is_srv = 0;
 
         D3D12_HEAP_PROPERTIES hp;
@@ -708,14 +713,58 @@ int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
     return idx;
 }
 
+int acv_ui_tex_bind_external_srv(AcvUiDraw* ui, int slot, void* d3d12_resource,
+                                 unsigned w, unsigned h)
+{
+    if (!ui || !ui->dev || !ui->srv_heap || !d3d12_resource ||
+        slot <= 0 || slot >= ACV_UI_MAX_TEX || w == 0 || h == 0)
+        return 0;
+
+    AcvUiTexSlot* ts = &ui->tex[slot];
+    if (ui->fence_seq > 0 && ts->in_use) {
+        if (!acv_ui_wait_fence(ui, ui->fence_seq, 5000)) return 0;
+    }
+    if (ts->up)  { ts->up->lpVtbl->Release(ts->up);   ts->up = NULL; }
+    if (ts->tex && !ts->is_external) { ts->tex->lpVtbl->Release(ts->tex); }
+    ts->tex = (ID3D12Resource*)d3d12_resource;
+    ts->w = w;
+    ts->h = h;
+    ts->row_pitch = 0;
+    ts->in_use = 1;
+    ts->dirty = 0;
+    ts->state_is_srv = 1;
+    ts->is_external = 1;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv;
+    memset(&sv, 0, sizeof sv);
+    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE sh;
+    ui->srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(ui->srv_heap, &sh);
+    sh.ptr += (SIZE_T)slot * ui->srv_inc;
+    ui->dev->lpVtbl->CreateShaderResourceView(ui->dev, ts->tex, &sv, sh);
+    return slot;
+}
+
+int acv_ui_wait_idle(AcvUiDraw* ui)
+{
+    if (!ui || !ui->fence || ui->fence_seq == 0) return 1;
+    if (acv_ui_wait_fence(ui, ui->fence_seq, 5000)) return 1;
+    if (ui->dev && ui->dev->lpVtbl->GetDeviceRemovedReason(ui->dev) != S_OK) return 1;
+    return 0;
+}
+
 void acv_ui_tex_free(AcvUiDraw* ui, int slot)
 {
     if (!ui || slot <= 0 || slot >= ACV_UI_MAX_TEX) return;
     AcvUiTexSlot* ts = &ui->tex[slot];
     if (!ts->in_use && !ts->tex && !ts->up) return;
-    if (ui->fence_seq > 0) acv_ui_wait_fence(ui, ui->fence_seq, 5000);
+    if (!acv_ui_wait_idle(ui)) return;
     if (ts->up)  { ts->up->lpVtbl->Release(ts->up);   ts->up = NULL; }
-    if (ts->tex) { ts->tex->lpVtbl->Release(ts->tex); ts->tex = NULL; }
+    if (ts->tex && !ts->is_external) { ts->tex->lpVtbl->Release(ts->tex); }
+    ts->tex = NULL;
     memset(ts, 0, sizeof *ts);
 }
 
@@ -1119,6 +1168,9 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float s, float m, uint
 float acv_ui_text_width(const char* t, float s) { (void)t; (void)s; return 0.0f; }
 int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int s, unsigned w, unsigned h, const uint8_t* p)
 { (void)ui; (void)s; (void)w; (void)h; (void)p; return 0; }
+int acv_ui_tex_bind_external_srv(AcvUiDraw* ui, int s, void* r, unsigned w, unsigned h)
+{ (void)ui; (void)s; (void)r; (void)w; (void)h; return 0; }
+int acv_ui_wait_idle(AcvUiDraw* ui) { (void)ui; return 1; }
 void acv_ui_tex_free(AcvUiDraw* ui, int s) { (void)ui; (void)s; }
 void acv_ui_image(AcvUiDraw* ui, int t, float x, float y, float w, float h,
                   float u0, float v0, float u1, float v1, uint32_t c)

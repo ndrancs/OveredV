@@ -16,12 +16,10 @@
 #ifndef _WIN32
 #  include <sys/stat.h>
 #  include <unistd.h>
+static inline int test_pid() { return static_cast<int>(getpid()); }
 #else
 #  include <process.h>
-static inline int getpid()
-{
-    return _getpid();
-}
+static inline int test_pid() { return _getpid(); }
 static inline int setenv(const char* name, const char* value, int overwrite)
 {
     if (!overwrite && std::getenv(name)) return 0;
@@ -1980,8 +1978,11 @@ static void test_rpcs3_save_import(const fs::path& tmp)
     unsetenv("RPCS3_DIR");
     assert(!cands.empty());
     bool found_fake = false;
+    const fs::path want_rpcs3 = fs::weakly_canonical(src_rpcs3);
     for (const auto& c : cands) {
-        if (c.savedata_root == src_rpcs3.string()) {
+        std::error_code ec;
+        const fs::path got_rpcs3 = fs::weakly_canonical(fs::path(c.savedata_root), ec);
+        if ((!ec && got_rpcs3 == want_rpcs3) || c.savedata_root == src_rpcs3.string()) {
             assert(c.pilot_name == "RavenV");
             assert(c.money_au == 123u);
             assert(c.has_paint);
@@ -2107,7 +2108,7 @@ static void test_world_force_upload_and_gprog_online_summary(const fs::path& tmp
 
 int main()
 {
-    fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(getpid()));
+    fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
     fs::remove_all(tmp);
     fs::create_directories(tmp);
     std::printf("Running ACV launcher config unit tests...\n");

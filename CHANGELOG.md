@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.4.0-beta] - 2026-12-16
+
+### Live 3D Equipped AC Preview, Official ACV Logo, Dramatic Hangar Lighting & RSX Stutter Fixes
+- **Live 3D Equipped AC Renderer in the Overed Hub (`port/acv_ac_loadout.{h,cpp}`, `port/acv_flver_loader.{h,cpp}`, `port/acv_ac_preview_d3d12.{h,c}`, `port/tests/test_acv_ac_loader.cpp`):**
+  - Added a clean-room runtime DCX/EDGE/BND3/FLVER2/TPF loader that assembles your equipped Armored Core directly from your local `GPROG.DAT` and mounted `BLUS30516` disc (or a weathered gunmetal `OVERED-V` showcase AC on a fresh install).
+  - Native D3D12 offscreen renderer implementing FromSoftware's `Flver_AC_ColDifSpcBmpColor` paint-zone shader (high-res `*_gt.tpf.dcx` garage textures up to 2048px, point-filtered `*_c` paint masks, sRGB Overlay blending, exact `(r*a, g*b)` normal map unpack, fixed `GPROG.DAT` 6-color slot mapping, fixed `am0311` atlas mismatch, corrected LH→RH handedness and R/L weapon hand slots).
+  - Matched authentic ACV Workshop Garage wide stance and weapon hold angles, paired with dramatic high-contrast directional hangar spotlighting, dual-tone cyan/amber rim lighting, and glowing optical visors.
+- **Official Armored Core V Logo & Streamlined Game Hub (`port/acv_emblem_tex.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Extracts the official Armored Core V logo (`V + ARMORED CORE` and standalone `V`) at runtime directly from the player's own ACV disc (`nowload/tex/04_t.bnd` with `ICON0.PNG` fallback — zero copyrighted assets tracked in git).
+  - Displays the current OveredV version and accurate populated save count directly on the ACV Hub card; removed Verdict Day art and sibling launch hooks for now (greyed-out placeholder card with a 1px red `X`).
+- **Story Mission 00 RSX Frame-Time & Stutter Fixes (`patches/0097-rsx-perf-dsv-prebake-nonpresent-fence-and-log-noise.patch`, `port/acv_input.cpp`, `port/acv_social.{h,cpp}`):**
+  - Prebaked DSV descriptors, fixed non-present frame fence indexing (`old_fi`), and silenced hot-path debug log spam to smooth out Story Mission 00 frame pacing.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.10-beta] - 2026-12-15
 
 ### 60 FPS Performance Fix, Redesigned 3-Screen Overed Hub Launcher, World Save Sync Overhaul & UI Audit

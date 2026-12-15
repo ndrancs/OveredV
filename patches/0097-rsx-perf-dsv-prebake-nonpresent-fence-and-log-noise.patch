@@ -1,0 +1,169 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -4304,8 +4304,9 @@
+      * so parity_fences[s_rf_parity] and fence_values[old_fi] accurately guard
+      * the just-submitted GPU work (never re-signaling an already-completed
+      * wait_for_gpu() value). */
++    const u32 old_fi = s_d3d.frame_index;
+     const u64 current_fence = ++s_d3d.fence_seq;
+-    s_d3d.fence_values[s_d3d.frame_index] = current_fence;
++    s_d3d.fence_values[old_fi] = current_fence;
+     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, current_fence);
+     if ((u32)s_rf_parity < VP_PARITY_MAX)
+         s_d3d.parity_fences[s_rf_parity] = current_fence;
+@@ -4313,6 +4314,13 @@
+     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+ 
+     lose_device_test();
++    /* Only wait for the next back buffer's previous frame when Present() actually
++     * rotated to a different swapchain slot (s_rf_present != 0). Non-present
++     * offscreen/label/ZPASS batches do not flip the swapchain, so GetCurrentBackBufferIndex()
++     * returns old_fi and waiting here would synchronously drain the entire GPU on
++     * the FIFO thread; render_frame_exec() already drains via wait_for_gpu() before
++     * resetting command allocators or reusing upload buffers. */
++    if (!s_rf_present || s_d3d.frame_index == old_fi) return;
+     const u64 want = s_d3d.fence_values[s_d3d.frame_index];
+     const u64 done = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
+     if (done == UINT64_MAX) check_device("frame fence");   /* (what a lost device's fences read) */
+@@ -5614,8 +5622,13 @@
+     pso = NULL;
+     if (SUCCEEDED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+             s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso))) {
+-        if (s_pso_mem_on && pb_alloc && pb_cl)
+-            vkd3d_prebake_pso_cl(pb_alloc, pb_cl, pso, &pd, 3u, 1u);
++        if (s_pso_mem_on && pb_alloc && pb_cl) {
++            /* Prebake both writable and read-only DSV variants for depth-read-only
++             * pipelines (soft particles / postFX) so vkd3d never stalls mid-combat. */
++            const u8 pre_zro = (pd.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO)
++                                   ? 3u : 1u;
++            vkd3d_prebake_pso_cl(pb_alloc, pb_cl, pso, &pd, 3u, pre_zro);
++        }
+         if (s_pso_lib) pso_lib_store(name, &pd, pso);
+         else if (s_pso_mem_on) pso_mem_store(r->name, pso);
+         pso->lpVtbl->Release(pso);
+@@ -19589,13 +19602,15 @@
+           if (((++n) % 20000) == 0)
+               printf("[backend] arrays callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
+     (void)ud;
+-    /* Log the first 20 calls in detail, then every 1000th to show liveness
+-     * without flooding. */
++    /* Log the first 20 calls; gate periodic 1000th-call logging behind RSX_DRAW_LOG
++     * so long gameplay sessions do not flood stdout/tee pipes on the FIFO thread. */
+     static u64 s_total = 0;
+-    if (s_total < 20 || (s_total % 1000) == 0) {
+-        printf("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
+-               (unsigned long long)s_total, primitive, first, count);
+-    }
++    { static int s_draw_log = -1;
++      PS3_KNOB(s_draw_log, getenv("RSX_DRAW_LOG") ? 1 : 0);
++      if (s_total < 20 || (s_draw_log && (s_total % 1000) == 0)) {
++          printf("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
++                 (unsigned long long)s_total, primitive, first, count);
++      } }
+     s_total++;
+ 
+     if (!s_d3d.pipeline_ready || !s_d3d.vb_mapped) return;
+diff --git a/runtime/spu/spu_raw.c b/runtime/spu/spu_raw.c
+--- a/runtime/spu/spu_raw.c
++++ b/runtime/spu/spu_raw.c
+@@ -220,11 +220,16 @@
+     s_pending_image_id  = image_id;
+     s_pending_elf_entry = entry;
+ 
+-    fprintf(stderr, "[spu-raw] image_import src=0x%08X len=%u entry=0x%05X "
+-                    "fp=0x%016llX -> %s\n",
+-            src_ea, len, entry, (unsigned long long)fp,
+-            fn ? "lifted entry registered" : "NO LIFTED IMAGE (SPU will not run)");
+-    fflush(stderr);
++    { static int s_diag = -1, s_logged = 0;
++      if (s_diag < 0) s_diag = getenv("SPU_IMAGE_DIAG") ? 1 : 0;
++      if (!fn || s_diag || s_logged < 8) {
++          s_logged++;
++          fprintf(stderr, "[spu-raw] image_import src=0x%08X len=%u entry=0x%05X "
++                          "fp=0x%016llX -> %s\n",
++                  src_ea, len, entry, (unsigned long long)fp,
++                  fn ? "lifted entry registered" : "NO LIFTED IMAGE (SPU will not run)");
++          fflush(stderr);
++      } }
+ }
+ 
+ /* ---------------------------------------------------------------------------
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -680,8 +680,14 @@
+ {
+     uint32_t img_ea = (uint32_t)ctx->gpr[3];
+     uint32_t src_ea = (uint32_t)ctx->gpr[4];
+-    fprintf(stderr, "[HLE] _sys_spu_image_import(img=0x%08X src=0x%08X r5=0x%08X r6=0x%08X)\n",
+-            img_ea, src_ea, (uint32_t)ctx->gpr[5], (uint32_t)ctx->gpr[6]);
++    static int s_imp_diag = -1, s_imp_logged = 0;
++    if (s_imp_diag < 0) s_imp_diag = getenv("SPU_IMAGE_DIAG") ? 1 : 0;
++    const int log_this = (s_imp_diag || s_imp_logged < 8);
++    if (log_this) {
++        s_imp_logged++;
++        fprintf(stderr, "[HLE] _sys_spu_image_import(img=0x%08X src=0x%08X r5=0x%08X r6=0x%08X)\n",
++                img_ea, src_ea, (uint32_t)ctx->gpr[5], (uint32_t)ctx->gpr[6]);
++    }
+     if (!img_ea || !src_ea || !vm_base) { ctx->gpr[3] = 0; return; }
+     const uint8_t* e = vm_base + src_ea;
+     if (!(e[0]==0x7F && e[1]=='E' && e[2]=='L' && e[3]=='F')) {
+@@ -744,8 +750,10 @@
+     vm_write32(img_ea + 0x04, entry);
+     vm_write32(img_ea + 0x08, nsegs ? segs_ea : 0);
+     vm_write32(img_ea + 0x0C, (uint32_t)nsegs);
+-    fprintf(stderr, "[HLE] _sys_spu_image_import -> entry=0x%05X nsegs=%d machine=%u (SPU=23)\n",
+-            entry, nsegs, machine);
++    if (log_this) {
++        fprintf(stderr, "[HLE] _sys_spu_image_import -> entry=0x%05X nsegs=%d machine=%u (SPU=23)\n",
++                entry, nsegs, machine);
++    }
+     /* SPU_IMAGE_DIAG=1: r6 is a caller-supplied guest buffer that differs on
+      * every call, which this handler ignores -- it points the segments at the
+      * source image instead. Show the segments written and what the caller's
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -291,8 +291,13 @@
+     }
+     int hfd = open(hpath, oflags | O_BINARY, 0666);
+     if (hfd < 0) {
+-        fprintf(stderr, "[fs] open FAIL '%s' -> '%s' (flags=0x%X errno=%d)\n",
+-                gpath, hpath, flags, errno);
++        static int s_fslog = -1, s_fail_n = 0;
++        if (s_fslog < 0) s_fslog = getenv("PS3_FSLOG") ? 1 : 0;
++        if (s_fslog || s_fail_n < 32) {
++            s_fail_n++;
++            fprintf(stderr, "[fs] open FAIL '%s' -> '%s' (flags=0x%X errno=%d)\n",
++                    gpath, hpath, flags, errno);
++        }
+         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+     }
+     const char* fmode = (acc == CELL_FS_O_RDWR)
+@@ -314,8 +319,11 @@
+      * movies) is diagnosed from the opener: its sibling read path is the one
+      * that is not running. */
+     if (fd >= 0 && fd < FS_MAX) { strncpy(g_fd_path[fd], gpath, sizeof g_fd_path[fd]-1); g_fd_path[fd][sizeof g_fd_path[fd]-1]=0; }
+-    { char who[64] = "?";
+-      if (getenv("FS_CALLER")) { ppu_guest_caller(who, sizeof who);
++    { static int s_fscaller = -1, s_fslog_ok = -1, s_open_n = 0;
++      if (s_fscaller < 0) s_fscaller = getenv("FS_CALLER") ? 1 : 0;
++      if (s_fslog_ok < 0) s_fslog_ok = getenv("PS3_FSLOG") ? 1 : 0;
++      char who[64] = "?";
++      if (s_fscaller) { ppu_guest_caller(who, sizeof who);
+           fprintf(stderr, "[fs] open '%s' -> fd %d  (opened by %s)\n", gpath, fd, who);
+           /* FS_STACK=<substr>: every open funnels through one guest wrapper, so
+            * one caller level says nothing about WHICH subsystem wanted the file.
+@@ -323,7 +331,10 @@
+           { const char* want = getenv("FS_STACK");
+             if (want && *want && strstr(gpath, want)) ydkj_host_bt("fs-open");
+           } }
+-      else fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd); }
++      else if (s_fslog_ok || s_open_n < 64) {
++          s_open_n++;
++          fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd);
++      } }
+     if (fs_time_on() && fd < FS_MAX) {
+         memset(&g_fd_t[fd], 0, sizeof g_fd_t[fd]); g_fd_t[fd].t_open = ps3_ms_now();
+         fprintf(stderr, "[fst] t=%llu open fd=%d tid=%lu '%s'\n", g_fd_t[fd].t_open, fd,

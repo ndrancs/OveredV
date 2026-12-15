@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.3.10
+    VERSION 0.4.0
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -221,17 +221,19 @@ set(OVERED_CORE_SOURCES
     acv_tactical_map.cpp
     acv_emblem_tex.cpp
     acv_social.cpp
-    overed_hub_manifest.cpp
     acv_menu.cpp
     acv_save_pvp.cpp
     acv_save_backup.cpp
     acv_share_codes.cpp
     acv_overlay_d3d12.c
+    acv_ac_preview_d3d12.c
 )
 
 # Layer 2: Thin Armored Core V (BLUS30516 v01.03) title adapter
 set(OVERED_ACV_SOURCES
     stubs.cpp
+    acv_ac_loadout.cpp
+    acv_flver_loader.cpp
     acv_camera.cpp
     acv_decal_fix.cpp
     acv_fps.cpp

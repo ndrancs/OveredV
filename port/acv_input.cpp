@@ -2363,10 +2363,22 @@ bool input_poll_stick_chord_toggle()
         g_stick_chord.reset();
         return false;
     }
+    /* Throttle physical pad polling on the RSX Submit thread to 25 Hz (40 ms) so
+     * SDL_LockJoysticks() does not contend every frame with window_thread / cellPad
+     * while still sampling 10x faster than the 400 ms Start+Select hold threshold. */
+    static std::atomic<uint64_t> s_last_chord_poll_us{0};
+    const uint64_t now_us = host_now_us();
+    uint64_t prev_us = s_last_chord_poll_us.load(std::memory_order_relaxed);
+    if (prev_us != 0 && now_us >= prev_us && (now_us - prev_us) < 40000ull) {
+        return false;
+    }
+    if (!s_last_chord_poll_us.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
+        return false;
+    }
     const bool pressed = poll_physical_chord_pressed(mode);
     const uint64_t hold_us = (mode == OverlayPadShortcut::TapL3R3) ? 0ull : 400000ull;
     std::lock_guard<std::mutex> lk(g_stick_chord_mtx);
-    return g_stick_chord.update(pressed, host_now_us(), hold_us);
+    return g_stick_chord.update(pressed, now_us, hold_us);
 }
 
 void input_set_preboot_gamepad_active(bool active)

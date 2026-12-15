@@ -600,11 +600,6 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         if (param == 3) return { "TAB", "SAVE PROFILES", "OVERED World = 1 synced save/account. Independent & Offline = unlimited local saves.", "Clone, backup (.zip), RPCS3 import, PvP saves, and AC/Emblem share codes.", false, false };
         return { "TAB", "SYSTEM SETTINGS", "Setup/Install wizard, Portable mode, Geometry threads, SPURS, folders & updates.", "", false, false };
     case ACT_HUB_SELECT_GAME:
-        if (param == 1) {
-            return { "SOON", "ARMORED CORE VERDICT DAY",
-                     "Armored Core: Verdict Day support (OveredVD) is currently in development.",
-                     "Select Armored Core V on the left to play now.", false, false };
-        }
         return { "PLAY", "ARMORED CORE V",
                  "Open Armored Core V play modes: OveredV Online/World or Independent multi-save.",
                  "Supports RPCS3 crossplay, World Mode, and unlimited local save profiles.", false, false };

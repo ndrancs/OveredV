@@ -103,8 +103,8 @@ jobs:
           /tmp/test_acv_visual_clarity
           clang++ $FLAGS port/tests/test_acv_tactical_map.cpp port/acv_tactical_map.cpp -o /tmp/test_acv_tactical_map
           /tmp/test_acv_tactical_map
-          clang++ $FLAGS port/tests/test_overed_hub_manifest.cpp port/overed_hub_manifest.cpp -o /tmp/test_overed_hub_manifest
-          /tmp/test_overed_hub_manifest
+          clang++ $FLAGS port/tests/test_acv_ac_loader.cpp port/acv_ac_loadout.cpp port/acv_flver_loader.cpp -o /tmp/test_acv_ac_loader
+          /tmp/test_acv_ac_loader
           clang++ $FLAGS -DACV_SOCIAL_UNIT_TEST port/tests/test_acv_social.cpp port/acv_social.cpp port/acv_config.cpp -o /tmp/test_acv_social
           /tmp/test_acv_social
           clang++ $FLAGS -DACV_WORLD_UNIT_TEST port/tests/test_acv_world.cpp port/acv_world.cpp -o /tmp/test_acv_world
@@ -117,7 +117,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
 
-      - name: Verify ps3recomp patch series (0001..0096) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0097) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -227,6 +227,8 @@ jobs:
           Run-Checked .\test_acv_visual_clarity.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_tactical_map.cpp", "port/acv_tactical_map.cpp", "/Fe:test_acv_tactical_map.exe"))
           Run-Checked .\test_acv_tactical_map.exe @()
+          Run-Checked cl ($flags + @("port/tests/test_acv_ac_loader.cpp", "port/acv_ac_loadout.cpp", "port/acv_flver_loader.cpp", "/Fe:test_acv_ac_loader.exe"))
+          Run-Checked .\test_acv_ac_loader.exe @()
           Run-Checked cl ($flags + @("/DACV_SOCIAL_UNIT_TEST", "port/tests/test_acv_social.cpp", "port/acv_social.cpp", "port/acv_config.cpp", "/Fe:test_acv_social.exe"))
           Run-Checked .\test_acv_social.exe @()
           Run-Checked cl ($flags + @("/DACV_WORLD_UNIT_TEST", "port/tests/test_acv_world.cpp", "port/acv_world.cpp", "/Fe:test_acv_world.exe"))
