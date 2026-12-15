@@ -62,16 +62,48 @@ struct FpsTelemetryTracker {
     void         reset();
 };
 
-/* Install PPU hooks on DLDefaultFlipController_Ps3Gcm and DLFrameSkipFlipController_Ps3Gcm
- * (SetFlipMode + Flip) via ppu_register_function(). Call from ps3_title_options_init(). */
+/* Exact 30 FPS equivalent explicit-Euler vertical air drag coefficient for
+ * AcMoveCtrl::VerticalIntegrate (func_00A847C4 loc_00A84B14).
+ * At 30 FPS (dt*60 = 2.0), one frame multiplies vy by max(0, 1 - 2c).
+ * At 60 FPS (dt*60 = 1.0), two frames multiply by (1 - c_eff)^2; solving
+ * (1 - c_eff * dt * 60)^((1/30)/dt) = max(0, 1 - 2c) restores exact 30 FPS
+ * vertical damping during upward/negative-accel kicks. */
+float fps_equivalent_euler_drag_60(float c, float dt);
+
+/* Per-DamageObj 30 Hz frame-delay pacer (unit-tested standalone) for
+ * DamageObj::Update (func_00C895E0), which decrements *(int8_t*)(obj + 0x29A)
+ * by 1 per frame with no dt (arming kick/attack hitshapes in 33 ms instead of
+ * 67 ms at 60 FPS). */
+struct FpsDamageDelayTracker {
+    static constexpr int kMaxObjects = 128;
+    struct Entry {
+        uint32_t obj_va   = 0u;
+        float    accum    = 0.0f;
+        uint32_t last_gen = 0u;
+        bool     used     = false;
+    };
+    Entry    entries[kMaxObjects]{};
+    uint32_t gen = 0u;
+
+    /* Returns true when this 60 Hz tick should suppress the raw per-frame
+     * decrement of *(obj + 0x29A) so the countdown advances at 30 Hz. */
+    bool should_suppress_decrement(uint32_t obj_va, int8_t cur_delay, float dt, bool fps60_active);
+    void on_completed(uint32_t obj_va);
+    void reset();
+};
+
+/* Install PPU hooks on flip controllers + offline 60 FPS kick physics/hitbox
+ * fixes via ppu_register_function(). Call from ps3_title_options_init(). */
 void fps_install_hooks();
 
 /* Record one presented frame timestamp (call once per present from the overlay/present path). */
 void         fps_record_present_frame();
 FpsTelemetry fps_get_telemetry();
 
-/* Update 60 FPS mode live (thread-safe; callable from UI thread in both Offline and Online). */
+/* Update 60 FPS mode live (thread-safe; clamped to 30 FPS when online-locked). */
 void fps_set_60fps(bool enabled);
+void fps_set_online_locked(bool locked);
+bool fps_is_online_locked();
 
 bool    fps_is_60fps_active();
 float   fps_get_measured_fps();

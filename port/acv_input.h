@@ -404,15 +404,18 @@ struct AimReticleState {
     float anchor_y  = 360.0f; /* target-cursor base Y in 1280x720 virtual space */
     float reticle_x = 640.0f; /* live ACV targeting reticle X in 1280x720 */
     float reticle_y = 360.0f; /* live ACV targeting reticle Y in 1280x720 */
-    bool  coupled   = false;  /* true when coupled to live CLockSightManager telemetry */
-    bool  scan_mode = false;  /* true when ACV Scan Mode HUD is active */
-    bool  visible   = false;
+    bool  coupled     = false;  /* true when coupled to live CLockSightManager telemetry */
+    bool  scan_mode   = false;  /* true when ACV Scan Mode HUD is active */
+    bool  sniper_mode = false;  /* true when ACV_SniperMode scope HUD is active */
+    bool  zoomed      = false;  /* true when camera FOV/magnification is zoomed (Sniper/Ready Cannon) */
+    bool  visible     = false;
 };
 
 /* Live 3D camera & targeting-reticle telemetry passed through InputHostOps. */
 struct CameraSightSample {
     bool     active         = false;
     bool     scan_mode      = false;
+    bool     sniper_mode    = false;
     float    screen_x       = 640.0f;
     float    screen_y       = 360.0f;
     float    px_per_deg     = 12.62f;
@@ -545,6 +548,8 @@ private:
     bool            cam_valid_                  = false;
     bool            cam_coupled_                = false;
     bool            scan_mode_                  = false;
+    bool            sniper_mode_                = false;
+    bool            zoomed_                     = false;
     float           prev_cam_yaw_               = 0.0f;
     float           prev_cam_pitch_             = 0.0f;
     uint64_t        prev_cam_seq_               = 0;

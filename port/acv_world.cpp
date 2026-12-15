@@ -1009,13 +1009,34 @@ void world_install_hooks()
     try {
         const char* save_root = std::getenv("PS3_SAVEDATA_ROOT");
         const std::string root_str = (save_root && save_root[0]) ? save_root : "./gamedata/savedata";
+        const std::filesystem::path root_path = u8_to_path_world(root_str);
+        const std::filesystem::path marker_path = root_path / "world_synced.marker";
+        std::string bound_account, bound_host;
+        read_world_marker_fields(marker_path, bound_account, bound_host);
+        const char* raw_account = std::getenv("ACV_WORLD_ACCOUNT");
+        const std::string req_account = (raw_account && marker_account_valid(raw_account)) ? raw_account : "";
+        const std::string req_host = marker_lower(g_world_cfg.gate_host);
+        if (!bound_account.empty() && !req_account.empty() &&
+            marker_lower(bound_account) != marker_lower(req_account)) {
+            std::fprintf(stderr,
+                         "[acv-world] REFUSING to arm World Mode on foreign save slot (bound=%s, active=%s)\n",
+                         bound_account.c_str(), req_account.c_str());
+            return;
+        }
+        if (!bound_host.empty() && !req_host.empty() &&
+            marker_lower(bound_host) != req_host) {
+            std::fprintf(stderr,
+                         "[acv-world] REFUSING to arm World Mode on foreign-host save slot (bound=%s, active=%s)\n",
+                         bound_host.c_str(), req_host.c_str());
+            return;
+        }
         std::string backup_path;
         if (backup_world_savedata(root_str, &backup_path)) {
             std::fprintf(stderr, "[acv-world] GPROG.DAT pre-session backup ready: %s\n",
                          backup_path.c_str());
         } else {
             /* Fresh/empty profile entering World Mode: still mark it World-synced. */
-            write_world_synced_marker(u8_to_path_world(root_str));
+            write_world_synced_marker(root_path);
         }
     } catch (...) {
         std::fprintf(stderr, "[acv-world] warning: pre-session GPROG.DAT backup skipped\n");

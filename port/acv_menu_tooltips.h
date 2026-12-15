@@ -150,6 +150,7 @@ enum MenuActionId : int {
     ACT_MODAL_WORLD_OFF,
     ACT_MODAL_WORLD_SWITCH_ACCOUNT,
     ACT_MODAL_WORLD_CLONE_INDEP,
+    ACT_MODAL_WORLD_FRESH_SLOT,
     ACT_MODAL_WORLD_PROCEED,
     ACT_PILOT_TAB,
     ACT_VERIFY_CODE,
@@ -210,12 +211,12 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Menus, HUD, Sniper scope, and cutscenes stay unstretched at native 16:9.", false, true };
     case ACT_CYCLE_FOV_OFFSET:
         return { "LIVE", "FIELD OF VIEW (FOV)",
-                 "Adjusts 3D gameplay camera FOV (-10 to +25 deg; 0 = vanilla PS3).",
-                 "Sniper zoom FOV is preserved. Wider FOV draws more geometry (slight CPU cost).", false, true };
+                 "Adjusts 3D gameplay camera FOV (-10 to +25 deg; 0 = vanilla PS3, Offline only).",
+                 "Locked to 0 deg (Vanilla) Online for fair play. Sniper zoom FOV is always preserved.", false, true };
     case ACT_TOGGLE_60FPS:
         return { "LIVE", "FRAME RATE",
-                 "Toggles between native PS3 30 FPS cadence and 60 FPS gameplay mode.",
-                 "Supported in both Offline and Online. Drops below 60 never cause slow-motion.", false, true };
+                 "Toggles native PS3 30 FPS and 60 FPS gameplay mode (Offline only).",
+                 "Hard-locked to 30 FPS Online for PS3/RPCS3 physics & crossplay parity.", false, true };
     case ACT_TOGGLE_VSYNC:
         return { "LIVE", "VSYNC",
                  "Locks frame presentation to display refresh to eliminate screen tearing.",
@@ -245,9 +246,9 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Offsets mipmap sharpness (-1.00 sharpest .. 0.00 native .. +1.00 softer).",
                  "Negative values increase detail; positive values reduce shimmer on 800p screens.", false, true };
     case ACT_CYCLE_SCAN_TINT:
-        return { "LIVE", "SCAN MODE BLUE TINT",
-                 "Controls Scan Mode's blue color wash: Vanilla, Subtle (35%), or Clean (Neutral).",
-                 "Reduces eye fatigue while keeping enemy lock boxes and EN readouts intact.", false, true };
+        return { "LIVE", "SCAN MODE FILTER",
+                 "Scan Mode grading (Offline): Vanilla, Subtle (35%), Clean, or Monochrome (Beta UAV).",
+                 "Locked to Vanilla Online for fair play. Preserves enemy outlines & Recon rings.", false, true };
     case ACT_CYCLE_DISTORTION:
         return { "LIVE", "BOOST SCREEN DISTORTION",
                  "Controls High-Boost / Overed Weapon screen-edge warp: Vanilla, Reduced, or Off.",
@@ -364,8 +365,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Preview updates live in the FCS Optics panel on the right.", false, true };
     case ACT_CYCLE_RETICLE_OPACITY:
         return { "LIVE", "RETICLE OPACITY",
-                 "Sets mouse aim reticle transparency from 25% (subtle) to 100% (solid).",
-                 "Lower opacity keeps ACV's native FCS lock brackets easy to read.", false, true };
+                 "Sets mouse aim reticle transparency: OFF (0%) or 25%..100% (Offline only).",
+                 "Hidden Online & in Sniper/Zoom for controller fair play. Lower keeps FCS clear.", false, true };
     case ACT_CYCLE_MOUSE_SENS:
         return { "LIVE", "MOUSE SENSITIVITY",
                  "Scales overall mouse-look turning speed from 50% to 300%.",

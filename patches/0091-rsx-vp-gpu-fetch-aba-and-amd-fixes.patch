@@ -1,0 +1,368 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2171,6 +2171,12 @@
+                           const u64 limit_ns = (u64)s_park_wait * 1000000ULL;
+                           u64 elapsed_ns = 0;
+                           unsigned spins = 0;
++                          /* Drain queued vertex/span copy jobs and end the VF_ONCE
++                           * stretch BEFORE publishing g_gcm_park_ea: Edge Geometry
++                           * workers watch g_gcm_park_ea != 0 as their signal that RSX
++                           * has finished reading the Edge output ring and immediately
++                           * overwrite it. */
++                          GCM_RSX_SYNC();
+                           __atomic_store_n(&g_gcm_park_ea, pea, __ATOMIC_RELEASE);
+                           while (pea) {
+                               if (vm_read32(pea) != w) { patched = 1; break; }
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -734,6 +734,7 @@
+ static u32* s_vpg;
+ static void vfo_next(void)
+ {
++    s_fx.valid = 0;
+     if (++s_vfo_ep == 0) { memset(s_vfo, 0, sizeof s_vfo); memset(s_vfop, 0, sizeof s_vfop); s_vfo_ep = 1; }
+ }
+ static u64 s_vp_iwant = 0;
+@@ -5670,7 +5671,7 @@
+ 
+ /* Append a program to the per-draw VS cache. vs NULL records a program that
+  * failed to decompile or compile, so it is not retried on every draw. */
+-static int vp_vs_insert(u32 hash, ID3DBlob* vs, int uses_c03)
++static int vp_vs_insert(u32 hash, ID3DBlob* vs, int uses_c03, int fetch, u64 code64, u32 start)
+ {
+     if (s_d3d.vp_vs_n >= s_d3d.vp_vs_cap) {
+         rsx_submit_wait();   /* submit thread reads s_d3d.vp_vs[]; drain before realloc */
+@@ -5683,9 +5684,9 @@
+     s_d3d.vp_vs[slot].hash     = hash;
+     s_d3d.vp_vs[slot].vs       = vs;
+     s_d3d.vp_vs[slot].uses_c03 = uses_c03;
+-    s_d3d.vp_vs[slot].fetch    = 0;
+-    s_d3d.vp_vs[slot].code64   = 0;
+-    s_d3d.vp_vs[slot].start    = 0;
++    s_d3d.vp_vs[slot].fetch    = fetch;
++    s_d3d.vp_vs[slot].code64   = code64;
++    s_d3d.vp_vs[slot].start    = start;
+     MemoryBarrier();
+     s_d3d.vp_vs_n = slot + 1;
+     return vs ? slot : -1;
+@@ -5808,7 +5809,7 @@
+     int ni = fetch ? rsx_vp_decompile_fetch(vuc, vlen, hlsl, sizeof hlsl)
+                    : rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
+     rsx_vp_set_branch_base(0);
+-    if (ni <= 0) return vp_vs_insert(hash, NULL, 0);
++    if (ni <= 0) return vp_vs_insert(hash, NULL, 0, fetch, 0, 0);
+     if (getenv("VP_DUMP")) { static int _d=0; if (_d < 4 && ++_d) {
+         FILE* f = fopen("vp2_dump.hlsl", _d==1 ? "w" : "a");
+         if (f) { fprintf(f, "/* per-draw VS hash pending, %d instrs */%s%s", ni, hlsl, "\n"); fclose(f); } } }
+@@ -5867,15 +5868,14 @@
+     if (perf_on()) s_perf_vs += perf_now() - vs_t0;
+     if (FAILED(hr) || !vb) {
+         static int _e=0; if (_e < 4 && ++_e) printf("[VP] per-draw VS compile FAIL (hash=0x%08X)\n", hash);
+-        return vp_vs_insert(hash, NULL, 0);
++        return vp_vs_insert(hash, NULL, 0, fetch, 0, 0);
+     }
++    const u64 code64 = fnv_bytes(14695981039346656037ull, vuc, vlen);
+     const int slot = vp_vs_insert(hash, vb,
+         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
+-         strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0);
++         strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0,
++        fetch, code64, vstart / 16u);
+     if (slot < 0) return -1;
+-    s_d3d.vp_vs[slot].fetch = fetch;
+-    s_d3d.vp_vs[slot].code64 = fnv_bytes(14695981039346656037ull, vuc, vlen);
+-    s_d3d.vp_vs[slot].start = vstart / 16u;
+     { static int _n=0; if (_n < 6 && ++_n) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
+     /* Build the base VP pipeline here if it does not exist yet. render_frame's
+      * trigger reads s_d3d.current_rsx_state, which by frame end no longer has
+@@ -15529,7 +15529,10 @@
+                 static int pso_in_rec = -1;
+                 PS3_KNOB(pso_in_rec, ps3_env_int("RSX_PSO_IN_REC", 1));
+                 ID3D12PipelineState* dpso = NULL;
+-                if (dr->fp_addr) {
++                const int fetch_vs_ok = !dr->fetch ||
++                    (dr->vs_idx >= 0 && dr->vs_idx < s_d3d.vp_vs_n &&
++                     s_d3d.vp_vs[dr->vs_idx].vs && s_d3d.vp_vs[dr->vs_idx].fetch);
++                if (dr->fp_addr && fetch_vs_ok) {
+                     if (pso_in_rec && dr->pso && dr->pso_serial == s_rf_serial) dpso = dr->pso;
+                     if (!dpso || pso_in_rec == 2) {
+                         const double _t0 = _vp_prof ? perf_now() : 0.0;
+@@ -17660,20 +17663,27 @@
+ static u32 s_vpj_vis_n;
+ /* The shared counters, each on its own cache line: the workers claim from
+  * `next` and count into `done` while the FIFO thread publishes into `pub`,
+- * and on one line every publish waited for the workers' writes. */
++ * and on one line every publish waited for the workers' writes.
++ * `pub` and `next` pack `(epoch << 32) | idx` into 64-bit atomics so a
++ * preempted worker waking up after vpj_sync() resets the batch can NEVER
++ * succeed on an ABA CAS against the next batch's slot 0. */
++typedef struct { volatile LONG64 v64; char pad[56]; } VPJCounter64;
+ typedef struct { volatile LONG v; char pad[60]; } VPJCounter;
+-static _Alignas(64) VPJCounter s_vpj_ctr[4];
+-#define s_vpj_pub      (s_vpj_ctr[0].v)   /* jobs the workers may take */
+-#define s_vpj_next     (s_vpj_ctr[1].v)
+-#define s_vpj_done     (s_vpj_ctr[2].v)
+-#define s_vpj_sleepers (s_vpj_ctr[3].v)
+-/* FIFO thread only: jobs queued (published or not), and the vertices queued
+- * since the last publish. Jobs are published in batches of VPJ_BATCH
++static _Alignas(64) VPJCounter64 s_vpj_ctr64[2];
++static _Alignas(64) VPJCounter s_vpj_ctr[2];
++#define s_vpj_pub64    (s_vpj_ctr64[0].v64)  /* (epoch << 32) | jobs published */
++#define s_vpj_next64   (s_vpj_ctr64[1].v64)  /* (epoch << 32) | next job index */
++#define s_vpj_done     (s_vpj_ctr[0].v)
++#define s_vpj_sleepers (s_vpj_ctr[1].v)
++/* FIFO thread only: current epoch, published count, queued count, and vertices
++ * queued since the last publish. Jobs are published in batches of VPJ_BATCH
+  * vertices (read once, default 1024): one publish per draw was a locked
+  * increment of a line the workers spin on, ~6% of the FIFO thread. */
++static u32  s_vpj_epoch;
++static LONG s_vpj_pub_n;
+ static LONG s_vpj_q;
+-static u32 s_vpj_qv;
+-static int s_vpj_conv;   /* a vertex job (not a span copy) queued since the last sync */
++static u32  s_vpj_qv;
++static int  s_vpj_conv;   /* a vertex job (not a span copy) queued since the last sync */
+ static SRWLOCK s_vpj_lk = SRWLOCK_INIT;
+ static CONDITION_VARIABLE s_vpj_cv = CONDITION_VARIABLE_INIT;
+ 
+@@ -17692,12 +17702,23 @@
+         memcpy(&J->out[i * 16], tmp, sizeof tmp);
+     }
+ }
++static int vpj_has_work(void)
++{
++    const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
++    const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++    return (pub >> 32) == (cur >> 32) && (u32)cur < (u32)pub;
++}
+ static LONG vpj_claim(void)
+ {
+     for (;;) {
+-        const LONG n = s_vpj_next;
+-        if (n >= s_vpj_pub) return -1;
+-        if (InterlockedCompareExchange(&s_vpj_next, n + 1, n) == n) return n;
++        const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
++        const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++        const u32 pub_ep = (u32)(pub >> 32), cur_ep = (u32)(cur >> 32);
++        const u32 pub_n  = (u32)pub,         cur_n  = (u32)cur;
++        if (pub_n == 0 || cur_ep != pub_ep || cur_n >= pub_n) return -1;
++        const LONG64 want = (LONG64)(((u64)cur_ep << 32) | (u64)(cur_n + 1u));
++        if (InterlockedCompareExchange64(&s_vpj_next64, want, (LONG64)cur) == (LONG64)cur)
++            return (LONG)cur_n;
+     }
+ }
+ static DWORD WINAPI vpj_worker(LPVOID arg)
+@@ -17706,11 +17727,11 @@
+     for (;;) {
+         LONG j = vpj_claim();
+         if (j >= 0) { vpj_run(j); InterlockedIncrement(&s_vpj_done); continue; }
+-        for (int k = 0; k < 2000 && s_vpj_next >= s_vpj_pub; k++) YieldProcessor();
+-        if (s_vpj_next < s_vpj_pub) continue;
++        for (int k = 0; k < 2000 && !vpj_has_work(); k++) YieldProcessor();
++        if (vpj_has_work()) continue;
+         AcquireSRWLockExclusive(&s_vpj_lk);
+         InterlockedIncrement(&s_vpj_sleepers);   /* before the check: see vpj_publish */
+-        while (s_vpj_next >= s_vpj_pub)
++        while (!vpj_has_work())
+             SleepConditionVariableSRW(&s_vpj_cv, &s_vpj_lk, INFINITE, 0);
+         InterlockedDecrement(&s_vpj_sleepers);
+         ReleaseSRWLockExclusive(&s_vpj_lk);
+@@ -17721,8 +17742,9 @@
+ static void vpj_publish(void)
+ {
+     s_vpj_qv = 0;
+-    if (s_vpj_q == s_vpj_pub) return;
+-    InterlockedExchange(&s_vpj_pub, s_vpj_q);
++    if (s_vpj_q == s_vpj_pub_n) return;
++    s_vpj_pub_n = s_vpj_q;
++    InterlockedExchange64(&s_vpj_pub64, (LONG64)(((u64)s_vpj_epoch << 32) | (u64)(u32)s_vpj_pub_n));
+     /* A worker counts itself a sleeper before it checks for work, so either
+      * it sees these jobs or this sees it. */
+     if (s_vpj_sleepers) {
+@@ -17735,13 +17757,18 @@
+ static void vpj_sync(void)
+ {
+     vpj_publish();
+-    if (!s_vpj_pub) return;
++    if (!s_vpj_pub_n) return;
+     LONG j;
+     while ((j = vpj_claim()) >= 0) { vpj_run(j); InterlockedIncrement(&s_vpj_done); }
+-    while (s_vpj_done < s_vpj_pub) YieldProcessor();
+-    InterlockedExchange(&s_vpj_pub, 0);   /* first: a stale claim then sees nothing */
+-    InterlockedExchange(&s_vpj_next, 0);
++    while (InterlockedCompareExchange(&s_vpj_done, 0, 0) < s_vpj_pub_n) YieldProcessor();
++    /* Advance epoch before resetting indices/done so any preempted worker with
++     * an old (epoch, idx) fails its 64-bit CAS and cannot steal Batch+1[0]. */
++    s_vpj_epoch++;
++    const LONG64 empty_ep = (LONG64)((u64)s_vpj_epoch << 32);
++    InterlockedExchange64(&s_vpj_pub64, empty_ep);
++    InterlockedExchange64(&s_vpj_next64, empty_ep);
+     InterlockedExchange(&s_vpj_done, 0);
++    s_vpj_pub_n = 0;
+     s_vpj_q = 0;
+     s_vpj_vis_n = 0;
+     s_vpj_conv = 0;
+@@ -17858,7 +17885,7 @@
+         for (u32 p = src >> 16; p <= (src + len - 1) >> 16; p++) s_vpg[p] = s_vfo_ep;
+     if (!on || vpj_threads() <= 0) { memcpy(dst, vm_base + src, len); return; }
+     /* Not published yet, so no worker has taken it. */
+-    VPJob* P = s_vpj_q > s_vpj_pub ? &s_vpj[s_vpj_q - 1] : NULL;
++    VPJob* P = s_vpj_q > s_vpj_pub_n ? &s_vpj[s_vpj_q - 1] : NULL;
+     if (P && !P->n && P->cdst + P->clen == dst && P->csrc + P->clen == src) P->clen += len;
+     else {
+         if (s_vpj_q >= (LONG)VPJ_JOBS) vpj_sync();
+@@ -19207,11 +19234,12 @@
+                 if (nsp && a <= g1[nsp - 1] + 256u) { if (b > g1[nsp - 1]) g1[nsp - 1] = b; }
+                 else { g0[nsp] = a; g1[nsp] = b; nsp++; }
+             }
+-            u64 total = 512;
++            /* 16-byte align vf_desc for ByteAddressBuffer.Load4() on AMD RDNA2. */
++            const u32 fdesc = (s_vf_off + 15u) & ~15u;
++            u64 total = (u64)(fdesc - s_vf_off) + 512u;
+             for (u32 j = 0; j < nsp; j++) total += g1[j] - g0[j];
+             if ((u64)s_vf_off + total > s_vf_cap) { s_vf_stat[5]++; s_vf_short += total; return -1; }
+             u8* base = (u8*)s_d3d.vf_mapped + (u64)s_d3d.vp_parity * s_vf_cap;
+-            const u32 fdesc = s_vf_off;
+             u32 r = fdesc + 512;
+             const int once = vfo_on();
+             for (u32 j = 0; j < nsp; j++) {
+--- a/libs/video/rsxcore/rsxc_vertex.inc
++++ b/libs/video/rsxcore/rsxc_vertex.inc
+@@ -320,20 +320,27 @@
+ static u32 s_vpj_vis_n;
+ /* The shared counters, each on its own cache line: the workers claim from
+  * `next` and count into `done` while the FIFO thread publishes into `pub`,
+- * and on one line every publish waited for the workers' writes. */
++ * and on one line every publish waited for the workers' writes.
++ * `pub` and `next` pack `(epoch << 32) | idx` into 64-bit atomics so a
++ * preempted worker waking up after vpj_sync() resets the batch can NEVER
++ * succeed on an ABA CAS against the next batch's slot 0. */
++typedef struct { volatile LONG64 v64; char pad[56]; } VPJCounter64;
+ typedef struct { volatile LONG v; char pad[60]; } VPJCounter;
+-static _Alignas(64) VPJCounter s_vpj_ctr[4];
+-#define s_vpj_pub      (s_vpj_ctr[0].v)   /* jobs the workers may take */
+-#define s_vpj_next     (s_vpj_ctr[1].v)
+-#define s_vpj_done     (s_vpj_ctr[2].v)
+-#define s_vpj_sleepers (s_vpj_ctr[3].v)
+-/* FIFO thread only: jobs queued (published or not), and the vertices queued
+- * since the last publish. Jobs are published in batches of VPJ_BATCH
++static _Alignas(64) VPJCounter64 s_vpj_ctr64[2];
++static _Alignas(64) VPJCounter s_vpj_ctr[2];
++#define s_vpj_pub64    (s_vpj_ctr64[0].v64)  /* (epoch << 32) | jobs published */
++#define s_vpj_next64   (s_vpj_ctr64[1].v64)  /* (epoch << 32) | next job index */
++#define s_vpj_done     (s_vpj_ctr[0].v)
++#define s_vpj_sleepers (s_vpj_ctr[1].v)
++/* FIFO thread only: current epoch, published count, queued count, and vertices
++ * queued since the last publish. Jobs are published in batches of VPJ_BATCH
+  * vertices (read once, default 1024): one publish per draw was a locked
+  * increment of a line the workers spin on, ~6% of the FIFO thread. */
++static u32  s_vpj_epoch;
++static LONG s_vpj_pub_n;
+ static LONG s_vpj_q;
+-static u32 s_vpj_qv;
+-static int s_vpj_conv;   /* a vertex job (not a span copy) queued since the last sync */
++static u32  s_vpj_qv;
++static int  s_vpj_conv;   /* a vertex job (not a span copy) queued since the last sync */
+ static SRWLOCK s_vpj_lk = SRWLOCK_INIT;
+ static CONDITION_VARIABLE s_vpj_cv = CONDITION_VARIABLE_INIT;
+ 
+@@ -352,12 +359,23 @@
+         memcpy(&J->out[i * 16], tmp, sizeof tmp);
+     }
+ }
++static int vpj_has_work(void)
++{
++    const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
++    const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++    return (pub >> 32) == (cur >> 32) && (u32)cur < (u32)pub;
++}
+ static LONG vpj_claim(void)
+ {
+     for (;;) {
+-        const LONG n = s_vpj_next;
+-        if (n >= s_vpj_pub) return -1;
+-        if (InterlockedCompareExchange(&s_vpj_next, n + 1, n) == n) return n;
++        const u64 pub = (u64)InterlockedCompareExchange64(&s_vpj_pub64, 0, 0);
++        const u64 cur = (u64)InterlockedCompareExchange64(&s_vpj_next64, 0, 0);
++        const u32 pub_ep = (u32)(pub >> 32), cur_ep = (u32)(cur >> 32);
++        const u32 pub_n  = (u32)pub,         cur_n  = (u32)cur;
++        if (pub_n == 0 || cur_ep != pub_ep || cur_n >= pub_n) return -1;
++        const LONG64 want = (LONG64)(((u64)cur_ep << 32) | (u64)(cur_n + 1u));
++        if (InterlockedCompareExchange64(&s_vpj_next64, want, (LONG64)cur) == (LONG64)cur)
++            return (LONG)cur_n;
+     }
+ }
+ static DWORD WINAPI vpj_worker(LPVOID arg)
+@@ -366,11 +384,11 @@
+     for (;;) {
+         LONG j = vpj_claim();
+         if (j >= 0) { vpj_run(j); InterlockedIncrement(&s_vpj_done); continue; }
+-        for (int k = 0; k < 2000 && s_vpj_next >= s_vpj_pub; k++) YieldProcessor();
+-        if (s_vpj_next < s_vpj_pub) continue;
++        for (int k = 0; k < 2000 && !vpj_has_work(); k++) YieldProcessor();
++        if (vpj_has_work()) continue;
+         AcquireSRWLockExclusive(&s_vpj_lk);
+         InterlockedIncrement(&s_vpj_sleepers);   /* before the check: see vpj_publish */
+-        while (s_vpj_next >= s_vpj_pub)
++        while (!vpj_has_work())
+             SleepConditionVariableSRW(&s_vpj_cv, &s_vpj_lk, INFINITE, 0);
+         InterlockedDecrement(&s_vpj_sleepers);
+         ReleaseSRWLockExclusive(&s_vpj_lk);
+@@ -381,8 +399,9 @@
+ static void vpj_publish(void)
+ {
+     s_vpj_qv = 0;
+-    if (s_vpj_q == s_vpj_pub) return;
+-    InterlockedExchange(&s_vpj_pub, s_vpj_q);
++    if (s_vpj_q == s_vpj_pub_n) return;
++    s_vpj_pub_n = s_vpj_q;
++    InterlockedExchange64(&s_vpj_pub64, (LONG64)(((u64)s_vpj_epoch << 32) | (u64)(u32)s_vpj_pub_n));
+     /* A worker counts itself a sleeper before it checks for work, so either
+      * it sees these jobs or this sees it. */
+     if (s_vpj_sleepers) {
+@@ -395,13 +414,16 @@
+ static void vpj_sync(void)
+ {
+     vpj_publish();
+-    if (!s_vpj_pub) return;
++    if (!s_vpj_pub_n) return;
+     LONG j;
+     while ((j = vpj_claim()) >= 0) { vpj_run(j); InterlockedIncrement(&s_vpj_done); }
+-    while (s_vpj_done < s_vpj_pub) YieldProcessor();
+-    InterlockedExchange(&s_vpj_pub, 0);   /* first: a stale claim then sees nothing */
+-    InterlockedExchange(&s_vpj_next, 0);
++    while (InterlockedCompareExchange(&s_vpj_done, 0, 0) < s_vpj_pub_n) YieldProcessor();
++    s_vpj_epoch++;
++    const LONG64 empty_ep = (LONG64)((u64)s_vpj_epoch << 32);
++    InterlockedExchange64(&s_vpj_pub64, empty_ep);
++    InterlockedExchange64(&s_vpj_next64, empty_ep);
+     InterlockedExchange(&s_vpj_done, 0);
++    s_vpj_pub_n = 0;
+     s_vpj_q = 0;
+     s_vpj_vis_n = 0;
+     s_vpj_conv = 0;
+@@ -506,7 +528,7 @@
+         for (u32 p = src >> 16; p <= (src + len - 1) >> 16; p++) s_vpg[p] = s_vfo_ep;
+     if (!on || vpj_threads() <= 0) { memcpy(dst, vm_base + src, len); return; }
+     /* Not published yet, so no worker has taken it. */
+-    VPJob* P = s_vpj_q > s_vpj_pub ? &s_vpj[s_vpj_q - 1] : NULL;
++    VPJob* P = s_vpj_q > s_vpj_pub_n ? &s_vpj[s_vpj_q - 1] : NULL;
+     if (P && !P->n && P->cdst + P->clen == dst && P->csrc + P->clen == src) P->clen += len;
+     else {
+         if (s_vpj_q >= (LONG)VPJ_JOBS) vpj_sync();
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -603,12 +603,14 @@
+             "    return (w >> 24) | ((w >> 8) & 0xFF00u) | ((w << 8) & 0xFF0000u) | (w << 24);\n"
+             "}\n"
+             "float4 vf_fetch(uint k, uint vid) {\n"
++            "    if (vid == 0xFFFFFFFFu) return float4(0.0, 0.0, 0.0, 0.0);\n"
+             "    uint4 d = vf_raw.Load4(vf_desc + k * 32u);\n"
+             "    float4 r = asfloat(vf_raw.Load4(vf_desc + k * 32u + 16u));\n"
+             "    uint type = d.z & 15u;\n"
+             "    if (type == 0u) return r;\n"
+             "    uint n = min((d.z >> 4) & 7u, 4u), dv = (d.z >> 8) & 3u, fq = max(d.z >> 16, 1u);\n"
+             "    uint ei = dv == 1u ? vid / fq : dv == 2u ? vid % fq : vid;\n"
++            "    if (ei < d.w) return r;\n"
+             "    uint a = d.x + (ei - d.w) * d.y;\n"
+             "    [loop] for (uint c = 0u; c < n; c++) {\n"
+             "        float f;\n"

@@ -387,6 +387,7 @@ inline void sync_backend_ui_letterbox()
     rsx_d3d12_set_ui_letterbox(any_16x9_lock_active() ? 1 : 0);
 }
 std::atomic<int>   g_fov_offset{0};
+std::atomic<bool>  g_fov_online_locked{false};
 std::atomic<float> g_last_orig_fov_deg{45.0f};
 
 /* Accessed on ACV's main and render PPU threads (protected by mutex). */
@@ -535,8 +536,9 @@ void hook_cam_desc_get_view(ppu_context* ctx)
     const float target_ar = camera_effective_target_aspect(
         g_target_aspect.load(std::memory_order_acquire),
         lock_16x9);
-    /* Keep authored native FOV during cutscenes, Sniper Mode, and 16:9 menus/briefings. */
-    const int   fov_off   = lock_16x9 ? 0 : g_fov_offset.load(std::memory_order_acquire);
+    /* Keep authored native FOV during cutscenes, Sniper Mode, 16:9 menus, and competitive online modes. */
+    const bool  lock_fov  = lock_16x9 || g_fov_online_locked.load(std::memory_order_acquire);
+    const int   fov_off   = lock_fov ? 0 : g_fov_offset.load(std::memory_order_acquire);
     const auto  res       = camera_compute_projection(orig_ar, orig_fv, target_ar, fov_off);
 
     const uint32_t new_ar_bits = float_to_bits(res.aspect);
@@ -1058,13 +1060,29 @@ void camera_install_hooks()
 
 void camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override)
 {
-    g_fov_offset.store(clamp_fov_offset(fov_offset_deg), std::memory_order_release);
+    const int eff_fov = g_fov_online_locked.load(std::memory_order_acquire)
+                            ? 0
+                            : clamp_fov_offset(fov_offset_deg);
+    g_fov_offset.store(eff_fov, std::memory_order_release);
     std::lock_guard<std::mutex> lk(g_cam_cfg_mtx);
     g_mode = mode;
     g_user_rsx_override = user_rsx_aspect_override;
     /* Force re-sync of RSX_ASPECT even if config_apply_env just reset it on launch. */
     g_rsx_spec_initialized = false;
     sync_aspect_locked();
+}
+
+void camera_set_online_locked(bool locked)
+{
+    g_fov_online_locked.store(locked, std::memory_order_release);
+    if (locked) {
+        g_fov_offset.store(0, std::memory_order_release);
+    }
+}
+
+bool camera_is_online_locked()
+{
+    return g_fov_online_locked.load(std::memory_order_acquire);
 }
 
 void camera_update_window_size(unsigned win_w, unsigned win_h)
@@ -1080,6 +1098,11 @@ void camera_update_window_size(unsigned win_w, unsigned win_h)
 float camera_get_last_orig_fov_deg()
 {
     return g_last_orig_fov_deg.load(std::memory_order_acquire);
+}
+
+bool camera_is_sniper_mode_active()
+{
+    return g_sniper_letterbox.load(std::memory_order_acquire);
 }
 
 void camera_set_menu_letterbox(bool active)
@@ -1102,8 +1125,11 @@ bool camera_get_menu_letterbox()
 
 void  camera_install_hooks() {}
 void  camera_set_config(AspectMode, int, bool) {}
+void  camera_set_online_locked(bool) {}
+bool  camera_is_online_locked() { return false; }
 void  camera_update_window_size(unsigned, unsigned) {}
 float camera_get_last_orig_fov_deg() { return 45.0f; }
+bool  camera_is_sniper_mode_active() { return false; }
 void  camera_set_menu_letterbox(bool) {}
 bool  camera_get_menu_letterbox() { return false; }
 

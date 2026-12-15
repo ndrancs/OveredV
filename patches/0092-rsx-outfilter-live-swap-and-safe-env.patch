@@ -1,0 +1,870 @@
+diff --git a/include/ps3emu/ps3_knob.h b/include/ps3emu/ps3_knob.h
+--- a/include/ps3emu/ps3_knob.h
++++ b/include/ps3emu/ps3_knob.h
+@@ -42,10 +42,23 @@
+ }
+ #endif
+ 
++#if defined(_MSC_VER)
++#include <intrin.h>
++static inline unsigned ps3_env_gen_load(void)
++{
++    return (unsigned)_InterlockedCompareExchange((volatile long*)&ps3_env_gen, 0, 0);
++}
++#else
++static inline unsigned ps3_env_gen_load(void)
++{
++    return __atomic_load_n(&ps3_env_gen, __ATOMIC_ACQUIRE);
++}
++#endif
++
+ #define PS3_KNOB(var, expr)                                              \
+     do {                                                                 \
+         static unsigned var##_kgen_;                                     \
+-        const unsigned kg_now_ = ps3_env_gen;                            \
++        const unsigned kg_now_ = ps3_env_gen_load();                     \
+         if (var##_kgen_ != kg_now_) { (var) = (expr); var##_kgen_ = kg_now_; } \
+     } while (0)
+ 
+diff --git a/runtime/diag/ps3_knob.c b/runtime/diag/ps3_knob.c
+--- a/runtime/diag/ps3_knob.c
++++ b/runtime/diag/ps3_knob.c
+@@ -21,9 +21,21 @@
+ void ps3_env_bump(void)
+ {
+     g_vm_inl_rd_lim = 0; g_vm_inl_wr_lim = 0; spu_coh_stk_eval(0);
+-    ps3_env_gen++;   /* only the debug console writes it */
++#if defined(_MSC_VER)
++    unsigned g = (unsigned)_InterlockedIncrement((volatile long*)&ps3_env_gen);
++#else
++    unsigned g = __atomic_add_fetch(&ps3_env_gen, 1u, __ATOMIC_ACQ_REL);
++#endif
+ #ifdef PS3_GAME_SPLIT
+-    if (ps3_split_game_env_gen) *ps3_split_game_env_gen = ps3_env_gen;   /* the module's copy */
++    if (ps3_split_game_env_gen) {
++#if defined(_MSC_VER)
++        _InterlockedExchange((volatile long*)ps3_split_game_env_gen, (long)g);
++#else
++        __atomic_store_n(ps3_split_game_env_gen, g, __ATOMIC_RELEASE);
++#endif
++    }
++#else
++    (void)g;
+ #endif
+ }
+ 
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -196,24 +196,38 @@
+ 
+ /* The console's setenv: set the variable and replace its cached value, so the
+  * next getenv sees it. The old value is leaked on purpose, because a reader may
+- * still hold it. */
++ * still hold it. Skip ps3_env_bump() when the value did not change so unrelated
++ * settings saves do not trigger a cross-thread PS3_KNOB storm. */
+ void cached_setenv(const char* name, const char* value)
+ {
+-    _putenv_s(name, value);
+-    const char* v = (value && *value) ? _strdup(value) : NULL;
++    const char* want = (value && *value) ? value : NULL;
++    int changed = 0;
+     AcquireSRWLockExclusive(&s_env_lock);
+     unsigned i = env_hash(name) & 1023, n = 0;
+     for (; n <= 1023; n++, i = (i + 1) & 1023) {
+         if (!s_env[i].key) {
++            const char* v = want ? _strdup(want) : NULL;
+             s_env[i].val = v;
+             MemoryBarrier();
+             s_env[i].key = _strdup(name);
++            changed = 1;
++            break;
++        }
++        if (!_stricmp(s_env[i].key, name)) {
++            const char* old = s_env[i].val;
++            const int same = (!old && !want) || (old && want && strcmp(old, want) == 0);
++            if (!same) {
++                s_env[i].val = want ? _strdup(want) : NULL;
++                changed = 1;
++            }
+             break;
+         }
+-        if (!_stricmp(s_env[i].key, name)) { s_env[i].val = v; break; }
+     }
+     ReleaseSRWLockExclusive(&s_env_lock);
+-    ps3_env_bump();   /* PS3_KNOB statics re-read on their next use */
++    if (changed) {
++        _putenv_s(name, value ? value : "");
++        ps3_env_bump();   /* PS3_KNOB statics re-read on their next use */
++    }
+ }
+ }
+ #ifdef _DLL
+@@ -2357,6 +2371,13 @@
+     }
+ }
+ 
++#ifndef _WIN32
++/* Freeze direct glibc setenv() before worker threads start so concurrent
++ * getenv() calls in runtime/SDL/Vulkan/vkd3d never race against environ
++ * mutation; live ps3_setenv() updates the lock-free cache below instead. */
++static void posix_env_freeze(void);
++#endif
++
+ int main(int argc, char** argv)
+ {
+ #ifdef _WIN32
+@@ -2561,6 +2582,9 @@
+     /* Install the guest-callback hook and per-thread callback stack allocator,
+      * then start the synthetic RSX vblank driver so the game's frame loop
+      * advances (it no-ops until the game registers its vblank/flip handlers). */
++#ifndef _WIN32
++    posix_env_freeze();
++#endif
+     ppu_guest_call_set_stack_alloc(sys_ppu_thread_alloc_host_stack);
+     g_ps3_guest_caller = harness_guest_caller;
+     /* CreateThread is a pthread wrapper off Windows (win32_compat.h), so the
+@@ -2603,10 +2627,112 @@
+ }
+ 
+ #ifndef _WIN32
+-/* No getenv cache off Windows: the plain setenv, and the knobs re-read. */
++/* Thread-safe lock-free getenv/ps3_setenv cache on POSIX (mirrors Windows'
++ * cached_getenv/cached_setenv). glibc setenv() is MT-Unsafe and reallocates
++ * `environ` while render/SPU/vkd3d threads read getenv(); once worker threads
++ * start (posix_env_freeze), ps3_setenv() updates only this cache so `environ`
++ * stays immutable and no thread ever sees a torn read. */
++#include <pthread.h>
++extern char** environ;
++namespace {
++struct PosixEnvEntry { const char* key; const char* val; };
++static PosixEnvEntry   s_penv[2048];
++static pthread_mutex_t s_penv_lock = PTHREAD_MUTEX_INITIALIZER;
++static int             s_penv_frozen = 0;
++
++static unsigned penv_hash(const char* s)
++{
++    unsigned h = 2166136261u;
++    for (; *s; s++) { h ^= (unsigned char)*s; h *= 16777619u; }
++    return h;
++}
++
++static const char* penv_lookup_os(const char* name)
++{
++    if (!environ || !name) return NULL;
++    const size_t nlen = strlen(name);
++    for (char** ep = environ; *ep; ep++) {
++        if (strncmp(*ep, name, nlen) == 0 && (*ep)[nlen] == '=')
++            return *ep + nlen + 1;
++    }
++    return NULL;
++}
++
++static char* posix_cached_getenv(const char* name)
++{
++    if (!name || !*name) return NULL;
++    const unsigned mask = 2047u, h = penv_hash(name);
++    for (unsigned i = h & mask, n = 0; n <= mask; n++, i = (i + 1u) & mask) {
++        const char* k = __atomic_load_n(&s_penv[i].key, __ATOMIC_ACQUIRE);
++        if (!k) break;
++        if (strcmp(k, name) == 0)
++            return (char*)__atomic_load_n(&s_penv[i].val, __ATOMIC_ACQUIRE);
++    }
++    pthread_mutex_lock(&s_penv_lock);
++    const char* val = NULL;
++    int found = 0;
++    unsigned i = h & mask, n = 0;
++    for (; n <= mask; n++, i = (i + 1u) & mask) {
++        const char* k = s_penv[i].key;
++        if (!k) break;
++        if (strcmp(k, name) == 0) { val = s_penv[i].val; found = 1; break; }
++    }
++    if (!found) {
++        const char* os_val = penv_lookup_os(name);
++        val = os_val ? strdup(os_val) : NULL;
++        if (n <= mask) {
++            __atomic_store_n(&s_penv[i].val, val, __ATOMIC_RELEASE);
++            __atomic_store_n(&s_penv[i].key, strdup(name), __ATOMIC_RELEASE);
++        }
++    }
++    pthread_mutex_unlock(&s_penv_lock);
++    return (char*)val;
++}
++} // namespace
++
++static void posix_env_freeze(void)
++{
++    pthread_mutex_lock(&s_penv_lock);
++    s_penv_frozen = 1;
++    pthread_mutex_unlock(&s_penv_lock);
++}
++
++extern "C" char* getenv(const char* name) { return posix_cached_getenv(name); }
++
+ extern "C" void ps3_setenv(const char* name, const char* value)
+ {
+-    setenv(name, value, 1);
+-    ps3_env_bump();
++    if (!name || !*name) return;
++    const char* want = (value && *value) ? value : NULL;
++    int changed = 0;
++    pthread_mutex_lock(&s_penv_lock);
++    if (!s_penv_frozen) {
++        if (want) setenv(name, want, 1);
++        else unsetenv(name);
++    }
++    const unsigned mask = 2047u;
++    unsigned i = penv_hash(name) & mask, n = 0;
++    for (; n <= mask; n++, i = (i + 1u) & mask) {
++        const char* k = s_penv[i].key;
++        if (!k) {
++            const char* v = want ? strdup(want) : NULL;
++            __atomic_store_n(&s_penv[i].val, v, __ATOMIC_RELEASE);
++            __atomic_store_n(&s_penv[i].key, strdup(name), __ATOMIC_RELEASE);
++            changed = 1;
++            break;
++        }
++        if (strcmp(k, name) == 0) {
++            const char* old = s_penv[i].val;
++            const int same = (!old && !want) || (old && want && strcmp(old, want) == 0);
++            if (!same) {
++                /* Leak old value intentionally: concurrent readers may still hold it. */
++                const char* v = want ? strdup(want) : NULL;
++                __atomic_store_n(&s_penv[i].val, v, __ATOMIC_RELEASE);
++                changed = 1;
++            }
++            break;
++        }
++    }
++    pthread_mutex_unlock(&s_penv_lock);
++    if (changed) ps3_env_bump();
+ }
+ #endif
+diff --git a/libs/video/rsx_d3d12_backend.h b/libs/video/rsx_d3d12_backend.h
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -161,6 +161,9 @@
+  * toggling windowed and borderless. */
+ void     rsx_d3d12_set_window_mode(int mode);
+ int      rsx_d3d12_window_mode(void);
++/* Live output filter override (0=bilinear, 1=area/bicubic, 2=FSR 1.0, 3=CAS,
++ * <0=defer to RSX_OUTFILTER env). Any thread; avoids setenv/ps3_env_gen storms. */
++void     rsx_d3d12_set_outfilter(int mode);
+ /* The display the window is on: 0..n-1 (the primary first, as SDL and
+  * rsx_d3d12_display_name number them) moves it there, keeping its mode; -1
+  * leaves it where it is. Any thread; before the window opens it sets the
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2226,7 +2226,19 @@
+  * sharper than bilinear. The pipeline (rsx_outfilter.h) is made on first use;
+  * if that fails, the bilinear blit stays. */
+ #include "rsx_outfilter.h"
+-static int knob_outfilter(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_OUTFILTER", 0)); return v; }
++static volatile LONG s_outfilter_override = -1;
++static int knob_outfilter(void)
++{
++    const LONG ov = InterlockedCompareExchange(&s_outfilter_override, 0, 0);
++    if (ov >= 0) return (int)ov;
++    static int v = -1;
++    PS3_KNOB(v, ps3_env_int("RSX_OUTFILTER", 0));
++    return v;
++}
++static void wait_for_gpu(void);
++static void off_rt_release_deferred(void);
++static HRESULT shader_compile_cached(const char* src, size_t n, const char* name,
++                                     const char* profile, ID3DBlob** out, ID3DBlob** err);
+ static struct { ID3D12RootSignature* rs; ID3D12PipelineState* pso; int failed; } s_of;
+ 
+ static int of_ready(void)
+@@ -2235,15 +2247,18 @@
+     if (s_of.failed || !s_d3d.device) return 0;
+     s_of.failed = 1;   /* until it is made */
+     ID3DBlob *vb = NULL, *pb = NULL, *rsb = NULL, *err = NULL;
+-    HRESULT hr = D3DCompile(rsx_outfilter_vs, sizeof rsx_outfilter_vs - 1, "rsx_outfilter_vs", NULL, NULL,
+-                            "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vb, &err);
+-    if (SUCCEEDED(hr))
+-        hr = D3DCompile(rsx_outfilter_ps, sizeof rsx_outfilter_ps - 1, "rsx_outfilter_ps", NULL, NULL,
+-                        "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb, &err);
++    HRESULT hr = shader_compile_cached(rsx_outfilter_vs, sizeof rsx_outfilter_vs - 1,
++                                       "rsx_outfilter_vs", "vs_5_0", &vb, &err);
++    if (SUCCEEDED(hr)) {
++        if (err) { err->lpVtbl->Release(err); err = NULL; }
++        hr = shader_compile_cached(rsx_outfilter_ps, sizeof rsx_outfilter_ps - 1,
++                                   "rsx_outfilter_ps", "ps_5_0", &pb, &err);
++    }
+     if (FAILED(hr))
+         printf("[D3D12] RSX_OUTFILTER shader compile failed: %s\n",
+                err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
+     if (SUCCEEDED(hr)) {
++        if (err) { err->lpVtbl->Release(err); err = NULL; }
+         D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
+                                         D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+         D3D12_ROOT_PARAMETER rp[2] = {0};
+@@ -2285,6 +2300,8 @@
+     if (rsb) rsb->lpVtbl->Release(rsb);
+     if (err) err->lpVtbl->Release(err);
+     if (FAILED(hr) || !s_of.pso) {
++        if (s_of.pso) { s_of.pso->lpVtbl->Release(s_of.pso); s_of.pso = NULL; }
++        if (s_of.rs)  { s_of.rs->lpVtbl->Release(s_of.rs);   s_of.rs = NULL; }
+         printf("[D3D12] RSX_OUTFILTER pipeline failed (0x%08lX): the bilinear blit stays\n", (long)hr);
+         return 0;
+     }
+@@ -2293,152 +2310,194 @@
+ }
+ 
+ /* RSX_OUTFILTER=2: 2-pass FSR 1.0 (12-tap EASU edge-adaptive upscale + 5-tap RCAS sharpen).
+- * RSX_OUTFILTER=3: 2-pass CAS (Area/Catmull-Rom scale + 5-tap RCAS contrast-adaptive sharpen). */
++ * RSX_OUTFILTER=3: 2-pass CAS (Area/Catmull-Rom scale + 5-tap RCAS contrast-adaptive sharpen).
++ * Intermediate SRVs live in s_d3d.blit_srv_heap[FRAME_COUNT*2 + fi] and are ONLY
++ * created/updated while the GPU is idle (wait_for_gpu) so libvkd3d 2.1 (no
++ * UPDATE_AFTER_BIND) never runs vkUpdateDescriptorSets on an in-flight heap. */
+ #include "rsx_fsr1.h"
+ static struct {
+     ID3D12RootSignature*  rs;
+     ID3D12PipelineState*  pso_easu;
+     ID3D12PipelineState*  pso_rcas;
+     ID3D12DescriptorHeap* rtv_heap;
+-    ID3D12DescriptorHeap* srv_heap;
+     ID3D12Resource*       tmp[FRAME_COUNT];
++    D3D12_RESOURCE_STATES tmp_st[FRAME_COUNT];
+     u32                   tmp_w[FRAME_COUNT];
+     u32                   tmp_h[FRAME_COUNT];
+     int                   failed;
+ } s_fsr1;
+ 
+-static int fsr1_ready(u32 fi, u32 tw, u32 th)
++static void fsr1_release_targets_idle(void)
+ {
+-    if (fi >= FRAME_COUNT || tw == 0 || th == 0 || !s_d3d.device || s_fsr1.failed) return 0;
+-    if (!s_fsr1.pso_easu || !s_fsr1.pso_rcas || !s_fsr1.rtv_heap || !s_fsr1.srv_heap) {
+-        s_fsr1.failed = 1;
+-        ID3DBlob *vb = NULL, *pb1 = NULL, *pb2 = NULL, *rsb = NULL, *err = NULL;
+-        HRESULT hr = D3DCompile(rsx_fsr1_vs, sizeof rsx_fsr1_vs - 1, "rsx_fsr1_vs", NULL, NULL,
+-                                "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vb, &err);
+-        if (SUCCEEDED(hr))
+-            hr = D3DCompile(rsx_fsr1_easu_ps, sizeof rsx_fsr1_easu_ps - 1, "rsx_fsr1_easu_ps", NULL, NULL,
+-                            "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb1, &err);
+-        if (SUCCEEDED(hr))
+-            hr = D3DCompile(rsx_fsr1_rcas_ps, sizeof rsx_fsr1_rcas_ps - 1, "rsx_fsr1_rcas_ps", NULL, NULL,
+-                            "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb2, &err);
+-        if (FAILED(hr))
+-            printf("[D3D12] RSX_OUTFILTER FSR1 shader compile failed: %s\n",
+-                   err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
+-        if (SUCCEEDED(hr)) {
+-            D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
+-                                            D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+-            D3D12_ROOT_PARAMETER rp[2] = {0};
+-            rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+-            rp[0].DescriptorTable.NumDescriptorRanges = 1;
+-            rp[0].DescriptorTable.pDescriptorRanges = &range;
+-            rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+-            rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+-            rp[1].Constants.Num32BitValues = 8;
+-            rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+-            D3D12_ROOT_SIGNATURE_DESC rsd = {2, rp, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+-            hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err);
+-            if (SUCCEEDED(hr))
+-                hr = s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
+-                    rsb->lpVtbl->GetBufferPointer(rsb), rsb->lpVtbl->GetBufferSize(rsb),
+-                    &IID_ID3D12RootSignature, (void**)&s_fsr1.rs);
++    for (u32 i = 0; i < FRAME_COUNT; i++) {
++        if (s_fsr1.tmp[i]) {
++            s_fsr1.tmp[i]->lpVtbl->Release(s_fsr1.tmp[i]);
++            s_fsr1.tmp[i] = NULL;
+         }
++        s_fsr1.tmp_w[i] = 0;
++        s_fsr1.tmp_h[i] = 0;
++        s_fsr1.tmp_st[i] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    }
++}
++
++static void fsr1_tmp_transition(ID3D12GraphicsCommandList* cl, u32 fi, D3D12_RESOURCE_STATES to)
++{
++    if (fi >= FRAME_COUNT || !s_fsr1.tmp[fi] || s_fsr1.tmp_st[fi] == to) return;
++    D3D12_RESOURCE_BARRIER tb = {0};
++    tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    tb.Transition.pResource   = s_fsr1.tmp[fi];
++    tb.Transition.StateBefore = s_fsr1.tmp_st[fi];
++    tb.Transition.StateAfter  = to;
++    cl->lpVtbl->ResourceBarrier(cl, 1, &tb);
++    s_fsr1.tmp_st[fi] = to;
++}
++
++static int fsr1_pipelines_ready(void)
++{
++    if (s_fsr1.pso_easu && s_fsr1.pso_rcas && s_fsr1.rtv_heap) return 1;
++    if (s_fsr1.failed || !s_d3d.device || !s_d3d.blit_srv_heap) return 0;
++    s_fsr1.failed = 1;
++    ID3DBlob *vb = NULL, *pb1 = NULL, *pb2 = NULL, *rsb = NULL, *err = NULL;
++    HRESULT hr = shader_compile_cached(rsx_fsr1_vs, sizeof rsx_fsr1_vs - 1,
++                                       "rsx_fsr1_vs", "vs_5_0", &vb, &err);
++    if (SUCCEEDED(hr)) {
++        if (err) { err->lpVtbl->Release(err); err = NULL; }
++        hr = shader_compile_cached(rsx_fsr1_easu_ps, sizeof rsx_fsr1_easu_ps - 1,
++                                   "rsx_fsr1_easu_ps", "ps_5_0", &pb1, &err);
++    }
++    if (SUCCEEDED(hr)) {
++        if (err) { err->lpVtbl->Release(err); err = NULL; }
++        hr = shader_compile_cached(rsx_fsr1_rcas_ps, sizeof rsx_fsr1_rcas_ps - 1,
++                                   "rsx_fsr1_rcas_ps", "ps_5_0", &pb2, &err);
++    }
++    if (FAILED(hr))
++        printf("[D3D12] RSX_OUTFILTER FSR1 shader compile failed: %s\n",
++               err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
++    if (SUCCEEDED(hr)) {
++        if (err) { err->lpVtbl->Release(err); err = NULL; }
++        D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0,
++                                        D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
++        D3D12_ROOT_PARAMETER rp[2] = {0};
++        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++        rp[0].DescriptorTable.NumDescriptorRanges = 1;
++        rp[0].DescriptorTable.pDescriptorRanges = &range;
++        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++        rp[1].Constants.Num32BitValues = 8;
++        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++        D3D12_ROOT_SIGNATURE_DESC rsd = {2, rp, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
++        hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err);
++        if (SUCCEEDED(hr))
++            hr = s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
++                rsb->lpVtbl->GetBufferPointer(rsb), rsb->lpVtbl->GetBufferSize(rsb),
++                &IID_ID3D12RootSignature, (void**)&s_fsr1.rs);
++    }
++    if (SUCCEEDED(hr)) {
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++        pd.pRootSignature = s_fsr1.rs;
++        pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
++        pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
++        pd.PS.pShaderBytecode = pb1->lpVtbl->GetBufferPointer(pb1);
++        pd.PS.BytecodeLength  = pb1->lpVtbl->GetBufferSize(pb1);
++        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++        pd.RasterizerState.DepthClipEnable = TRUE;
++        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++        pd.SampleMask = UINT_MAX;
++        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++        pd.NumRenderTargets = 1;
++        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++        pd.SampleDesc.Count = 1;
++        hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd,
++            &IID_ID3D12PipelineState, (void**)&s_fsr1.pso_easu);
+         if (SUCCEEDED(hr)) {
+-            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+-            pd.pRootSignature = s_fsr1.rs;
+-            pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
+-            pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
+-            pd.PS.pShaderBytecode = pb1->lpVtbl->GetBufferPointer(pb1);
+-            pd.PS.BytecodeLength  = pb1->lpVtbl->GetBufferSize(pb1);
+-            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+-            pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+-            pd.RasterizerState.DepthClipEnable = TRUE;
+-            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+-            pd.SampleMask = UINT_MAX;
+-            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+-            pd.NumRenderTargets = 1;
+-            pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+-            pd.SampleDesc.Count = 1;
++            pd.PS.pShaderBytecode = pb2->lpVtbl->GetBufferPointer(pb2);
++            pd.PS.BytecodeLength  = pb2->lpVtbl->GetBufferSize(pb2);
+             hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd,
+-                &IID_ID3D12PipelineState, (void**)&s_fsr1.pso_easu);
+-            if (SUCCEEDED(hr)) {
+-                pd.PS.pShaderBytecode = pb2->lpVtbl->GetBufferPointer(pb2);
+-                pd.PS.BytecodeLength  = pb2->lpVtbl->GetBufferSize(pb2);
+-                hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd,
+-                    &IID_ID3D12PipelineState, (void**)&s_fsr1.pso_rcas);
+-            }
+-        }
+-        if (SUCCEEDED(hr)) {
+-            D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+-            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+-            hd.NumDescriptors = FRAME_COUNT;
+-            hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd,
+-                &IID_ID3D12DescriptorHeap, (void**)&s_fsr1.rtv_heap);
+-        }
+-        if (SUCCEEDED(hr)) {
+-            D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+-            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+-            hd.NumDescriptors = FRAME_COUNT;
+-            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+-            hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd,
+-                &IID_ID3D12DescriptorHeap, (void**)&s_fsr1.srv_heap);
+-        }
+-        if (vb) vb->lpVtbl->Release(vb);
+-        if (pb1) pb1->lpVtbl->Release(pb1);
+-        if (pb2) pb2->lpVtbl->Release(pb2);
+-        if (rsb) rsb->lpVtbl->Release(rsb);
+-        if (err) err->lpVtbl->Release(err);
+-        if (FAILED(hr) || !s_fsr1.pso_easu || !s_fsr1.pso_rcas || !s_fsr1.rtv_heap || !s_fsr1.srv_heap) {
+-            if (s_fsr1.srv_heap) { s_fsr1.srv_heap->lpVtbl->Release(s_fsr1.srv_heap); s_fsr1.srv_heap = NULL; }
+-            if (s_fsr1.rtv_heap) { s_fsr1.rtv_heap->lpVtbl->Release(s_fsr1.rtv_heap); s_fsr1.rtv_heap = NULL; }
+-            if (s_fsr1.pso_rcas) { s_fsr1.pso_rcas->lpVtbl->Release(s_fsr1.pso_rcas); s_fsr1.pso_rcas = NULL; }
+-            if (s_fsr1.pso_easu) { s_fsr1.pso_easu->lpVtbl->Release(s_fsr1.pso_easu); s_fsr1.pso_easu = NULL; }
+-            if (s_fsr1.rs)       { s_fsr1.rs->lpVtbl->Release(s_fsr1.rs);             s_fsr1.rs = NULL; }
+-            printf("[D3D12] RSX_OUTFILTER FSR1 pipeline failed (0x%08lX): falling back\n", (long)hr);
+-            return 0;
++                &IID_ID3D12PipelineState, (void**)&s_fsr1.pso_rcas);
+         }
+-        s_fsr1.failed = 0;
+-        printf("[D3D12] RSX_OUTFILTER FSR 1.0 (EASU+RCAS) ready\n");
+     }
++    if (SUCCEEDED(hr)) {
++        D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
++        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++        hd.NumDescriptors = FRAME_COUNT;
++        hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd,
++            &IID_ID3D12DescriptorHeap, (void**)&s_fsr1.rtv_heap);
++    }
++    if (vb) vb->lpVtbl->Release(vb);
++    if (pb1) pb1->lpVtbl->Release(pb1);
++    if (pb2) pb2->lpVtbl->Release(pb2);
++    if (rsb) rsb->lpVtbl->Release(rsb);
++    if (err) err->lpVtbl->Release(err);
++    if (FAILED(hr) || !s_fsr1.pso_easu || !s_fsr1.pso_rcas || !s_fsr1.rtv_heap) {
++        if (s_fsr1.rtv_heap) { s_fsr1.rtv_heap->lpVtbl->Release(s_fsr1.rtv_heap); s_fsr1.rtv_heap = NULL; }
++        if (s_fsr1.pso_rcas) { s_fsr1.pso_rcas->lpVtbl->Release(s_fsr1.pso_rcas); s_fsr1.pso_rcas = NULL; }
++        if (s_fsr1.pso_easu) { s_fsr1.pso_easu->lpVtbl->Release(s_fsr1.pso_easu); s_fsr1.pso_easu = NULL; }
++        if (s_fsr1.rs)       { s_fsr1.rs->lpVtbl->Release(s_fsr1.rs);             s_fsr1.rs = NULL; }
++        printf("[D3D12] RSX_OUTFILTER FSR1 pipeline failed (0x%08lX): falling back\n", (long)hr);
++        return 0;
++    }
++    s_fsr1.failed = 0;
++    printf("[D3D12] RSX_OUTFILTER FSR 1.0 (EASU+RCAS) ready\n");
++    return 1;
++}
+ 
+-    if (s_fsr1.tmp[fi] && (s_fsr1.tmp_w[fi] != tw || s_fsr1.tmp_h[fi] != th)) {
+-        off_rt_defer_release(s_fsr1.tmp[fi]);
+-        s_fsr1.tmp[fi] = NULL;
+-        s_fsr1.tmp_w[fi] = 0;
+-        s_fsr1.tmp_h[fi] = 0;
++static int fsr1_ensure_targets_idle(u32 tw, u32 th)
++{
++    if (tw == 0 || th == 0 || !s_d3d.device || !s_d3d.blit_srv_heap) return 0;
++    if (!fsr1_pipelines_ready()) return 0;
++    int need = 0;
++    for (u32 i = 0; i < FRAME_COUNT; i++) {
++        if (!s_fsr1.tmp[i] || s_fsr1.tmp_w[i] != tw || s_fsr1.tmp_h[i] != th) {
++            need = 1;
++            break;
++        }
+     }
+-    if (!s_fsr1.tmp[fi]) {
+-        D3D12_HEAP_PROPERTIES hp = {0};
+-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+-        D3D12_RESOURCE_DESC rd = {0};
+-        rd.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+-        rd.Width            = tw;
+-        rd.Height           = th;
+-        rd.DepthOrArraySize = 1;
+-        rd.MipLevels        = 1;
+-        rd.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+-        rd.SampleDesc.Count = 1;
+-        rd.Flags            = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+-        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
++    if (!need) return 1;
++    /* Drain GPU completely before recreating all FRAME_COUNT intermediates and
++     * rewriting their SRVs in shader-visible blit_srv_heap (vkd3d 2.1 safety). */
++    wait_for_gpu();
++    off_rt_release_deferred();
++    fsr1_release_targets_idle();
++
++    const u32 sinc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
++        s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_CPU_DESCRIPTOR_HANDLE rtv_base, srv_base;
++    s_fsr1.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fsr1.rtv_heap, &rtv_base);
++    s_d3d.blit_srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.blit_srv_heap, &srv_base);
++
++    D3D12_HEAP_PROPERTIES hp = {0};
++    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++    D3D12_RESOURCE_DESC rd = {0};
++    rd.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    rd.Width            = tw;
++    rd.Height           = th;
++    rd.DepthOrArraySize = 1;
++    rd.MipLevels        = 1;
++    rd.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
++    rd.SampleDesc.Count = 1;
++    rd.Flags            = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++
++    for (u32 i = 0; i < FRAME_COUNT; i++) {
++        if (FAILED(d3d_create_committed(
+                 s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
+-                &IID_ID3D12Resource, (void**)&s_fsr1.tmp[fi]))) {
+-            s_fsr1.tmp[fi] = NULL;
++                &IID_ID3D12Resource, (void**)&s_fsr1.tmp[i]))) {
++            fsr1_release_targets_idle();
+             return 0;
+         }
+-        s_fsr1.tmp_w[fi] = tw;
+-        s_fsr1.tmp_h[fi] = th;
+-
+-        D3D12_CPU_DESCRIPTOR_HANDLE rh;
+-        s_fsr1.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fsr1.rtv_heap, &rh);
+-        rh.ptr += (u64)fi * s_d3d.rtv_descriptor_size;
+-        s_d3d.device->lpVtbl->CreateRenderTargetView(s_d3d.device, s_fsr1.tmp[fi], NULL, rh);
+-
+-        const u32 sinc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+-            s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-        D3D12_CPU_DESCRIPTOR_HANDLE sh;
+-        s_fsr1.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fsr1.srv_heap, &sh);
+-        sh.ptr += (u64)fi * sinc;
+-        s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_fsr1.tmp[fi], NULL, sh);
++        s_fsr1.tmp_w[i] = tw;
++        s_fsr1.tmp_h[i] = th;
++        s_fsr1.tmp_st[i] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++
++        D3D12_CPU_DESCRIPTOR_HANDLE rh = rtv_base;
++        rh.ptr += (u64)i * s_d3d.rtv_descriptor_size;
++        s_d3d.device->lpVtbl->CreateRenderTargetView(s_d3d.device, s_fsr1.tmp[i], NULL, rh);
++
++        D3D12_CPU_DESCRIPTOR_HANDLE sh = srv_base;
++        sh.ptr += (u64)(FRAME_COUNT * 2 + i) * sinc;
++        s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_fsr1.tmp[i], NULL, sh);
+     }
+     return 1;
+ }
+@@ -2502,7 +2561,7 @@
+     if (SUCCEEDED(hr)) {
+         D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+-        hd.NumDescriptors = FRAME_COUNT * 2;   /* the frame and T (blit_srvs_write) */
++        hd.NumDescriptors = FRAME_COUNT * 3;   /* frame + HDR T + FSR1 tmp[fi] */
+         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+         hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd, &IID_ID3D12DescriptorHeap,
+                                                         (void**)&s_d3d.blit_srv_heap);
+@@ -2734,6 +2793,31 @@
+     return fabsf(a - own) > 0.01f ? 1 : 0;
+ }
+ 
++/* Prepare output-filter pipelines and FSR1 intermediate targets OUTSIDE an
++ * open command list (and with GPU drained before any descriptor heap write). */
++static void blit_prepare_outfilter(void)
++{
++    if (!s_d3d.device || !s_d3d.win_w || !s_d3d.win_h || !s_d3d.width || !s_d3d.height) return;
++    if (s_hdr.active) return;
++    const int of_mode = knob_outfilter();
++    if (of_mode <= 0) return;
++    const float ww = (float)s_d3d.win_w, wh = (float)s_d3d.win_h;
++    const float gh = (float)s_d3d.height;
++    const int un_now = ui_aspect_differs();
++    const int lb_now = un_now && s_ui_letterbox ? 1 : 0;
++    const float ar = lb_now ? 0.0f : rsx_aspect();
++    const float gw = ar > 0.0f ? gh * ar : (float)s_d3d.width;
++    const float k = ww / gw < wh / gh ? ww / gw : wh / gh;
++    const float vw = floorf(gw * k + 0.5f), vh = floorf(gh * k + 0.5f);
++    if (vw < 1.0f || vh < 1.0f) return;
++    if (of_mode == 2 || of_mode == 3) {
++        if (!fsr1_ensure_targets_idle((u32)vw, (u32)vh))
++            (void)of_ready();
++    } else {
++        (void)of_ready();
++    }
++}
++
+ /* Records the scale of the game's frame fi into the window's buffer fi: the
+  * largest rectangle with the frame's aspect ratio (RSX_ASPECT's, when set),
+  * centred, black around it. Both resources are in PRESENT before and after. */
+@@ -2774,21 +2858,18 @@
+     }
+     D3D12_RECT sc = {0, 0, (LONG)s_d3d.win_w, (LONG)s_d3d.win_h};
+     /* RSX_OUTFILTER: 0=bilinear, 1=area/bicubic, 2=FSR 1.0 (EASU+RCAS), 3=CAS sharpen.
+-     * With HDR on (the swap chain is FP16), the HDR pipelines (hdr_blit_ready). */
++     * With HDR on (the swap chain is FP16), the HDR pipelines (hdr_blit_ready).
++     * Pipelines and FSR1 intermediates are prepared ahead of command-list recording
++     * in blit_prepare_outfilter(), never mutated mid-command-list. */
+     const int hdr = s_hdr.active;
+     const int of_mode = knob_outfilter();
+     const u32 inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+         s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     const int use_fsr1 = (!hdr && (of_mode == 2 || of_mode == 3) && vw >= 1.0f && vh >= 1.0f &&
+-                          fsr1_ready(fi, (u32)vw, (u32)vh));
++                          s_fsr1.pso_easu && s_fsr1.pso_rcas && s_fsr1.rtv_heap &&
++                          s_fsr1.tmp[fi] && s_fsr1.tmp_w[fi] == (u32)vw && s_fsr1.tmp_h[fi] == (u32)vh);
+     if (use_fsr1) {
+-        D3D12_RESOURCE_BARRIER tb = {0};
+-        tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-        tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-        tb.Transition.pResource   = s_fsr1.tmp[fi];
+-        tb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-        tb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+-        cl->lpVtbl->ResourceBarrier(cl, 1, &tb);
++        fsr1_tmp_transition(cl, fi, D3D12_RESOURCE_STATE_RENDER_TARGET);
+ 
+         /* Pass 1: EASU (mode 2 upscale) or Area/Bicubic -> s_fsr1.tmp[fi] (vw x vh) */
+         D3D12_CPU_DESCRIPTOR_HANDLE tmp_rtv;
+@@ -2812,17 +2893,15 @@
+         cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+         cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+ 
+-        tb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+-        tb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-        cl->lpVtbl->ResourceBarrier(cl, 1, &tb);
++        fsr1_tmp_transition(cl, fi, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+ 
+-        /* Pass 2: RCAS contrast-adaptive sharpening -> swap chain back buffer */
++        /* Pass 2: RCAS contrast-adaptive sharpening -> swap chain back buffer
++         * (stays on s_d3d.blit_srv_heap at slot FRAME_COUNT*2 + fi; zero heap swap). */
+         cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+         cl->lpVtbl->SetPipelineState(cl, s_fsr1.pso_rcas);
+-        cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_fsr1.srv_heap);
+         D3D12_GPU_DESCRIPTOR_HANDLE tmp_g;
+-        s_fsr1.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_fsr1.srv_heap, &tmp_g);
+-        tmp_g.ptr += (u64)fi * inc;
++        s_d3d.blit_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.blit_srv_heap, &tmp_g);
++        tmp_g.ptr += (u64)(FRAME_COUNT * 2 + fi) * inc;
+         cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, tmp_g);
+         const float p2[8] = {vp.TopLeftX, vp.TopLeftY, 1.0f, 1.0f,
+                              vw, vh, (float)of_mode, 0.80f};
+@@ -2831,7 +2910,8 @@
+         cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
+         cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+     } else {
+-        const int sharp = of_mode >= 1 && vw >= 1.0f && vh >= 1.0f && (hdr || of_ready());
++        const int sharp = of_mode >= 1 && vw >= 1.0f && vh >= 1.0f &&
++                          (hdr ? (s_hdr_blit.pso[1] != NULL) : (s_of.pso != NULL));
+         if (hdr) {
+             cl->lpVtbl->SetGraphicsRootSignature(cl, s_hdr_blit.rs);
+             cl->lpVtbl->SetPipelineState(cl, s_hdr_blit.pso[sharp]);
+@@ -3139,6 +3219,9 @@
+     const int force = InterlockedExchange(&s_swap_force_resize, 0) != 0;   /* fse_apply */
+     if (w == s_d3d.win_w && h == s_d3d.win_h && hdr == s_hdr.active && !force) return;
+     wait_for_gpu();
++    fsr1_release_targets_idle();
++    s_fsr1.failed = 0;
++    s_of.failed = 0;
+     if (s_overlay_on && s_overlay.release) s_overlay.release(s_overlay.user);
+     for (u32 i = 0; i < FRAME_COUNT; i++)
+         if (s_d3d.swap_buffers[i]) {
+@@ -4235,13 +4318,14 @@
+     if (want && done < want) {
+         s_d3d.fence->lpVtbl->SetEventOnCompletion(
+             s_d3d.fence, want, s_d3d.fence_event);
+-        if (WaitForSingleObject(s_d3d.fence_event, 2000) == WAIT_TIMEOUT) {
++        for (int tries = 0; tries < 5; tries++) {
++            if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT) break;
+             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+-            printf("[D3D12] FENCE STUCK 2s: want %llu got %llu removed=0x%08lX\n",
+-                   (unsigned long long)want,
+-                   (unsigned long long)s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence),
+-                   (long)rr);
+-            if (rr != S_OK) check_device("frame fence wait");
++            const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
++            printf("[D3D12] FENCE STUCK %ds: want %llu got %llu removed=0x%08lX\n",
++                   (tries + 1) * 2, (unsigned long long)want, (unsigned long long)got, (long)rr);
++            if (rr != S_OK) { check_device("frame fence wait"); break; }
++            if (got >= want) break;
+         }
+     }
+ }
+@@ -14185,9 +14269,17 @@
+             &IID_ID3D12Resource, (void**)&s_d3d.readback_buf);
+     }
+ 
++    /* Prepare output filter pipelines/targets BEFORE opening the command list
++     * so lazy shader compiles or FSR1 target resizes never touch descriptor
++     * heaps or compile shaders mid-recording. */
++    if (s_rf_present) blit_prepare_outfilter();
++
+     /* Reset command allocator and list */
+-    s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
+-    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
++    if (FAILED(s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi])) ||
++        FAILED(s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL))) {
++        check_device("frame cmd reset");
++        return;
++    }
+ 
+     /* Upload the bound font atlas into an R8_UNORM texture and create its SRV.
+      * The atlas is a linear 8-bit coverage map, so a straight row copy (no
+@@ -16234,7 +16326,10 @@
+     }
+ 
+     /* Close and execute */
+-    s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
++    if (FAILED(s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list))) {
++        check_device("frame cmd close");
++        return;
++    }
+     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
+ 
+@@ -20283,7 +20378,6 @@
+     for (u32 i = 0; i < FRAME_COUNT; i++) {
+         if (s_fsr1.tmp[i]) s_fsr1.tmp[i]->lpVtbl->Release(s_fsr1.tmp[i]);
+     }
+-    if (s_fsr1.srv_heap) s_fsr1.srv_heap->lpVtbl->Release(s_fsr1.srv_heap);
+     if (s_fsr1.rtv_heap) s_fsr1.rtv_heap->lpVtbl->Release(s_fsr1.rtv_heap);
+     if (s_fsr1.pso_rcas) s_fsr1.pso_rcas->lpVtbl->Release(s_fsr1.pso_rcas);
+     if (s_fsr1.pso_easu) s_fsr1.pso_easu->lpVtbl->Release(s_fsr1.pso_easu);
+@@ -20549,12 +20643,23 @@
+      * showing never takes it) */
+     if (now - s_game_frame_qpc < f.QuadPart / 4 && present_queued() == 1) goto overlay_done;
+ 
++    /* Never overwrite render_targets[fi] while a multi-batch continuation frame
++     * is in progress on that target. */
++    if (s_display_cont) goto overlay_done;
++    /* Prepare output filter pipelines/targets BEFORE opening the command list;
++     * if HDR is active, drain GPU before blit_to_window updates blit_srv_heap[2*fi+1]. */
++    blit_prepare_outfilter();
++    if (s_hdr.active) wait_for_gpu();
++
+     /* The held frame into the game's buffer for this index (cleared by the
+      * next batch anyway), then into the window's as for any frame. */
+     const u32 fi = s_d3d.frame_index;
+     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+-    s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
+-    cl->lpVtbl->Reset(cl, s_d3d.cmd_allocators[fi], NULL);
++    if (FAILED(s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi])) ||
++        FAILED(cl->lpVtbl->Reset(cl, s_d3d.cmd_allocators[fi], NULL))) {
++        check_device("overlay cmd reset");
++        goto overlay_done;
++    }
+     if (!held) {
+         /* The last frame shown is still in its render target: a frame index
+          * moves only at a Present, so every batch since has drawn into the
+@@ -20584,7 +20689,10 @@
+     s_hdr.frame_t = -1;   /* a held frame: T may hold a later one */
+     blit_to_window(fi);
+     s_shown_fi = fi;
+-    cl->lpVtbl->Close(cl);
++    if (FAILED(cl->lpVtbl->Close(cl))) {
++        check_device("overlay cmd close");
++        goto overlay_done;
++    }
+     ID3D12CommandList* lists[] = {(ID3D12CommandList*)cl};
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, lists);
+     s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[fi], fi, s_d3d.win_w, s_d3d.win_h);
+@@ -20626,7 +20734,8 @@
+ void rsx_d3d12_set_window_mode(int mode)
+ {
+     mode = mode < 0 ? 0 : mode > 2 ? 2 : mode;
+-    InterlockedExchange(&s_mode_req, mode);   /* before the window opens: its first mode */
++    const LONG prev_req = InterlockedExchange(&s_mode_req, mode);   /* before the window opens: its first mode */
++    if (s_d3d.hwnd && prev_req == mode && (int)s_window_mode == mode) return;
+ #ifdef _WIN32
+     if (s_d3d.hwnd) {
+         if (s_window_thread) PostMessageA(s_d3d.hwnd, WM_RSX_WINDOW_MODE, (WPARAM)mode, 0);
+@@ -20638,6 +20747,11 @@
+ }
+ void rsx_d3d12_set_borderless(int on) { rsx_d3d12_set_window_mode(on ? 1 : 0); }
+ int  rsx_d3d12_window_mode(void)      { return (int)s_window_mode; }
++void rsx_d3d12_set_outfilter(int mode)
++{
++    const LONG v = (mode < 0) ? -1 : (mode > 3 ? 3 : mode);
++    InterlockedExchange(&s_outfilter_override, v);
++}
+ void rsx_d3d12_set_display(int display_index)
+ {
+     if (display_index < -1 || display_index >= RSX_DISPLAY_MAX) display_index = -1;
+@@ -21010,6 +21124,7 @@
+ int      rsx_d3d12_borderless(void) { return 0; }
+ void     rsx_d3d12_set_window_mode(int mode) { (void)mode; }
+ int      rsx_d3d12_window_mode(void) { return 0; }
++void     rsx_d3d12_set_outfilter(int mode) { (void)mode; }
+ void     rsx_d3d12_set_display(int display_index) { (void)display_index; }
+ int      rsx_d3d12_display_count(void) { return 0; }
+ int      rsx_d3d12_display_name(int index, char* buf, int cap) { (void)index; if (buf && cap > 0) buf[0] = 0; return 0; }

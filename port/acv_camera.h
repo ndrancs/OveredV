@@ -113,8 +113,11 @@ float camera_hud_projection_fov_rad(float cur_fov_rad, float cur_aspect);
 /* Runtime hooks & live controls (no-op in ACV_CAMERA_UNIT_TEST builds). */
 void  camera_install_hooks();
 void  camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect_override);
+void  camera_set_online_locked(bool locked);
+bool  camera_is_online_locked();
 void  camera_update_window_size(unsigned win_w, unsigned win_h);
 float camera_get_last_orig_fov_deg();
+bool  camera_is_sniper_mode_active();
 
 /* Full-screen 2D menu / Workshop / Paint / Decal / Emblem screen is open outside combat:
  * on non-16:9 displays (16:10, 21:9, 32:9) the frame is presented as a pixel-aligned 16:9

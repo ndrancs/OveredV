@@ -655,11 +655,19 @@ AimReticleState InputController::aim_reticle() const
     }
     st.anchor_x  = cfg_.chase_reticle ? anchor_x_ : reticle_x_;
     st.anchor_y  = cfg_.chase_reticle ? anchor_y_ : reticle_y_;
-    st.reticle_x = reticle_x_;
-    st.reticle_y = reticle_y_;
-    st.coupled   = cam_coupled_;
-    st.scan_mode = scan_mode_;
-    st.visible   = scan_mode_ || (r >= std::max(3.0f, cfg_.chase_stop_px + 1.0f));
+    st.reticle_x   = reticle_x_;
+    st.reticle_y   = reticle_y_;
+    st.coupled     = cam_coupled_;
+    st.scan_mode   = scan_mode_;
+    st.sniper_mode = sniper_mode_;
+    st.zoomed      = zoomed_;
+    /* Suppress mouse aim reticle completely during Sniper Mode / zoomed Cannon stance
+     * so ACV's native scope/optics stay unobstructed with zero center-aim overlay assist. */
+    if (sniper_mode_ || zoomed_) {
+        st.visible = false;
+    } else {
+        st.visible = scan_mode_ || (r >= std::max(3.0f, cfg_.chase_stop_px + 1.0f));
+    }
     return st;
 }
 
@@ -1379,6 +1387,8 @@ unsigned InputController::poll_pad_hook()
          * immediately hide Chase Reticle & Scan Mode reticle, release combat buttons,
          * and center combat stick; still service View Mode orbit drag. */
         scan_mode_   = false;
+        sniper_mode_ = false;
+        zoomed_      = false;
         cam_valid_   = false;
         cam_coupled_ = false;
         cam_dt_      = 0.0f;
@@ -1419,7 +1429,9 @@ unsigned InputController::poll_pad_hook()
 
     const bool prev_scan_mode = scan_mode_;
     const bool has_cam_now = (ops_.query_lock_sight != nullptr && cam.active);
-    scan_mode_ = has_cam_now && cam.scan_mode;
+    scan_mode_   = has_cam_now && cam.scan_mode;
+    sniper_mode_ = has_cam_now && cam.sniper_mode;
+    zoomed_      = has_cam_now && (cam.sniper_mode || cam.camera_fov_deg < 32.0f || cam.px_per_deg > 20.0f);
     /* In Scan Mode, ACV's LockSight projection sits high above center (y ~ 241),
      * whereas the Scan Mode optics are centered on screen; pin the cursor anchor to
      * exact screen center (640, 360) in Scan Mode and follow LockSight in Combat Mode. */
@@ -2090,6 +2102,7 @@ bool host_query_lock_sight(CameraSightSample* out)
     const LockSightState ls = ui_get_lock_sight_state();
     out->active         = ls.active;
     out->scan_mode      = ls.scan_mode;
+    out->sniper_mode    = camera_is_sniper_mode_active();
     out->screen_x       = ls.screen_x;
     out->screen_y       = ls.screen_y;
     out->px_per_deg     = ls.px_per_deg;

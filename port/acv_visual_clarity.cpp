@@ -38,9 +38,10 @@ inline float lerp_neutral(float orig, float neutral, float strength)
 inline float scan_tint_strength(ScanTintMode m)
 {
     switch (m) {
-        case ScanTintMode::Vanilla: return 1.0f;
-        case ScanTintMode::Subtle:  return 0.35f;
-        case ScanTintMode::Clean:   return 0.0f;
+        case ScanTintMode::Vanilla:    return 1.0f;
+        case ScanTintMode::Subtle:     return 0.35f;
+        case ScanTintMode::Clean:      return 0.0f;
+        case ScanTintMode::Monochrome: return 1.0f;
     }
     return 1.0f;
 }
@@ -57,6 +58,8 @@ inline float distortion_strength(ScreenDistortionMode m)
 
 /* Packed atomic settings: low byte = ScanTintMode, next byte = ScreenDistortionMode. */
 std::atomic<uint32_t> g_packed_modes{0u};
+/* Competitive Online fair-play lock: forces ScanTintMode::Vanilla and blocks env/file overrides. */
+std::atomic<bool>     g_online_locked{false};
 
 #ifndef ACV_VISUAL_CLARITY_UNIT_TEST
 /* Live Scan Mode frame tracker (updated on every RSX draw call, even in Vanilla mode). */
@@ -78,7 +81,7 @@ inline ClaritySettings unpack_modes(uint32_t p)
     ClaritySettings c;
     const uint32_t s = p & 0xFFu;
     const uint32_t d = (p >> 8u) & 0xFFu;
-    c.scan_tint  = (s <= 2u) ? static_cast<ScanTintMode>(s) : ScanTintMode::Vanilla;
+    c.scan_tint  = (s <= 3u) ? static_cast<ScanTintMode>(s) : ScanTintMode::Vanilla;
     c.distortion = (d <= 2u) ? static_cast<ScreenDistortionMode>(d) : ScreenDistortionMode::Vanilla;
     return c;
 }
@@ -88,26 +91,31 @@ inline ClaritySettings unpack_modes(uint32_t p)
 const char* scan_tint_mode_to_ini(ScanTintMode m)
 {
     switch (m) {
-        case ScanTintMode::Vanilla: return "vanilla";
-        case ScanTintMode::Subtle:  return "subtle";
-        case ScanTintMode::Clean:   return "clean";
+        case ScanTintMode::Vanilla:    return "vanilla";
+        case ScanTintMode::Subtle:     return "subtle";
+        case ScanTintMode::Clean:      return "clean";
+        case ScanTintMode::Monochrome: return "monochrome";
     }
     return "vanilla";
 }
 
 ScanTintMode scan_tint_mode_from_ini(const char* s)
 {
-    if (ieq(s, "subtle") || ieq(s, "1")) return ScanTintMode::Subtle;
-    if (ieq(s, "clean")  || ieq(s, "2")) return ScanTintMode::Clean;
+    if (ieq(s, "subtle")     || ieq(s, "1")) return ScanTintMode::Subtle;
+    if (ieq(s, "clean")      || ieq(s, "2")) return ScanTintMode::Clean;
+    if (ieq(s, "monochrome") || ieq(s, "mono") || ieq(s, "uav") || ieq(s, "3")) {
+        return ScanTintMode::Monochrome;
+    }
     return ScanTintMode::Vanilla;
 }
 
 const char* scan_tint_mode_label(ScanTintMode m)
 {
     switch (m) {
-        case ScanTintMode::Vanilla: return "VANILLA";
-        case ScanTintMode::Subtle:  return "SUBTLE (35%)";
-        case ScanTintMode::Clean:   return "CLEAN (NEUTRAL)";
+        case ScanTintMode::Vanilla:    return "VANILLA";
+        case ScanTintMode::Subtle:     return "SUBTLE (35%)";
+        case ScanTintMode::Clean:      return "CLEAN (NEUTRAL)";
+        case ScanTintMode::Monochrome: return "MONOCHROME (UAV)";
     }
     return "VANILLA";
 }
@@ -194,9 +202,33 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
 
     if (cfg.scan_tint != ScanTintMode::Vanilla &&
         visual_clarity_is_scan_mode_draw(ctx, fpk, fpk_count)) {
+        static constexpr int kBlendSlots[] = { 2, 4, 5, 6, 7, 12 };
+        if (cfg.scan_tint == ScanTintMode::Monochrome) {
+            /* ACV Beta UAV monochrome feed: drop source chroma weight to 0 and apply a pure
+             * BT.601 grayscale matrix across all 3 RGB channels with crisp neutral contrast
+             * (zero blue bias), preserving Scan Mode outlines, Recon waves, and HUD overlays. */
+            for (int idx : kBlendSlots) {
+                float* kv = &fpk[idx * 4];
+                kv[2] = 0.0f;
+                kv[3] = 1.0f;
+            }
+            constexpr float kMonoGain = 1.15f;
+            constexpr float kLumaG    = 0.587f * kMonoGain;
+            constexpr float kLumaR    = 0.299f * kMonoGain;
+            constexpr float kLumaB    = 0.114f * kMonoGain;
+            for (int c = 0; c < 3; ++c) {
+                fpk[8 * 4 + c]  = kLumaG;
+                fpk[9 * 4 + c]  = kLumaR;
+                fpk[10 * 4 + c] = kLumaB;
+            }
+            float* bias = &fpk[11 * 4];
+            bias[0] = -0.06f;
+            bias[1] = -0.06f;
+            bias[2] = -0.06f;
+            return true;
+        }
         {
             const float s = scan_tint_strength(cfg.scan_tint);
-            static constexpr int kBlendSlots[] = { 2, 4, 5, 6, 7, 12 };
             for (int idx : kBlendSlots) {
                 float* kv = &fpk[idx * 4];
                 kv[2] = lerp_neutral(kv[2], 1.0f, s);
@@ -347,8 +379,11 @@ void poll_live_file(uint64_t frame)
     g_cap.last_live = cur;
     int s = 0, d = 0, dump = 0;
     if (std::sscanf(cur.c_str(), "%d %d %d", &s, &d, &dump) >= 2) {
+        const ScanTintMode st = g_online_locked.load(std::memory_order_acquire)
+            ? ScanTintMode::Vanilla
+            : static_cast<ScanTintMode>(std::clamp(s, 0, 3));
         g_packed_modes.store(
-            pack_modes(static_cast<ScanTintMode>(std::clamp(s, 0, 2)),
+            pack_modes(st,
                        static_cast<ScreenDistortionMode>(std::clamp(d, 0, 2))),
             std::memory_order_relaxed);
         if (dump > 0) {
@@ -390,12 +425,16 @@ void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
         log_post_draw(info);
     }
     ClaritySettings cfg = unpack_modes(g_packed_modes.load(std::memory_order_relaxed));
-    /* Live PS3_DEBUG / env overrides (ACV_SCAN_TINT=0..2, ACV_SCREEN_DISTORTION=0..2). */
+    /* Live PS3_DEBUG / env overrides (ACV_SCAN_TINT=0..3, ACV_SCREEN_DISTORTION=0..2). */
     static int s_env_scan = -1, s_env_dist = -1;
     PS3_KNOB(s_env_scan, ps3_env_int("ACV_SCAN_TINT", -1));
     PS3_KNOB(s_env_dist, ps3_env_int("ACV_SCREEN_DISTORTION", -1));
-    if (s_env_scan >= 0 && s_env_scan <= 2) cfg.scan_tint = static_cast<ScanTintMode>(s_env_scan);
+    if (s_env_scan >= 0 && s_env_scan <= 3) cfg.scan_tint = static_cast<ScanTintMode>(s_env_scan);
     if (s_env_dist >= 0 && s_env_dist <= 2) cfg.distortion = static_cast<ScreenDistortionMode>(s_env_dist);
+    /* Competitive online lock: force vanilla Scan Mode visibility (prevents env/file bypasses). */
+    if (g_online_locked.load(std::memory_order_acquire)) {
+        cfg.scan_tint = ScanTintMode::Vanilla;
+    }
     if (cfg.scan_tint == ScanTintMode::Vanilla &&
         cfg.distortion == ScreenDistortionMode::Vanilla) {
         return;
@@ -443,8 +482,25 @@ void visual_clarity_install_hooks()
 
 void visual_clarity_set_modes(ScanTintMode scan_tint, ScreenDistortionMode distortion)
 {
+    if (g_online_locked.load(std::memory_order_acquire)) {
+        scan_tint = ScanTintMode::Vanilla;
+    }
     g_packed_modes.store(pack_modes(scan_tint, distortion), std::memory_order_relaxed);
-    sync_rsx_callback();
+}
+
+void visual_clarity_set_online_locked(bool locked)
+{
+    g_online_locked.store(locked, std::memory_order_release);
+    if (locked) {
+        const ClaritySettings cur = unpack_modes(g_packed_modes.load(std::memory_order_relaxed));
+        g_packed_modes.store(pack_modes(ScanTintMode::Vanilla, cur.distortion),
+                             std::memory_order_relaxed);
+    }
+}
+
+bool visual_clarity_is_online_locked()
+{
+    return g_online_locked.load(std::memory_order_acquire);
 }
 
 ClaritySettings visual_clarity_get_modes()
@@ -467,7 +523,23 @@ bool visual_clarity_is_scan_mode_active()
 void visual_clarity_install_hooks() {}
 void visual_clarity_set_modes(ScanTintMode scan_tint, ScreenDistortionMode distortion)
 {
+    if (g_online_locked.load(std::memory_order_acquire)) {
+        scan_tint = ScanTintMode::Vanilla;
+    }
     g_packed_modes.store(pack_modes(scan_tint, distortion), std::memory_order_relaxed);
+}
+void visual_clarity_set_online_locked(bool locked)
+{
+    g_online_locked.store(locked, std::memory_order_release);
+    if (locked) {
+        const ClaritySettings cur = unpack_modes(g_packed_modes.load(std::memory_order_relaxed));
+        g_packed_modes.store(pack_modes(ScanTintMode::Vanilla, cur.distortion),
+                             std::memory_order_relaxed);
+    }
+}
+bool visual_clarity_is_online_locked()
+{
+    return g_online_locked.load(std::memory_order_acquire);
 }
 ClaritySettings visual_clarity_get_modes()
 {

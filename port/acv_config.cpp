@@ -634,6 +634,84 @@ bool auto_select_world_profile_for_account(LauncherConfig& cfg)
     return true;
 }
 
+std::string world_profile_id_for(const std::string& account, const std::string& host)
+{
+    auto sanitize = [](const std::string& raw, size_t max_len) {
+        std::string out;
+        for (unsigned char ch : raw) {
+            if (std::isalnum(ch) || ch == '_' || ch == '-') {
+                out.push_back(static_cast<char>(ch));
+            } else {
+                out.push_back('_');
+            }
+            if (out.size() >= max_len) break;
+        }
+        while (!out.empty() && (out.back() == '_' || out.back() == '-')) out.pop_back();
+        return out;
+    };
+    const std::string acct = sanitize(account, 18);
+    const std::string hlow = to_lower_ascii(host);
+    std::string id = "world";
+    if (!hlow.empty() && hlow != "v.overed.link") {
+        const std::string hpart = sanitize(hlow, 8);
+        if (!hpart.empty()) id += "_" + hpart;
+    }
+    if (!acct.empty()) id += "_" + acct;
+    if (id.size() > 32) id.resize(32);
+    while (!id.empty() && (id.back() == '_' || id.back() == '-')) id.pop_back();
+    if (!validate_profile_name(id)) id = "world_slot";
+    return id;
+}
+
+bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_profile_id,
+                                   std::string* out_id, std::string* err)
+{
+    if (out_id) out_id->clear();
+    const std::string acct = active_world_account(cfg);
+    const std::string host = active_world_host(cfg);
+    if (acct.empty()) {
+        if (err) *err = "No active account for World save slot";
+        return false;
+    }
+    const int existing = find_world_profile_for_account(cfg, acct, host);
+    if (existing >= 0) {
+        cfg.active_profile = cfg.profiles[static_cast<size_t>(existing)].id;
+        if (out_id) *out_id = cfg.active_profile;
+        return true;
+    }
+    std::string base = world_profile_id_for(acct, host);
+    std::string target = base;
+    for (int n = 2; n <= 99; ++n) {
+        bool taken = false;
+        for (const auto& p : cfg.profiles) {
+            if (to_lower_ascii(p.id) == to_lower_ascii(target)) {
+                taken = true;
+                break;
+            }
+        }
+        if (!taken) break;
+        const std::string suf = "_" + std::to_string(n);
+        std::string trimmed = base;
+        if (trimmed.size() + suf.size() > 32) trimmed.resize(32 - suf.size());
+        target = trimmed + suf;
+    }
+    bool ok = false;
+    if (seed_profile_id.empty()) {
+        ok = profile_create(cfg, target, err);
+    } else {
+        ok = profile_clone(cfg, seed_profile_id, target, err);
+    }
+    if (!ok) return false;
+    const int tidx = active_profile_index(cfg);
+    if (tidx >= 0 && tidx < static_cast<int>(cfg.profiles.size())) {
+        write_profile_world_marker(cfg.profiles[static_cast<size_t>(tidx)].path, acct, host);
+    }
+    profiles_refresh(cfg);
+    cfg.active_profile = target;
+    if (out_id) *out_id = target;
+    return true;
+}
+
 WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg)
 {
     WorldSaveGuardResult r;
@@ -669,10 +747,13 @@ WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg)
         set_existing();
     } else if (p.world_synced && p.world_account.empty()) {
         return r;
-    } else if (mode == NetMode::Overed && cfg.rpcn_verified && !r.active_account.empty()) {
-        r.kind = WorldSaveGuardKind::NewMachineServerOverwrite;
     } else if (p.has_save && !p.world_synced) {
+        /* Existing offline/RPCS3/[INDEP] save: NEVER silently overwrite or bind in-place;
+         * offer isolated per-account World slot creation (fresh or cloned copy) so the
+         * user's local/default save remains completely untouched. */
         r.kind = WorldSaveGuardKind::FirstBindFromIndep;
+    } else if (mode == NetMode::Overed && cfg.rpcn_verified && !r.active_account.empty() && p.has_save) {
+        r.kind = WorldSaveGuardKind::NewMachineServerOverwrite;
     }
     return r;
 }
@@ -1336,9 +1417,35 @@ int step_preset_int(int cur, const int* steps, int count, int dir)
     return steps[0];
 }
 
+bool is_competitive_online(const LauncherConfig& cfg)
+{
+    if (cfg.online_without_psnr) return true;
+    return active_server_endpoint(cfg).mode != NetMode::Offline;
+}
+
 bool effective_60fps(const LauncherConfig& cfg)
 {
+    if (is_competitive_online(cfg)) return false;
     return cfg.fps_60;
+}
+
+int effective_fov_offset(const LauncherConfig& cfg)
+{
+    if (is_competitive_online(cfg)) return 0;
+    return std::clamp(cfg.fov_offset, -10, 25);
+}
+
+int effective_scan_tint(const LauncherConfig& cfg)
+{
+    if (is_competitive_online(cfg)) return 0;
+    return std::clamp(cfg.scan_tint, 0, 3);
+}
+
+int effective_reticle_opacity(const LauncherConfig& cfg)
+{
+    if (is_competitive_online(cfg)) return 0;
+    if (cfg.reticle_opacity <= 0) return 0;
+    return std::clamp(cfg.reticle_opacity, 25, 100);
 }
 
 bool is_directory_writable_probe(const std::string& dir)
@@ -1951,6 +2058,127 @@ bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err
     return true;
 }
 
+bool profile_reset_default(LauncherConfig& cfg, bool backup_first,
+                           std::string* backup_path_out, std::string* err)
+{
+    if (backup_path_out) backup_path_out->clear();
+    if (cfg.default_savedata_dir.empty()) {
+        if (err) *err = "Default savedata directory is not configured";
+        return false;
+    }
+    const fs::path root = u8_to_path(cfg.default_savedata_dir);
+    std::error_code ec;
+    const auto rst = fs::symlink_status(root, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        if (err) *err = "Cannot inspect default savedata directory";
+        return false;
+    }
+    if (!fs::exists(rst)) {
+        fs::create_directories(root, ec);
+        if (ec) {
+            if (err) *err = "Failed to initialize default savedata directory";
+            return false;
+        }
+        profiles_refresh(cfg);
+        return true;
+    }
+    if (fs::is_symlink(rst) || !fs::is_directory(rst)) {
+        if (err) *err = "Refusing to reset symlink or non-directory savedata root";
+        return false;
+    }
+
+    bool has_entries = false;
+    for (fs::directory_iterator it(root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        has_entries = true;
+        break;
+    }
+    if (ec) {
+        if (err) *err = "Failed reading default savedata directory";
+        return false;
+    }
+
+    if (backup_first && has_entries) {
+        const fs::path base_dir = !cfg.gamedata_root.empty() ? u8_to_path(cfg.gamedata_root) : root.parent_path();
+        const fs::path backups_dir = base_dir / "backups";
+        fs::create_directories(backups_dir, ec);
+        if (ec) {
+            if (err) *err = "Failed creating backups directory before reset";
+            return false;
+        }
+        std::time_t now = std::time(nullptr);
+        std::tm tmv{};
+#ifdef _WIN32
+        localtime_s(&tmv, &now);
+#else
+        localtime_r(&now, &tmv);
+#endif
+        char ts[32];
+        std::snprintf(ts, sizeof(ts), "%04d%02d%02d_%02d%02d%02d",
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                      tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+        fs::path bdir = backups_dir / (std::string("default_pre_reset_") + ts);
+        for (int n = 2; fs::exists(bdir, ec) && n < 100; ++n) {
+            bdir = backups_dir / (std::string("default_pre_reset_") + ts + "_" + std::to_string(n));
+        }
+        fs::create_directory(bdir, ec);
+        if (ec) {
+            if (err) *err = "Failed creating pre-reset backup folder";
+            return false;
+        }
+        fs::recursive_directory_iterator it(root, fs::directory_options::none, ec);
+        if (ec) {
+            if (err) *err = "Failed scanning default save for backup";
+            return false;
+        }
+        for (fs::recursive_directory_iterator end; it != end; it.increment(ec)) {
+            if (ec) {
+                if (err) *err = "Failed traversing default save during backup";
+                return false;
+            }
+            std::error_code st_ec;
+            const auto st = it->symlink_status(st_ec);
+            if (st_ec || fs::is_symlink(st)) continue;
+            const fs::path rel = fs::relative(it->path(), root, st_ec);
+            if (st_ec || rel.empty()) continue;
+            const fs::path dst = bdir / rel;
+            if (!is_path_strictly_inside(dst, bdir)) continue;
+            if (fs::is_directory(st)) {
+                fs::create_directories(dst, st_ec);
+            } else if (fs::is_regular_file(st)) {
+                fs::create_directories(dst.parent_path(), st_ec);
+                fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, st_ec);
+            }
+            if (st_ec) {
+                if (err) *err = "Failed copying save files to pre-reset backup";
+                return false;
+            }
+        }
+        if (backup_path_out) *backup_path_out = path_to_u8(bdir);
+    }
+
+    std::vector<fs::path> entries;
+    for (fs::directory_iterator it(root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        entries.push_back(it->path());
+    }
+    if (ec) {
+        if (err) *err = "Failed listing default savedata entries";
+        return false;
+    }
+    for (const auto& entry : entries) {
+        if (!is_path_strictly_inside(entry, root)) {
+            if (err) *err = "Refusing to remove entry outside default savedata directory";
+            return false;
+        }
+        fs::remove_all(entry, ec);
+        if (ec) {
+            if (err) *err = "Failed clearing default savedata directory";
+            return false;
+        }
+    }
+    profiles_refresh(cfg);
+    return true;
+}
+
 static constexpr size_t kMaxCustomControlSchemes = 16;
 
 static bool is_valid_control_scheme_slug(const std::string& s)
@@ -2458,6 +2686,7 @@ bool config_load(LauncherConfig& cfg)
             std::string lv = to_lower_ascii(val);
             if (lv == "subtle" || lv == "1") cfg.scan_tint = 1;
             else if (lv == "clean" || lv == "2") cfg.scan_tint = 2;
+            else if (lv == "monochrome" || lv == "mono" || lv == "uav" || lv == "3") cfg.scan_tint = 3;
             else cfg.scan_tint = 0;
         } else if (key == "screen_distortion") {
             std::string lv = to_lower_ascii(val);
@@ -2494,7 +2723,7 @@ bool config_load(LauncherConfig& cfg)
             else cfg.reticle_color = ReticleColor::Cyan;
         } else if (key == "reticle_opacity") {
             int ro = std::atoi(val.c_str());
-            if (ro >= 25 && ro <= 100) cfg.reticle_opacity = ro;
+            if (ro == 0 || (ro >= 25 && ro <= 100)) cfg.reticle_opacity = ro;
         } else if (key == "chase_elasticity") {
             int ce = std::atoi(val.c_str());
             if (ce >= 25 && ce <= 200) cfg.chase_elasticity = ce;
@@ -2663,7 +2892,9 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "skip_menu_on_boot=" << (cfg.skip_menu_on_boot ? 1 : 0) << "\n";
     oss << "skip_boot_nags=" << (cfg.skip_boot_nags ? 1 : 0) << "\n";
     oss << "check_updates=" << (cfg.check_updates ? 1 : 0) << "\n";
-    const char* st_str = cfg.scan_tint == 1 ? "subtle" : (cfg.scan_tint == 2 ? "clean" : "vanilla");
+    const char* st_str = cfg.scan_tint == 1 ? "subtle"
+                       : cfg.scan_tint == 2 ? "clean"
+                       : cfg.scan_tint == 3 ? "monochrome" : "vanilla";
     const char* sd_str = cfg.screen_distortion == 1 ? "reduced" : (cfg.screen_distortion == 2 ? "off" : "vanilla");
     oss << "scan_tint=" << st_str << "\n";
     oss << "screen_distortion=" << sd_str << "\n";
@@ -3011,7 +3242,10 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
     }
 
     const ActiveServerEndpoint ep = active_server_endpoint(cfg);
-    const char* scan_lbl = (cfg.scan_tint == 1) ? "Subtle" : (cfg.scan_tint == 2 ? "Clean" : "Vanilla");
+    const int eff_scan = effective_scan_tint(cfg);
+    const char* scan_lbl = (eff_scan == 1) ? "Subtle"
+                         : (eff_scan == 2) ? "Clean"
+                         : (eff_scan == 3) ? "Monochrome" : "Vanilla";
     const char* dist_lbl = (cfg.screen_distortion == 1) ? "Reduced" : (cfg.screen_distortion == 2 ? "Off" : "Vanilla");
     const char* glyph_lbl = "Auto";
     if (cfg.button_glyphs == ButtonGlyphMode::Kbm) glyph_lbl = "KB+M";
@@ -3037,9 +3271,10 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
     oss.imbue(std::locale::classic());
     oss << "OveredV: " << sanitize_ascii(version_str, "unknown") << "\n";
     oss << "Platform: " << plat << "\n";
+    const int eff_fov = effective_fov_offset(cfg);
     oss << "Display: " << rsx_scale_label(cfg.rsx_scale)
         << " | Aspect=" << ar_lbl
-        << " | FOV=" << (cfg.fov_offset >= 0 ? "+" : "") << std::clamp(cfg.fov_offset, -10, 25) << "deg"
+        << " | FOV=" << (eff_fov >= 0 ? "+" : "") << eff_fov << "deg"
         << " | AA=" << rsx_aa_label(cfg.rsx_aa)
         << " | Filter=" << rsx_outfilter_label(cfg.rsx_outfilter)
         << " | AF=" << rsx_aniso_label(cfg.rsx_aniso)

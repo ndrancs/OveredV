@@ -1,0 +1,1926 @@
+--- a/libs/network/sysNet.h
++++ b/libs/network/sysNet.h
+@@ -28,24 +28,34 @@
+  * cell _sys_net_errno_loc points at. A failing call also returns them in-band
+  * as 0x80010200 | errno (0x80010223 for EWOULDBLOCK), which titles compare
+  * against directly. */
++#define SYS_NET_EINTR               4
+ #define SYS_NET_EBADF               9
+ #define SYS_NET_ENOMEM              12
++#define SYS_NET_EACCES              13
+ #define SYS_NET_EINVAL              22
++#define SYS_NET_EPIPE               32
+ #define SYS_NET_EWOULDBLOCK         35
+ #define SYS_NET_EINPROGRESS         36
+ #define SYS_NET_EALREADY            37
+ #define SYS_NET_ENOTSOCK            38
+ #define SYS_NET_EMSGSIZE            40
++#define SYS_NET_EPROTONOSUPPORT     43
++#define SYS_NET_EOPNOTSUPP          45
++#define SYS_NET_EAFNOSUPPORT        47
+ #define SYS_NET_EADDRINUSE          48
+ #define SYS_NET_EADDRNOTAVAIL       49
+ #define SYS_NET_ENETDOWN            50
+ #define SYS_NET_ENETUNREACH         51
++#define SYS_NET_ENETRESET           52
+ #define SYS_NET_ECONNABORTED        53
+ #define SYS_NET_ECONNRESET          54
++#define SYS_NET_ENOBUFS             55
+ #define SYS_NET_EISCONN             56
+ #define SYS_NET_ENOTCONN            57
++#define SYS_NET_ESHUTDOWN           58
+ #define SYS_NET_ETIMEDOUT           60
+ #define SYS_NET_ECONNREFUSED        61
++#define SYS_NET_EHOSTDOWN           64
+ #define SYS_NET_EHOSTUNREACH        65
+ 
+ /* PS3 address families */
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -19,6 +19,9 @@
+     #define WIN32_LEAN_AND_MEAN
+     #include <winsock2.h>
+     #include <ws2tcpip.h>
++    #ifndef SIO_UDP_CONNRESET
++    #  define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)   /* mstcpip.h */
++    #endif
+     typedef SOCKET host_socket_t;
+     typedef WSAPOLLFD host_pollfd;
+     #define HOST_INVALID_SOCKET INVALID_SOCKET
+@@ -38,6 +41,7 @@
+     #include <poll.h>
+     #include <time.h>
+     #include <sys/time.h>
++    #include <pthread.h>
+     typedef int host_socket_t;
+     typedef struct pollfd host_pollfd;
+     #define HOST_INVALID_SOCKET (-1)
+@@ -46,6 +50,12 @@
+     #define host_poll           poll
+ #endif
+ 
++#if defined(_MSC_VER)
++#  define NET_THREAD_LOCAL __declspec(thread)
++#else
++#  define NET_THREAD_LOCAL __thread
++#endif
++
+ #include "sysNet.h"
+ #include "ps3emu/ps3_knob.h"
+ #include "../../runtime/ppu/ppu_context.h"
+@@ -93,11 +103,27 @@
+ static net_socket_slot s_sockets[SYS_NET_MAX_SOCKETS];
+ static int s_net_initialized = 0;
+ 
++#ifdef _WIN32
++static SRWLOCK s_net_lock = SRWLOCK_INIT;
++#  define NET_LOCK()   AcquireSRWLockExclusive(&s_net_lock)
++#  define NET_UNLOCK() ReleaseSRWLockExclusive(&s_net_lock)
++#else
++static pthread_mutex_t s_net_lock = PTHREAD_MUTEX_INITIALIZER;
++#  define NET_LOCK()   pthread_mutex_lock(&s_net_lock)
++#  define NET_UNLOCK() pthread_mutex_unlock(&s_net_lock)
++#endif
++
+ /* Guest scratch, allocated on first use through the allocator the runtime
+- * handed ps3_net_host_register. */
++ * handed ps3_net_host_register. Each OS thread gets its own 4-byte guest
++ * errno cell from a 256-slot pool so concurrent PPU network threads (e.g.
++ * ACV World Mode FSDP + PSN/P2P + accept loop) never clobber each other's
++ * _sys_net_errno_loc() cell. */
++#define NET_ERRNO_SLOTS 256u
+ static unsigned int (*s_alloc)(unsigned int, unsigned int) = NULL;
+-static uint32_t s_errno_ea = 0, s_h_errno_ea = 0, s_hostent_ea = 0, s_ntoa_ea = 0;
+-static int32_t  s_errno = 0;   /* ponytail: one errno for every thread, per-thread cells if a title races on it */
++static uint32_t s_errno_pool_ea = 0, s_h_errno_ea = 0, s_hostent_ea = 0, s_ntoa_ea = 0;
++static uint32_t s_errno_next_slot = 0;
++static NET_THREAD_LOCAL uint32_t t_errno_ea = 0;
++static NET_THREAD_LOCAL int32_t  t_errno = 0;
+ 
+ /* hostent scratch layout: struct at +0, h_aliases[] at +32, h_addr_list[] at
+  * +40, the address at +48, the name at +64. */
+@@ -109,92 +135,159 @@
+ 
+ static uint32_t scratch(uint32_t* ea, uint32_t size)
+ {
++    uint32_t cur;
++    NET_LOCK();
+     if (!*ea && s_alloc) *ea = s_alloc(size, 16);
+-    return *ea;
++    cur = *ea;
++    NET_UNLOCK();
++    return cur;
++}
++
++static uint32_t thread_errno_ea(void)
++{
++    if (t_errno_ea) return t_errno_ea;
++    NET_LOCK();
++    if (!s_errno_pool_ea && s_alloc)
++        s_errno_pool_ea = s_alloc(NET_ERRNO_SLOTS * 4u, 16);
++    if (s_errno_pool_ea) {
++        uint32_t slot = s_errno_next_slot++ % NET_ERRNO_SLOTS;
++        t_errno_ea = s_errno_pool_ea + slot * 4u;
++    }
++    NET_UNLOCK();
++    if (t_errno_ea) vm_write32(t_errno_ea, (uint32_t)t_errno);
++    return t_errno_ea;
+ }
+ 
+ /* A failing call returns SYS_NET_ERROR_BASE | errno (0x80010223 for
+- * EWOULDBLOCK) and also leaves errno in the cell. Titles compare the return
+- * value itself: Simpsons Arcade's connect wrapper waits on 0x80010224
+- * (EINPROGRESS) and 0x80010238 (EISCONN), and a plain -1 read as a failure it
+- * never retried. Anything that only tests for < 0 is unaffected. */
++ * EWOULDBLOCK) and also leaves errno in this thread's cell. Titles compare
++ * the return value itself: Simpsons Arcade's connect wrapper waits on
++ * 0x80010224 (EINPROGRESS) and 0x80010238 (EISCONN), and a plain -1 read as
++ * a failure it never retried. Anything that only tests for < 0 is unaffected.
++ * socket() and accept() return -1 (fail_neg1) because titles such as ACV
++ * compare accept()'s result strictly against -1 and treat 0x800102xx as a
++ * valid accepted descriptor. */
+ #define SYS_NET_RET_BASE 0x80010200u
++static void set_thread_errno(int32_t err)
++{
++    t_errno = err;
++    uint32_t ea = thread_errno_ea();
++    if (ea) vm_write32(ea, (uint32_t)err);
++}
++
+ static int32_t fail(int32_t err)
+ {
+-    s_errno = err;
+-    if (s_errno_ea) vm_write32(s_errno_ea, (uint32_t)err);
++    set_thread_errno(err);
+     return (int32_t)(SYS_NET_RET_BASE | (uint32_t)err);
+ }
+ 
+-static int32_t host_fail(void)
++static int32_t fail_neg1(int32_t err)
++{
++    set_thread_errno(err);
++    return -1;
++}
++
++static int32_t host_err_to_sys(void)
+ {
+ #ifdef _WIN32
+     int e = WSAGetLastError();
+     /* WSAE* is the BSD value + 10000; a nonblocking connect says WOULDBLOCK
+      * where BSD says INPROGRESS, and the caller fixes that one up. */
+-    if (e >= 10000 && e < 10100) return fail(e - 10000);
+-    return fail(SYS_NET_EINVAL);
++    if (e >= 10000 && e < 10100) return e - 10000;
++    return SYS_NET_EINVAL;
+ #else
+     switch (errno) {
+-        case EBADF:         return fail(SYS_NET_EBADF);
+-        case ENOMEM:        return fail(SYS_NET_ENOMEM);
+-        case EINVAL:        return fail(SYS_NET_EINVAL);
+-        case EAGAIN:        return fail(SYS_NET_EWOULDBLOCK);
+-        case EINPROGRESS:   return fail(SYS_NET_EINPROGRESS);
+-        case EALREADY:      return fail(SYS_NET_EALREADY);
+-        case ENOTSOCK:      return fail(SYS_NET_ENOTSOCK);
+-        case EMSGSIZE:      return fail(SYS_NET_EMSGSIZE);
+-        case EADDRINUSE:    return fail(SYS_NET_EADDRINUSE);
+-        case EADDRNOTAVAIL: return fail(SYS_NET_EADDRNOTAVAIL);
+-        case ENETUNREACH:   return fail(SYS_NET_ENETUNREACH);
+-        case ECONNABORTED:  return fail(SYS_NET_ECONNABORTED);
+-        case ECONNRESET:    return fail(SYS_NET_ECONNRESET);
+-        case EISCONN:       return fail(SYS_NET_EISCONN);
+-        case ENOTCONN:      return fail(SYS_NET_ENOTCONN);
+-        case ETIMEDOUT:     return fail(SYS_NET_ETIMEDOUT);
+-        case ECONNREFUSED:  return fail(SYS_NET_ECONNREFUSED);
+-        case EHOSTUNREACH:  return fail(SYS_NET_EHOSTUNREACH);
+-        default:            return fail(SYS_NET_EINVAL);
++        case EINTR:           return SYS_NET_EINTR;
++        case EBADF:           return SYS_NET_EBADF;
++        case ENOMEM:          return SYS_NET_ENOMEM;
++        case EACCES:          return SYS_NET_EACCES;
++        case EINVAL:          return SYS_NET_EINVAL;
++        case EPIPE:           return SYS_NET_EPIPE;
++        case EAGAIN:          return SYS_NET_EWOULDBLOCK;
++#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
++        case EWOULDBLOCK:     return SYS_NET_EWOULDBLOCK;
++#endif
++        case EINPROGRESS:     return SYS_NET_EINPROGRESS;
++        case EALREADY:        return SYS_NET_EALREADY;
++        case ENOTSOCK:        return SYS_NET_ENOTSOCK;
++        case EMSGSIZE:        return SYS_NET_EMSGSIZE;
++        case EPROTONOSUPPORT: return SYS_NET_EPROTONOSUPPORT;
++        case EOPNOTSUPP:      return SYS_NET_EOPNOTSUPP;
++        case EAFNOSUPPORT:    return SYS_NET_EAFNOSUPPORT;
++        case EADDRINUSE:      return SYS_NET_EADDRINUSE;
++        case EADDRNOTAVAIL:   return SYS_NET_EADDRNOTAVAIL;
++        case ENETDOWN:        return SYS_NET_ENETDOWN;
++        case ENETUNREACH:     return SYS_NET_ENETUNREACH;
++        case ENETRESET:       return SYS_NET_ENETRESET;
++        case ECONNABORTED:    return SYS_NET_ECONNABORTED;
++        case ECONNRESET:      return SYS_NET_ECONNRESET;
++        case ENOBUFS:         return SYS_NET_ENOBUFS;
++        case EISCONN:         return SYS_NET_EISCONN;
++        case ENOTCONN:        return SYS_NET_ENOTCONN;
++        case ESHUTDOWN:       return SYS_NET_ESHUTDOWN;
++        case ETIMEDOUT:       return SYS_NET_ETIMEDOUT;
++        case ECONNREFUSED:    return SYS_NET_ECONNREFUSED;
++        case EHOSTDOWN:       return SYS_NET_EHOSTDOWN;
++        case EHOSTUNREACH:    return SYS_NET_EHOSTUNREACH;
++        default:              return SYS_NET_EINVAL;
+     }
+ #endif
+ }
+ 
++static int32_t host_fail(void)      { return fail(host_err_to_sys()); }
++static int32_t host_fail_neg1(void) { return fail_neg1(host_err_to_sys()); }
++
+ static void net_startup(void)
+ {
+-    if (s_net_initialized) return;
++    NET_LOCK();
++    if (!s_net_initialized) {
+ #ifdef _WIN32
+-    WSADATA wsa;
+-    WSAStartup(MAKEWORD(2, 2), &wsa);
++        WSADATA wsa;
++        WSAStartup(MAKEWORD(2, 2), &wsa);
+ #endif
+-    for (int i = 0; i < SYS_NET_MAX_SOCKETS; i++) {
+-        s_sockets[i].host_fd = HOST_INVALID_SOCKET;
+-        s_sockets[i].in_use = 0;
++        for (int i = 0; i < SYS_NET_MAX_SOCKETS; i++) {
++            s_sockets[i].host_fd = HOST_INVALID_SOCKET;
++            s_sockets[i].in_use = 0;
++        }
++        s_net_initialized = 1;
+     }
+-    s_net_initialized = 1;
++    NET_UNLOCK();
+ }
+ 
+ /* fd 0 is never handed out: titles use 0 as "no socket" in their own tables. */
+-static int alloc_slot(host_socket_t fd)
++static int alloc_slot(host_socket_t fd, int p2p, int stream)
+ {
+-    for (int i = 1; i < SYS_NET_MAX_SOCKETS; i++)
++    int slot = -1;
++    NET_LOCK();
++    for (int i = 1; i < SYS_NET_MAX_SOCKETS; i++) {
+         if (!s_sockets[i].in_use) {
++            memset(&s_sockets[i], 0, sizeof(s_sockets[i]));
+             s_sockets[i].host_fd = fd;
+             s_sockets[i].in_use = 1;
+-            s_sockets[i].nonblocking = 0;
+-            s_sockets[i].p2p = 0;
+-            s_sockets[i].stream = 0;
+-            s_sockets[i].vport = 0;
+-            s_sockets[i].listening = 0;
+-            s_sockets[i].lo_port = 0;
+-            s_sockets[i].has_peer = 0;
+-            return i;
++            s_sockets[i].p2p = p2p;
++            s_sockets[i].stream = stream;
++            slot = i;
++            break;
+         }
+-    return -1;
++    }
++    NET_UNLOCK();
++    return slot;
++}
++
++static int snapshot_socket(int32_t s, net_socket_slot* out)
++{
++    int ok = 0;
++    NET_LOCK();
++    if (s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use) {
++        if (out) *out = s_sockets[s];
++        ok = 1;
++    }
++    NET_UNLOCK();
++    return ok;
+ }
+ 
+ static int valid_socket(int32_t s)
+ {
+-    return s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use;
++    return snapshot_socket(s, NULL);
+ }
+ 
+ static int read_sockaddr(uint32_t ea, struct sockaddr_in* out)
+@@ -241,14 +334,27 @@
+ 
+ /* MSG_DONTWAIT on a blocking socket. Winsock has no such flag, so both
+  * platforms ask poll whether the call would block instead of passing it on. */
+-static int would_block(int32_t s, int32_t flags, short ev)
++static int would_block_slot(const net_socket_slot* sk, int32_t flags, short ev)
+ {
+-    if (!(flags & SYS_NET_MSG_DONTWAIT) || s_sockets[s].nonblocking) return 0;
++    if (!(flags & SYS_NET_MSG_DONTWAIT) || sk->nonblocking) return 0;
+     host_pollfd p;
+-    p.fd = s_sockets[s].host_fd;
++    p.fd = sk->host_fd;
+     p.events = ev;
+     p.revents = 0;
+-    return host_poll(&p, 1, 0) == 0;
++    int r;
++#ifdef _WIN32
++    r = host_poll(&p, 1, 0);
++#else
++    do { r = host_poll(&p, 1, 0); } while (r < 0 && errno == EINTR);
++#endif
++    return r == 0;
++}
++
++static int would_block(int32_t s, int32_t flags, short ev)
++{
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return 0;
++    return would_block_slot(&sk, flags, ev);
+ }
+ 
+ static int set_nonblocking(host_socket_t fd, int on)
+@@ -309,14 +415,23 @@
+ 
+     host_socket_t fd = socket(AF_INET, host_type, (type >= SYS_NET_SOCK_DGRAM_P2P) ? 0 : protocol);
+     if (fd == HOST_INVALID_SOCKET) return host_fail();
++#ifdef _WIN32
++    if (host_type == SOCK_DGRAM) {
++        /* Disable Windows ICMP port-unreachable -> WSAECONNRESET reporting on
++         * unconnected UDP sockets (e.g. ACV World Mode FSDP), matching BSD/PS3. */
++        BOOL off = FALSE;
++        DWORD got = 0;
++        WSAIoctl(fd, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &got, NULL, NULL);
++    }
++#endif
+ 
+-    int slot = alloc_slot(fd);
++    int slot = alloc_slot(fd,
++                          (type == SYS_NET_SOCK_DGRAM_P2P || type == SYS_NET_SOCK_STREAM_P2P),
++                          (host_type == SOCK_STREAM));
+     if (slot < 0) {
+         host_closesocket(fd);
+         return fail(SYS_NET_ENOMEM);
+     }
+-    s_sockets[slot].p2p = (type == SYS_NET_SOCK_DGRAM_P2P || type == SYS_NET_SOCK_STREAM_P2P);
+-    s_sockets[slot].stream = (host_type == SOCK_STREAM);
+     printf("[sys_net] socket(%d, %d, %d) -> %d\n", domain, type, protocol, slot);
+     return slot;
+ }
+@@ -333,7 +448,6 @@
+ #  define RELAYED_LOCK()   AcquireSRWLockExclusive(&s_relayed_lock)
+ #  define RELAYED_UNLOCK() ReleaseSRWLockExclusive(&s_relayed_lock)
+ #else
+-#  include <pthread.h>
+ static pthread_mutex_t s_relayed_lock = PTHREAD_MUTEX_INITIALIZER;
+ #  define RELAYED_LOCK()   pthread_mutex_lock(&s_relayed_lock)
+ #  define RELAYED_UNLOCK() pthread_mutex_unlock(&s_relayed_lock)
+@@ -356,8 +470,9 @@
+ /* A P2P stream listener with a relayed connection waiting. */
+ static int relayed_pending(int32_t s)
+ {
++    net_socket_slot sk;
+     int n;
+-    if (!s_sockets[s].p2p || !s_sockets[s].stream || !s_sockets[s].listening) return 0;
++    if (!snapshot_socket(s, &sk) || !sk.p2p || !sk.stream || !sk.listening) return 0;
+     RELAYED_LOCK();
+     n = s_nrelayed;
+     RELAYED_UNLOCK();
+@@ -391,10 +506,6 @@
+ #define P2P_FWD       8     /* on the loopback hand-off */
+ #define P2P_MAX_DGRAM 65507
+ 
+-#ifndef SIO_UDP_CONNRESET
+-#  define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)   /* mstcpip.h */
+-#endif
+-
+ static host_socket_t s_p2p_fd = HOST_INVALID_SOCKET;   /* the instance's P2P port */
+ static uint16_t      s_p2p_bound_port;                  /* its port, host order */
+ static volatile int  s_p2p_gen;                         /* bumped when it closes: its thread stops */
+@@ -731,8 +842,17 @@
+ 
+ int32_t sys_net_bnet_close(int32_t s)
+ {
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    if (p2p_dgram_bound(s)) {
++    net_socket_slot sk;
++    NET_LOCK();
++    if (s <= 0 || s >= SYS_NET_MAX_SOCKETS || !s_sockets[s].in_use) {
++        NET_UNLOCK();
++        return fail(SYS_NET_EBADF);
++    }
++    sk = s_sockets[s];
++    s_sockets[s].in_use = 0;
++    s_sockets[s].host_fd = HOST_INVALID_SOCKET;
++    NET_UNLOCK();
++    if (sk.p2p && !sk.stream && sk.lo_port) {
+         P2P_LOCK();
+         s_sockets[s].lo_port = 0;
+         if (s == s_p2p_dgram) {
+@@ -748,8 +868,7 @@
+         }
+         P2P_UNLOCK();
+     }
+-    host_closesocket(s_sockets[s].host_fd);
+-    s_sockets[s].in_use = 0;
++    if (sk.host_fd != HOST_INVALID_SOCKET) host_closesocket(sk.host_fd);
+     return 0;
+ }
+ 
+@@ -808,21 +927,22 @@
+ {
+     struct sockaddr_in a;
+     socklen_t len = sizeof(a);
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail_neg1(SYS_NET_EBADF);
++    if (ps3_net_locked_offline()) return fail_neg1(SYS_NET_ENETDOWN);
+ 
+     host_socket_t fd = HOST_INVALID_SOCKET;
+-    if (s_sockets[s].p2p && s_sockets[s].stream && !s_sockets[s].nonblocking) {
++    if (sk.p2p && sk.stream && !sk.nonblocking) {
+         /* A blocking accept on the P2P listener: a stream through the relay
+          * never reaches the host listener, so wait for either. Simpsons
+          * Arcade's joiner sits here on a thread for the host's game setup. */
+         while (!relayed_pending(s)) {
+             host_pollfd p;
+-            p.fd = s_sockets[s].host_fd;
++            p.fd = sk.host_fd;
+             p.events = POLLIN;
+             p.revents = 0;
+             if (host_poll(&p, 1, 100) != 0) break;   /* a direct connection, or an error */
+-            if (!valid_socket(s)) return fail(SYS_NET_EBADF);
++            if (!snapshot_socket(s, &sk)) return fail_neg1(SYS_NET_EBADF);
+         }
+     }
+     if (relayed_pending(s)) {
+@@ -843,28 +963,31 @@
+          * setup and then once more, expecting EWOULDBLOCK; on a blocking
+          * socket that read hung until the stream closed, the joiner went
+          * quiet for 4 s, and the host kicked it. */
+-        if (fd != HOST_INVALID_SOCKET) set_nonblocking(fd, s_sockets[s].nonblocking);
++        if (fd != HOST_INVALID_SOCKET) set_nonblocking(fd, sk.nonblocking);
+     }
+     if (fd == HOST_INVALID_SOCKET) {
+-        fd = accept(s_sockets[s].host_fd, (struct sockaddr*)&a, &len);
+-        if (fd == HOST_INVALID_SOCKET) return host_fail();
++        fd = accept(sk.host_fd, (struct sockaddr*)&a, &len);
++        if (fd == HOST_INVALID_SOCKET) return host_fail_neg1();
+     }
+ 
+-    int slot = alloc_slot(fd);
++    int slot = alloc_slot(fd, sk.p2p, 1);
+     if (slot < 0) {
+         host_closesocket(fd);
+-        return fail(SYS_NET_ENOMEM);
++        return fail_neg1(SYS_NET_ENOMEM);
+     }
+-    s_sockets[slot].p2p = s_sockets[s].p2p;
+-    s_sockets[slot].stream = 1;
++    NET_LOCK();
++    if (s_sockets[slot].in_use) {
++        s_sockets[slot].vport = sk.vport;
++        s_sockets[slot].nonblocking = sk.nonblocking;
++    }
++    NET_UNLOCK();
+     if (net_trace()) printf("[sys_net] accept(%d) -> %d\n", s, slot);
+-    s_sockets[slot].vport = s_sockets[s].vport;
+     write_sockaddr(EA(addr), EA(addrlen), &a);
+     /* The mirror of connect: titles name a stream peer by the P2P port in
+      * sin_vport, and the peer connects from its P2P port (see bind). Simpsons
+      * Arcade keys the host's connection on it; left at 0, the host's game
+      * setup matched no member and was dropped. */
+-    if (addr && s_sockets[s].p2p) vm_write16(EA(addr) + 8, ntohs(a.sin_port));
++    if (addr && sk.p2p) vm_write16(EA(addr) + 8, ntohs(a.sin_port));
+     return slot;
+ }
+ 
+@@ -915,7 +1038,7 @@
+         if (WSAGetLastError() == WSAEWOULDBLOCK) return fail(SYS_NET_EINPROGRESS);
+ #endif
+         int32_t r = host_fail();
+-        if (net_trace()) printf("[sys_net] connect(%d) failed, errno %d\n", s, s_errno);
++        if (net_trace()) printf("[sys_net] connect(%d) failed, errno %d\n", s, t_errno);
+         return r;
+     }
+     return 0;
+@@ -1030,20 +1153,31 @@
+     struct sockaddr_in a;
+     socklen_t alen;
+     int n;
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
+-    if (p2p_dgram_bound(s)) return p2p_recv_dgram(s, EA(buf), len, flags, EA(from), EA(fromlen));
++    if (sk.p2p && !sk.stream && sk.lo_port)
++        return p2p_recv_dgram(s, EA(buf), len, flags, EA(from), EA(fromlen));
+ 
+     /* psnr's own packets (probe replies, peers' punches) are consumed here;
+      * the title only ever sees its own traffic. */
+     do {
+-        if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
++        if (would_block_slot(&sk, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+         memset(&a, 0, sizeof(a));
+         alen = sizeof(a);
+-        n = recvfrom(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len,
++        n = recvfrom(sk.host_fd, GUEST_PTR(EA(buf), char*), (int)len,
+                      host_recv_flags(flags), (struct sockaddr*)&a, &alen);
+-        if (n == HOST_SOCKET_ERROR) return host_fail();
+-        if (s_sockets[s].p2p && n > 0) {
++        if (n == HOST_SOCKET_ERROR) {
++#ifdef _WIN32
++            if (WSAGetLastError() == WSAEMSGSIZE) {
++                /* BSD/PS3 UDP truncates oversized datagrams and returns len;
++                 * returning EMSGSIZE trips ACV's recvfrom fatal abort. */
++                n = (int)len;
++            } else
++#endif
++            return host_fail();
++        }
++        if (sk.p2p && n > 0) {
+             uint32_t un = (uint32_t)n;
+             uint16_t port = ntohs(a.sin_port);
+             if (np_psnr_p2p_filter(GUEST_PTR(EA(buf), char*), &un, (uint8_t*)&a.sin_addr, &port))
+@@ -1055,7 +1189,7 @@
+     } while (1);
+     if (net_trace()) trace("recvfrom", s, n, &a);
+     write_sockaddr(EA(from), EA(fromlen), &a);
+-    if (from && s_sockets[s].p2p) vm_write16(EA(from) + 8, s_sockets[s].vport);
++    if (from && sk.p2p) vm_write16(EA(from) + 8, sk.vport);
+     return n;
+ }
+ 
+@@ -1235,7 +1369,12 @@
+     if (nval || relayed) timeout_ms = 0;
+     if (nh == 0) { sleep_ms(timeout_ms); return nval; }
+ 
+-    int r = host_poll(hp, (unsigned)nh, timeout_ms);
++    int r;
++#ifdef _WIN32
++    r = host_poll(hp, (unsigned)nh, timeout_ms);
++#else
++    do { r = host_poll(hp, (unsigned)nh, timeout_ms); } while (r < 0 && errno == EINTR);
++#endif
+     if (r == HOST_SOCKET_ERROR) return host_fail();
+ 
+     int ready = nval;
+@@ -1277,17 +1416,20 @@
+     uint32_t rd = EA(readfds), wr = EA(writefds), ex = EA(exceptfds), tv = EA(timeout);
+     int32_t gfd[NET_POLL_MAX];
+     short gev[NET_POLL_MAX], grev[NET_POLL_MAX];
++    uint8_t ex_want[NET_POLL_MAX];
+     int n = 0;
+     if (nfds > 1024) nfds = 1024;
+ 
+     for (int32_t fd = 0; fd < nfds; fd++) {
+         uint32_t word = (uint32_t)fd / 32 * 4, bit = 1u << (fd % 32);
+         short ev = 0;
++        uint8_t ew = 0;
+         if (rd && (vm_read32(rd + word) & bit)) ev |= SYS_NET_POLLIN;
+         if (wr && (vm_read32(wr + word) & bit)) ev |= SYS_NET_POLLOUT;
+-        if (!ev) continue;
++        if (ex && (vm_read32(ex + word) & bit)) ew = 1;
++        if (!ev && !ew) continue;
+         if (n == NET_POLL_MAX) return fail(SYS_NET_EINVAL);
+-        gfd[n] = fd; gev[n] = ev; n++;
++        gfd[n] = fd; gev[n] = ev; ex_want[n] = ew; n++;
+     }
+ 
+     int timeout_ms = -1;   /* NULL timeval = wait forever */
+@@ -1298,7 +1440,7 @@
+     int r = run_poll(gfd, gev, grev, n, timeout_ms);
+     if (r < 0) return r;
+ 
+-    /* Rewrite the sets to hold only what is ready; the except set never is. */
++    /* Rewrite the sets to hold only what is ready (including exceptfds on error/hangup). */
+     for (uint32_t i = 0; i < 128; i += 4) {
+         if (rd) vm_write32(rd + i, 0);
+         if (wr) vm_write32(wr + i, 0);
+@@ -1314,6 +1456,9 @@
+         if ((gev[i] & SYS_NET_POLLOUT) && (grev[i] & (SYS_NET_POLLOUT | SYS_NET_POLLERR))) {
+             vm_write32(wr + word, vm_read32(wr + word) | bit); count++;
+         }
++        if (ex_want[i] && (grev[i] & (SYS_NET_POLLERR | SYS_NET_POLLHUP | SYS_NET_POLLNVAL))) {
++            vm_write32(ex + word, vm_read32(ex + word) | bit); count++;
++        }
+     }
+     if (net_trace()) {
+         static int last = -1;
+@@ -1386,8 +1531,9 @@
+ 
+ uint32_t sys_net_errno_loc(void)
+ {
+-    if (scratch(&s_errno_ea, 4)) vm_write32(s_errno_ea, (uint32_t)s_errno);
+-    return s_errno_ea;
++    uint32_t ea = thread_errno_ea();
++    if (ea) vm_write32(ea, (uint32_t)t_errno);
++    return ea;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -103,22 +103,30 @@
+ {
+     u32 off = (r->len + align - 1) & ~(align - 1);
+     if (off + size > r->cap) {
+-        while (off + size > r->cap) r->cap = r->cap ? r->cap * 2 : 1024;
+-        r->b = (u8*)realloc(r->b, r->cap);
++        u32 ncap = r->cap ? r->cap : 1024;
++        while (off + size > ncap) ncap *= 2;
++        u8* nb = (u8*)realloc(r->b, ncap);
++        if (!nb) return 0;
++        r->b = nb;
++        r->cap = ncap;
+     }
+     memset(r->b + r->len, 0, off + size - r->len);
+     r->len = off + size;
+     return off;
+ }
+-static void rb_8(rb_t* r, u32 o, u8 v)   { r->b[o] = v; }
+-static void rb_16(rb_t* r, u32 o, u16 v) { r->b[o] = (u8)(v >> 8); r->b[o + 1] = (u8)v; }
++static void rb_8(rb_t* r, u32 o, u8 v)   { if (r->b && o < r->cap) r->b[o] = v; }
++static void rb_16(rb_t* r, u32 o, u16 v) { if (r->b && o + 1 < r->cap) { r->b[o] = (u8)(v >> 8); r->b[o + 1] = (u8)v; } }
+ static void rb_32(rb_t* r, u32 o, u32 v) { rb_16(r, o, (u16)(v >> 16)); rb_16(r, o + 2, (u16)v); }
+ static void rb_64(rb_t* r, u32 o, u64 v) { rb_32(r, o, (u32)(v >> 32)); rb_32(r, o + 4, (u32)v); }
+ static void rb_ptr(rb_t* r, u32 o, u32 target)
+ {
++    if (!r->b) return;
+     if (r->nrel == r->relcap) {
+-        r->relcap = r->relcap ? r->relcap * 2 : 32;
+-        r->rel = (u32*)realloc(r->rel, r->relcap * sizeof(u32));
++        u32 ncap = r->relcap ? r->relcap * 2 : 32;
++        u32* nr = (u32*)realloc(r->rel, ncap * sizeof(u32));
++        if (!nr) return;
++        r->rel = nr;
++        r->relcap = ncap;
+     }
+     r->rel[r->nrel++] = o;
+     rb_32(r, o, target);
+@@ -199,19 +207,25 @@
+ }
+ 
+ /* Keep an image for GetEventData; returns its key. Takes ownership. */
+-static u32 store_event(rb_t* img)
++static u32 store_event_locked(rb_t* img)
+ {
+-    LOCK();
+     u32 key = s_next_key++;
+     int slot = (int)(key % EVENT_RING);
+     rb_free(&s_events[slot].img);
+     s_events[slot].key = key;
+     s_events[slot].img = *img;
+-    UNLOCK();
+     memset(img, 0, sizeof(*img));
+     return key;
+ }
+ 
++static u32 store_event(rb_t* img)
++{
++    LOCK();
++    u32 key = store_event_locked(img);
++    UNLOCK();
++    return key;
++}
++
+ /* A request in flight: who to answer and how. */
+ typedef struct {
+     u16 ctx;
+@@ -615,23 +629,6 @@
+  * Signaling and room events
+  * -----------------------------------------------------------------------*/
+ 
+-static void signal_member(m2_ctx* c, u64 room_id, u16 member, u16 event)
+-{
+-    printf("[sceNpMatching2] -> signaling 0x%04X room %llu member %u\n",
+-           event, (unsigned long long)room_id, member);
+-    /* (ctxId, roomId, memberId, event, errorCode, arg) */
+-    queue_cb(c->sig_cb, ctx_id(c), room_id, member, event, 0, c->sig_arg, 0, 0);
+-}
+-
+-static void room_event(m2_ctx* c, u64 room_id, u16 event, rb_t* img)
+-{
+-    printf("[sceNpMatching2] -> room event 0x%04X room %llu\n",
+-           event, (unsigned long long)room_id);
+-    u32 size = img ? img->len : 0, key = img ? store_event(img) : 0;
+-    /* (ctxId, roomId, event, eventKey, errorCode, dataSize, arg) */
+-    queue_cb(c->room_cb, ctx_id(c), room_id, event, key, 0, size, c->room_arg, 0);
+-}
+-
+ /* "Established" is deferred until after the title has handled JoinRoom /
+  * MemberJoined on at least one CheckCallback pump (Simpsons Arcade and ACV
+  * both register the peer slot during the join callback).
+@@ -670,9 +667,8 @@
+ #endif
+ }
+ 
+-static void establish_later(m2_ctx* c, m2_room* r, u16 member)
++static void establish_later_direct(u16 ctx, u64 room_id, u16 member, const u8 fallback_ip[4], u16 fallback_port)
+ {
+-    if (!c || !r) return;
+     const char* e = getenv("PS3_NP_SIGNALING_DELAY_MS");
+     int explicit_delay = (e != NULL && *e != '\0');
+     long default_delay = np_psnr_is_rpcn() ? 3500 : 1000;
+@@ -680,15 +676,11 @@
+     if (delay < 0) delay = 0;
+ 
+     u8 ip[4] = {0};
+-    u16 port = 0;
+-    m2_member* m = room_member(r, member);
+-    if (m) {
+-        memcpy(ip, m->ip, 4);
+-        port = m->port;
+-    }
++    u16 port = fallback_port;
++    if (fallback_ip) memcpy(ip, fallback_ip, 4);
+     uint8_t ep_ip[4] = {0};
+     uint16_t ep_port = 0;
+-    if (np_psnr_peer_endpoint_in_room(r->id, member, ep_ip, &ep_port)) {
++    if (np_psnr_peer_endpoint_in_room(room_id, member, ep_ip, &ep_port)) {
+         memcpy(ip, ep_ip, 4);
+         port = ep_port;
+     }
+@@ -698,8 +690,8 @@
+     for (int i = 0; i < SIG_PENDING_MAX; i++)
+         if (!s_sig[i].used) {
+             s_sig[i].used = 1;
+-            s_sig[i].ctx = ctx_id(c);
+-            s_sig[i].room = r->id;
++            s_sig[i].ctx = ctx;
++            s_sig[i].room = room_id;
+             s_sig[i].member = member;
+             s_sig[i].added = now;
+             s_sig[i].due = now + (u64)delay;
+@@ -712,14 +704,19 @@
+     UNLOCK();
+ }
+ 
+-static void cancel_signal(u16 ctx, u64 room_id, u16 member)   /* room_id 0 = all rooms, member 0 = all members */
++static void cancel_signal_locked(u16 ctx, u64 room_id, u16 member)
+ {
+-    LOCK();
+     for (int i = 0; i < SIG_PENDING_MAX; i++)
+         if (s_sig[i].used && s_sig[i].ctx == ctx &&
+             (!room_id || s_sig[i].room == room_id) &&
+             (!member || s_sig[i].member == member))
+             s_sig[i].used = 0;
++}
++
++static void cancel_signal(u16 ctx, u64 room_id, u16 member)   /* room_id 0 = all rooms, member 0 = all members */
++{
++    LOCK();
++    cancel_signal_locked(ctx, room_id, member);
+     UNLOCK();
+ }
+ 
+@@ -830,40 +827,80 @@
+             UNLOCK();
+         }
+         if (!due) continue;
++        u32 sig_cb = 0, sig_arg = 0;
++        int fire = 0;
++        LOCK();
+         m2_ctx* c = ctx_get(ctx);
+         m2_room* r = c ? ctx_find_room(c, room) : NULL;
+-        if (r && room_member(r, member))
+-            signal_member(c, room, member, SIG_EV_Established);
++        if (r && room_member(r, member)) {
++            sig_cb = c->sig_cb;
++            sig_arg = c->sig_arg;
++            fire = 1;
++        }
++        UNLOCK();
++        if (fire) {
++            printf("[sceNpMatching2] -> signaling 0x%04X room %llu member %u\n",
++                   SIG_EV_Established, (unsigned long long)room, member);
++            queue_cb(sig_cb, ctx, room, member, SIG_EV_Established, 0, sig_arg, 0, 0);
++        }
+     }
+ }
+ 
+ /* SceNpMatching2RoomMemberUpdateInfo { u32 member; u8 eventCause; u8 pad[3];
+  * PresenceOptionData optData (20) }                                       28 bytes */
+-static void member_event(m2_ctx* c, m2_room* r, const m2_member* m, u16 event, u8 cause)
++static void build_member_event_img(rb_t* img, const m2_room* r, const m2_member* m, u8 cause)
+ {
+-    rb_t img = {0};
+-    u32 o = rb_alloc(&img, 28, 8);
+-    rb_ptr(&img, o, rb_member(&img, r, m));
+-    rb_8(&img, o + 4, cause);
+-    room_event(c, r->id, event, &img);
++    memset(img, 0, sizeof(*img));
++    u32 o = rb_alloc(img, 28, 8);
++    rb_ptr(img, o, rb_member(img, r, m));
++    rb_8(img, o + 4, cause);
+ }
+ 
+-/* Leaving a single room, by choice or not: only that room's connections go down. */
+-static void room_gone(m2_ctx* c, m2_room* r)
++/* Snapshot & mark room gone under LOCK(); caller delivers SIG_EV_Dead callbacks
++ * and np_psnr_peer_left() after UNLOCK(). */
++typedef struct {
++    u64 room_id;
++    u16 ctx;
++    u32 sig_cb, sig_arg;
++    u16 dead_members[MEMBER_MAX];
++    int n_dead;
++    u32 drop_users[MEMBER_MAX];
++    int n_drop;
++} room_gone_plan;
++
++static void room_gone_locked(m2_ctx* c, m2_room* r, room_gone_plan* plan)
+ {
++    memset(plan, 0, sizeof(*plan));
+     if (!c || !r || !r->in) return;
+-    u64 rid = r->id;
+-    cancel_signal(ctx_id(c), rid, 0);
+-    for (int i = 0; i < r->n; i++)
++    plan->room_id = r->id;
++    plan->ctx = ctx_id(c);
++    plan->sig_cb = c->sig_cb;
++    plan->sig_arg = c->sig_arg;
++    cancel_signal_locked(plan->ctx, r->id, 0);
++    for (int i = 0; i < r->n; i++) {
+         if (r->m[i].id != r->me) {
+-            signal_member(c, rid, r->m[i].id, SIG_EV_Dead);
+-            if (!ctx_has_peer_user(c, r->m[i].user, r)) {
+-                np_psnr_peer_left(r->m[i].user);   /* only drop if not still in another concurrent room */
++            if (plan->n_dead < MEMBER_MAX) plan->dead_members[plan->n_dead++] = r->m[i].id;
++            if (!ctx_has_peer_user(c, r->m[i].user, r) && plan->n_drop < MEMBER_MAX) {
++                plan->drop_users[plan->n_drop++] = r->m[i].user;
+             }
+         }
++    }
+     r->in = 0;
+ }
+ 
++static void room_gone_finish(const room_gone_plan* plan)
++{
++    for (int i = 0; i < plan->n_dead; i++) {
++        printf("[sceNpMatching2] -> signaling 0x%04X room %llu member %u\n",
++               SIG_EV_Dead, (unsigned long long)plan->room_id, plan->dead_members[i]);
++        queue_cb(plan->sig_cb, plan->ctx, plan->room_id, plan->dead_members[i],
++                 SIG_EV_Dead, 0, plan->sig_arg, 0, 0);
++    }
++    for (int i = 0; i < plan->n_drop; i++) {
++        np_psnr_peer_left(plan->drop_users[i]);
++    }
++}
++
+ /* SceNpMatching2RoomDataInternalUpdateInfo                                36 bytes
+  *   0 newRoomDataInternal | 4 newFlagAttr* | 8 prevFlagAttr* | 12/16 password masks
+  *   20 newRoomGroup | 24 num | 28 newRoomBinAttrInternal (ptr to ptrs) | 32 num
+@@ -871,107 +908,144 @@
+  * Arcade's host writes its slot map with SetRoomDataInternal as a player
+  * joins, and assigns the newcomer a transport channel when its own update
+  * event comes back. psnr pushes to the others; the writer's is raised here. */
+-static void internal_updated(m2_ctx* c, m2_room* r, int flags_changed, u32 prev_flags, int bins_changed)
++static void build_internal_updated_img(rb_t* img, const m2_room* r, int flags_changed, u32 prev_flags, int bins_changed)
+ {
+-    if (!c || !r) return;
+-    rb_t img = {0};
+-    u32 o = rb_alloc(&img, 36, 8);
+-    rb_ptr(&img, o, rb_room_internal(&img, r));
++    memset(img, 0, sizeof(*img));
++    u32 o = rb_alloc(img, 36, 8);
++    rb_ptr(img, o, rb_room_internal(img, r));
+     if (flags_changed) {
+-        u32 f = rb_alloc(&img, 8, 4);
+-        rb_32(&img, f, r->flags);
+-        rb_32(&img, f + 4, prev_flags);
+-        rb_ptr(&img, o + 4, f);
+-        rb_ptr(&img, o + 8, f + 4);
++        u32 f = rb_alloc(img, 8, 4);
++        rb_32(img, f, r->flags);
++        rb_32(img, f + 4, prev_flags);
++        rb_ptr(img, o + 4, f);
++        rb_ptr(img, o + 8, f + 4);
+     }
+     if (bins_changed) {
+-        u32 n, arr = rb_room_bin_attrs_internal(&img, &r->in_attrs, now_usec(), r->owner, &n);
++        u32 n, arr = rb_room_bin_attrs_internal(img, &r->in_attrs, now_usec(), r->owner, &n);
+         if (n) {
+-            u32 pp = rb_alloc(&img, n * 4, 4);
+-            for (u32 i = 0; i < n; i++) rb_ptr(&img, pp + i * 4, arr + i * 24);
+-            rb_ptr(&img, o + 28, pp);
++            u32 pp = rb_alloc(img, n * 4, 4);
++            for (u32 i = 0; i < n; i++) rb_ptr(img, pp + i * 4, arr + i * 24);
++            rb_ptr(img, o + 28, pp);
+         }
+-        rb_32(&img, o + 32, n);
++        rb_32(img, o + 32, n);
+     }
+-    room_event(c, r->id, ROOM_EV_UpdatedRoomDataInternal, &img);
+ }
+ 
+ static void on_push(const psnr_msg* m)
+ {
+     if (m->len < 8) return;
+     u64 room_id = psnr_get64(m->data);
+-    m2_room* r = NULL;
++    const u8 *p = m->data + 8, *end = m->data + m->len;
++
++    /* All room/context reads and mutations happen strictly under LOCK();
++     * callbacks, signaling timers, and np_psnr_peer_left run after UNLOCK(). */
++    u16 cid = 0;
++    u32 room_cb = 0, room_arg = 0, msg_cb = 0, msg_arg = 0, sig_cb = 0, sig_arg = 0;
++    u64 rid = 0;
++
+     LOCK();
++    m2_room* r = NULL;
+     m2_ctx* c = ctx_for_room(room_id, &r);
+-    UNLOCK();
+-    if (!c || !r) return;
+-    const u8 *p = m->data + 8, *end = m->data + m->len;
++    if (!c || !r) { UNLOCK(); return; }
++    cid = ctx_id(c);
++    room_cb = c->room_cb; room_arg = c->room_arg;
++    msg_cb = c->msg_cb;   msg_arg = c->msg_arg;
++    sig_cb = c->sig_cb;   sig_arg = c->sig_arg;
++    rid = r->id;
+ 
+     switch (m->type) {
+     case PSNR_MEMBER_JOINED: {
+         int owner;
+-        if (r->n >= MEMBER_MAX || !parse_member(&r->m[r->n], p, end, &owner)) return;
++        if (r->n >= MEMBER_MAX || !parse_member(&r->m[r->n], p, end, &owner)) { UNLOCK(); return; }
+         m2_member* nm = &r->m[r->n++];
++        u16 new_mid = nm->id;
++        u8 new_ip[4]; memcpy(new_ip, nm->ip, 4);
++        u16 new_port = nm->port;
++        char new_oid[17]; memcpy(new_oid, nm->online_id, 17);
++        rb_t img = {0};
++        build_member_event_img(&img, r, nm, 0);
++        u32 size = img.len, key = store_event_locked(&img);
++        UNLOCK();
+         printf("[sceNpMatching2] room %llu: %s joined as member %u\n",
+-               (unsigned long long)r->id, nm->online_id, nm->id);
+-        member_event(c, r, nm, ROOM_EV_MemberJoined, 0);
+-        establish_later(c, r, nm->id);
+-        break;
++               (unsigned long long)rid, new_oid, new_mid);
++        printf("[sceNpMatching2] -> room event 0x%04X room %llu\n",
++               ROOM_EV_MemberJoined, (unsigned long long)rid);
++        queue_cb(room_cb, cid, rid, ROOM_EV_MemberJoined, key, 0, size, room_arg, 0);
++        establish_later_direct(cid, rid, new_mid, new_ip, new_port);
++        return;
+     }
+     case PSNR_MEMBER_LEFT: {
+-        if (end - p < 4) return;
++        if (end - p < 4) { UNLOCK(); return; }
+         u16 gone = psnr_get16(p), owner = psnr_get16(p + 2);
+         m2_member* gm = room_member(r, gone);
+-        if (!gm) return;
+-        printf("[sceNpMatching2] room %llu: %s left\n", (unsigned long long)r->id, gm->online_id);
+-        cancel_signal(ctx_id(c), r->id, gone);
+-        signal_member(c, r->id, gone, SIG_EV_Dead);
+-        if (!ctx_has_peer_user(c, gm->user, r)) {
+-            np_psnr_peer_left(gm->user);
+-        }
+-        member_event(c, r, gm, ROOM_EV_MemberLeft, CAUSE_LEAVE_ACTION);
++        if (!gm) { UNLOCK(); return; }
++        char gone_oid[17]; memcpy(gone_oid, gm->online_id, 17);
++        u32 gone_user = gm->user;
++        int drop_peer = !ctx_has_peer_user(c, gone_user, r);
++        cancel_signal_locked(cid, rid, gone);
++        rb_t img = {0};
++        build_member_event_img(&img, r, gm, CAUSE_LEAVE_ACTION);
++        u32 size = img.len, key = store_event_locked(&img);
+         *gm = r->m[--r->n];
+-        /* When ownership transfers (e.g. RPCN or ROOM_FLAG_OWNER_AUTO_GRANT rooms
+-         * such as ACV Team Sessions), update r->owner and emit ROOM_EV_RoomOwnerChanged
+-         * (0x1105) so remaining members promote the new host instead of timing out. */
++
++        int emit_owner = 0;
++        u32 owner_key = 0, owner_size = 0;
+         if (owner != 0 && owner != r->owner) {
+             u16 prev_owner = r->owner;
+-            printf("[sceNpMatching2] room %llu: member %u is the owner now\n",
+-                   (unsigned long long)r->id, owner);
+             r->owner = owner;
+             if ((r->flags & ROOM_FLAG_OWNER_AUTO_GRANT) || np_psnr_is_rpcn()) {
+-                /* SceNpMatching2RoomOwnerUpdateInfo {
+-                 *   u16 prevOwner; u16 newOwner; u8 eventCause; u8 pad[3];
+-                 *   u32 roomPassword (NULL); PresenceOptionData optData (20); } 32 bytes */
+-                rb_t img = {0};
+-                u32 o = rb_alloc(&img, 32, 4);
+-                rb_16(&img, o + 0, prev_owner);
+-                rb_16(&img, o + 2, owner);
+-                rb_8(&img, o + 4, CAUSE_LEAVE_ACTION);
+-                room_event(c, r->id, ROOM_EV_RoomOwnerChanged, &img);
++                rb_t oimg = {0};
++                u32 o = rb_alloc(&oimg, 32, 4);
++                rb_16(&oimg, o + 0, prev_owner);
++                rb_16(&oimg, o + 2, owner);
++                rb_8(&oimg, o + 4, CAUSE_LEAVE_ACTION);
++                owner_size = oimg.len;
++                owner_key = store_event_locked(&oimg);
++                emit_owner = 1;
+             }
+         }
+-        break;
++        UNLOCK();
++
++        printf("[sceNpMatching2] room %llu: %s left\n", (unsigned long long)rid, gone_oid);
++        printf("[sceNpMatching2] -> signaling 0x%04X room %llu member %u\n",
++               SIG_EV_Dead, (unsigned long long)rid, gone);
++        queue_cb(sig_cb, cid, rid, gone, SIG_EV_Dead, 0, sig_arg, 0, 0);
++        if (drop_peer) np_psnr_peer_left(gone_user);
++        printf("[sceNpMatching2] -> room event 0x%04X room %llu\n",
++               ROOM_EV_MemberLeft, (unsigned long long)rid);
++        queue_cb(room_cb, cid, rid, ROOM_EV_MemberLeft, key, 0, size, room_arg, 0);
++        if (emit_owner) {
++            printf("[sceNpMatching2] room %llu: member %u is the owner now\n",
++                   (unsigned long long)rid, owner);
++            printf("[sceNpMatching2] -> room event 0x%04X room %llu\n",
++                   ROOM_EV_RoomOwnerChanged, (unsigned long long)rid);
++            queue_cb(room_cb, cid, rid, ROOM_EV_RoomOwnerChanged, owner_key, 0, owner_size, room_arg, 0);
++        }
++        return;
+     }
+     case PSNR_ROOM_DATA: {
+-        if (end - p < 3) return;
++        if (end - p < 3) { UNLOCK(); return; }
+         u8 which = p[0];
+         u16 l = psnr_get16(p + 1);
+-        if (p + 3 + l > end) return;
++        if (p + 3 + l > end) { UNLOCK(); return; }
+         u32 prev_flags = r->flags;
+-        if (which == 0) { attrs_unpack(&r->ext, p + 3, l); return; }   /* external: no event */
++        if (which == 0) { attrs_unpack(&r->ext, p + 3, l); UNLOCK(); return; }   /* external: no event */
+         if (which == 1) attrs_unpack(&r->in_attrs, p + 3, l);
+         if (which == 2 && l == 4) r->flags = psnr_get32(p + 3);
+-        internal_updated(c, r, which == 2, prev_flags, which == 1);
+-        break;
++        rb_t img = {0};
++        build_internal_updated_img(&img, r, which == 2, prev_flags, which == 1);
++        u32 size = img.len, key = store_event_locked(&img);
++        UNLOCK();
++        printf("[sceNpMatching2] -> room event 0x%04X room %llu\n",
++               ROOM_EV_UpdatedRoomDataInternal, (unsigned long long)rid);
++        queue_cb(room_cb, cid, rid, ROOM_EV_UpdatedRoomDataInternal, key, 0, size, room_arg, 0);
++        return;
+     }
+     case PSNR_ROOM_MSG: {
+-        if (end - p < 6) return;
++        if (end - p < 6) { UNLOCK(); return; }
+         u16 from = psnr_get16(p), to = psnr_get16(p + 2), l = psnr_get16(p + 4);
+-        if (p + 6 + l > end) return;
++        if (p + 6 + l > end) { UNLOCK(); return; }
+         m2_member* src = room_member(r, from);
+-        /* SceNpMatching2RoomMessageInfo { u8 filtered; u8 castType; u8 pad[2];
+-         * u32 dst; u32 srcMember (UserInfo2); u32 msg; u32 msgLen }        20 bytes */
+         rb_t img = {0};
+         u32 o = rb_alloc(&img, 20, 4);
+         rb_8(&img, o + 1, to ? CAST_UNICAST : CAST_BROADCAST);
+@@ -982,26 +1056,32 @@
+         rb_userinfo(&img, ui, src ? src->online_id : "");
+         rb_ptr(&img, o + 8, ui);
+         u32 msg = rb_alloc(&img, l ? l : 1, 4);
+-        memcpy(img.b + msg, p + 6, l);
++        if (img.b && l) memcpy(img.b + msg, p + 6, l);
+         rb_ptr(&img, o + 12, msg);
+         rb_32(&img, o + 16, l);
+-        u32 size = img.len, key = store_event(&img);
++        u32 size = img.len, key = store_event_locked(&img);
++        UNLOCK();
+         /* (ctxId, roomId, srcMemberId, event, eventKey, errorCode, dataSize, arg) */
+-        queue_cb(c->msg_cb, ctx_id(c), r->id, from, ROOM_MSG_EV_Message, key, 0, size, c->msg_arg);
+-        break;
++        queue_cb(msg_cb, cid, rid, from, ROOM_MSG_EV_Message, key, 0, size, msg_arg);
++        return;
+     }
+     case PSNR_KICKED: {
+-        /* SceNpMatching2RoomUpdateInfo { u8 cause; pad[3]; s32 errorCode; optData }  28 bytes */
+-        u64 rid = r->id;
+         rb_t img = {0};
+         u32 o = rb_alloc(&img, 28, 4);
+         rb_8(&img, o, CAUSE_KICKOUT_ACTION);
+-        room_gone(c, r);
+-        room_event(c, rid, ROOM_EV_Kickedout, &img);
+-        break;
++        room_gone_plan plan;
++        room_gone_locked(c, r, &plan);
++        u32 size = img.len, key = store_event_locked(&img);
++        UNLOCK();
++        room_gone_finish(&plan);
++        printf("[sceNpMatching2] -> room event 0x%04X room %llu\n",
++               ROOM_EV_Kickedout, (unsigned long long)rid);
++        queue_cb(room_cb, cid, rid, ROOM_EV_Kickedout, key, 0, size, room_arg, 0);
++        return;
+     }
+     default:
+-        break;
++        UNLOCK();
++        return;
+     }
+ }
+ 
+@@ -1440,36 +1520,70 @@
+ static void on_joined(void* user, const psnr_msg* m)
+ {
+     m2_op* op = (m2_op*)user;
+-    m2_ctx* c = ctx_get(op->ctx);
+     m2_room* tmp = (m2_room*)calloc(1, sizeof(m2_room));
+-    if (!c || !tmp || m->type != PSNR_ROOM_JOINED || parse_joined(tmp, m) != 0) {
++    if (!tmp || m->type != PSNR_ROOM_JOINED || parse_joined(tmp, m) != 0) {
+         free(tmp);
+-        answer(op, c ? psnr_error_to_m2(m) : (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND, NULL);
++        LOCK();
++        int has_ctx = (ctx_get(op->ctx) != NULL);
++        UNLOCK();
++        answer(op, has_ctx ? psnr_error_to_m2(m) : (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND, NULL);
+         free(op);
+         return;
+     }
++    u32 wid = op->world_id ? op->world_id : np_psnr_world_id();
++    tmp->world_id = wid ? wid : WORLD_ID;
++
++    struct { u16 id; u8 ip[4]; u16 port; } peers[MEMBER_MAX];
++    int n_peers = 0;
++    u64 rid = tmp->id;
++    u16 me = tmp->me;
++    int rn = tmp->n;
++    u8 rmax = tmp->max;
++    u32 rflags = tmp->flags;
++    rb_t img = {0};
++    int ctx_ok = 0, alloc_ok = 0;
++
+     LOCK();
+-    m2_room* r = ctx_alloc_room(c, tmp->id);
+-    if (r) *r = *tmp;
++    m2_ctx* c = ctx_get(op->ctx);
++    if (c) {
++        ctx_ok = 1;
++        m2_room* r = ctx_alloc_room(c, tmp->id);
++        if (r) {
++            alloc_ok = 1;
++            *r = *tmp;
++            u32 o = rb_alloc(&img, 4, 8);
++            rb_ptr(&img, o, rb_room_internal(&img, r));
++            for (int i = 0; i < r->n && n_peers < MEMBER_MAX; i++) {
++                if (r->m[i].id != r->me) {
++                    peers[n_peers].id = r->m[i].id;
++                    memcpy(peers[n_peers].ip, r->m[i].ip, 4);
++                    peers[n_peers].port = r->m[i].port;
++                    n_peers++;
++                }
++            }
++        }
++    }
+     UNLOCK();
+     free(tmp);
+-    if (!r) {
++    if (!ctx_ok) {
++        rb_free(&img);
++        answer(op, (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND, NULL);
++        free(op);
++        return;
++    }
++    if (!alloc_ok) {
++        rb_free(&img);
+         answer(op, (s32)SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY, NULL);
+         free(op);
+         return;
+     }
+-    u32 wid = op->world_id ? op->world_id : np_psnr_world_id();
+-    r->world_id = wid ? wid : WORLD_ID;
+     printf("[sceNpMatching2] %s room %llu as member %u (%d/%u, flags 0x%08X)\n",
+            op->event == EV_CreateJoinRoom ? "created" : "joined",
+-           (unsigned long long)r->id, r->me, r->n, r->max, r->flags);
+-    rb_t img = {0};
+-    u32 o = rb_alloc(&img, 4, 8);
+-    rb_ptr(&img, o, rb_room_internal(&img, r));
++           (unsigned long long)rid, me, rn, rmax, rflags);
+     answer(op, 0, &img);
+     /* Mesh signaling: everyone already here is reachable now. */
+-    for (int i = 0; i < r->n; i++)
+-        if (r->m[i].id != r->me) establish_later(c, r, r->m[i].id);
++    for (int i = 0; i < n_peers; i++)
++        establish_later_direct(op->ctx, rid, peers[i].id, peers[i].ip, peers[i].port);
+     free(op);
+ }
+ 
+@@ -1549,23 +1663,56 @@
+ static void on_done(void* user, const psnr_msg* m)
+ {
+     m2_op* op = (m2_op*)user;
+-    m2_ctx* c = ctx_get(op->ctx);
+     s32 err = m->type == PSNR_OK ? 0 : psnr_error_to_m2(m);
+     rb_t img = {0};
+-    if (op->event == EV_LeaveRoom && c) {
+-        /* If the room already disappeared on the server while leaving, finish cleanly. */
++    room_gone_plan plan;
++    memset(&plan, 0, sizeof(plan));
++    int has_plan = 0;
++
++    if (op->event == EV_LeaveRoom) {
+         if (err == (s32)SCE_NP_MATCHING2_SERVER_ERROR_NO_SUCH_ROOM) err = 0;
+-        m2_room* r = ctx_find_room(c, op->room_id);
+-        u64 rid = op->room_id ? op->room_id : (r ? r->id : 0);
+-        /* SceNpMatching2LeaveRoomResponse { u64 roomId } */
+-        u32 o = rb_alloc(&img, 8, 8);
+-        rb_64(&img, o, rid);
+-        if (r) room_gone(c, r);
++        LOCK();
++        m2_ctx* c = ctx_get(op->ctx);
++        if (c) {
++            m2_room* r = ctx_find_room(c, op->room_id);
++            u64 rid = op->room_id ? op->room_id : (r ? r->id : 0);
++            /* SceNpMatching2LeaveRoomResponse { u64 roomId } */
++            u32 o = rb_alloc(&img, 8, 8);
++            rb_64(&img, o, rid);
++            if (r) {
++                room_gone_locked(c, r, &plan);
++                has_plan = 1;
++            }
++        }
++        UNLOCK();
++        if (has_plan) room_gone_finish(&plan);
+     }
+     answer(op, err, img.len ? &img : NULL);
+-    if (op->event == EV_SetRoomDataInternal && !err && c) {
+-        m2_room* r = ctx_find_room(c, op->room_id);
+-        if (r) internal_updated(c, r, op->flags_changed, op->prev_flags, op->bins_changed);
++    if (op->event == EV_SetRoomDataInternal && !err) {
++        u16 cid = 0;
++        u32 room_cb = 0, room_arg = 0, ukey = 0, usize = 0;
++        u64 urid = 0;
++        int emit_upd = 0;
++        LOCK();
++        m2_ctx* c = ctx_get(op->ctx);
++        m2_room* r = c ? ctx_find_room(c, op->room_id) : NULL;
++        if (c && r) {
++            rb_t uimg = {0};
++            build_internal_updated_img(&uimg, r, op->flags_changed, op->prev_flags, op->bins_changed);
++            usize = uimg.len;
++            ukey = store_event_locked(&uimg);
++            cid = ctx_id(c);
++            urid = r->id;
++            room_cb = c->room_cb;
++            room_arg = c->room_arg;
++            emit_upd = 1;
++        }
++        UNLOCK();
++        if (emit_upd) {
++            printf("[sceNpMatching2] -> room event 0x%04X room %llu\n",
++                   ROOM_EV_UpdatedRoomDataInternal, (unsigned long long)urid);
++            queue_cb(room_cb, cid, urid, ROOM_EV_UpdatedRoomDataInternal, ukey, 0, usize, room_arg, 0);
++        }
+     }
+     rb_free(&img);
+     free(op);
+@@ -1593,11 +1740,14 @@
+      * fails synchronously with SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND (0x80022335).
+      * Titles (including ACV Ps3NpSessionLight QuickJoin -> CreateRoom fallback)
+      * check explicitly for 0x80022335 to proceed without a server round-trip. */
++    LOCK();
+     m2_room* r = ctx_find_room(c, rid);
+     if (!r) {
++        UNLOCK();
+         return (s32)SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND;
+     }
+     rid = r->id;
++    UNLOCK();
+     u8 body[8];
+     psnr_put64(body, rid);
+     return send_simple(c, ctxId, EV_LeaveRoom, opt, reqId, PSNR_LEAVE_ROOM, body, 8, rid);
+@@ -1629,16 +1779,23 @@
+ {
+     REQUIRE_STARTED(c, ctxId);
+     if (!req) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+-    m2_room* r = ctx_find_room(c, vm_read64(req));
+-    if (!r) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+     u8* body = (u8*)malloc(ATTR_MAX * (BIN_MAX + 8) + 16);
++    if (!body) return (s32)SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY;
++    u64 rid = 0;
++    u32 body_len = 0;
++    LOCK();
++    m2_room* r = ctx_find_room(c, vm_read64(req));
++    if (!r) { UNLOCK(); free(body); return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT; }
++    rid = r->id;
+     attrs_read_int(&r->ext, vm_read32(req + 8), vm_read32(req + 12));
+     attrs_read_bin(&r->ext, vm_read32(req + 16), vm_read32(req + 20));
+     attrs_read_bin(&r->ext, vm_read32(req + 24), vm_read32(req + 28));
+-    u8* p = psnr_put64(body, r->id);
++    u8* p = psnr_put64(body, rid);
+     *p++ = 0;
+     u32 l = attrs_pack(&r->ext, p + 2); psnr_put16(p, (u16)l); p += 2 + l;
+-    s32 res = send_simple(c, ctxId, EV_SetRoomDataExternal, opt, reqId, PSNR_SET_ROOM_DATA, body, (u32)(p - body), r->id);
++    body_len = (u32)(p - body);
++    UNLOCK();
++    s32 res = send_simple(c, ctxId, EV_SetRoomDataExternal, opt, reqId, PSNR_SET_ROOM_DATA, body, body_len, rid);
+     free(body);
+     return res;
+ }
+@@ -1650,31 +1807,48 @@
+ {
+     REQUIRE_STARTED(c, ctxId);
+     if (!req) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+-    m2_room* r = ctx_find_room(c, vm_read64(req));
+-    if (!r) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+     u8* body = (u8*)malloc(ATTR_MAX * (BIN_MAX + 8) + 16);
++    if (!body) return (s32)SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY;
+     u32 filter = vm_read32(req + 8), attr = vm_read32(req + 12);
+     u32 bins = vm_read32(req + 16), nbins = vm_read32(req + 20);
+-    u32 prev_flags = r->flags;
++    u8 flag_body[16];
++    u32 flag_body_len = 0;
++    u32 prev_flags = 0, new_flags = 0;
++    u64 rid = 0;
++    u32 body_len = 0;
++
++    LOCK();
++    m2_room* r = ctx_find_room(c, vm_read64(req));
++    if (!r) { UNLOCK(); free(body); return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT; }
++    rid = r->id;
++    prev_flags = r->flags;
+     if (filter) {
+         r->flags = (r->flags & ~filter) | (attr & filter);
+-        u8* p = psnr_put64(body, r->id);
+-        *p++ = 2;
+-        p = psnr_put16(p, 4);
+-        p = psnr_put32(p, r->flags);
+-        np_psnr_request(PSNR_SET_ROOM_DATA, body, (u32)(p - body), NULL, NULL);
++        new_flags = r->flags;
++        u8* fp = psnr_put64(flag_body, rid);
++        *fp++ = 2;
++        fp = psnr_put16(fp, 4);
++        fp = psnr_put32(fp, new_flags);
++        flag_body_len = (u32)(fp - flag_body);
++    } else {
++        new_flags = r->flags;
+     }
+     attrs_read_bin(&r->in_attrs, bins, nbins);
+-    u8* p = psnr_put64(body, r->id);
++    u8* p = psnr_put64(body, rid);
+     *p++ = 1;
+     u32 l = attrs_pack(&r->in_attrs, p + 2); psnr_put16(p, (u16)l); p += 2 + l;
++    body_len = (u32)(p - body);
++    UNLOCK();
++
++    if (flag_body_len)
++        np_psnr_request(PSNR_SET_ROOM_DATA, flag_body, flag_body_len, NULL, NULL);
+     m2_op* op = op_new(c, ctxId, EV_SetRoomDataInternal, opt, reqId);
+-    op->room_id = r->id;
++    op->room_id = rid;
+     op->prev_flags = prev_flags;
+-    op->flags_changed = filter && r->flags != prev_flags;
++    op->flags_changed = filter && new_flags != prev_flags;
+     op->bins_changed = nbins != 0;
+     s32 res = CELL_OK;
+-    if (!np_psnr_request(PSNR_SET_ROOM_DATA, body, (u32)(p - body), on_done, op)) {
++    if (!np_psnr_request(PSNR_SET_ROOM_DATA, body, body_len, on_done, op)) {
+         free(op);
+         res = (s32)SCE_NP_MATCHING2_ERROR_NOT_CONNECTED;
+     }
+@@ -1780,24 +1954,51 @@
+ s32 sceNpMatching2SignalingGetConnectionStatus(u16 ctxId, u64 roomId, u16 memberId,
+                                                u32 connStatus, u32 peerAddr, u32 peerPort)
+ {
++    int found = 0;
++    u64 rid = 0;
++    u16 mid = 0;
++    u8 ip[4] = {0};
++    u16 port = 0;
++    char oid[17] = {0};
++
++    LOCK();
+     m2_ctx* c = ctx_get(ctxId);
+-    if (!c) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
++    if (!c) { UNLOCK(); return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND; }
+     m2_room* r = ctx_find_room(c, roomId);
+     m2_member* m = r ? room_member(r, memberId) : NULL;
+     if (m) {
++        found = 1;
++        rid = r->id;
++        mid = m->id;
++        memcpy(ip, m->ip, 4);
++        port = m->port;
++        memcpy(oid, m->online_id, sizeof(oid));
++    }
++    UNLOCK();
++
++    if (found) {
+         uint8_t ep_ip[4] = {0};
+         uint16_t ep_port = 0;
+-        if (np_psnr_freeze_peer_endpoint(r->id, m->id, ep_ip, &ep_port)) {
+-            memcpy(m->ip, ep_ip, 4);
+-            m->port = ep_port;
++        if (np_psnr_freeze_peer_endpoint(rid, mid, ep_ip, &ep_port)) {
++            memcpy(ip, ep_ip, 4);
++            port = ep_port;
++            LOCK();
++            m2_ctx* c2 = ctx_get(ctxId);
++            m2_room* r2 = c2 ? ctx_find_room(c2, rid) : NULL;
++            m2_member* m2 = r2 ? room_member(r2, mid) : NULL;
++            if (m2) {
++                memcpy(m2->ip, ep_ip, 4);
++                m2->port = ep_port;
++            }
++            UNLOCK();
+         }
+     }
+-    if (connStatus) vm_write32(connStatus, m ? SIG_CONN_ACTIVE : SIG_CONN_INACTIVE);
+-    if (peerAddr) memcpy(vm_ptr8(peerAddr), m ? m->ip : (const u8*)"\0\0\0\0", 4);
+-    if (peerPort) vm_write16(peerPort, m ? m->port : 0);
+-    if (m) printf("[sceNpMatching2] signaling: room %llu member %u (%s) at %u.%u.%u.%u:%u\n",
+-                  (unsigned long long)r->id, memberId,
+-                  m->online_id, m->ip[0], m->ip[1], m->ip[2], m->ip[3], m->port);
++    if (connStatus) vm_write32(connStatus, found ? SIG_CONN_ACTIVE : SIG_CONN_INACTIVE);
++    if (peerAddr) memcpy(vm_ptr8(peerAddr), found ? ip : (const u8*)"\0\0\0\0", 4);
++    if (peerPort) vm_write16(peerPort, found ? port : 0);
++    if (found) printf("[sceNpMatching2] signaling: room %llu member %u (%s) at %u.%u.%u.%u:%u\n",
++                      (unsigned long long)rid, memberId,
++                      oid, ip[0], ip[1], ip[2], ip[3], port);
+     return CELL_OK;
+ }
+ 
+@@ -1807,12 +2008,20 @@
+ {
+     REQUIRE_STARTED(c, ctxId);
+     u64 rid = req ? vm_read64(req) : 0;
++    u32 world_id = WORLD_ID;
++    u64 out_rid = rid;
++    LOCK();
+     m2_room* r = ctx_find_room(c, rid);
++    if (r) {
++        if (r->world_id) world_id = r->world_id;
++        if (!out_rid) out_rid = r->id;
++    }
++    UNLOCK();
+     rb_t img = {0};
+     u32 o = rb_alloc(&img, 24, 8);
+     rb_16(&img, o, SERVER_ID);
+-    rb_32(&img, o + 4, (r && r->world_id) ? r->world_id : WORLD_ID);
+-    rb_64(&img, o + 8, rid ? rid : (r ? r->id : 0));
++    rb_32(&img, o + 4, world_id);
++    rb_64(&img, o + 8, out_rid);
+     rb_32(&img, o + 16, 30000);   /* ponytail: a nominal 30 ms; measure over the P2P socket if a title shows it */
+     return answer_now(op_new(c, ctxId, EV_SignalingGetPingInfo, opt, reqId), 0, &img);
+ }
+--- a/libs/network/ps3_tls.c
++++ b/libs/network/ps3_tls.c
+@@ -198,8 +198,19 @@
+     WSAPOLLFD pf = {s, (SHORT)(write ? POLLOUT : POLLIN), 0};
+     return WSAPoll(&pf, 1, ms) > 0;
+ #else
+-    struct pollfd pf = {s, (short)(write ? POLLOUT : POLLIN), 0};
+-    return poll(&pf, 1, ms) > 0;
++    unsigned long long end = (ms >= 0) ? (tls_now_ms() + (unsigned long long)ms) : 0;
++    for (;;) {
++        int rem = ms;
++        if (ms >= 0) {
++            unsigned long long now = tls_now_ms();
++            if (now >= end) return 0;
++            rem = (int)(end - now);
++        }
++        struct pollfd pf = {s, (short)(write ? POLLOUT : POLLIN), 0};
++        int r = poll(&pf, 1, rem);
++        if (r < 0 && errno == EINTR) continue;
++        return r > 0;
++    }
+ #endif
+ }
+ 
+--- a/libs/network/rpcn/rpcn.c
++++ b/libs/network/rpcn/rpcn.c
+@@ -319,13 +319,17 @@
+     if (len > RPCN_MAX_PACKET_SIZE - RPCN_HEADER_SIZE) return 0;
+     uint32_t total = RPCN_HEADER_SIZE + len;
+     uint64_t id = c->next_id++;
+-    uint8_t hdr[RPCN_HEADER_SIZE];
+-    hdr[0] = RPCN_PKT_REQUEST;
+-    rpcn_put16(hdr + 1, cmd);
+-    rpcn_put32(hdr + 3, total);
+-    rpcn_put64(hdr + 7, id);
+-    if (ps3_tls_send_all(c->tls, hdr, sizeof(hdr), 4000) != 0) return 0;
+-    if (len && body && ps3_tls_send_all(c->tls, body, len, 4000) != 0) return 0;
++    uint8_t small[2048];
++    uint8_t* frame = (total <= sizeof(small)) ? small : (uint8_t*)malloc(total);
++    if (!frame) return 0;
++    frame[0] = RPCN_PKT_REQUEST;
++    rpcn_put16(frame + 1, cmd);
++    rpcn_put32(frame + 3, total);
++    rpcn_put64(frame + 7, id);
++    if (len && body) memcpy(frame + RPCN_HEADER_SIZE, body, len);
++    int rc = ps3_tls_send_all(c->tls, frame, total, 4000);
++    if (frame != small) free(frame);
++    if (rc != 0) return 0;
+     return id;
+ }
+ 
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -1240,17 +1240,21 @@
+ 
+ const char* np_rpcn_online_id(void)
+ {
+-    static char s_ret[17] = "";
++#if defined(_MSC_VER)
++    static __declspec(thread) char t_ret[17] = "";
++#else
++    static __thread char t_ret[17] = "";
++#endif
+     RLOCK();
+     if (s_self_npid[0]) {
+-        memcpy(s_ret, s_self_npid, sizeof(s_ret));
++        memcpy(t_ret, s_self_npid, sizeof(t_ret));
+         RUNLOCK();
+-        return s_ret;
++        return t_ret;
+     }
+     if (s_cred_set && s_cred_user[0]) {
+-        snprintf(s_ret, sizeof(s_ret), "%s", s_cred_user);
++        snprintf(t_ret, sizeof(t_ret), "%s", s_cred_user);
+         RUNLOCK();
+-        return s_ret;
++        return t_ret;
+     }
+     RUNLOCK();
+     const char* u = getenv("RPCN_USERNAME");
+@@ -1854,6 +1858,10 @@
+                     memcpy(s_pend[slot].names, saved_names, sizeof(saved_names));
+                 }
+             }
++        } else {
++            /* A failed/partial TLS send can leave stream framing desynced; drop
++             * the dead transport so reconnect recovers cleanly. */
++            session_lost_locked("request send failed");
+         }
+     }
+     RUNLOCK();
+@@ -2588,6 +2596,8 @@
+                     memcpy(s_ovrl_nonce, nonce, 16);
+                     s_ovrl_state = 1;
+                 }
++            } else {
++                session_lost_locked("ovrl ticket send failed");
+             }
+         }
+         RUNLOCK();
+@@ -3578,6 +3588,7 @@
+     pid = rpcn_send(s_cli, RPCN_CMD_REQUEST_TICKET, wire, wire_len);
+     if (pid == 0) {
+         s_tkt_busy = 0;
++        session_lost_locked("ticket request send failed");
+         RUNLOCK();
+         return -1;
+     }
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -267,12 +267,13 @@
+     if (s_npmgr_cb_fired || in_fire) return;
+     if (!s_npmgr_cb_opd) return;
+     if (getenv("NP_NO_FIRE_CB")) return;
+-    extern uint64_t ppu_guest_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
++    extern uint64_t ppu_guest_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
++                                   uint64_t, uint64_t, uint64_t, uint64_t);
+     const s32 st = np_psnr_signed_in() ? SCE_NP_MANAGER_STATUS_ONLINE : SCE_NP_MANAGER_STATUS_OFFLINE;
+     in_fire = 1; s_npmgr_cb_fired = 1;
+     fprintf(stderr, "[sceNp] firing manager callback opd=0x%08X event=%s arg=0x%08X\n",
+             s_npmgr_cb_opd, st < 0 ? "OFFLINE" : "ONLINE", s_npmgr_cb_arg_ea);
+-    ppu_guest_call(s_npmgr_cb_opd, (uint64_t)(int64_t)st, 0, (uint64_t)s_npmgr_cb_arg_ea, 0);
++    ppu_guest_call(s_npmgr_cb_opd, (uint64_t)(int64_t)st, 0, (uint64_t)s_npmgr_cb_arg_ea, 0, 0, 0, 0, 0);
+     in_fire = 0;
+ }
+ 
+--- a/libs/spurs/spurs_runtime.c
++++ b/libs/spurs/spurs_runtime.c
+@@ -21,7 +21,8 @@
+ extern int      spurs_rt_pop_blocking(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*);
+ extern uint32_t vm_read32(uint64_t);
+ extern void     vm_write32(uint64_t, uint32_t);
+-extern uint64_t ppu_guest_call(uint32_t opd, uint64_t, uint64_t, uint64_t, uint64_t);
++extern uint64_t ppu_guest_call(uint32_t opd, uint64_t, uint64_t, uint64_t, uint64_t,
++                               uint64_t, uint64_t, uint64_t, uint64_t);
+ extern void     thrdiag_set_name(const char*);
+ 
+ /* CellSpurs offsets (docs/17 / cellSpurs.h) */
+@@ -52,7 +53,7 @@
+         uint32_t handler = vm_read32(node + 0x08);
+         if (getenv("SPU_MBOX_LOG"))
+             fprintf(stderr, "[spurs-helper]   invoke handler=0x%08X data=0x%08X\n", handler, data);
+-        if (handler) ppu_guest_call(handler, (uint64_t)mux_ea, (uint64_t)data, 0, 0);
++        if (handler) ppu_guest_call(handler, (uint64_t)mux_ea, (uint64_t)data, 0, 0, 0, 0, 0, 0);
+         node = next;
+     }
+ }
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -13,6 +13,7 @@
+ #include "ps3emu/ppu_lift.h"   /* ppu_context */
+ #include "ps3emu/nid.h"     /* ps3_compute_nid */
+ #include "ps3emu/ps3_net.h" /* ps3_net_online */
++#include <atomic>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -519,13 +520,19 @@
+ static unsigned int gcm_guest_alloc(unsigned int size, unsigned int align)
+ {
+     /* Bump from a small scratch region below the main stack (0x0FF00000) and
+-     * above the TLS image -- a few control structs, never freed. */
+-    static unsigned int bump = 0x0F800000u;
++     * above the TLS image -- a few control structs, never freed.
++     * Synchronized via atomic CAS because sys_net's scratch()/errno pool may
++     * allocate concurrently from multiple PPU threads. */
++    static std::atomic<unsigned int> bump{0x0F800000u};
+     if (align < 16) align = 16;
+-    bump = (bump + align - 1) & ~(align - 1);
+-    unsigned int a = bump;
+-    bump += (size + 15u) & ~15u;
+-    return a;
++    unsigned int sz = (size + 15u) & ~15u;
++    unsigned int cur = bump.load(std::memory_order_relaxed);
++    for (;;) {
++        unsigned int a = (cur + align - 1u) & ~(align - 1u);
++        unsigned int next = a + sz;
++        if (bump.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed))
++            return a;
++    }
+ }
+ static void gcm_guest_write32(unsigned int addr, unsigned int val) { vm_write32(addr, val); }
+ 
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -20,6 +20,7 @@
+ 
+ /* Hoisted: code below was added above the original include block, so these
+  * have to be visible from here rather than 160 lines further down. */
++#include <atomic>
+ #include <stdint.h>
+ #include "ps3emu/ps3_knob.h"
+ #include <stdio.h>
+@@ -4236,11 +4237,80 @@
+ }
+ 
+ /* Per-host-thread callback stack. Every thread's first callback used to take
+- * 0xCFFE0000, so two threads delivering callbacks at once shared one stack. A
+- * host thread that delivers callbacks concurrently with the guest (the vblank
+- * clock) sets its own first. */
++ * 0xCFFE0000, so two threads delivering callbacks at once (or reentrant
++ * callbacks on the same thread) smashed the same stack. Allocate a dedicated
++ * 128 KB stack per calling thread from the VM stack allocator when registered
++ * (falling back to disjoint 64 KB slices at the top of VM_STACK_BASE), and
++ * carve nested frames downward on reentrancy. */
+ static PPU_THREAD_LOCAL uint32_t t_cb_sp_override = 0;
+-extern "C" void ppu_guest_call_set_stack(uint32_t sp) { t_cb_sp_override = sp; }
++static PPU_THREAD_LOCAL uint32_t t_cb_sp_base = 0;
++static PPU_THREAD_LOCAL uint32_t t_cb_sp_size = 0;
++static PPU_THREAD_LOCAL uint32_t t_cb_depth = 0;
++static std::atomic<uint32_t (*)(uint32_t)> s_cb_stack_alloc{nullptr};
++static std::atomic<uint32_t> s_cb_fallback_slot{0};
++static std::atomic<uint32_t> s_cb_host_tid{1};
++static PPU_THREAD_LOCAL uint32_t t_cb_host_tid = 0;
++
++extern "C" void ppu_guest_call_set_stack(uint32_t sp)
++{
++    t_cb_sp_override = sp;
++    t_cb_sp_base = sp;
++    t_cb_sp_size = sp ? 0x10000u : 0;
++}
++
++extern "C" void ppu_guest_call_set_stack_alloc(uint32_t (*fn)(uint32_t))
++{
++    s_cb_stack_alloc.store(fn, std::memory_order_release);
++}
++
++static uint32_t ppu_cb_pick_sp(ppu_context* saved_active)
++{
++    if (!t_cb_sp_base) {
++        if (t_cb_sp_override) {
++            t_cb_sp_base = t_cb_sp_override;
++            t_cb_sp_size = 0x10000u;
++        } else {
++            uint32_t (*alloc_fn)(uint32_t) = s_cb_stack_alloc.load(std::memory_order_acquire);
++            if (alloc_fn) {
++                uint32_t sp = alloc_fn(0x20000u);
++                if (sp) {
++                    t_cb_sp_base = sp;
++                    t_cb_sp_size = 0x20000u;
++                }
++            }
++            if (!t_cb_sp_base) {
++                /* Disjoint 64 KB slices at the top of the 256 MB committed VM_STACK region. */
++                uint32_t slot = s_cb_fallback_slot.fetch_add(1, std::memory_order_relaxed) & 31u;
++                t_cb_sp_base = (VM_STACK_BASE + VM_STACK_REGION - 0x20000u) - slot * 0x10000u;
++                t_cb_sp_size = 0x10000u;
++            }
++        }
++    }
++    uint32_t sp = t_cb_sp_base;
++    if (t_cb_depth > 0) {
++        uint32_t step = t_cb_depth * 0x4000u;
++        if (step + 0x1000u < t_cb_sp_size) sp = t_cb_sp_base - step;
++        else sp = t_cb_sp_base - (t_cb_sp_size / 2u);
++        if (saved_active) {
++            uint32_t asp = (uint32_t)saved_active->gpr[1];
++            uint32_t low = t_cb_sp_base > t_cb_sp_size ? (t_cb_sp_base - t_cb_sp_size + 0x1000u) : 0;
++            if (asp > low && asp <= t_cb_sp_base && asp - 0x200u < sp)
++                sp = (asp - 0x200u) & ~0xFu;
++        }
++    }
++    return sp & ~0xFu;
++}
++
++static uint64_t ppu_cb_thread_id(ppu_context* saved_active)
++{
++    if (saved_active) return saved_active->thread_id;
++#ifdef _WIN32
++    return 0x7FFF0000ull | (GetCurrentThreadId() & 0xFFFFu);
++#else
++    if (!t_cb_host_tid) t_cb_host_tid = s_cb_host_tid.fetch_add(1, std::memory_order_relaxed);
++    return 0x7FFF0000ull | (t_cb_host_tid & 0xFFFFu);
++#endif
++}
+ 
+ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+                                    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+@@ -4266,38 +4336,24 @@
+                 vm_read32(opd_addr + 8), vm_read32(opd_addr + 12));
+         return 0; }
+ 
+-    /* Private scratch stack high in the guest stack region, distinct from the
+-     * main + ppu_thread stacks. One callback at a time per caller thread. */
+-    static PPU_THREAD_LOCAL uint32_t s_cb_sp = 0;
+-    if (!s_cb_sp) s_cb_sp = t_cb_sp_override ? t_cb_sp_override : 0xCFFE0000u;
++    ppu_context* saved_active = g_active_ctx;
++    uint32_t sp = ppu_cb_pick_sp(saved_active);
++    t_cb_depth++;
+ 
+     ppu_context ctx;
+     memset(&ctx, 0, sizeof(ctx));
+-    ctx.gpr[1]  = s_cb_sp;
++    ctx.gpr[1]  = sp;
+     ctx.gpr[2]  = toc;
+     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
+     ctx.gpr[7]  = a4; ctx.gpr[8] = a5; ctx.gpr[9] = a6; ctx.gpr[10] = a7;
+-    ctx.gpr[13] = PPU_TLS_TP;
++    ctx.gpr[13] = (saved_active && saved_active->gpr[13]) ? saved_active->gpr[13] : PPU_TLS_TP;
+     ctx.cia     = code;
+-    /* Save/restore g_active_ctx: this scratch ctx lives on the stack, so leaving
+-     * g_active_ctx pointing at it after we return leaves a DANGLING pointer once the
+-     * frame is reused -- corrupting the crash handler / any diagnostic that reads the
+-     * current-thread ctx. Restore the caller's. */
+-    ppu_context* saved_active = g_active_ctx;
+-    /* Thread identity: a zeroed scratch ctx used to run callbacks as thread_id 0
+-     * -- aliasing the main thread in every owner-tracking primitive. Inherit the
+-     * calling guest thread's id; host-only threads (ticker) get a per-host-thread
+-     * sentinel far above the thread table's range. */
+-#ifdef _WIN32
+-    ctx.thread_id = saved_active ? saved_active->thread_id
+-                                 : (0x7FFF0000ull | (GetCurrentThreadId() & 0xFFFFu));
+-#else
+-    ctx.thread_id = saved_active ? saved_active->thread_id : 0x7FFF0000ull;
+-#endif
++    ctx.thread_id = ppu_cb_thread_id(saved_active);
+     g_active_ctx = &ctx;
+     fn(&ctx);
+     while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+     g_active_ctx = saved_active;
++    t_cb_depth--;
+     return ctx.gpr[3];
+ }
+ 
+@@ -4313,31 +4369,24 @@
+     ppu_fn fn = ppu_lookup(code);
+     if (!fn) { fprintf(stderr, "[ppu] guest_call_ct: code 0x%08X not registered\n", code); return 0; }
+ 
+-    static PPU_THREAD_LOCAL uint32_t s_cb_sp = 0;
+-    if (!s_cb_sp) s_cb_sp = t_cb_sp_override ? t_cb_sp_override : 0xCFFE0000u;
++    ppu_context* saved_active = g_active_ctx;
++    uint32_t sp = ppu_cb_pick_sp(saved_active);
++    t_cb_depth++;
+ 
+     ppu_context ctx;
+     memset(&ctx, 0, sizeof(ctx));
+-    ctx.gpr[1]  = s_cb_sp;
++    ctx.gpr[1]  = sp;
+     ctx.gpr[2]  = toc;
+     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
+     ctx.gpr[7]  = a4; ctx.gpr[8] = a5; ctx.gpr[9] = a6; ctx.gpr[10] = a7;
+-    ctx.gpr[13] = PPU_TLS_TP;
++    ctx.gpr[13] = (saved_active && saved_active->gpr[13]) ? saved_active->gpr[13] : PPU_TLS_TP;
+     ctx.cia     = code;
+-    /* Save/restore g_active_ctx (see ppu_guest_call): the scratch ctx is stack-local,
+-     * so a dangling g_active_ctx after return corrupts the crash handler / diagnostics. */
+-    ppu_context* saved_active = g_active_ctx;
+-    /* Inherit the caller's thread identity (see ppu_guest_call above). */
+-#ifdef _WIN32
+-    ctx.thread_id = saved_active ? saved_active->thread_id
+-                                 : (0x7FFF0000ull | (GetCurrentThreadId() & 0xFFFFu));
+-#else
+-    ctx.thread_id = saved_active ? saved_active->thread_id : 0x7FFF0000ull;
+-#endif
++    ctx.thread_id = ppu_cb_thread_id(saved_active);
+     g_active_ctx = &ctx;
+     fn(&ctx);
+     while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+     g_active_ctx = saved_active;
++    t_cb_depth--;
+     return ctx.gpr[3];
+ }
+ 
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -575,6 +575,7 @@
+ extern "C" uint32_t sys_ppu_thread_alloc_host_stack(uint32_t size);
+ extern "C" uint32_t sys_ppu_thread_alloc_main_stack(uint32_t size);
+ extern "C" void ppu_guest_call_set_stack(uint32_t sp);
++extern "C" void ppu_guest_call_set_stack_alloc(uint32_t (*fn)(uint32_t));
+ extern "C" void ppu_gcm_pump(void);
+ static int vblank_thread_on(void)
+ {
+@@ -2557,9 +2558,10 @@
+     ps3_ms("boot:init_done");
+     fprintf(stderr,"[boot-dbg] after lv2_init_syscalls\n"); fflush(stderr);
+ 
+-    /* Install the guest-callback hook and start the synthetic RSX vblank driver
+-     * so the game's frame loop advances (it no-ops until the game registers its
+-     * vblank/flip handlers during init). */
++    /* Install the guest-callback hook and per-thread callback stack allocator,
++     * then start the synthetic RSX vblank driver so the game's frame loop
++     * advances (it no-ops until the game registers its vblank/flip handlers). */
++    ppu_guest_call_set_stack_alloc(sys_ppu_thread_alloc_host_stack);
+     g_ps3_guest_caller = harness_guest_caller;
+     /* CreateThread is a pthread wrapper off Windows (win32_compat.h), so the
+      * frame clock now runs everywhere. Without it a POSIX host never ticks
+--- a/libs/network/tests/test_sys_net.c
++++ b/libs/network/tests/test_sys_net.c
+@@ -39,6 +39,7 @@
+ void np_psnr_set_p2p_opener(void (*fn)(void)) { (void)fn; }
+ void np_psnr_set_stream_sink(np_psnr_stream_sink_fn fn) { s_sink = fn; }
+ int  np_psnr_is_rpcn(void) { return 0; }
++int  np_psnr_peer_known_addr(const uint8_t ip[4]) { (void)ip; return 0; }
+ int  np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t ip[4], uint16_t* port)
+ {
+     (void)ip; (void)port;
+@@ -103,6 +104,27 @@
+ enum { ADDR_A = 0x1000, ADDR_B = 0x1100, LEN = 0x1200, OPT = 0x1300,
+        BUF = 0x2000, POLLFD = 0x3000, RSET = 0x4000, TV = 0x4100, STR = 0x5000 };
+ 
++static struct { uint32_t ea; uint32_t err; } s_thr_errno;
++#ifdef _WIN32
++static DWORD WINAPI errno_thread_main(LPVOID u)
++{
++    (void)u;
++    (void)C1("socketclose", 98); /* EBADF on worker thread */
++    s_thr_errno.ea = (uint32_t)call("_sys_net_errno_loc", 0, 0, 0, 0, 0, 0);
++    s_thr_errno.err = s_thr_errno.ea ? vm_read32(s_thr_errno.ea) : 0;
++    return 0;
++}
++#else
++static void* errno_thread_main(void* u)
++{
++    (void)u;
++    (void)C1("socketclose", 98); /* EBADF on worker thread */
++    s_thr_errno.ea = (uint32_t)call("_sys_net_errno_loc", 0, 0, 0, 0, 0, 0);
++    s_thr_errno.err = s_thr_errno.ea ? vm_read32(s_thr_errno.ea) : 0;
++    return NULL;
++}
++#endif
++
+ static uint32_t errno_cell(void) { return vm_read32((uint32_t)call("_sys_net_errno_loc", 0, 0, 0, 0, 0, 0)); }
+ 
+ static void put_sockaddr(uint32_t ea, uint32_t ip_be, uint16_t port)
+@@ -400,10 +422,38 @@
+         assert((uint32_t)call("recv", rs, BUF, 64, 0, 0, 0) == 0x80010223u);   /* EWOULDBLOCK */
+         assert(C1("socketclose", rs) == 0);
+         host_closesocket(hc);
++
++        /* Nonblocking accept with no pending connection must return -1 and set
++         * EWOULDBLOCK (titles such as ACV check accept() == -1 strictly). */
++        vm_write32(LEN, 16);
++        assert(C3("accept", l1, ADDR_B, LEN) == -1 && errno_cell() == SYS_NET_EWOULDBLOCK);
+     }
+     assert(C1("socketclose", in) == 0 && C1("socketclose", out) == 0);
+     assert(C1("socketclose", l2) == 0 && C1("socketclose", l1) == 0);
+ 
++    /* Per-thread _sys_net_errno_loc isolation: a second thread failing with
++     * EBADF gets a distinct guest cell and never clobbers this thread's errno. */
++    {
++        assert((uint32_t)call("recvfrom", a, BUF, 64, 0, 0, 0) == 0x80010223u);
++        uint32_t main_ea = (uint32_t)call("_sys_net_errno_loc", 0, 0, 0, 0, 0, 0);
++        assert(main_ea != 0 && vm_read32(main_ea) == SYS_NET_EWOULDBLOCK);
++        s_thr_errno.ea = 0;
++        s_thr_errno.err = 0;
++#ifdef _WIN32
++        HANDLE th = CreateThread(NULL, 0, errno_thread_main, NULL, 0, NULL);
++        assert(th != NULL);
++        WaitForSingleObject(th, INFINITE);
++        CloseHandle(th);
++#else
++        pthread_t th;
++        assert(pthread_create(&th, NULL, errno_thread_main, NULL) == 0);
++        assert(pthread_join(th, NULL) == 0);
++#endif
++        assert(s_thr_errno.ea != 0 && s_thr_errno.ea != main_ea);
++        assert(s_thr_errno.err == SYS_NET_EBADF);
++        assert(vm_read32(main_ea) == SYS_NET_EWOULDBLOCK);
++    }
++
+     /* ps3_net_lock_offline: the network is down for good, even with
+      * PS3_NET_ONLINE still set. Sockets that exist can still be closed. */
+     ps3_net_lock_offline();

@@ -4,7 +4,9 @@
  */
 #include "acv_fps.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 
 int main()
@@ -107,6 +109,62 @@ int main()
 
         tel.reset();
         assert(!tel.snapshot().valid);
+    }
+
+    /* 60 FPS vertical air-drag parity: 2 steps at 60 FPS must match 1 step at 30 FPS. */
+    {
+        const float dt30 = 1.0f / 30.0f;
+        const float dt60 = 1.0f / 60.0f;
+        assert(std::fabs(acv::fps_equivalent_euler_drag_60(0.0f, dt60)) < 1e-6f);
+        assert(std::fabs(acv::fps_equivalent_euler_drag_60(0.25f, dt30) - 0.25f) < 1e-6f);
+
+        static constexpr float kDrags[] = { 0.05f, 0.15f, 0.25f, 0.40f, 0.49f };
+        for (float c : kDrags) {
+            const float c60 = acv::fps_equivalent_euler_drag_60(c, dt60);
+            const float retain30 = std::max(0.0f, 1.0f - 2.0f * c);
+            const float step60   = std::max(0.0f, 1.0f - c60 * dt60 * 60.0f);
+            const float retain60 = step60 * step60;
+            assert(std::fabs(retain60 - retain30) < 1e-4f);
+            assert(c60 > c);
+        }
+        /* Strong drag (c >= 0.5 kills vy in 1 frame at 30 FPS) clamps c_eff to 1.0. */
+        assert(std::fabs(acv::fps_equivalent_euler_drag_60(0.50f, dt60) - 1.0f) < 1e-5f);
+        assert(std::fabs(acv::fps_equivalent_euler_drag_60(0.80f, dt60) - 1.0f) < 1e-5f);
+    }
+
+    /* DamageObj 2-frame activation delay pacer: 66.7ms (4 ticks) at 60 FPS vs 2 ticks at 30 FPS. */
+    {
+        acv::FpsDamageDelayTracker dt{};
+        const uint32_t dmg_va = 0x41234560u;
+        const float dt60 = 1.0f / 60.0f;
+        const float dt30 = 1.0f / 30.0f;
+
+        /* At 30 FPS (or 60 FPS off / online-locked), never suppresses. */
+        assert(!dt.should_suppress_decrement(dmg_va, 2, dt30, true));
+        assert(!dt.should_suppress_decrement(dmg_va, 2, dt60, false));
+
+        /* At 60 FPS with initial delay=2, should arm on tick 4 (66.7ms). */
+        int8_t delay = 2;
+        int arm_tick = 0;
+        for (int tick = 1; tick <= 8; ++tick) {
+            const bool sup = dt.should_suppress_decrement(dmg_va, delay, dt60, true);
+            if (!sup) {
+                --delay;
+                if (delay <= 0) {
+                    dt.on_completed(dmg_va);
+                    arm_tick = tick;
+                    break;
+                }
+            }
+        }
+        assert(arm_tick == 4);
+        assert(delay == 0);
+
+        /* Table saturation (200 distinct objects) must never crash or corrupt. */
+        for (uint32_t i = 0; i < 200u; ++i) {
+            (void)dt.should_suppress_decrement(0x42000000u + i * 0x100u, 2, dt60, true);
+        }
+        dt.reset();
     }
 
     std::printf("ALL acv_fps TESTS PASSED\n");

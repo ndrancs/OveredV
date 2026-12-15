@@ -1,0 +1,331 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -6409,13 +6409,18 @@
+         s_vpb.dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_vpb.dsv_heap, &dh);
+         dh.ptr += (SIZE_T)ro * s_vpb.dsv_inc;
+         cl->lpVtbl->OMSetRenderTargets(cl, nrt, nrt ? rh : NULL, FALSE, &dh);
+-        if (topo_mask & 1u) {
+-            cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-            cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+-        }
+-        if (topo_mask & 2u) {
+-            cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+-            cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
++        if (pd->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE) {
++            cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_LINELIST);
++            cl->lpVtbl->DrawInstanced(cl, 2, 1, 0, 0);
++        } else {
++            if (topo_mask & 1u) {
++                cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
++            }
++            if (topo_mask & 2u) {
++                cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
++                cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
++            }
+         }
+     }
+     cl->lpVtbl->Close(cl); /* never submitted to the GPU queue */
+@@ -6983,7 +6988,7 @@
+     static int en = -1;
+     PS3_KNOB(en, ps3_env_int("RSX_SCALE_UVCLAMP", 1));
+     const u32 pct = rsx_scale_pct();
+-    if (!en || pct == 100 || (dr->depth & 1u)) return 0;
++    if (!en || pct == 100 || (dr->depth & 1u) || dr->topology == RSX_TOPOLOGY_LINES) return 0;
+     if (dr->rt_off) {   /* an offscreen target: scaled unless it is small (rt_host_dim) */
+         const u32 w = dr->rt_w ? dr->rt_w : s_d3d.width, h = dr->rt_h ? dr->rt_h : s_d3d.height;
+         if (rt_host_dim(w, h, w) == w && rt_host_dim(w, h, h) == h) return 0;
+@@ -7291,10 +7296,11 @@
+         il[_i].InstanceDataStepRate = 0;
+     }
+     memset(pd, 0, sizeof *pd);   /* zeroed whole: pso_desc_key hashes its bytes */
++    const int is_line = (cull & 0x10u) != 0;
+     pd->pRootSignature = s_d3d.vp_root_sig;
+     pd->VS.pShaderBytecode = vs; pd->VS.BytecodeLength = vs_len;
+     pd->PS.pShaderBytecode = ps; pd->PS.BytecodeLength = ps_len;
+-    if (gs) { pd->GS.pShaderBytecode = gs; pd->GS.BytecodeLength = gs_len; }
++    if (gs && !is_line) { pd->GS.pShaderBytecode = gs; pd->GS.BytecodeLength = gs_len; }
+     if (fetch) {
+         pd->InputLayout.pInputElementDescs = NULL;
+         pd->InputLayout.NumElements = 0;   /* SV_VertexID only */
+@@ -7329,9 +7335,11 @@
+     pd->BlendState.RenderTarget[0].BlendOpAlpha   = (blend & 1) ? (D3D12_BLEND_OP)((blend >> 24) & 0x7) : D3D12_BLEND_OP_ADD;
+     pd->BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+     pd->SampleMask = UINT_MAX;
+-    pd->PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+-    /* Strip draws (vf_strip_native) cut at 0xFFFFFFFF; list draws never hold it. */
+-    pd->IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
++    pd->PrimitiveTopologyType = is_line ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
++                                        : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    /* Strip draws (vf_strip_native) cut at 0xFFFFFFFF; list/line draws disable cut. */
++    pd->IBStripCutValue = is_line ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED
++                                  : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+     pd->NumRenderTargets = (UINT)nrt;
+     for (int _r = 0; _r < nrt; _r++) {
+         pd->RTVFormats[_r] = rtfmt;
+@@ -14021,7 +14029,7 @@
+     return 0.0f;
+ }
+ 
+-static int s_vp_topo_strip;   /* the VP pass's topology is TRIANGLESTRIP */
++static int s_vp_topo_mode;   /* 0=TRIANGLELIST, 1=TRIANGLESTRIP, 2=LINELIST */
+ static void present_stats_entry(unsigned event)
+ {
+     if (!rsx_present_stats_enabled()) return;
+@@ -15199,7 +15207,7 @@
+             s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
+             s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, vpso);
+             s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-            s_vp_topo_strip = 0;
++            s_vp_topo_mode = 0;
+             s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
+                 s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb));
+             ID3D12DescriptorHeap* heaps[] = { s_d3d.srv_heap, s_d3d.samp_heap };
+@@ -15312,7 +15320,7 @@
+                                 s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+                                 + (u64)s_rf_parity * s_vf_cap);
+                         cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-                        s_vp_topo_strip = 0;
++                        s_vp_topo_mode = 0;
+                         D3D12_CPU_DESCRIPTOR_HANDLE rh[4];
+                         UINT nrt = 0;
+                         if (!cur_nocol) {
+@@ -15453,7 +15461,7 @@
+                                 s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+                                 + (u64)s_rf_parity * s_vf_cap);
+                         cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-                        s_vp_topo_strip = 0;
++                        s_vp_topo_mode = 0;
+                         cur_rt = -2;
+                         cur_z = -2;
+                         cur_pso = NULL;
+@@ -15648,13 +15656,13 @@
+                         dpso = look;
+                     }
+                 }
+-                if (dr->fetch && !dpso) {
+-                    /* Never fall back to non-fetch vpso on a VP_GPU_FETCH draw:
+-                     * vpso expects 16-attrib vp_vb input and indexes into 2D
+-                     * vertices using 3D vp_ib indices, corrupting the scene. */
++                if ((dr->fetch || dr->topology == RSX_TOPOLOGY_LINES) && !dpso) {
++                    /* Never fall back to non-fetch triangle vpso on a VP_GPU_FETCH or
++                     * LINE draw: vpso has triangle topology & 16-attrib vp_vb layout. */
+                     static int _skf = 0;
+                     if (_skf < 16 && ++_skf)
+-                        fprintf(stderr, "[FP] skipping fetch draw %u: guest PSO unavailable (fp=0x%08X vs=%d)\n",
++                        fprintf(stderr, "[FP] skipping %s draw %u: guest PSO unavailable (fp=0x%08X vs=%d)\n",
++                                dr->topology == RSX_TOPOLOGY_LINES ? "line" : "fetch",
+                                 d, dr->fp_addr, dr->vs_idx);
+                     continue;
+                 }
+@@ -15902,13 +15910,17 @@
+                     cur_fdesc = dr->fdesc;
+                     cur_fdesc_valid = 1;
+                 }
+-                /* A strip draw's indices are a strip (vf_strip_native). */
+-                if ((dr->fetch == 2) != s_vp_topo_strip) {
+-                    s_vp_topo_strip = dr->fetch == 2;
+-                    s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list,
+-                        s_vp_topo_strip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+-                                        : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-                }
++                /* Match D3D12 primitive topology to the draw: line list (2),
++                 * native triangle strip (1), or triangle list (0). */
++                { const int want_topo = (dr->topology == RSX_TOPOLOGY_LINES) ? 2
++                                      : (dr->fetch == 2 ? 1 : 0);
++                  if (want_topo != s_vp_topo_mode) {
++                      s_vp_topo_mode = want_topo;
++                      s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list,
++                          want_topo == 2 ? D3D_PRIMITIVE_TOPOLOGY_LINELIST
++                        : want_topo == 1 ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
++                                         : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                  } }
+                 dred_mark(s_d3d.cmd_list, d, dr);
+                 { const double _td0 = _vp_prof ? perf_now() : 0.0;
+                 if (dr->index_count)
+@@ -18302,6 +18314,47 @@
+     return o;
+ }
+ 
++/* Non-indexed LINES (prim 2), LINE_LOOP (prim 3), LINE_STRIP (prim 4) through
++ * the VP path, expanded to a line list so guest HUD/UI vertex programs run
++ * (e.g. ACV garage performance graphs and reticle objective boxes). */
++static u32 upload_lines_vp(const rsx_state* state, u32 primitive, u32 first, u32 count)
++{
++    extern uint8_t* vm_base;
++    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state->vertex_attribs[0].enabled) return 0;
++    if (count < 2) return 0;
++    vp_attrs_dbg(state);
++    vp_plan_begin(state);
++    u32 segs = (primitive == RSX_PRIMITIVE_LINES) ? (count / 2)
++             : (primitive == RSX_PRIMITIVE_LINE_LOOP) ? count
++             : (count - 1);
++    u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    s_vp_want += (u64)segs * 2;
++    if (segs * 2 > maxv) segs = maxv / 2;
++    if (segs == 0) return 0;
++    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
++        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    u32 o = 0;
++    for (u32 s = 0; s < segs; s++) {
++        u32 i0, i1;
++        if (primitive == RSX_PRIMITIVE_LINES) {
++            i0 = s * 2;
++            i1 = s * 2 + 1;
++        } else if (primitive == RSX_PRIMITIVE_LINE_LOOP) {
++            i0 = s;
++            i1 = (s + 1 < count) ? (s + 1) : 0;
++        } else {
++            i0 = s;
++            i1 = s + 1;
++        }
++        read_vp_vertex_c(state, first + i0, &out[o * 16]); o++;
++        read_vp_vertex_c(state, first + i1, &out[o * 16]); o++;
++    }
++    dbg_vtx_dump(state, out, first, o);
++    s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
++    return o;
++}
++
+ /* Fetch index k from the guest index array (SET_INDEX_ARRAY_ADDRESS/_DMA:
+  * dma [3:0] = location (0 local, 1 main), [7:4] = type (0 u32, 1 u16)).
+  * Indices are big-endian in guest memory. */
+@@ -18354,6 +18407,68 @@
+     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+ }
+ 
++/* Indexed LINES / LINE_LOOP / LINE_STRIP expanded to a non-indexed line list
++ * through the VP path (honouring primitive_restart_enable on strips/loops). */
++static u32 upload_lines_vp_indexed(const rsx_state* state, u32 primitive, u32 first, u32 count)
++{
++    extern uint8_t* vm_base;
++    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
++    if (!state->vertex_attribs[0].enabled) return 0;
++    if (count < 2) return 0;
++    vp_attrs_dbg(state);
++    vp_plan_begin(state);
++    u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
++    if (maxv < 2) return 0;
++    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
++        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    GuestIdx g = guest_index_open(state);
++    const int has_rst = state->restart_index_enable ? 1 : 0;
++    const u32 rst_idx = state->restart_index;
++    u32 o = 0;
++    if (primitive == RSX_PRIMITIVE_LINES) {
++        for (u32 k = 0; k + 1 < count && o + 2 <= maxv; k += 2) {
++            u32 i0 = guest_index_at(&g, first + k);
++            u32 i1 = guest_index_at(&g, first + k + 1);
++            if (has_rst && (i0 == rst_idx || i1 == rst_idx)) continue;
++            read_vp_vertex_c(state, i0, &out[o * 16]); o++;
++            read_vp_vertex_c(state, i1, &out[o * 16]); o++;
++        }
++    } else {
++        int have = 0;
++        u32 loop_start = 0, prev = 0;
++        u32 run_len = 0;
++        for (u32 k = 0; k < count && o + 2 <= maxv; k++) {
++            u32 idx = guest_index_at(&g, first + k);
++            if (has_rst && idx == rst_idx) {
++                if (primitive == RSX_PRIMITIVE_LINE_LOOP && run_len >= 2 && o + 2 <= maxv) {
++                    read_vp_vertex_c(state, prev, &out[o * 16]); o++;
++                    read_vp_vertex_c(state, loop_start, &out[o * 16]); o++;
++                }
++                have = 0;
++                run_len = 0;
++                continue;
++            }
++            if (!have) {
++                loop_start = prev = idx;
++                have = 1;
++                run_len = 1;
++            } else {
++                read_vp_vertex_c(state, prev, &out[o * 16]); o++;
++                read_vp_vertex_c(state, idx,  &out[o * 16]); o++;
++                prev = idx;
++                run_len++;
++            }
++        }
++        if (primitive == RSX_PRIMITIVE_LINE_LOOP && run_len >= 2 && o + 2 <= maxv) {
++            read_vp_vertex_c(state, prev, &out[o * 16]); o++;
++            read_vp_vertex_c(state, loop_start, &out[o * 16]); o++;
++        }
++    }
++    s_vp_want += o;
++    s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
++    return o;
++}
++
+ /* Indexed variants of the VP-path uploads. */
+ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
+ {
+@@ -19574,11 +19689,17 @@
+      * Geometry already in clip space with no VP -- flOw's injected scene -- must
+      * go down the fixed-function passthrough below instead. */
+     if ((primitive == RSX_PRIMITIVE_TRIANGLES || primitive == RSX_PRIMITIVE_TRIANGLE_STRIP
+-         || primitive == RSX_PRIMITIVE_TRIANGLE_FAN) &&
++         || primitive == RSX_PRIMITIVE_TRIANGLE_FAN || primitive == RSX_PRIMITIVE_LINES
++         || primitive == RSX_PRIMITIVE_LINE_LOOP || primitive == RSX_PRIMITIVE_LINE_STRIP) &&
+         s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
+         s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16) {
++        const int is_line = (primitive == RSX_PRIMITIVE_LINES ||
++                             primitive == RSX_PRIMITIVE_LINE_LOOP ||
++                             primitive == RSX_PRIMITIVE_LINE_STRIP);
+         u32 rec = s_d3d.vp_vb_offset;
+-        u32 emitted = (primitive == RSX_PRIMITIVE_TRIANGLES)
++        u32 emitted = is_line
++            ? upload_lines_vp(s_d3d.current_rsx_state, primitive, first, count)
++            : (primitive == RSX_PRIMITIVE_TRIANGLES)
+             ? upload_tris_vp(s_d3d.current_rsx_state, first, count)
+             : upload_strip_vp(s_d3d.current_rsx_state, first, count, primitive == RSX_PRIMITIVE_TRIANGLE_FAN);
+         /* RSX splits one primitive stream across several DRAW_ARRAYS entries
+@@ -19614,13 +19735,13 @@
+             D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
+             dr->vb_byte_offset = rec; dr->index_count = 0;
+             dr->vertex_count   = emitted;
+-            dr->topology       = RSX_TOPOLOGY_TRIANGLES;
++            dr->topology       = is_line ? RSX_TOPOLOGY_LINES : RSX_TOPOLOGY_TRIANGLES;
+             dr->textured       = s_d3d.tex_bound;
+             dr->is_vp          = 1;
+             dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0; if (!dr->fp_addr && (!s_d3d.current_rsx_state || s_d3d.current_rsx_state->color_target != 0)) s_batch_has_nofp = 1;
+             dr->fp_exp32 = s_d3d.current_rsx_state ?
+                 ((s_d3d.current_rsx_state->shader_control & 0x40) != 0) : 1;
+-            dr->cull = rsx_cull_key(s_d3d.current_rsx_state);
++            dr->cull = rsx_cull_key(s_d3d.current_rsx_state) | (is_line ? 0x10u : 0u);
+             dr->depth = rsx_depth_key(s_d3d.current_rsx_state);
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+             dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+@@ -19818,6 +19939,8 @@
+     else if (primitive == RSX_PRIMITIVE_TRIANGLES)    emitted = upload_tris_vp_indexed(s_d3d.current_rsx_state, first, count);
+     else if (primitive == RSX_PRIMITIVE_TRIANGLE_STRIP) emitted = upload_strip_vp_indexed(s_d3d.current_rsx_state, first, count, 0);
+     else if (primitive == RSX_PRIMITIVE_TRIANGLE_FAN)   emitted = upload_strip_vp_indexed(s_d3d.current_rsx_state, first, count, 1);
++    else if (primitive == RSX_PRIMITIVE_LINES || primitive == RSX_PRIMITIVE_LINE_LOOP ||
++             primitive == RSX_PRIMITIVE_LINE_STRIP)     emitted = upload_lines_vp_indexed(s_d3d.current_rsx_state, primitive, first, count);
+     else {
+         static int _skip = 0;
+         if (_skip < 3 && ++_skip)
+@@ -19860,17 +19983,20 @@
+     }
+     }
+     if (emitted && draw_room()) {
++        const int is_line = (primitive == RSX_PRIMITIVE_LINES ||
++                             primitive == RSX_PRIMITIVE_LINE_LOOP ||
++                             primitive == RSX_PRIMITIVE_LINE_STRIP);
+         D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
+         dr->vb_byte_offset = rec;
+         dr->index_count = s_up_icount; dr->ib_first = s_up_ifirst;
+         dr->vertex_count   = emitted;
+-        dr->topology       = RSX_TOPOLOGY_TRIANGLES;
++        dr->topology       = is_line ? RSX_TOPOLOGY_LINES : RSX_TOPOLOGY_TRIANGLES;
+         dr->textured       = s_d3d.tex_bound;
+         dr->is_vp          = 1;
+         dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0; if (!dr->fp_addr && (!s_d3d.current_rsx_state || s_d3d.current_rsx_state->color_target != 0)) s_batch_has_nofp = 1;
+         dr->fp_exp32 = s_d3d.current_rsx_state ?
+             ((s_d3d.current_rsx_state->shader_control & 0x40) != 0) : 1;
+-        dr->cull = rsx_cull_key(s_d3d.current_rsx_state);
++        dr->cull = rsx_cull_key(s_d3d.current_rsx_state) | (is_line ? 0x10u : 0u);
+         dr->depth = rsx_depth_key(s_d3d.current_rsx_state);
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+         dr->cmask = 0xF;

@@ -542,20 +542,44 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
-        /* Online 60 FPS verified & unlocked: switching to Online / Custom Server or
-         * online_without_psnr keeps effective_60fps == true and exports ACV_60FPS=1. */
+        /* Competitive Online fair-play lock: switching to Online / Custom Server or
+         * online_without_psnr hard-locks 60 FPS -> 30 FPS, FOV -> 0, Scan -> Vanilla,
+         * and Reticle Opacity -> 0 (OFF) while preserving offline preferences in cfg. */
+        cfg.fov_offset = 15;
+        cfg.scan_tint = 3; // Monochrome UAV
+        cfg.reticle_opacity = 85;
+        assert(!acv::is_competitive_online(cfg));
+        assert(acv::effective_fov_offset(cfg) == 15);
+        assert(acv::effective_scan_tint(cfg) == 3);
+        assert(acv::effective_reticle_opacity(cfg) == 85);
+
         cfg.active_server_idx = 1;
-        assert(acv::effective_60fps(cfg));
+        assert(acv::is_competitive_online(cfg));
+        assert(!acv::effective_60fps(cfg));
+        assert(acv::effective_fov_offset(cfg) == 0);
+        assert(acv::effective_scan_tint(cfg) == 0);
+        assert(acv::effective_reticle_opacity(cfg) == 0);
         acv::config_apply_env(cfg);
-        assert(g_set_env["ACV_60FPS"] == "1");
-        assert(g_set_env["ACV_SP_60FPS"] == "1");
+        assert(g_set_env["ACV_60FPS"] == "0");
+        assert(g_set_env["ACV_SP_60FPS"] == "0");
 
         cfg.active_server_idx = 0;
         cfg.online_without_psnr = true;
-        assert(acv::effective_60fps(cfg));
+        assert(acv::is_competitive_online(cfg));
+        assert(!acv::effective_60fps(cfg));
         acv::config_apply_env(cfg);
-        assert(g_set_env["ACV_60FPS"] == "1");
-        assert(g_set_env["ACV_SP_60FPS"] == "1");
+        assert(g_set_env["ACV_60FPS"] == "0");
+        assert(g_set_env["ACV_SP_60FPS"] == "0");
+
+        /* Offline reticle opacity 0 (OFF) and scan_tint=3 (Monochrome) round-trip cleanly. */
+        cfg.online_without_psnr = false;
+        cfg.reticle_opacity = 0;
+        assert(acv::effective_reticle_opacity(cfg) == 0);
+        assert(acv::config_save(cfg));
+        acv::LauncherConfig cfg_rt;
+        acv::config_init(cfg_rt, cfg.default_savedata_dir.c_str());
+        assert(cfg_rt.reticle_opacity == 0);
+        assert(cfg_rt.scan_tint == 3);
     }
     /* Legacy sp_60fps_test INI key and ACV_SP_60FPS env alias remain backward-compatible;
      * explicit ACV_60FPS takes precedence over legacy ACV_SP_60FPS. */
@@ -674,7 +698,7 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         cfg.rpcn_email = "enkidu@example.com";
         cfg.rpcn_token = "tok_abc123";
         cfg.fps_60 = true;
-        assert(acv::effective_60fps(cfg));
+        assert(!acv::effective_60fps(cfg)); // hard-locked to 30 FPS in Online/OVERED mode
         assert(acv::config_save(cfg));
 
         /* CRITICAL PRIVACY CHECK: acv_launcher.ini MUST NEVER contain RPCN password, email, or token! */
@@ -720,8 +744,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["RPCN_INSECURE_TLS"] == "0");
         assert(g_set_env["PSNR_SERVER"] == "");
         assert(g_set_env["PS3_NP_ONLINE_ID"] == "EnkiduV");
-        assert(g_set_env["ACV_60FPS"] == "1");
-        assert(g_set_env["ACV_SP_60FPS"] == "1");
+        assert(g_set_env["ACV_60FPS"] == "0");
+        assert(g_set_env["ACV_SP_60FPS"] == "0");
 
         /* Switching to INDEPENDENT clears all RPCN_* secrets and sets PSNR_SERVER */
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Independent);
@@ -731,8 +755,8 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         assert(g_set_env["ACV_NET_MODE"] == "independent");
         assert(g_set_env["RPCN_SERVER"] == "");
         assert(g_set_env["RPCN_PASSWORD"] == "");
-        assert(g_set_env["ACV_60FPS"] == "1");
-        assert(g_set_env["ACV_SP_60FPS"] == "1");
+        assert(g_set_env["ACV_60FPS"] == "0");
+        assert(g_set_env["ACV_SP_60FPS"] == "0");
 
         /* CUSTOM / LAN with RPCN auto-enables insecure_tls=1 for loopback/RFC1918 hosts */
         cfg.active_server_idx = static_cast<int>(acv::NetMode::Custom);
@@ -1162,15 +1186,27 @@ static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
     assert(summary.find("Platform: Linux x86_64 (Desktop)") != std::string::npos);
     assert(summary.find("1440p") != std::string::npos);
     assert(summary.find("Aspect=21:9") != std::string::npos);
-    assert(summary.find("FOV=+15deg") != std::string::npos);
+    assert(summary.find("FOV=+0deg") != std::string::npos); // Online fair-play lock
     assert(summary.find("AA=SMAA") != std::string::npos);
     assert(summary.find("Filter=FSR 1.0") != std::string::npos);
     assert(summary.find("AF=16x") != std::string::npos);
-    assert(summary.find("FPS=60") != std::string::npos);
+    assert(summary.find("FPS=30") != std::string::npos);    // Online fair-play lock
+    assert(summary.find("ScanTint=Vanilla") != std::string::npos);
     assert(summary.find("MuteUnfocused=ON") != std::string::npos);
     assert(summary.find("Mode=CUSTOM") != std::string::npos);
     assert(summary.find("WorldMode=ON") != std::string::npos);
     assert(summary.find("SaveSlot=INDEP") != std::string::npos);
+
+    /* Switching to Offline restores custom FOV, 60 FPS, and ScanTint in summary. */
+    {
+        acv::LauncherConfig off_cfg = reloaded;
+        off_cfg.active_server_idx = 0;
+        const std::string off_sum = acv::build_bug_report_summary(
+            off_cfg, "v0.2.6-beta", "Linux x86_64 (Desktop)");
+        assert(off_sum.find("FOV=+15deg") != std::string::npos);
+        assert(off_sum.find("FPS=60") != std::string::npos);
+        assert(off_sum.find("ScanTint=Subtle") != std::string::npos);
+    }
 
     /* PRIVACY INVARIANT: must NEVER leak hostnames, IPs, credentials, Online IDs, pilot names, or paths */
     assert(summary.find("secret-lan") == std::string::npos);
@@ -1272,9 +1308,11 @@ static void test_world_account_saves(const fs::path& base)
     cfg.active_profile = "Clean";
     cfg.profiles[1].world_synced = false;
     cfg.profiles[1].world_account.clear();
-    assert(guard().kind == K::NewMachineServerOverwrite && guard().active_profile_has_save);
+    // Existing [INDEP] save must trigger FirstBindFromIndep so isolated World slot modal is offered.
+    assert(guard().kind == K::FirstBindFromIndep && guard().active_profile_has_save);
+    // Empty profile needs no scary overwrite modal — allows auto-isolating into a clean World slot.
     cfg.profiles[1].has_save = false;
-    assert(guard().kind == K::NewMachineServerOverwrite && !guard().active_profile_has_save);
+    assert(guard().kind == K::Allow && !guard().active_profile_has_save);
     cfg.rpcn_verified = false;
     assert(guard().kind == K::Allow);
     cfg.profiles[1].has_save = true;
@@ -1319,6 +1357,30 @@ static void test_world_account_saves(const fs::path& base)
     assert(guard().kind == K::ForeignWorldSave);
     cfg.profiles[0].world_host.clear();
     assert(acv::find_world_profile_for_account(cfg, "RAVEN", "other.host") == 0);
+
+    // Verify isolated World slot creation never touches default + default reset backs up before clearing.
+    {
+        cfg.active_server_idx = 1;
+        cfg.world_mode = true;
+        cfg.rpcn_username = "IsoPilot";
+        cfg.rpcn_verified = true;
+        cfg.active_profile = "default";
+        std::string iso_id, iso_err;
+        assert(acv::ensure_isolated_world_profile(cfg, "", &iso_id, &iso_err));
+        assert(iso_id == "world_IsoPilot");
+        assert(cfg.active_profile == iso_id);
+        assert(acv::find_world_profile_for_account(cfg, "IsoPilot", "v.overed.link") >= 0);
+        // Second call reuses the exact same isolated slot.
+        std::string iso_id2;
+        assert(acv::ensure_isolated_world_profile(cfg, "", &iso_id2, &iso_err));
+        assert(iso_id2 == iso_id);
+
+        // Resetting default creates a safety backup and clears save & World binding cleanly.
+        std::string bkp_path, rst_err;
+        assert(acv::profile_reset_default(cfg, true, &bkp_path, &rst_err));
+        assert(!bkp_path.empty() && fs::is_directory(bkp_path));
+        assert(!cfg.profiles[0].has_save && !cfg.profiles[0].world_synced);
+    }
     std::printf("  [PASS] test_world_account_saves\n");
 }
 

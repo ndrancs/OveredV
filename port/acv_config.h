@@ -174,7 +174,7 @@ struct LauncherConfig {
     int         shadow_scale = 100;      // shadow atlas resolution percent: 50, 100, 200
     int         mip_bias = 0;            // texture LOD bias in hundredths: -100..+100 step 25 (+ = blurrier)
     int         perf_overlay = 0;        // 0=Off, 1=FPS, 2=Compact, 3=Detailed
-    bool        fps_60 = false;          // 60 FPS gameplay mode (Offline & Online; default native 30 FPS)
+    bool        fps_60 = false;          // 60 FPS gameplay mode (Offline only; locked to 30 FPS Online)
     int         audio_lag_blocks = 2;    // 1..4
     bool        mute_unfocused = false;  // Mute audio when game window loses focus
     int         spurs_boost = 4;         // 0 or 4
@@ -183,7 +183,7 @@ struct LauncherConfig {
     bool        skip_menu_on_boot = false;
     bool        skip_boot_nags = true;   // skip 3 offline PSN boot pop-ups straight to FromSoft logo
     bool        check_updates = true;    // non-blocking GitHub releases/latest update notice
-    int         scan_tint = 0;           // 0=Vanilla, 1=Subtle (35%), 2=Clean (Neutral)
+    int         scan_tint = 0;           // 0=Vanilla, 1=Subtle (35%), 2=Clean (Neutral), 3=Monochrome (UAV)
     int         screen_distortion = 0;   // 0=Vanilla, 1=Reduced (35%), 2=Off
     bool        discord_rpc = true;      // optional local Discord IPC Rich Presence (silent no-op if absent)
     bool        share_map_region = true; // opt-in coarse regional dot on live server tactical map
@@ -199,7 +199,7 @@ struct LauncherConfig {
     bool         mouse_look = true;       // relative mouse -> right analog stick (click or F2 to capture)
     MouseAimMode mouse_aim_mode = MouseAimMode::ChaseReticle;
     ReticleColor reticle_color = ReticleColor::Cyan;
-    int          reticle_opacity = 65;    // 25..100 percent HUD crosshair opacity
+    int          reticle_opacity = 65;    // 0 (OFF) or 25..100 percent HUD crosshair opacity (OFF Online)
     int          chase_elasticity = 100;  // 25..200 percent Chase Reticle pull band / leash elasticity
     int          mouse_deadzone = 30;     // 15..45 percent right-stick inner deadzone compensation
     int          mouse_gamma = 62;        // 40..100 (0.40..1.00) aim response curve exponent
@@ -251,6 +251,13 @@ int find_world_profile_for_account(const LauncherConfig& cfg, const std::string&
                                    const std::string& host = "");
 // Only switches profiles while World Mode is armed in OVERED or Custom.
 bool auto_select_world_profile_for_account(LauncherConfig& cfg);
+// Deterministic sanitized profile id for an isolated World Mode save slot (never "default").
+std::string world_profile_id_for(const std::string& account, const std::string& host = "");
+// Select existing bound World profile for (account, host), or create an isolated profile
+// (empty if seed_profile_id is empty, or cloned from seed_profile_id) and bind its marker
+// without mutating "default" or any existing local save.
+bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_profile_id = "",
+                                   std::string* out_id = nullptr, std::string* err = nullptr);
 // Pure launch decision: foreign, bound, duplicate, legacy, server overwrite, first bind.
 WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg);
 
@@ -346,8 +353,16 @@ const char* mouse_gamma_desc(int gamma_100);
 // Step cleanly to the next sorted preset strictly above (dir > 0) or below (dir < 0) `cur`,
 // wrapping only at the endpoints (handles arbitrary persisted non-preset INI values safely).
 int step_preset_int(int cur, const int* steps, int count, int dir);
-// True when 60 FPS gameplay mode is enabled (supported in both Offline and Online modes).
+// Competitive Online Fair-Play policy: true in OVERED, INDEPENDENT, CUSTOM/LAN, or raw online mode.
+bool is_competitive_online(const LauncherConfig& cfg);
+// True when 60 FPS gameplay mode is active (Offline only; hard-locked to 30 FPS Online for parity).
 bool effective_60fps(const LauncherConfig& cfg);
+// Effective 3D FOV offset (Offline: -10..+25 deg; Online: hard-locked to 0 deg Vanilla).
+int effective_fov_offset(const LauncherConfig& cfg);
+// Effective Scan Mode filter (Offline: 0..3 incl. Monochrome UAV; Online: hard-locked to 0 Vanilla).
+int effective_scan_tint(const LauncherConfig& cfg);
+// Effective mouse aim reticle opacity (Offline: 0..100; Online: hard-locked to 0 OFF for parity).
+int effective_reticle_opacity(const LauncherConfig& cfg);
 
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
 // Loads acv_launcher.ini if present and scans save profiles.
@@ -376,6 +391,10 @@ bool profile_create(LauncherConfig& cfg, const std::string& name, std::string* e
 bool profile_clone(LauncherConfig& cfg, const std::string& src_id, const std::string& dst_name,
                    std::string* err = nullptr);
 bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr);
+// Safely clear the "default" savedata directory (backing up existing save files into
+// <gamedata>/backups/default_pre_reset_<timestamp>/ first when backup_first is true).
+bool profile_reset_default(LauncherConfig& cfg, bool backup_first = true,
+                           std::string* backup_path_out = nullptr, std::string* err = nullptr);
 
 // Custom Control Scheme management (3 built-in presets + up to 16 user schemes).
 bool validate_control_scheme_name(const std::string& name, std::string* err = nullptr);

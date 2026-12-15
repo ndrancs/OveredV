@@ -74,6 +74,29 @@ void test_scan_tint_rules()
     assert(approx(fpk[11 * 4 + 2], 0.0f));
     assert(approx(fpk[11 * 4 + 3], 1.0f));
 
+    /* Monochrome (ACV Beta UAV) strips blue bias and applies equal-channel BT.601 grayscale. */
+    fill_scan_grade_fpk(fpk);
+    cfg.scan_tint = acv::ScanTintMode::Monochrome;
+    assert(acv::visual_clarity_apply_draw(cfg, ctx, fpk, 13));
+    assert(approx(fpk[2 * 4 + 2], 0.0f));
+    assert(approx(fpk[2 * 4 + 3], 1.0f));
+    assert(approx(fpk[8 * 4 + 0], fpk[8 * 4 + 1]) && approx(fpk[8 * 4 + 1], fpk[8 * 4 + 2]));
+    assert(approx(fpk[9 * 4 + 0], fpk[9 * 4 + 1]) && approx(fpk[9 * 4 + 1], fpk[9 * 4 + 2]));
+    assert(approx(fpk[10 * 4 + 0], fpk[10 * 4 + 1]) && approx(fpk[10 * 4 + 1], fpk[10 * 4 + 2]));
+    assert(approx(fpk[11 * 4 + 0], fpk[11 * 4 + 1]) && approx(fpk[11 * 4 + 1], fpk[11 * 4 + 2]));
+    assert(approx(fpk[11 * 4 + 3], 1.0f));
+
+    /* Online fair-play lock forces ScanTintMode::Vanilla even if user attempts to set Clean/Monochrome. */
+    acv::visual_clarity_set_online_locked(true);
+    assert(acv::visual_clarity_is_online_locked());
+    acv::visual_clarity_set_modes(acv::ScanTintMode::Clean, acv::ScreenDistortionMode::Off);
+    assert(acv::visual_clarity_get_modes().scan_tint == acv::ScanTintMode::Vanilla);
+    assert(acv::visual_clarity_get_modes().distortion == acv::ScreenDistortionMode::Off);
+    acv::visual_clarity_set_online_locked(false);
+    acv::visual_clarity_set_modes(acv::ScanTintMode::Monochrome, acv::ScreenDistortionMode::Vanilla);
+    assert(acv::visual_clarity_get_modes().scan_tint == acv::ScanTintMode::Monochrome);
+    acv::visual_clarity_set_modes(acv::ScanTintMode::Vanilla, acv::ScreenDistortionMode::Vanilla);
+
     /* Normal 1024x720 combat color grading is NEVER touched or flagged as Scan Mode. */
     fill_scan_grade_fpk(fpk);
     ctx.rt_w = 1024;
@@ -143,9 +166,13 @@ void test_ini_roundtrip_helpers()
     assert(acv::scan_tint_mode_from_ini("vanilla") == acv::ScanTintMode::Vanilla);
     assert(acv::scan_tint_mode_from_ini("Subtle") == acv::ScanTintMode::Subtle);
     assert(acv::scan_tint_mode_from_ini("CLEAN") == acv::ScanTintMode::Clean);
+    assert(acv::scan_tint_mode_from_ini("monochrome") == acv::ScanTintMode::Monochrome);
+    assert(acv::scan_tint_mode_from_ini("uav") == acv::ScanTintMode::Monochrome);
+    assert(acv::scan_tint_mode_from_ini("3") == acv::ScanTintMode::Monochrome);
     assert(acv::distortion_mode_from_ini("reduced") == acv::ScreenDistortionMode::Reduced);
     assert(acv::distortion_mode_from_ini("OFF") == acv::ScreenDistortionMode::Off);
     assert(std::strcmp(acv::scan_tint_mode_to_ini(acv::ScanTintMode::Subtle), "subtle") == 0);
+    assert(std::strcmp(acv::scan_tint_mode_to_ini(acv::ScanTintMode::Monochrome), "monochrome") == 0);
     assert(std::strcmp(acv::distortion_mode_to_ini(acv::ScreenDistortionMode::Off), "off") == 0);
     std::printf("  [PASS] test_ini_roundtrip_helpers\n");
 }

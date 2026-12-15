@@ -59,6 +59,10 @@
     X(00A30070) /* Combat CSM shadow cascade splitter virtual (vtbl 0x01B4E8D0 +0x00) */ \
     X(00A3CC1C) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
     X(00A51A30) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
+    X(00A8B6F0) /* AcMoveCtrl::PostUpdate virtual (60 FPS kick vertical Euler drag fix) */ \
+    X(00A8C4D8) /* AcMoveCtrl::KickMove virtual (ACV_FPS_TRACE kick telemetry) */ \
+    X(00B01680) /* BodyCol::Entry virtual (ACV_FPS_TRACE kick impact telemetry) */ \
+    X(00C895E0) /* DamageObj::Update virtual (60 FPS 2-frame hitshape activation delay fix) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
     X(00DC3BF8) /* CamDesc::GetViewMatrix (camera aspect & FOV hook) */ \
     X(00FCF1E8) /* AcvServerInterface::Initialize */ \
@@ -133,6 +137,10 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00A30070 acv_game_calls::f_00A30070
 #define func_00A3CC1C acv_game_calls::f_00A3CC1C
 #define func_00A51A30 acv_game_calls::f_00A51A30
+#define func_00A8B6F0 acv_game_calls::f_00A8B6F0
+#define func_00A8C4D8 acv_game_calls::f_00A8C4D8
+#define func_00B01680 acv_game_calls::f_00B01680
+#define func_00C895E0 acv_game_calls::f_00C895E0
 #define func_00CF16D0 acv_game_calls::f_00CF16D0
 #define func_00DC3BF8 acv_game_calls::f_00DC3BF8
 #define func_00FCF1E8 acv_game_calls::f_00FCF1E8

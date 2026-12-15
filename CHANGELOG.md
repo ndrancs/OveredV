@@ -3,6 +3,31 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.3.8-beta] - 2026-12-15
+
+### Online Stability, AMD GPU Fetch & HUD Lines, Output Filter Live Swaps, Fair-Play Locks & 60 FPS Kick Fixes
+- **Online Networking Stability & Crash Fixes (`patches/0090-net-thread-safety-and-callback-stacks.patch`):**
+  - Replaced shared global `sysNet` errno / unsynchronized socket table with per-thread guest `_sys_net_errno_loc` cells, locked socket snapshotting before blocking syscalls, atomic `gcm_guest_alloc()`, and `accept()` returning `-1` (fixing ACV treating `0x80010223` as a valid FD and aborting).
+  - Disabled Windows `SIO_UDP_CONNRESET` on all `SOCK_DGRAM` sockets (eliminating spurious World Mode FSDP ICMP resets), added `WSAEMSGSIZE` truncation handling, `EINTR` retry loops, and `exceptfds` support.
+  - Replaced the shared `0xCFFE0000` callback stack (overlapping VRAM) with per-thread 128 KB guest callback stacks, inherited guest TLS (`r13`), fixed 5-arg `ppu_guest_call` declarations in `sceNp.c`/`spurs_runtime.c`, added full `sceNpMatching2` locking, `ps3_tls` `EINTR` deadline retries, and atomic `rpcn` frame sends + thread-local `online_id`.
+- **AMD RDNA2 `VP_GPU_FETCH` & Missing HUD Lines (`patches/0091-rsx-vp-gpu-fetch-aba-and-amd-fixes.patch`, `patches/0093-rsx-vp-line-primitives.patch`, fixes [#4](https://github.com/shameless-vibecoder/OveredV/issues/4)):**
+  - Eliminated a 32-bit ABA race in `vpj_claim`/`vpj_sync` via 64-bit `(epoch << 32) | idx` CAS, added `GCM_RSX_SYNC()` before `g_gcm_park_ea` release and `s_fx.valid = 0` in `vfo_next()` so native Edge threads cannot overwrite the output ring mid-copy, blocked non-fetch VS fallback on fetch draws, 16-byte aligned `vf_desc` for AMD RDNA2 `ByteAddressBuffer.Load4()`, and added `0xFFFFFFFF`/bounds guards in `vf_fetch()`.
+  - Routed `RSX_PRIMITIVE_LINES`, `LINE_LOOP`, and `LINE_STRIP` through the VP path with dedicated `D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE` PSOs + `LINELIST`, restoring missing pixel-space HUD lines (garage performance/defense graphs and reticle objective boxes).
+- **Output Filter Rapid-Swap Fix (`patches/0092-rsx-outfilter-live-swap-and-safe-env.patch`, `port/acv_menu.cpp`):**
+  - Added lock-free POSIX `cached_getenv`/`cached_setenv` (freezing `environ` before worker threads start), atomic `ps3_env_gen` + `rsx_d3d12_set_outfilter()`, and dirty-diffing in `apply_live_settings_locked()`.
+  - Merged FSR 1.0 SRVs into `blit_srv_heap` and moved outfilter/FSR target & SRV creation outside open command lists after `wait_for_gpu()` + deferred release, eliminating `vkd3d` descriptor-update GPU faults when rapidly cycling Output Filters.
+- **Competitive Fair-Play Locks, Monochrome UAV Filter & Save Setup UX (`port/acv_config.cpp`, `port/acv_visual_clarity.cpp`, `port/acv_camera.cpp`, `port/acv_input.cpp`, `port/acv_world.cpp`, `port/acv_menu.cpp`):**
+  - Hard-locked competitive Online sessions to **30 FPS**, **Vanilla FOV (`0 deg`)**, **Vanilla Scan Mode**, and **no Mouse Aim Reticle** (reticle is also auto-hidden in Sniper/Zoom offline, and a `0% (OFF)` opacity option is now available).
+  - Added **Monochrome (ACV Beta UAV)** Scan Mode filter offline.
+  - Added **Reset Default** profile action (with automatic symlink-safe pre-reset backup under `<gamedata>/backups/default_pre_reset_<ts>/`), automatic isolated per-account World save slot creation (`ensure_isolated_world_profile`), fixed World launch-guard ordering, and a runtime `world_install_hooks()` guard rejecting mismatched `world_synced.marker` profiles.
+- **Offline 60 FPS Boost-Charge Kick Physics & Hitbox Parity (`port/acv_fps.cpp`, `port/acv_game_calls.h`):**
+  - Fixed 2× faster deferred TAE melee/kick hitshape teardown (`0x01BD83E4`: `1/60 -> 1/120` at 60 FPS), paced `DamageObj::Update` (`0x00C895E0`) 2-frame hitshape activation delay at 30 Hz (`66.7 ms` parity), and compensated `AcMoveCtrl::PostUpdate` (`0x00A8B6F0`) explicit-Euler vertical air drag for exact 30 FPS damping (strictly offline 60 FPS only).
+- **Companion OveredLink Server Fixes (live on `v.overed.link`):**
+  - Fixed Parts Shop `RPC 1078` client-to-server category translation (Arm Units, Shoulder Units, Recon Units, Overed Weapons), raised `RPC 1144` veteran save sync caps, fixed FSDP queued-packet ACK stalls & NAT port rebinds, and fixed Conquest Matchmaking & Arbitration (`RPC 1123/1160/1101/1138/1139/1083/1085/1086/1090/1087/1059`).
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.3.7-beta] - 2026-12-14
 
 ### AMD / Native Windows D3D12 3D Rendering, Shader & Async Render Fixes

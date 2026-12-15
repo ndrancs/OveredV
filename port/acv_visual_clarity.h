@@ -7,9 +7,10 @@ namespace acv {
 /* Live Visual Clarity presets (applied strictly to host draw constant buffers;
  * never mutates guest RSX memory or rsx_state). */
 enum class ScanTintMode : uint8_t {
-    Vanilla = 0, /* 100% original Scan Mode color grading */
-    Subtle  = 1, /* Reduced Scan Mode blue color wash (~35% tint) */
-    Clean   = 2, /* Neutralized Scan Mode blue wash (preserves outlines/HUD) */
+    Vanilla    = 0, /* 100% original Scan Mode color grading */
+    Subtle     = 1, /* Reduced Scan Mode blue color wash (~35% tint) */
+    Clean      = 2, /* Neutralized Scan Mode blue wash (preserves outlines/HUD) */
+    Monochrome = 3, /* ACV Beta UAV high-contrast monochrome grayscale feed */
 };
 
 enum class ScreenDistortionMode : uint8_t {
@@ -51,6 +52,8 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
 /* Runtime hooks (no-op in unit-test builds without RSX D3D12 backend). */
 void visual_clarity_install_hooks();
 void visual_clarity_set_modes(ScanTintMode scan_tint, ScreenDistortionMode distortion);
+void visual_clarity_set_online_locked(bool locked);
+bool visual_clarity_is_online_locked();
 ClaritySettings visual_clarity_get_modes();
 /* True when ACV's Scan Mode post-process pass ran on the current or immediately
  * preceding RSX frame (works even when scan_tint == Vanilla). */
