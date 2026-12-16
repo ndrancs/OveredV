@@ -290,6 +290,8 @@ struct MenuState {
              confirm_cancel_update_until_ms = 0;
     acv::WorldSaveGuardResult world_guard;
     bool confirm_world_overwrite = false;
+    bool world_guard_confirmed = false;
+    bool delete_world_armed = false;
     std::string dismissed_motd_id;
     Tab                 tab = Tab::Profiles;
     int                 overlay_page = acv::kOverlayPageDisplay; /* 0=Display/Audio, 1=Controls, 2=Aim, 3=Online */
@@ -1222,6 +1224,16 @@ void start_world_force_upload_locked()
         g_menu.world_reset_msg = "Selected local save no longer has a GPROG.DAT file.";
         return;
     }
+    // S1: Validate local GPROG.DAT structure & readability BEFORE wiping server World state.
+    std::string val_err;
+    if (!acv::validate_profile_gprog_for_force_upload(g_menu.cfg, src_id, &val_err)) {
+        g_menu.world_reset_err = true;
+        g_menu.world_reset_msg = val_err.empty()
+            ? "Selected local GPROG.DAT is unreadable or invalid; server save untouched."
+            : (val_err + " (server save untouched).");
+        set_status_locked(g_menu.world_reset_msg, true);
+        return;
+    }
     const std::string user = acv::active_world_account(g_menu.cfg);
     if (user.empty() || !g_menu.cfg.rpcn_verified) {
         g_menu.world_reset_err = true;
@@ -1239,11 +1251,26 @@ void start_world_force_upload_locked()
         g_menu.world_reset_msg = "No OveredLink host configured (switch out of Offline mode).";
         return;
     }
+    // S2: Enforce credential host scope so credentials for v.overed.link are never sent to another host.
+    auto lower_str = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+    const std::string cred_scope =
+        g_menu.cfg.rpcn_cred_host.empty() ? std::string("v.overed.link") : g_menu.cfg.rpcn_cred_host;
+    if (lower_str(cred_scope) != lower_str(host)) {
+        g_menu.world_reset_err = true;
+        g_menu.world_reset_msg = "Saved account credentials belong to " + cred_scope +
+                                 ", not " + host + ". Sign in on " + host + " first.";
+        set_status_locked(g_menu.world_reset_msg, true);
+        return;
+    }
     if (g_menu.world_reset_thread.joinable()) {
         g_menu.world_reset_thread.join();
     }
-    const bool is_ip_or_local = (host == "localhost") ||
-                                std::isdigit(static_cast<unsigned char>(host[0])) != 0;
+    const bool is_ip_or_local = acv::is_local_or_rfc1918_host(host);
     const bool use_https = !is_ip_or_local;
     const int web_port = use_https ? 443 : 36101;
     std::string pass = g_menu.cfg.rpcn_password;
@@ -1281,12 +1308,13 @@ void start_world_force_upload_locked()
                     g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
                     g_menu.world_reset_err = false;
                     g_menu.world_reset_step2_armed = false;
-                    g_menu.world_reset_msg = "Server reset complete; launching with upload copy '" + iso_id + "'.";
+                    const std::string bak_note = res.backup_taken ? " (server backup saved)" : " (no server backup)";
+                    g_menu.world_reset_msg = "Server reset complete" + bak_note + "; launching with upload copy '" + iso_id + "'.";
                     acv::world_pilot_probe_clear();
                     start_world_pilot_probe_locked(true);
                     close_modal_locked();
                     save_config_locked();
-                    set_status_locked("Server World record cleared; uploading copy of '" + src_id + "' -> '" + iso_id + "'");
+                    set_status_locked("Server World record cleared" + bak_note + "; uploading copy of '" + src_id + "' -> '" + iso_id + "'");
                     g_menu.launch_requested = true;
                     g_menu.cv.notify_all();
                 }
@@ -1624,17 +1652,32 @@ void commit_modal_locked()
         }
         break;
     }
-    case ModalKind::DeleteConfirm:
-        if (acv::profile_delete(g_menu.cfg, g_menu.modal_target_id, &err)) {
+    case ModalKind::DeleteConfirm: {
+        bool target_is_world = false;
+        for (const auto& p : g_menu.cfg.profiles) {
+            if (p.id == g_menu.modal_target_id) {
+                target_is_world = (p.world_synced || p.gprog_world_bound);
+                break;
+            }
+        }
+        if (target_is_world && !g_menu.delete_world_armed) {
+            g_menu.delete_world_armed = true;
+            g_menu.modal_err = "World slot armed - click CONFIRM MOVE TO TRASH again to move local files to .trash/";
+            break;
+        }
+        std::string trash_path;
+        if (acv::profile_delete(g_menu.cfg, g_menu.modal_target_id, &err, &trash_path)) {
             g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
             save_config_locked();
-            set_status_locked("Deleted profile '" + g_menu.modal_target_id + "'");
+            set_status_locked("Moved profile '" + g_menu.modal_target_id + "' to recoverable trash (profiles/.trash/)");
             g_menu.modal = ModalKind::None;
             g_menu.modal_err.clear();
+            g_menu.delete_world_armed = false;
         } else {
             g_menu.modal_err = err;
         }
         break;
+    }
     case ModalKind::ResetDefaultConfirm: {
         std::string bkp_path;
         if (acv::profile_reset_default(g_menu.cfg, true, &bkp_path, &err)) {
@@ -1837,6 +1880,7 @@ void commit_modal_locked()
     case ModalKind::WorldSyncWarn:
         if (g_menu.world_guard.kind != acv::WorldSaveGuardKind::FirstBindFromIndep)
             break;
+        g_menu.world_guard_confirmed = true;
         close_modal_locked();
         save_config_locked();
         g_menu.launch_requested = true;
@@ -2340,6 +2384,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     }
     case ACT_PLAY_OVERED: {
+        // S3: Explicit World Mode intent on the OVEREDV card so clicking an Independent
+        // save earlier never causes PLAY OVEREDV to silently launch an Independent save.
+        g_menu.cfg.world_mode = true;
         apply_play_mode_locked(acv::NetMode::Overed);
         execute_action_locked(ACT_LAUNCH, 0, osk_finish_req, osk_finish_gen, resume_req);
         break;
@@ -2573,6 +2620,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.modal = tgt.is_default ? ModalKind::ResetDefaultConfirm : ModalKind::DeleteConfirm;
             g_menu.modal_target_id = tgt.id;
             g_menu.modal_err.clear();
+            g_menu.delete_world_armed = false;
         }
         break;
     case ACT_SELECT_SERVER:
@@ -2944,6 +2992,17 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             acv::profiles_refresh(g_menu.cfg);
             g_menu.cfg.active_profile = dst_name;
             g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+            // If the restored ZIP contains a World-synced slot, bind account@host -> dst_name (S4)
+            // so launch/auto-select uses the restored slot instead of being shadowed by "default".
+            if (g_menu.selected_profile_row >= 0 &&
+                g_menu.selected_profile_row < static_cast<int>(g_menu.cfg.profiles.size())) {
+                const auto& rp = g_menu.cfg.profiles[static_cast<size_t>(g_menu.selected_profile_row)];
+                if (rp.world_synced && !rp.world_account.empty()) {
+                    const std::string bind_host = !rp.world_host.empty()
+                        ? rp.world_host : acv::active_world_host(g_menu.cfg);
+                    acv::bind_world_profile_for_account(g_menu.cfg, rp.world_account, bind_host, rp.id);
+                }
+            }
             save_config_locked();
             set_status_locked("Restored '" + zip_path.filename().string() + "' -> profile '" + dst_name +
                               "' (" + std::to_string(man.files.size()) + " files)");
@@ -3636,6 +3695,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             break;
         }
         g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+        g_menu.world_guard_confirmed = true;
         close_modal_locked();
         save_config_locked();
         set_status_locked("Using isolated World slot '" + iso_id + "' (local saves untouched)");
@@ -3672,6 +3732,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.confirm_world_overwrite = true;
             break;
         }
+        g_menu.world_guard_confirmed = true;
         close_modal_locked();
         save_config_locked();
         g_menu.launch_requested = true;
@@ -6542,7 +6603,7 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
         d.text(lx + 26, stat_y + 38, 0.78f, kColText, line2, lw - 52);
     } else {
         d.text(lx + 26, stat_y + 16, 0.90f, kOlMuted, "Live pilot radar standing by (overed.link).", lw - 52);
-        d.text(lx + 26, stat_y + 38, 0.78f, kOlDim, "World Mode seasons rotate every 60 days (1 featured boss Mon-Fri, all 6 on weekends).", lw - 52);
+        d.text(lx + 26, stat_y + 38, 0.78f, kOlDim, "World Mode seasons rotate every 60 days (1 featured boss Mon-Fri, all 5 on weekends).", lw - 52);
     }
 
     const auto motd = acv::server_announcement_snapshot();
@@ -6583,16 +6644,16 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- Live 3D equipped AC preview rendered in Hub & Play Select (D3D12)",
-        "- Authentic FromSoft ACV paint shader, high-res Garage textures & pose",
-        "- Dramatic directional hangar spotlighting & dual-tone rim highlights",
-        "- Official Armored Core V logo extracted cleanly from your disc at runtime",
-        "- Version badge & accurate populated save count on the ACV Hub card",
-        "- RSX DSV prebake & non-present fence fix smoothing Mission 00 stutters",
-        "- Redesigned 3-Screen Overed Hub with live rendered Pilot Emblems",
-        "- Crystal-clear World Mode Save Sync & 2-step Force Upload workflow",
-        "- Overlay gamepad chord defaults to Hold Start+Select (zero Scan clash)",
-        "- Live Resolution, Aspect, FOV, Graphics Presets & Perf Monitor overlay",
+        "- Scan Mode FPS fix: masked sampler keys & zero mid-frame GPU stalls",
+        "- D3D12/Vulkan stability: command-allocator fences, FSR/scale resets & TDR guards",
+        "- Full guest mipmap chains (RSX_MIPS=1) & crisp BC3/DXT5 emblem decoding",
+        "- Mock Battle now loads your custom Workshop AC & briefing AC Data",
+        "- KB+M Workshop Assembly selection fix & swapped LMB=Left / RMB=Right arms",
+        "- Steam Deck 16:10 edge-of-screen frustum flicker fixed",
+        "- Hardened World Mode save backups, recoverable .trash & host-scoped creds",
+        "- Setup Wizard quit/cancel guards & relocated disc path persistence",
+        "- Live 3D equipped AC preview in Hub & official runtime-extracted ACV logo",
+        "- Paired with OveredLink World Shop, Team Points/Level & Mercenary fixes",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {
@@ -7519,8 +7580,17 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
                "WHAT WILL BE UPLOADED FROM YOUR LOCAL SAVE:", cw - 28.0f);
         d.text(lx + 14.0f, wy + 112.0f, 0.82f, kColText,
                "- Story progress, AC designs, Emblems, Local Au & Local inventory into a fresh World slot.", cw - 28.0f);
+        const int existing_world_idx = acv::find_world_profile_for_account(
+            g_menu.cfg, acct, acv::active_world_host(g_menu.cfg));
+        const bool same_slot_upload =
+            existing_world_idx >= 0 &&
+            existing_world_idx < static_cast<int>(g_menu.cfg.profiles.size()) &&
+            g_menu.cfg.profiles[static_cast<size_t>(existing_world_idx)].id == g_menu.world_reset_src_profile_id;
         d.text(lx + 14.0f, wy + 136.0f, 0.80f, kOlOk,
-               "SAFETY: Server creates an automatic backup first; your local source save is NEVER modified.", cw - 28.0f);
+               same_slot_upload
+                   ? "SAFETY: Server & current World slot are backed up first, then prepared for upload."
+                   : "SAFETY: Server creates an automatic backup first; your local source save is NEVER modified.",
+               cw - 28.0f);
 
         const bool has_pass = !g_menu.cfg.rpcn_password.empty();
         const float sy = wy + 178.0f;
@@ -7685,24 +7755,47 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
     } else if (is_del) {
         const bool is_scheme_del = (g_menu.modal == ModalKind::DeleteControlSchemeConfirm);
         const bool is_default_reset = (g_menu.modal == ModalKind::ResetDefaultConfirm);
+        bool target_is_world = false;
+        std::string target_badge;
+        if (!is_scheme_del && !is_default_reset) {
+            for (const auto& p : g_menu.cfg.profiles) {
+                if (p.id == g_menu.modal_target_id) {
+                    target_is_world = (p.world_synced || p.gprog_world_bound);
+                    target_badge = acv::format_profile_save_badge(p);
+                    break;
+                }
+            }
+        }
         std::string q = is_scheme_del
             ? ("Permanently delete custom control scheme '" + acv::active_control_scheme_const(g_menu.cfg).name + "'?")
             : is_default_reset
             ? std::string("Clear all save data & World binding from the Default profile?")
-            : ("Permanently delete profile '" + g_menu.modal_target_id + "' and its saves?");
+            : target_is_world
+            ? ("WARNING: WORLD SLOT '" + g_menu.modal_target_id + "'" +
+               (target_badge.empty() ? "" : (" (" + target_badge + ")")) + " - move to trash?")
+            : ("Move profile '" + g_menu.modal_target_id + "' to recoverable trash?");
         const char* sub = is_scheme_del
             ? "Built-in presets remain untouched. Active scheme will return to ACV Classic."
             : is_default_reset
             ? "A full safety backup will be copied into backups/ before clearing Default."
-            : "This action cannot be undone. Default profile is untouched.";
-        d.text(mx + 28, my + 82, 1.0f, kColText, q.c_str(), mw - 56.0f);
-        d.text(mx + 28, my + 114, 0.92f, kColTextDim, sub, mw - 56.0f);
+            : target_is_world
+            ? "Moves local save/emblems to profiles/.trash/ (recoverable). Server Au/parts stay on server."
+            : "Local files move to gamedata/profiles/.trash/ so they can still be recovered.";
+        d.text(mx + 28, my + 82, 1.0f, target_is_world ? kColDangerHover : kColText, q.c_str(), mw - 56.0f);
+        d.text(mx + 28, my + 114, 0.90f, kColTextDim, sub, mw - 56.0f);
         if (!g_menu.modal_err.empty()) {
-            d.text(mx + 28, my + 160, 0.92f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
+            d.text(mx + 28, my + 156, 0.88f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
         }
+        const char* ok_lbl = is_default_reset
+            ? "BACKUP & RESET"
+            : is_scheme_del
+            ? "DELETE"
+            : target_is_world
+            ? (g_menu.delete_world_armed ? "CONFIRM MOVE TO TRASH" : "ARM MOVE TO TRASH")
+            : "MOVE TO TRASH";
         /* Register CANCEL first so default focus lands on the safe choice! */
         d.acv_button(mx + 28,  my + 210, 260, 48, "CANCEL", ACT_MODAL_CANCEL, 0, 0, 1.0f, 20);
-        d.acv_button(mx + 312, my + 210, 260, 48, is_default_reset ? "BACKUP & RESET" : "DELETE", ACT_MODAL_OK, 0, 2, 1.0f, 20);
+        d.acv_button(mx + 312, my + 210, 260, 48, ok_lbl, ACT_MODAL_OK, 0, 2, 0.94f, 20);
     } else {
         const char* hint = show_vkb
             ? (g_menu.modal_untouched
@@ -8138,7 +8231,7 @@ void draw_ingame_controls_page_locked(const DrawCtx& d, float px, float pw, floa
         };
         const std::string mv = kprim("ls_up", "w") + kprim("ls_left", "a") +
                                kprim("ls_down", "s") + kprim("ls_right", "d");
-        l1 = mv + ":Move   Mouse(Click/F2):Aim   " + kprim("r2", "mouse1") + "/" + kprim("l2", "mouse2") +
+        l1 = mv + ":Move   Mouse(Click/F2):Aim   " + kprim("l2", "mouse1") + "/" + kprim("r2", "mouse2") +
              ":Arms   " + kprim("l1", "q") + "/" + kprim("r1", "e") + ":Boost/Shldr   " +
              kprim("cross", "space") + ":Jump/OK";
         l2 = kprim("square", "lshift") + ":HiBoost   " + kprim("circle", "c") + ":Scan/Back   " +
@@ -9495,10 +9588,61 @@ extern "C" void acv_launcher_prework(void)
 
     const bool skip = [&]() {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
+        // Consume any one-shot World guard approval token written immediately before
+        // a net-mode change restart (S7: prevents START BLANK restart bounce on both Linux & Win32).
+        bool one_shot_world_ok = false;
+        if (!g_menu.cfg.gamedata_root.empty()) {
+            const std::filesystem::path tok_path =
+                std::filesystem::path(reinterpret_cast<const char8_t*>(g_menu.cfg.gamedata_root.c_str())) /
+                ".world_launch_once";
+            std::error_code ec;
+            if (std::filesystem::exists(tok_path, ec)) {
+                std::string tok_prof;
+                long long tok_sec = 0;
+                {
+                    std::ifstream in(tok_path);
+                    if (std::getline(in, tok_prof)) {
+                        in >> tok_sec;
+                    }
+                }
+                std::filesystem::remove(tok_path, ec);
+                const long long now_sec = static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count());
+                if (!tok_prof.empty() && tok_prof == g_menu.cfg.active_profile &&
+                    tok_sec > 0 && std::llabs(now_sec - tok_sec) <= 45) {
+                    one_shot_world_ok = true;
+                }
+            }
+        }
         if (!acv::should_skip_boot_menu(g_menu.cfg)) return false;
         // Never silently bypass World Mode 1-save-per-account guards when skipping the launcher.
-        if (acv::evaluate_world_save_launch_guard(g_menu.cfg).kind != acv::WorldSaveGuardKind::Allow) {
-            return false;
+        const auto guard = acv::evaluate_world_save_launch_guard(g_menu.cfg);
+        if (guard.kind != acv::WorldSaveGuardKind::Allow) {
+            if (!(one_shot_world_ok && guard.kind == acv::WorldSaveGuardKind::NewMachineServerOverwrite)) {
+                return false;
+            }
+        }
+        // S6: Even when the guard allows launch, never silently bind the un-isolated "default"
+        // profile to World Mode when skipping the launcher — isolate into a dedicated World slot first.
+        if (g_menu.cfg.world_mode) {
+            const std::string acct = acv::active_world_account(g_menu.cfg);
+            const std::string host = acv::active_world_host(g_menu.cfg);
+            if (!acct.empty() && !host.empty()) {
+                const int pidx = acv::active_profile_index(g_menu.cfg);
+                const int bound_idx = acv::find_world_profile_for_account(g_menu.cfg, acct, host);
+                const bool already_isolated =
+                    pidx >= 0 && pidx < static_cast<int>(g_menu.cfg.profiles.size()) &&
+                    !g_menu.cfg.profiles[static_cast<size_t>(pidx)].is_default &&
+                    bound_idx == pidx;
+                if (!already_isolated) {
+                    std::string iso_id, err;
+                    if (!acv::ensure_isolated_world_profile(g_menu.cfg, "", &iso_id, &err)) {
+                        return false;
+                    }
+                    acv::config_save(g_menu.cfg);
+                }
+            }
         }
         return true;
     }();
@@ -9587,7 +9731,10 @@ extern "C" void acv_launcher_prework(void)
     bool quit = false;
     bool net_mode_changed = false;
     bool restart_clear_pad_keys = false;
+    bool restart_write_world_token = false;
     std::string restart_savedata_dir;
+    std::string restart_gamedata_root;
+    std::string restart_active_profile;
     {
         std::unique_lock<std::mutex> lk(g_menu.mtx);
         g_menu.cv.wait(lk, []() {
@@ -9606,6 +9753,9 @@ extern "C" void acv_launcher_prework(void)
                                (ep_now.protocol != g_menu.boot_server_proto) ||
                                world_changed;
             restart_savedata_dir = g_menu.cfg.default_savedata_dir;
+            restart_gamedata_root = g_menu.cfg.gamedata_root;
+            restart_active_profile = g_menu.cfg.active_profile;
+            restart_write_world_token = g_menu.world_guard_confirmed;
             restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
             const bool launch_online_lock = acv::is_competitive_online(g_menu.cfg);
             acv::fps_set_online_locked(launch_online_lock);
@@ -9659,6 +9809,18 @@ extern "C" void acv_launcher_prework(void)
         std::_Exit(0);
     }
     if (net_mode_changed) {
+        if (restart_write_world_token && !restart_gamedata_root.empty() && !restart_active_profile.empty()) {
+            const std::filesystem::path tok_path =
+                std::filesystem::path(reinterpret_cast<const char8_t*>(restart_gamedata_root.c_str())) /
+                ".world_launch_once";
+            std::ofstream out(tok_path, std::ios::out | std::ios::trunc);
+            if (out.is_open()) {
+                const long long now_sec = static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count());
+                out << restart_active_profile << "\n" << now_sec << "\n";
+            }
+        }
         /* Network mode (Offline <-> Custom Server) changed after ppu_sysprx_register()
          * already bound socket handlers; re-exec straight into gameplay so sysNet/sceNp
          * bind the newly selected mode cleanly. */

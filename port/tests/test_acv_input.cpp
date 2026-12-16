@@ -963,8 +963,8 @@ void test_default_pad_keys_format()
 {
     const std::string pk(acv::kDefaultPadKeys);
     assert(pk.find("ls_up=w") != std::string::npos);
-    assert(pk.find("r2=mouse1|3") != std::string::npos);
-    assert(pk.find("l2=mouse2|2") != std::string::npos);
+    assert(pk.find("l2=mouse1|2") != std::string::npos);
+    assert(pk.find("r2=mouse2|3") != std::string::npos);
     assert(pk.find("cross=space|enter") != std::string::npos);
     assert(pk.find("circle=c|backspace") != std::string::npos);
     assert(pk.find("f1") == std::string::npos);
@@ -1024,8 +1024,8 @@ void test_steam_deck_keys_out_mouse()
     {
         unsigned m[5]{};
         acv::parse_pad_keys_mouse_bindings(acv::kDefaultPadKeys, m);
-        assert(m[0] == (1u << 9));  /* mouse1 -> R2 */
-        assert(m[1] == (1u << 8));  /* mouse2 -> L2 */
+        assert(m[0] == (1u << 8));  /* mouse1 -> L2 (Left Arm) */
+        assert(m[1] == (1u << 9));  /* mouse2 -> R2 (Right Arm) */
         assert(m[2] == (1u << 11)); /* mouse3 -> R1 */
         assert(m[3] == (1u << 10)); /* mouse4 -> L1 */
         assert(m[4] == (1u << 11)); /* mouse5 -> R1 */

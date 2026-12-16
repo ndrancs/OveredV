@@ -160,9 +160,13 @@ static void test_vp_gpu_fetch_no_underflow_hlsl(void)
     int n = rsx_vp_decompile_fetch((const u8*)vp_words, sizeof(vp_words), hlsl, sizeof(hlsl));
     assert(n == 1);
 
-    /* Verify base-element subtraction (ei - d.w) * d.y and 16-bit freq unpack. */
+    /* Verify base-element subtraction (ei - d.w) * d.y, 16-bit freq unpack,
+     * and upper-bound Root SRV guards (Patch 0100: prevents AMD/Intel TDR). */
+    assert(strstr(hlsl, "cbuffer VFDraw : register(b2) { uint vf_desc; uint vf_limit; };") != NULL);
     assert(strstr(hlsl, "fq = max(d.z >> 16, 1u);") != NULL);
-    assert(strstr(hlsl, "uint a = d.x + (ei - d.w) * d.y;") != NULL);
+    assert(strstr(hlsl, "uint idx = ei - d.w;") != NULL);
+    assert(strstr(hlsl, "uint a = d.x + idx * d.y;") != NULL);
+    assert(strstr(hlsl, "a + elem_bytes > vf_limit") != NULL);
     assert(strstr(hlsl, "d.x + vid * d.y") == NULL);
 
     /* Verify rsx_vp_set_branch_base doesn't corrupt normal decompile and resets cleanly. */

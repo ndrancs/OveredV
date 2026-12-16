@@ -69,6 +69,8 @@ jobs:
           /tmp/test_acv_camera
           clang++ $FLAGS -DACV_DECAL_FIX_UNIT_TEST port/tests/test_acv_decal_fix.cpp port/acv_decal_fix.cpp -o /tmp/test_acv_decal_fix
           /tmp/test_acv_decal_fix
+          clang++ $FLAGS -DACV_DEVTOOLS_UNIT_TEST port/tests/test_acv_devtools.cpp port/acv_devtools.cpp -o /tmp/test_acv_devtools
+          /tmp/test_acv_devtools
           clang++ $FLAGS port/tests/test_acv_save_pvp.cpp port/acv_save_pvp.cpp port/acv_config.cpp -o /tmp/test_acv_save_pvp
           /tmp/test_acv_save_pvp
           clang++ $FLAGS port/tests/test_acv_save_backup.cpp port/acv_save_backup.cpp -o /tmp/test_acv_save_backup
@@ -109,15 +111,17 @@ jobs:
           /tmp/test_acv_social
           clang++ $FLAGS -DACV_WORLD_UNIT_TEST port/tests/test_acv_world.cpp port/acv_world.cpp -o /tmp/test_acv_world
           /tmp/test_acv_world
+          clang++ $FLAGS port/tests/test_acv_setup_engine.cpp -o /tmp/test_acv_setup_engine
+          /tmp/test_acv_setup_engine
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
           /tmp/overedv-setup --help >/dev/null
 
       - name: Run Python test suites
         run: |
           set -euo pipefail
-          python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
+          python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0097) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0101) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -193,6 +197,8 @@ jobs:
           Run-Checked .\test_acv_camera.exe @()
           Run-Checked cl ($flags + @("/DACV_DECAL_FIX_UNIT_TEST", "port/tests/test_acv_decal_fix.cpp", "port/acv_decal_fix.cpp", "/Fe:test_acv_decal_fix.exe"))
           Run-Checked .\test_acv_decal_fix.exe @()
+          Run-Checked cl ($flags + @("/DACV_DEVTOOLS_UNIT_TEST", "port/tests/test_acv_devtools.cpp", "port/acv_devtools.cpp", "/Fe:test_acv_devtools.exe"))
+          Run-Checked .\test_acv_devtools.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_save_pvp.cpp", "port/acv_save_pvp.cpp", "port/acv_config.cpp", "/Fe:test_acv_save_pvp.exe"))
           Run-Checked .\test_acv_save_pvp.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_save_backup.cpp", "port/acv_save_backup.cpp", "/Fe:test_acv_save_backup.exe"))
@@ -233,6 +239,8 @@ jobs:
           Run-Checked .\test_acv_social.exe @()
           Run-Checked cl ($flags + @("/DACV_WORLD_UNIT_TEST", "port/tests/test_acv_world.cpp", "port/acv_world.cpp", "/Fe:test_acv_world.exe"))
           Run-Checked .\test_acv_world.exe @()
+          Run-Checked cl ($flags + @("port/tests/test_acv_setup_engine.cpp", "comdlg32.lib", "shell32.lib", "ole32.lib", "uuid.lib", "user32.lib", "/Fe:test_acv_setup_engine.exe"))
+          Run-Checked .\test_acv_setup_engine.exe @()
 
       - name: Build and run Win32 native geometry runner unit tests (clang-cl)
         run: |
@@ -266,5 +274,5 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          python -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py
+          python -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

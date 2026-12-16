@@ -1,0 +1,144 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -310,6 +310,7 @@
+     int   z_slot;       /* pre-pass ZetaRT slot for zeta (-1 = shared/none) */
+     int   srv_win;      /* pre-pass SRV window index in DRAW_SRV_BASE (-1 = direct draw index) */
+     u16   ov_trilinear_mask; /* units holding a mipped host texture override requiring trilinear */
++    u16   fp_used_units;     /* pre-pass bitmask of texture units actually sampled by active FP */
+ } D3D12DrawRecord;
+ 
+ /* Offscreen render target (render-to-texture). Persistent across frames --
+@@ -593,6 +594,7 @@
+     ID3D12DescriptorHeap* samp_heap;            /* shader-visible guest samplers */
+     u32                   samp_inc;
+     u32                   samp_n;               /* 4-sampler tables created so far */
++    u64                   samp_gpu_drained_serial; /* s_rf_serial at last wait_for_gpu() */
+ 
+     /* Render-to-texture: offscreen RT pool + their RTV heap. */
+     OffRT                 off_rt[MAX_OFF_RTS];
+@@ -2239,8 +2241,9 @@
+ }
+ static void wait_for_gpu(void);
+ static void off_rt_release_deferred(void);
+-static HRESULT shader_compile_cached(const char* src, size_t n, const char* name,
+-                                     const char* profile, ID3DBlob** out, ID3DBlob** err);
++static HRESULT shader_compile_cached_ex(const char* src, size_t n, const char* name,
++                                        const char* profile, ID3DBlob** out, ID3DBlob** err,
++                                        double* fxc_sec_out, int* hit_out);
+ static struct { ID3D12RootSignature* rs; ID3D12PipelineState* pso; int failed; } s_of;
+ 
+ static int of_ready(void)
+@@ -2249,12 +2252,13 @@
+     if (s_of.failed || !s_d3d.device) return 0;
+     s_of.failed = 1;   /* until it is made */
+     ID3DBlob *vb = NULL, *pb = NULL, *rsb = NULL, *err = NULL;
+-    HRESULT hr = shader_compile_cached(rsx_outfilter_vs, sizeof rsx_outfilter_vs - 1,
+-                                       "rsx_outfilter_vs", "vs_5_0", &vb, &err);
++    double fxc_sec = 0.0; int hit = 0;
++    HRESULT hr = shader_compile_cached_ex(rsx_outfilter_vs, sizeof rsx_outfilter_vs - 1,
++                                          "rsx_outfilter_vs", "vs_5_0", &vb, &err, &fxc_sec, &hit);
+     if (SUCCEEDED(hr)) {
+         if (err) { err->lpVtbl->Release(err); err = NULL; }
+-        hr = shader_compile_cached(rsx_outfilter_ps, sizeof rsx_outfilter_ps - 1,
+-                                   "rsx_outfilter_ps", "ps_5_0", &pb, &err);
++        hr = shader_compile_cached_ex(rsx_outfilter_ps, sizeof rsx_outfilter_ps - 1,
++                                      "rsx_outfilter_ps", "ps_5_0", &pb, &err, &fxc_sec, &hit);
+     }
+     if (FAILED(hr))
+         printf("[D3D12] RSX_OUTFILTER shader compile failed: %s\n",
+@@ -2361,17 +2365,18 @@
+     if (s_fsr1.failed || !s_d3d.device || !s_d3d.blit_srv_heap) return 0;
+     s_fsr1.failed = 1;
+     ID3DBlob *vb = NULL, *pb1 = NULL, *pb2 = NULL, *rsb = NULL, *err = NULL;
+-    HRESULT hr = shader_compile_cached(rsx_fsr1_vs, sizeof rsx_fsr1_vs - 1,
+-                                       "rsx_fsr1_vs", "vs_5_0", &vb, &err);
++    double fxc_sec = 0.0; int hit = 0;
++    HRESULT hr = shader_compile_cached_ex(rsx_fsr1_vs, sizeof rsx_fsr1_vs - 1,
++                                          "rsx_fsr1_vs", "vs_5_0", &vb, &err, &fxc_sec, &hit);
+     if (SUCCEEDED(hr)) {
+         if (err) { err->lpVtbl->Release(err); err = NULL; }
+-        hr = shader_compile_cached(rsx_fsr1_easu_ps, sizeof rsx_fsr1_easu_ps - 1,
+-                                   "rsx_fsr1_easu_ps", "ps_5_0", &pb1, &err);
++        hr = shader_compile_cached_ex(rsx_fsr1_easu_ps, sizeof rsx_fsr1_easu_ps - 1,
++                                      "rsx_fsr1_easu_ps", "ps_5_0", &pb1, &err, &fxc_sec, &hit);
+     }
+     if (SUCCEEDED(hr)) {
+         if (err) { err->lpVtbl->Release(err); err = NULL; }
+-        hr = shader_compile_cached(rsx_fsr1_rcas_ps, sizeof rsx_fsr1_rcas_ps - 1,
+-                                   "rsx_fsr1_rcas_ps", "ps_5_0", &pb2, &err);
++        hr = shader_compile_cached_ex(rsx_fsr1_rcas_ps, sizeof rsx_fsr1_rcas_ps - 1,
++                                      "rsx_fsr1_rcas_ps", "ps_5_0", &pb2, &err, &fxc_sec, &hit);
+     }
+     if (FAILED(hr))
+         printf("[D3D12] RSX_OUTFILTER FSR1 shader compile failed: %s\n",
+@@ -10348,10 +10353,14 @@
+ static u32 vp_sampler_table(const D3D12DrawRecord* dr)
+ {
+     static u32 keys[VP_SAMP_TABLES][RSX_FP_UNITS * SAMP_KEY_W];
+-    static u64 last[VP_SAMP_TABLES];   /* frame_count of the last draw using it */
++    static u64 last[VP_SAMP_TABLES];   /* s_rf_serial of the last draw using it */
+     u32 k[RSX_FP_UNITS * SAMP_KEY_W];
++    const u16 used_units = dr ? dr->fp_used_units : 0u;
+     for (int u = 0; u < RSX_FP_UNITS; u++) {
+-        const int set = dr && dr->tex[u].set;
++        /* Only key texture units actually sampled by the active fragment program so
++         * stale/sticky RSX bindings from prior passes (e.g. Scan Mode / HUD / post)
++         * do not multiply unique combinations and exhaust the 128-table cache. */
++        const int set = dr && dr->tex[u].set && ((used_units >> u) & 1u);
+         u32 filt = set ? dr->tex[u].filt : 0u;
+         if (set && (dr->ov_trilinear_mask & (1u << u))) {
+             /* Override min filter -> LINEAR_MIPMAP_LINEAR (6), mag -> LINEAR (2)
+@@ -10363,7 +10372,7 @@
+                                     : (u ? 0x02060001u : 0x01010001u);
+         k[u * SAMP_KEY_W + 2] = set && addr_has_border(dr->tex[u].addr) ? dr->tex[u].border : 0;
+     }
+-    const u64 now = s_d3d.frame_count;
++    const u64 now = (u64)s_rf_serial;
+     /* RSX_SAMP_TABLES=<n> (2..128): use only n tables, to exercise the reuse
+      * below without a two-hour session. */
+     static u32 cap = 0;
+@@ -10403,10 +10412,13 @@
+                                 "combinations; the rest share table 0%c", cap, 10); }
+             return 0;
+         }
+-        if (last[t] + FRAME_COUNT > now) wait_for_gpu();
++        if (last[t] + FRAME_COUNT > now && s_d3d.samp_gpu_drained_serial < now) {
++            wait_for_gpu();
++            s_d3d.samp_gpu_drained_serial = now;
++        }
+         { static int n = 0;
+           if (n < 5 && ++n) fprintf(stderr, "[D3D12] sampler tables full (%u): reusing table %u, "
+-                               "last used in frame %llu%c", cap, t,
++                               "last used in batch %llu%c", cap, t,
+                                (unsigned long long)last[t], 10); }
+     }
+     last[t] = now;
+@@ -13221,6 +13233,12 @@
+     }
+     blit_srvs_write();
+     s_off_rt_bloom = 0;
++    s_display_cont = 0;
++    s_display_cont_rt = NULL;
++    s_hold_valid = 0;
++    s_hdr.frame_t = -1;
++    s_res_gen++;
++    off_rt_publish();
+     srv_win_cache_reset();
+ }
+ 
+@@ -14339,6 +14357,7 @@
+     { LARGE_INTEGER _w0, _w1, _w2, _f;
+       QueryPerformanceCounter(&_w0);
+       wait_for_gpu();
++      s_d3d.samp_gpu_drained_serial = (u64)s_rf_serial;
+       QueryPerformanceCounter(&_w1);
+       /* Before the pre-pass below resets `used` and reassigns slots. */
+       if (s_wb_pending) { s_wb_pending = 0; rt_writeback_store(); InterlockedExchange(&s_wb_has_host, 0); }
+@@ -14884,6 +14903,7 @@
+                                                      dr->fp_addr & ~0x3u);
+               if (foff != 0xFFFFFFFFu) _used = fp_units_at(foff);
+           } }
++        dr->fp_used_units = (u16)(_used & 0xFFFFu);
+         SrvWinKey _wkey;
+         if (use_srv_cache) memset(&_wkey, 0, sizeof _wkey);
+ #define SET_UNIT_SRV(u_idx, r_ptr, r_fmt, r_map, r_cube) do {           \

@@ -38,12 +38,21 @@ const char* official_overed_world_pubkey_pem();
 bool world_is_enabled();
 const WorldModeConfig& world_config();
 
+enum class WorldBackupStatus : int {
+    NoSave   = 0, // No GPROG.DAT exists yet in savedata_root (fresh/empty profile)
+    BackedUp = 1, // Existing GPROG.DAT verified or atomically backed up
+    Error    = 2, // GPROG.DAT exists (or path invalid/symlinked) and backup failed
+};
+
 /* Automatically create an atomic rolling pre-session backup of GPROG.DAT under
  * <savedata_root>/world_backups/GPROG_<YYYYMMDD_HHMMSS>_<seq>.DAT before World Mode
- * connects. Deduplicates against the latest existing backup and retains the newest
- * max_keep backups (default 10). Marker identity uses validated ACV_WORLD_ACCOUNT
- * and the World Gate host; missing runtime fields preserve existing bindings. Returns true if a valid backup exists or was created,
- * false if no GPROG.DAT exists yet or backup failed. */
+ * connects. Distinguishes fresh empty profiles (NoSave) from genuine backup errors (Error)
+ * so world_install_hooks() fails closed instead of clobbering an unbacked-up save. */
+WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
+                                           std::string* backup_path_out = nullptr,
+                                           size_t max_keep = 10);
+
+/* Compatibility wrapper: returns true iff backup_world_savedata_ex() == BackedUp. */
 bool backup_world_savedata(const std::string& savedata_root,
                            std::string* backup_path_out = nullptr,
                            size_t max_keep = 10);

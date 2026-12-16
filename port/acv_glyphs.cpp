@@ -1136,7 +1136,7 @@ const char* default_pad_keys_fallback()
            "rs_up=i,rs_down=k,rs_left=j,rs_right=l,"
            "up=up,down=down,left=left,right=right,"
            "cross=space,circle=c,square=lshift,triangle=r,"
-           "l1=q,r1=e,l2=mouse2,r2=mouse1,"
+           "l1=q,r1=e,l2=mouse1,r2=mouse2,"
            "l3=lctrl,r3=v,start=p,select=tab";
 }
 
@@ -1189,9 +1189,9 @@ void glyph_rasterize_atlas_rgba8(
             case 'g': draw_kbm_target(cv, clip, eff_keys, "triangle", "r");      break;
             case 'h': draw_kbm_target(cv, clip, eff_keys, "square",   "lshift"); break;
             case 'i': draw_kbm_target(cv, clip, eff_keys, "r1",       "e");      break;
-            case 'j': draw_kbm_target(cv, clip, eff_keys, "r2",       "mouse1"); break;
+            case 'j': draw_kbm_target(cv, clip, eff_keys, "r2",       "mouse2"); break;
             case 'k': draw_kbm_target(cv, clip, eff_keys, "l1",       "q");      break;
-            case 'l': draw_kbm_target(cv, clip, eff_keys, "l2",       "mouse2"); break;
+            case 'l': draw_kbm_target(cv, clip, eff_keys, "l2",       "mouse1"); break;
             case 'm':
                 if (mouse_look) {
                     draw_mouse_icon(cv, clip, 0);

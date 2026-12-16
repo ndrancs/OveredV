@@ -47,7 +47,7 @@ Stage your decrypted files (or pass `--eboot-elf`, `--libsre-prx`, `--libspurs-j
 python3 scripts/acv_setup.py --check
 ```
 
-To verify all 24 extracted SPU ELF images, raw policy modules, JobChain workers, and 35 streamed JobQueue/FMOD overlays (100% of `EBOOT.elf`'s 28 `JOBCRT Ver13` binaries) after extraction:
+To verify all 24 extracted SPU ELF images, raw policy modules, JobChain workers, and 36 streamed JobQueue/FMOD overlays (100% of `EBOOT.elf`'s 28 `JOBCRT Ver13` binaries) after extraction:
 
 ```bash
 python3 scripts/acv_setup.py --check --verify-spu
@@ -61,7 +61,7 @@ python3 scripts/acv_setup.py --dry-run --apply-patches
 
 ## 3. Patch, Lift, and Build
 
-Run the complete pipeline (applies `patches/0001..0089` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
+Run the complete pipeline (applies `patches/0001..0100` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
 
 ```bash
 python3 scripts/acv_setup.py --run --apply-patches --jobs 8
@@ -81,7 +81,7 @@ Subsequent incremental builds only re-lift changed stages:
 
 ## 4. Launch & Configuration
 
-Launch with the built-in 4-blade D3D12 pre-boot menu (`OVERED`, `INDEPENDENT`, `OFFLINE`, `SETTINGS` with Save Profiles, Display & Audio, Controls, Aim & Reticle, and File Locations):
+Launch with the built-in 3-screen D3D12 **Overed Hub** (`HUB`, `ACV` with live 3D AC preview + Save Manager, and `SETTINGS` with Display & Audio, Controls, Aim & Reticle, and System/File Locations):
 
 ```bash
 # Linux AppImage (after ./scripts/build_appimage.sh)
@@ -97,7 +97,7 @@ set PS3_VFS_ROOT=C:\path\to\Armored Core V
 run.bat
 ```
 
-- Press **`ESC`** (or click both sticks **`L3 + R3`** on controller / Steam Deck; **`F1`** fallback) in-game to toggle the 4-page ACV-themed live HUD overlay (`[ DISPLAY & AUDIO ]` | `[ CONTROLS ]` | `[ AIM & RETICLE ]` | `[ ONLINE & FRIENDS ]`, switchable by click, `Tab`, or controller D-pad/bumpers, with hover/focus option tooltips). All video/filter/FPS/input knobs apply **live on the next frame with no restart**: Internal Resolution `720p` / `1080p` / `1440p` / `4K`, **Aspect Ratio** (`Auto` / `16:9` / `16:10 Vert+` / `21:9 Hor+` / `32:9 Hor+`), **Custom FOV Offset** (`-10°..+25°` with sniper-scope taper), Anti-Aliasing `OFF` / `FXAA` / `SMAA`, Upscale / Output Filter `Bilinear` / `Sharp (Bicubic)` / `FSR 1.0` / `CAS Sharpen`, Anisotropic Filtering `Auto` / `4x` / `8x` / `16x`, **Visual Clarity** (Scan Mode tint & Boost distortion), **Mute on Unfocus**, **Frame Rate** `30 FPS (Native)` / `60 FPS` (default `30 FPS (Native)`; live-toggleable in both Offline and Online modes), Borderless Fullscreen, Audio Lag Blocks, SPU Multi-Core Boost, live FPS readout, **On-Screen Keyboard** (`Auto (Gamepad)` / `Always ON` / `OFF`), **`Type-A Classic` / `AC6 Modern`** KB+M presets + interactive click-to-rebind combat keys, **Sniper/Zoom Sensitivity**, **SDL2 IMU Gyro Aim** (Linux/SteamOS Steam Deck & DualSense), and full Aim & Reticle calibration controls (click `◄` or `►` to step backward/forward).
+- Press **`ESC`**, **`F1`**, or **`Hold Start + Select`** on controller / Steam Deck (configurable in `SETTINGS -> CONTROLS`) in-game to toggle the 4-page ACV-themed live HUD overlay (`[ DISPLAY & AUDIO ]` | `[ CONTROLS ]` | `[ AIM & RETICLE ]` | `[ ONLINE & FRIENDS ]`, switchable by click, `Tab`, or controller D-pad/bumpers, with hover/focus option tooltips). All video/filter/FPS/input knobs apply **live on the next frame with no restart**: Internal Resolution `720p` / `1080p` / `1440p` / `4K`, **Aspect Ratio** (`Auto` / `16:9` / `16:10 Vert+` / `21:9 Hor+` / `32:9 Hor+`), **Custom FOV Offset** (`-10°..+25°` with sniper-scope taper), Anti-Aliasing `OFF` / `FXAA` / `SMAA`, Upscale / Output Filter `Bilinear` / `Sharp (Bicubic)` / `FSR 1.0` / `CAS Sharpen`, Anisotropic Filtering `Auto` / `4x` / `8x` / `16x`, **Visual Clarity** (Scan Mode tint & Boost distortion), **Mute on Unfocus**, **Frame Rate** `30 FPS (Native)` / `60 FPS` (default `30 FPS (Native)`; live-toggleable offline, locked to `30 FPS` in online sessions pending full 60 FPS Kick/Collision decoupling), Borderless Fullscreen, Audio Lag Blocks, SPU Multi-Core Boost, Performance Monitor (`Off` / `FPS` / `Compact` / `Full`), **On-Screen Keyboard** (`Auto (Gamepad)` / `Always ON` / `OFF`), **`ACV Classic (Type-A)` / `Armored Core VI` / `IJKL`** presets + custom saveable Control Schemes, **Sniper/Zoom Sensitivity**, **SDL2 IMU Gyro Aim** (Linux/SteamOS Steam Deck & DualSense), and full Aim & Reticle calibration controls (click `◄` or `►` to step backward/forward).
 - **Keyboard + Mouse Controls, Dedicated `Aim & Reticle` Page, Unified Tier-1.5 Mouse Menus, Continuous Workshop Orbit Drag, Hardware Orange Chevron Cursor, & 4-Family Dynamic Button Glyphs (Controller-Free Play):**
   - Enabled by default (`Controls (KB+M)` & `Aim & Reticle` tabs, persisted in `gamedata/acv_launcher.ini`; an explicit `PAD_KEYS` env var always overrides the built-in preset). Both launcher and in-game menus use a procedural ACV **orange chevron/caret hardware cursor** (Linux SDL2 & Windows Win32).
   - **Dedicated `Aim & Reticle` Calibration Page (Live Optics Preview):** Available as the 5th pre-boot tab and 2nd in-game overlay page with a live FCS crosshair & elasticity-ring preview. Tune **`Mouse Aim Mode`** (**`Chase Reticle`** default coupled to ACV's live `CLockSightManager` targeting reticle + camera yaw/pitch, or **`Direct Stick`** fixed velocity integrator), **`Reticle Color`** (`Cyan` / `Blue` / `Green` / `Orange` / `White`), **`Reticle Opacity`** (`25%..100%`), **`Mouse Sensitivity`** (`50%..300%`), **`Mouse Vertical (Y) Scale`** (`50%..200%`), **`Chase Elasticity`** (`25%..200%`: lower = tighter/snappier pull band, higher = wider/looser elastic band), **`Stick Deadzone Comp.`** (`15%..45%` with convex monotonic soft-axial lift + `140 ms` slow 1-count micro-aim accumulation eliminating fine-aim stalls), **`Aim Response Curve`** (`0.45..1.00`), and **`Invert Mouse Y`**, plus one-click **`Reset Aim & Reticle Defaults`**. In **Scan Mode**, the crosshair + center pip remain visible at rest in both Chase and Direct modes.
@@ -133,10 +133,43 @@ run.bat
 | `SPURS_BOOST_MULTI_SPUS` | `4` | Multi-SPU EdgeGeometry worker promotion (`4` SPUs) |
 | `SPURS_ROUND_NOTIFY_SKIP` | `40459180,01D7A980,01D7AA00` | Prevents synthetic round-notify on SPU-owned DCX / FMOD mix / FMOD MP3-decode flags |
 | `RSX_ZPASS_LABEL_SYNC` | `1` | ZPASS occlusion-query label deferral (`0`=off, `1`=ZPASS-scoped auto-learn, `2`=legacy defer-all) |
-| `ACV_60FPS` | `0` | Enable **60 FPS** gameplay mode in both Offline and Online (`1`=60 FPS, `0`=native 30 FPS; legacy `ACV_SP_60FPS` alias still supported) |
+| `ACV_60FPS` | `0` | Enable **60 FPS** gameplay mode offline (`1`=60 FPS, `0`=native 30 FPS; locked to 30 FPS online; legacy `ACV_SP_60FPS` alias still supported) |
 | `ACV_FPS_TRACE` | `0` | Log `SetFlipMode` remaps and rolling 1 s measured flip FPS (`1`=enabled) |
 | `ACV_CAMERA_TRACE` | `0` | Log live aspect-ratio / FOV camera hook overrides (`1`=enabled) |
 | `ACV_WELCOME_STOCK` | `0` | Set `1` to keep the stock v01.03 online-termination notice on the Welcome Screen instead of the OveredV beta notice |
+| `ACV_INIT_SCENE` | *(unset)* | Boot directly into one of FromSoftware's 36 retail `AppSceneContext::CreateScene` scenes or aliases (e.g. `dbmenu`, `viewer`, `movies`, `mapviewer`, `actest`). **Offline-only.** |
+| `ACV_DEBUG_FLAGS` | *(unset)* | Comma-separated `g_DebugSetting` (`0x01D12BCC`) flags (e.g. `no_damage,no_en,no_ammo,no_hud,fps_gauge`). **Offline-only.** |
+| `ACV_MENU_DEBUG` | `0` | Set `1` to enable `Scr_IsMenuDebug` Lua debug hooks. **Offline-only.** |
+| `ACV_DEV_VIEWER_INI` | `0` | Set `1` to redirect `viewer:/MapList.ini` & `viewer:/missionlist.ini` to `/app_home/{map,missions}.ini` for `MapViewer`. **Offline-only.** |
+| `ACV_DEV_CMD_FILE` | *(unset)* | File polled each frame for live dev commands (`flag <name> 0|1`, `clear_flags`, `pause 0|1`, `step [N]`, `fps60 0|1`, `dump`). **Offline-only.** |
+| `ACV_TELEMETRY_LOG` | *(unset)* | Output path for structured per-frame JSONL scene, FPS, `AcMoveCtrl`/`KickMove`/`BodyCol`, camera, and `flags_mask` telemetry. **Offline-only.** |
+
+### 5b. Developer Debug Menu & Telemetry Harness (`scripts/dev/acv_debug.py`)
+
+`port/acv_devtools.{h,cpp}` and `scripts/dev/acv_debug.py` wrap FromSoftware's built-in retail debug scenes and `g_DebugSetting` toggles for rapid offline QA (60 FPS physics checks, cutscene/movie checks, camera/HUD checks, and automated regression sweeps). All developer overrides are **hard-locked off whenever Online mode (`online_locked`) is active** — any active debug flags are automatically restored to their retail baseline.
+
+```bash
+# List all 36 supported scenes (and aliases) and 16 live g_DebugSetting flags
+python3 scripts/dev/acv_debug.py --list-scenes
+python3 scripts/dev/acv_debug.py --list-flags
+
+# Boot straight into FromSoftware's retail Sortie Debug Setting menu (DbMenu)
+python3 scripts/dev/acv_debug.py --scene dbmenu --timeout 30
+
+# Boot MovieSelectScene (all 21 disc .pam movies) or MapViewer (generates /app_home INI)
+python3 scripts/dev/acv_debug.py --scene movies --timeout 30
+python3 scripts/dev/acv_debug.py --scene mapviewer --viewer-ini --timeout 30
+
+# Record 60 FPS physics/camera JSONL telemetry and toggle flags or pause/step live
+python3 scripts/dev/acv_debug.py --scene actest --fps 60 --flags no_damage,no_en \
+  --telemetry /tmp/acv.jsonl --cmd-file /tmp/acv.cmd --timeout 60
+python3 scripts/dev/acv_debug.py --cmd-file /tmp/acv.cmd --send "flag no_hud 1"
+python3 scripts/dev/acv_debug.py --cmd-file /tmp/acv.cmd --send "pause 1"
+python3 scripts/dev/acv_debug.py --cmd-file /tmp/acv.cmd --send "step 2"
+python3 scripts/dev/acv_debug.py --summarize /tmp/acv.jsonl
+```
+
+> **Note on standalone combat sorties:** UI/dev scenes (`SortieDebugSettingScene`, `AppViewer`, `MovieSelectScene`, `MapViewer`, `AcTestScene` briefing, `DbSoundTestScene`) boot directly without touching your save. Launching directly into 3D combat from standalone `AcTestScene` or `MapViewer` without going through `ACVGameScene` first can hit `AcHangerModelResource.cpp(212)` because `ACVGameScene` initializes hanger model resources during normal boot; for full 3D combat/kick telemetry, launch normally (or with `--flags` + `--telemetry` without `--scene`) and enter AC Test or a mission from the Garage.
 
 ## 6. Save Data Editor & Multiplayer Prep (`scripts/acv_save_edit.py`)
 

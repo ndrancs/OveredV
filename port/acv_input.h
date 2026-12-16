@@ -13,7 +13,7 @@ inline constexpr const char* kDefaultPadKeys =
     "rs_up=i,rs_down=k,rs_left=j,rs_right=l,"
     "up=up,down=down,left=left,right=right,"
     "cross=space|enter,circle=c|backspace,square=lshift|f,triangle=r|1,"
-    "l1=q|mouse4,r1=e|mouse3|mouse5,l2=mouse2|2,r2=mouse1|3,"
+    "l1=q|mouse4,r1=e|mouse3|mouse5,l2=mouse1|2,r2=mouse2|3,"
     "l3=lctrl|x,r3=v|g,start=p|f4,select=tab";
 
 /* AC6 Modern KB+M preset for ACV: LShift Quick/Hi-Boost, Q/LCtrl Assault/Glide Boost,
@@ -23,7 +23,7 @@ inline constexpr const char* kAc6ModernPadKeys =
     "rs_up=i,rs_down=k,rs_left=j,rs_right=l,"
     "up=up,down=down,left=left,right=right,"
     "cross=space|enter,circle=v|backspace,square=lshift|f,triangle=r|1,"
-    "l1=c|mouse4,r1=e|mouse5,l2=mouse2|2,r2=mouse1|3,"
+    "l1=c|mouse4,r1=e|mouse5,l2=mouse1|2,r2=mouse2|3,"
     "l3=lctrl|q,r3=x|mouse3,start=p|f4,select=tab";
 
 /* IJKL Left-Handed KB+M preset: mirrored IJKL movement, RShift Hi-Boost, RCtrl/M Glide Boost,

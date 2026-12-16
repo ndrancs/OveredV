@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.4.0
+    VERSION 0.4.1
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -236,6 +236,7 @@ set(OVERED_ACV_SOURCES
     acv_flver_loader.cpp
     acv_camera.cpp
     acv_decal_fix.cpp
+    acv_devtools.cpp
     acv_fps.cpp
     acv_mo_sync.cpp
     acv_welcome.cpp

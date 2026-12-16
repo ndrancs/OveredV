@@ -14,10 +14,22 @@
 
 #ifndef ACV_FPS_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
+#  include "acv_devtools.h"
 #  include "acv_game_calls.h"
 extern "C" {
 extern uint8_t* vm_base;
+#ifndef PS3_GAME_SPLIT
+extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+}
+static inline void fps_drain_trampoline(ppu_context* ctx)
+{
+    while (g_trampoline_fn) {
+        void (*tf)(void*) = g_trampoline_fn;
+        g_trampoline_fn = nullptr;
+        tf(ctx);
+    }
 }
 #endif
 
@@ -452,7 +464,7 @@ void handle_set_flip_mode(ppu_context* ctx, FpsControllerTracker& tracker, const
 {
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     const int32_t  req    = static_cast<int32_t>(ctx->gpr[4]);
-    const bool     en60   = g_60fps_active.load(std::memory_order_acquire);
+    const bool     en60   = fps_is_60fps_active();
     const int32_t  eff    = tracker.on_set_flip_mode(obj_va, req, en60);
 
     g_last_native_mode.store(req, std::memory_order_release);
@@ -491,6 +503,10 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
         }
     }
     record_flip_sample(kind, native_mode, cur_iv);
+    devtools_on_flip(g_fps_online_locked.load(std::memory_order_acquire),
+                     fps_is_60fps_active(),
+                     g_measured_fps.load(std::memory_order_acquire),
+                     g_flip_gen.load(std::memory_order_relaxed));
     orig(ctx);
 }
 
@@ -536,6 +552,19 @@ void hook_move_ctrl_post_update(ppu_context* ctx)
     func_00A8B6F0(ctx);
     if (patched) {
         vm_write32(this_va + 0x1A4u, saved_drag_bits);
+    }
+    if (vm_base && valid_guest_ptr(this_va)) {
+        devtools_record_move_ctrl(
+            this_va,
+            vm_read_f32(this_va + 0x1ECu),
+            vm_read_f32(this_va + 0x260u),
+            vm_read_f32(this_va + 0x264u),
+            vm_read_f32(this_va + 0x268u),
+            vm_read_f32(this_va + 0x1E8u),
+            vm_read_f32(this_va + 0x21Cu),
+            vm_read_f32(this_va + 0x284u),
+            vm_read_f32(this_va + 0x1A4u),
+            vm_read_f32(this_va + 0x1CCu));
     }
 }
 
@@ -592,6 +621,7 @@ void pace_i32_countdown_hook(ppu_context* ctx, uint32_t field_ea, float dt, void
         vm_write32(field_ea, static_cast<uint32_t>(pre + 1));
     }
     orig(ctx);
+    fps_drain_trampoline(ctx);
     const int32_t post = static_cast<int32_t>(vm_read32(field_ea));
     if (suppress && post == pre + 1) {
         vm_write32(field_ea, static_cast<uint32_t>(pre));
@@ -702,35 +732,43 @@ void hook_cam_follow_update2(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, func
 
 void hook_kick_move_trace(ppu_context* ctx)
 {
-    func_00A8C4D8(ctx);
-    if (!fps_trace_enabled() || !vm_base) return;
+    /* Capture incoming AcMoveCtrl* BEFORE calling func_00A8C4D8 (which overwrites r3 with return code 1). */
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
-    if (!valid_guest_ptr(this_va)) return;
+    func_00A8C4D8(ctx);
+    if (!vm_base || !valid_guest_ptr(this_va)) return;
+    const float dt      = vm_read_f32(this_va + 0x1ECu);
+    const float vx      = vm_read_f32(this_va + 0x260u);
+    const float vy      = vm_read_f32(this_va + 0x264u);
+    const float vz      = vm_read_f32(this_va + 0x268u);
+    const float ay      = vm_read_f32(this_va + 0x1E8u);
+    const float vcap    = vm_read_f32(this_va + 0x21Cu);
+    const float gscale  = vm_read_f32(this_va + 0x284u);
+    const float drag    = vm_read_f32(this_va + 0x1A4u);
+    const float extra_y = vm_read_f32(this_va + 0x1CCu);
+    devtools_record_kick(this_va, dt, vx, vy, vz, ay, vcap, gscale, drag, extra_y);
+    if (!fps_trace_enabled()) return;
     static uint32_t s_log_n = 0u;
     if (++s_log_n <= 120u || (s_log_n % 30u) == 0u) {
         std::fprintf(stderr,
                      "[acv-fps-kick] #%u 60=%d dt=%.4f ay=%.4f vy=%.4f cap=%.4f gscale=%.3f drag=%.4f extra_y=%.4f\n",
                      s_log_n, fps_is_60fps_active() ? 1 : 0,
-                     vm_read_f32(this_va + 0x1ECu),
-                     vm_read_f32(this_va + 0x1E8u),
-                     vm_read_f32(this_va + 0x264u),
-                     vm_read_f32(this_va + 0x21Cu),
-                     vm_read_f32(this_va + 0x284u),
-                     vm_read_f32(this_va + 0x1A4u),
-                     vm_read_f32(this_va + 0x1CCu));
+                     dt, ay, vy, vcap, gscale, drag, extra_y);
     }
 }
 
 void hook_body_col_trace(ppu_context* ctx)
 {
-    func_00B01680(ctx);
-    if (!fps_trace_enabled() || !vm_base) return;
+    /* Capture incoming BodyCol* BEFORE calling func_00B01680 (which repurposes r3). */
     const uint32_t col_va = static_cast<uint32_t>(ctx->gpr[3]);
-    if (!valid_guest_ptr(col_va)) return;
+    func_00B01680(ctx);
+    if (!vm_base || !valid_guest_ptr(col_va)) return;
     const float v_close = vm_read_f32(col_va + 0x0Cu);
     if (v_close > 0.01f) {
-        std::fprintf(stderr, "[acv-fps-col] 60=%d obj=0x%08X v_close=%.2f km/h\n",
-                     fps_is_60fps_active() ? 1 : 0, col_va, v_close);
+        devtools_record_body_col(v_close);
+        if (fps_trace_enabled()) {
+            std::fprintf(stderr, "[acv-fps-col] 60=%d obj=0x%08X v_close=%.2f km/h\n",
+                         fps_is_60fps_active() ? 1 : 0, col_va, v_close);
+        }
     }
 }
 

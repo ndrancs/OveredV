@@ -353,6 +353,8 @@ class Json {
                 if (!string(out.prev_team_name)) return false;
             } else if (key == "team_dissolved") {
                 if (!parse_bool(out.team_dissolved)) return false;
+            } else if (key == "backup_taken") {
+                if (!parse_bool(out.backup_taken)) return false;
             } else {
                 if (!skip_value(1)) return false;
             }
@@ -494,9 +496,17 @@ struct InternetHandle {
 // outstanding I/O. Callback state survives cancellation until HANDLE_CLOSING.
 struct HttpCompletion {
     std::array<char, 4096> buffer{};
+    std::string post_body; // Owned until HANDLE_CLOSING so async WinHttpSendRequest never UAFs on timeout.
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::atomic<DWORD> status{0}, bytes{0};
-    ~HttpCompletion() { if (event) CloseHandle(event); }
+    ~HttpCompletion() {
+        if (!post_body.empty()) {
+            volatile char* p = post_body.data();
+            for (size_t i = 0; i < post_body.size(); ++i) p[i] = '\0';
+            post_body.clear();
+        }
+        if (event) CloseHandle(event);
+    }
 };
 void CALLBACK http_complete(HINTERNET, DWORD_PTR context, DWORD status, void*, DWORD bytes) {
     if (!context) return;
@@ -648,14 +658,13 @@ bool http_post_json(const std::string& url, const std::string& json_body,
     };
     const auto started = [](BOOL result) { return result || GetLastError() == ERROR_IO_PENDING; };
     const DWORD body_len = static_cast<DWORD>(json_body.size());
-    std::string body_copy = json_body;
+    completion->post_body = json_body;
     const bool sent = started(WinHttpSendRequest(request.handle,
         L"Content-Type: application/json\r\nAccept: application/json\r\nCache-Control: no-store\r\n",
         static_cast<DWORD>(-1L),
-        body_len ? static_cast<LPVOID>(body_copy.data()) : WINHTTP_NO_REQUEST_DATA,
+        body_len ? static_cast<LPVOID>(completion->post_body.data()) : WINHTTP_NO_REQUEST_DATA,
         body_len, body_len, context)) &&
         wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE);
-    std::fill(body_copy.begin(), body_copy.end(), '\0');
     if (!sent || !started(WinHttpReceiveResponse(request.handle, nullptr)) ||
         !wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE)) return false;
     DWORD status = 0, size = sizeof(status);

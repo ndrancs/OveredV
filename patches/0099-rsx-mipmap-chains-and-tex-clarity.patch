@@ -1,0 +1,204 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index ee9235f6..cd999fb9 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -391,6 +391,7 @@ typedef struct {
+     u64 blk_off;
+     int blk_class;
+     int cube;           /* resource is a 6-face cube, sampled as TextureCube */
++    u32 mips;           /* uploaded mipmap level count (1..RSX_MAX_TEXTURE_LEVELS) */
+     u32 key;            /* the ORIGINAL bound offset -- the cache lookup key.
+                          * off is the RESOLVED source after TEX_OFF_BIAS/TEX_REMAP
+                          * shift it, so keying on off never matches the raw offset
+@@ -8601,6 +8602,7 @@ static void tex_res_release(VPTexSlot* t)
+     }
+     t->ov_active = 0; t->ov_w = 0; t->ov_h = 0;
+     t->ov_mips = 0; t->ov_trilinear = 0; t->ov_gen = 0;
++    t->mips = 0;
+ }
+ 
+ static u32 tex_ov_clamp_mips(u32 w, u32 h, u32 req)
+@@ -8735,6 +8737,26 @@ static void tex_dump_bind(int slot, u32 ea, u32 fmt, u32 w, u32 h, u32 remap)
+     if (ok) { d->hash = rh; d->count++; }
+ }
+ 
++static int rsx_mips_on(void)
++{
++    static int v = -1;
++    PS3_KNOB(v, ps3_env_int("RSX_MIPS", 1));
++    return v;
++}
++
++static int tex_mip_span_ok(u32 off, u64 bytes)
++{
++    if (!off || !bytes) return 0;
++    const u64 end = (u64)off + bytes;
++    if (end < (u64)off) return 0;
++    /* Keep multi-mip guest reads strictly inside the originating VRAM or main
++     * RAM window so an inflated mip count never walks into unmapped space. */
++    if (off >= 0x40000000u && off < 0x50000000u) return end <= 0x50000000ull;
++    if (off >= 0xC0000000u && off < 0xD0000000u) return end <= 0xD0000000ull;
++    if (off >= 0x00010000u && off < 0x30000000u) return end <= 0x30000000ull;
++    return 0;
++}
++
+ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
+ {
+     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
+@@ -8775,6 +8797,24 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     u32 blkrow  = dxt ? tl.row_bytes : 0;
+     u32 blkrows = dxt ? tl.rows      : 0;
+     const u32 key_off = off;         /* lookup key: the offset as bound */
++    /* Determine safe RSX mipmap level count (power-of-two packed/swizzled 2D
++     * and cube textures with LN=0). Falls back to 1 mip for linear, NPOT, or
++     * out-of-window textures, or when RSX_MIPS=0. */
++    rsx_tex_level mip_lv[RSX_MAX_TEXTURE_LEVELS];
++    mip_lv[0].w = w; mip_lv[0].h = h; mip_lv[0].offset = 0; mip_lv[0].tl = tl;
++    u32 want_mips = 1u;
++    const int is_pot = (w >= 1u && h >= 1u && (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u);
++    if (rsx_mips_on() && mips > 1u && !(fmt & 0x20u) && is_pot &&
++        (!dxt || (w >= 4u && h >= 4u))) {
++        const u32 cand = rsx_texture_mip_chain(fmt, w, h, mips, 0, mip_lv);
++        if (cand > 1u) {
++            const u32 chain_bytes = mip_lv[cand - 1u].offset + mip_lv[cand - 1u].tl.face_bytes;
++            const u32 fstride = cube ? ((chain_bytes + 127u) & ~127u) : chain_bytes;
++            const u64 need_bytes = (u64)fstride * (cube ? 6ull : 1ull);
++            if (tex_mip_span_ok(off, need_bytes))
++                want_mips = cand;
++        }
++    }
+     /* Sparse checksum of a texture's source bytes -- enough to notice an
+      * animated surface changing, cheap enough to run on every bind. */
+     /* (portable helper tex_csum() -- see above; a statement-expression macro
+@@ -8788,6 +8828,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+             { static int nocache = -1;            /* TEX_NOCACHE=1 (live): always re-upload */
+               PS3_KNOB(nocache, ps3_env_int("TEX_NOCACHE", 0));
+               if (nocache) { slot = i; break; } }
++            if (!c->ov_active && c->mips != want_mips) { slot = i; break; }
+             /* Held from an earlier frame: re-upload only if the guest bytes
+              * changed. Most of this scene's textures are static, and converting
+              * every one of them every frame was ~70% of the frame's CPU time. */
+@@ -9101,18 +9142,28 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * a 2D texture of the same dimensions would otherwise be reused with 1 array
+      * slice while the cube path copies 6 subresources and writes a 6x upload
+      * buffer -- which crashes. */
++    /* Re-validate guest mip span against final resolved `off` (in case
++     * TEX_OFF_BIAS or TEX_REMAP shifted `off`). */
++    if (want_mips > 1u) {
++        const u32 chain_bytes = mip_lv[want_mips - 1u].offset + mip_lv[want_mips - 1u].tl.face_bytes;
++        const u32 fstride = cube ? ((chain_bytes + 127u) & ~127u) : chain_bytes;
++        if (!tex_mip_span_ok(off, (u64)fstride * (cube ? 6ull : 1ull)))
++            want_mips = 1u;
++    }
++
+     /* Native D3D12 strictly requires BC1/BC2/BC3 texture resource and copy
+      * footprint dimensions to be multiples of 4 (vkd3d tolerates 1x1/2x2). */
+     const u32 res_w = dxt ? ((w + 3u) & ~3u) : w;
+     const u32 res_h = dxt ? ((h + 3u) & ~3u) : h;
+-    if (t->res && (t->ov_active || t->w != w || t->h != h || t->fmt != fmt || t->cube != cube))
++    if (t->res && (t->ov_active || t->w != w || t->h != h || t->fmt != fmt ||
++                   t->cube != cube || t->mips != want_mips))
+         tex_res_release(t);
+     if (!t->res) {
+         D3D12_RESOURCE_DESC td = {0};
+         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+         td.Width = res_w; td.Height = res_h;
+         td.DepthOrArraySize = cube ? 6 : 1;   /* cube = 6 array slices */
+-        td.MipLevels = 1;
++        td.MipLevels = (UINT16)want_mips;
+         td.Format = dxfmt; td.SampleDesc.Count = 1;
+         td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+         if (FAILED(tex_res_create(t, &td)))
+@@ -9120,12 +9171,27 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+         fresh = 1;
+     }
+ 
+-    const u32 _face_rows = dxt ? blkrows : h;
++    /* Compute 512-byte-aligned staging offsets & 256-byte-aligned row pitches
++     * for all uploaded mip levels (mip 0 sits at offset 0 with pitch == `pitch`). */
++    u64 mip_stage_off[RSX_MAX_TEXTURE_LEVELS];
++    u32 mip_pitch[RSX_MAX_TEXTURE_LEVELS];
++    u32 mip_rw[RSX_MAX_TEXTURE_LEVELS];
++    u32 mip_rh[RSX_MAX_TEXTURE_LEVELS];
++    u64 _face_stage = 0;
++    for (u32 l = 0; l < want_mips; l++) {
++        const u32 lw = mip_lv[l].w, lh = mip_lv[l].h;
++        const u32 lp = (mip_lv[l].tl.dst_row_bytes + 255u) & ~255u;
++        const u32 lrows = dxt ? mip_lv[l].tl.rows : lh;
++        _face_stage = (_face_stage + 511ull) & ~511ull;
++        mip_stage_off[l] = _face_stage;
++        mip_pitch[l]     = lp;
++        mip_rw[l]        = dxt ? ((lw + 3u) & ~3u) : lw;
++        mip_rh[l]        = dxt ? ((lh + 3u) & ~3u) : lh;
++        _face_stage     += (u64)lp * lrows;
++    }
+     /* Each PlacedFootprint.Offset must be 512-byte aligned in D3D12
+      * (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT), so pad per-face stride for cubes. */
+-    const u64 _face_stage_stride = cube
+-        ? (((u64)pitch * _face_rows + 511ull) & ~511ull)
+-        : ((u64)pitch * _face_rows);
++    const u64 _face_stage_stride = cube ? ((_face_stage + 511ull) & ~511ull) : _face_stage;
+     ID3D12Resource* up = NULL; u64 up_at = 0;
+     void* mapped = tex_stage_alloc(_face_stage_stride * (cube ? 6u : 1u), &up, &up_at);
+     if (!mapped) {
+@@ -9188,6 +9254,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * it by calling this rather than porting the loops again. */
+     rsx_texture_decode(mapped, pitch, vm_base + off, w, h, &tl,
+                        rsx_texture_argb_is_rgba());
++    for (u32 l = 1u; l < want_mips; l++) {
++        rsx_texture_decode((u8*)mapped + mip_stage_off[l], mip_pitch[l],
++                           vm_base + off + mip_lv[l].offset,
++                           mip_lv[l].w, mip_lv[l].h, &mip_lv[l].tl,
++                           rsx_texture_argb_is_rgba());
++    }
+ 
+     /* The diagnostics below only apply to the linear 8-bit case (Bink video
+      * planes); they used to sit inside that branch of the conversion. */
+@@ -9479,14 +9551,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     dst.pResource = t->res; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     src.pResource = up;     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+     src.PlacedFootprint.Footprint.Format   = dxfmt;
+-    src.PlacedFootprint.Footprint.Width    = res_w;
+-    src.PlacedFootprint.Footprint.Height   = res_h;
+     src.PlacedFootprint.Footprint.Depth    = 1;
+-    src.PlacedFootprint.Footprint.RowPitch = pitch;
+     for (u32 _f = 0; _f < _nfaces; _f++) {
+-        dst.SubresourceIndex        = _f;      /* cube face = array slice */
+-        src.PlacedFootprint.Offset  = up_at + (u64)_f * _face_stage_stride;
+-        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
++        for (u32 l = 0; l < want_mips; l++) {
++            dst.SubresourceIndex                   = l + _f * want_mips;
++            src.PlacedFootprint.Offset             = up_at + (u64)_f * _face_stage_stride + mip_stage_off[l];
++            src.PlacedFootprint.Footprint.Width    = mip_rw[l];
++            src.PlacedFootprint.Footprint.Height   = mip_rh[l];
++            src.PlacedFootprint.Footprint.RowPitch = mip_pitch[l];
++            s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
++        }
+     }
+     {
+         D3D12_RESOURCE_BARRIER b = {0};
+@@ -9506,13 +9580,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * = encoded 0x1000 (component 0 in all lanes + always-set bit). ARGB8
+      * keeps the identity mapping. */
+     sv.Shader4ComponentMapping = (basef == 0x81) ? 0x1000 : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+-    sv.Texture2D.MipLevels = 1;
++    sv.Texture2D.MipLevels = want_mips;
+     D3D12_CPU_DESCRIPTOR_HANDLE sh;
+     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &sh);
+     sh.ptr += (u64)(VP_TEX_SRV_BASE + slot) * s_d3d.srv_inc;
+     if (cube) {
+         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+-        sv.TextureCube.MipLevels = 1;
++        sv.TextureCube.MipLevels = want_mips;
+         sv.TextureCube.MostDetailedMip = 0;
+         sv.TextureCube.ResourceMinLODClamp = 0.0f;
+     }
+@@ -9521,7 +9595,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     if (t->key != key_off || t->w != w || t->h != h || t->fmt != fmt || t->cube != cube)
+         s_vp_tex_index_dirty = 1;
+     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
+-    t->cube = cube; t->used = 1; t->face_bytes = _face_bytes;
++    t->cube = cube; t->mips = want_mips; t->used = 1; t->face_bytes = _face_bytes;
+     t->ov_active = 0; t->ov_w = 0; t->ov_h = 0;
+     t->ov_mips = 0; t->ov_trilinear = 0; t->ov_gen = 0;
+     tcj_order_add(slot);

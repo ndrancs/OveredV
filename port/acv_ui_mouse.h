@@ -136,6 +136,14 @@ int compute_mission_map_cursor(float mouse_vx, float mouse_vy,
  * via Scroll Wheel or Left-Click. */
 bool should_hover_select_list_cell(bool shifts_view, bool list_scrolling);
 
+/* Decide whether direct SetCur (vt[+0x5C] / func_004A0CD0) is safe for a list/grid control.
+ * GridCtrlEx (vt=0x01B174E0) inside Lua scenes without a 0x0104 selection-change handler
+ * (assemblescene / shopscene / tradepartsselectscene) updates AcsisAdministrator::CurSelPartsIndex
+ * exclusively through OnBtnAccel D-pad events; direct SetCur desyncs logical selection and
+ * causes clicks to flick back to the equipped part. Returning false forces D-pad stepping. */
+bool list_allows_direct_set_cur_policy(uint32_t obj_vt, bool has_scene_msg_map,
+                                       bool msg_map_has_selchange);
+
 /* Choose the next single D-Pad bit (0x0010 Up, 0x0020 Right, 0x0040 Down, 0x0080 Left,
  * or 0 if already at target) to walk a CMenuListCtrl from (cur_col, cur_row) toward
  * (target_col, target_row). Supports shortest-path wrap on circular X and/or Y axes. */

@@ -515,6 +515,19 @@ static void test_np_matching2_and_np(void)
         assert((u32)sceNpMatching2LeaveRoom(ctx, lr_req, 0u, lr_tid) == 0x80022335u);
     }
 
+    /* Guest NULL pointers MUST return SCE_NP_ERROR_INVALID_ARGUMENT before
+     * GUEST_PTR() translation and MUST NOT overwrite vm_base + 0 (Patch 0098). */
+    {
+        uint8_t saved0[64];
+        memcpy(saved0, vm_base, sizeof(saved0));
+        memset(vm_base, 0x5A, sizeof(saved0));
+        assert((u32)sceNpGetOnlineId(0, NULL) == (u32)SCE_NP_ERROR_INVALID_ARGUMENT);
+        assert((u32)sceNpGetOnlineName(0, NULL) == (u32)SCE_NP_ERROR_INVALID_ARGUMENT);
+        assert((u32)sceNpGetUserProfile(0, NULL) == (u32)SCE_NP_ERROR_INVALID_ARGUMENT);
+        for (size_t i = 0; i < sizeof(saved0); ++i) assert(vm_base[i] == 0x5A);
+        memcpy(vm_base, saved0, sizeof(saved0));
+    }
+
     /* Post-termination MUST return NOT_INITIALIZED even without DestroyContext (Finding #8) */
     assert(sceNpMatching2Term2() == CELL_OK);
     assert((u32)sceNpMatching2ClearEventData(ctx, ev_key) == 0x80022303u);

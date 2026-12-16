@@ -250,7 +250,8 @@ static void test_network_env_preservation(const fs::path& tmp)
         assert(g_set_env["PSNR_SERVER"] == "");
         assert(g_set_env["PS3_NP_ONLINE_ID"] == "");
         assert(g_set_env["SPURS_ROUND_NOTIFY_SKIP"] == "40459180,01D7A980,01D7AA00");
-        assert(g_set_env["PAD_KEYS"].find("r2=mouse1|3") != std::string::npos);
+        assert(g_set_env["PAD_KEYS"].find("l2=mouse1|2") != std::string::npos);
+        assert(g_set_env["PAD_KEYS"].find("r2=mouse2|3") != std::string::npos);
     }
 
     /* Case 1b: Explicit user PAD_KEYS and SPURS_ROUND_NOTIFY_SKIP are preserved */
@@ -2082,6 +2083,40 @@ static void test_world_force_upload_and_gprog_online_summary(const fs::path& tmp
 
     /* Force upload copies default -> world_Gilgamesh, clears sync_ts ONLY on copy, leaves default byte-identical */
     std::string out_id;
+    /* Pre-flight Force Upload validation rejects corrupted/missing WORG header BEFORE server wipe,
+     * and accepts valid GPROG.DAT (write WORG magic at 0x7500). */
+    std::string val_err;
+    assert(!acv::validate_profile_gprog_for_force_upload(cfg, "default", &val_err));
+    assert(!val_err.empty());
+    std::memcpy(buf.data() + 0x7500u, "WORG", 4u);
+    {
+        std::ofstream f(def_gprog, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    val_err.clear();
+    assert(acv::validate_profile_gprog_for_force_upload(cfg, "default", &val_err));
+
+    /* Verify nested world_backups/pre_force_upload_.../BLUS30516GAMEDAT0C8/GPROG.DAT does NOT
+     * cause an empty profile to falsely report has_save == true. */
+    {
+        const fs::path ghost_dir = fs::path(cfg.profiles_root) / "EmptyWithBackup";
+        const fs::path nested_bak = ghost_dir / "world_backups" / "pre_force_upload_123" / "BLUS30516GAMEDAT0C8";
+        fs::create_directories(nested_bak);
+        {
+            std::ofstream f(nested_bak / "GPROG.DAT", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        }
+        acv::profiles_refresh(cfg);
+        bool found_ghost = false;
+        for (const auto& p : cfg.profiles) {
+            if (p.id == "EmptyWithBackup") {
+                found_ghost = true;
+                assert(!p.has_save);
+            }
+        }
+        assert(found_ghost);
+    }
+
     assert(acv::prepare_world_slot_for_force_upload(cfg, "default", &out_id, &err));
     assert(out_id == "world_Gilgamesh");
     assert(cfg.active_profile == "world_Gilgamesh");
@@ -2106,6 +2141,68 @@ static void test_world_force_upload_and_gprog_online_summary(const fs::path& tmp
     std::printf("  [PASS] test_world_force_upload_and_gprog_online_summary\n");
 }
 
+static void test_s4_world_binding_and_s5_recoverable_trash(const fs::path& tmp)
+{
+    const fs::path root = tmp / "s4_s5";
+    fs::remove_all(root);
+    fs::create_directories(root / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8");
+    fs::create_directories(root / "gamedata" / "profiles");
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, (root / "gamedata" / "savedata").string().c_str());
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+    cfg.world_mode = true;
+    cfg.rpcn_username = "Gilgamesh";
+
+    /* Put a World-synced save in "default" (index 0) AND a restored World backup in "world_restored". */
+    std::vector<uint8_t> gprog(0x38510u, 0);
+    gprog[0x7500u] = 'W'; gprog[0x7501u] = 'O'; gprog[0x7502u] = 'R'; gprog[0x7503u] = 'G';
+    {
+        std::ofstream f(root / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(gprog.data()), static_cast<std::streamsize>(gprog.size()));
+    }
+    assert(acv::write_profile_world_marker((root / "gamedata" / "savedata").string(), "Gilgamesh", "v.overed.link"));
+
+    std::string err;
+    assert(acv::profile_create(cfg, "world_restored", &err));
+    const fs::path restored_dir = root / "gamedata" / "profiles" / "world_restored";
+    fs::create_directories(restored_dir / "BLUS30516GAMEDAT0C8");
+    {
+        std::ofstream f(restored_dir / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(gprog.data()), static_cast<std::streamsize>(gprog.size()));
+    }
+    assert(acv::write_profile_world_marker(restored_dir.string(), "Gilgamesh", "v.overed.link"));
+    acv::profiles_refresh(cfg);
+
+    /* Explicit S4 binding must override "default" shadowing AND persist across config_save/load. */
+    acv::bind_world_profile_for_account(cfg, "Gilgamesh", "v.overed.link", "world_restored");
+    assert(acv::config_save(cfg, &err));
+
+    acv::LauncherConfig loaded;
+    acv::config_init(loaded, (root / "gamedata" / "savedata").string().c_str());
+    assert(acv::config_load(loaded));
+    acv::profiles_refresh(loaded);
+    const int idx = acv::find_world_profile_for_account(loaded, "Gilgamesh", "v.overed.link");
+    assert(idx >= 0 && loaded.profiles[static_cast<size_t>(idx)].id == "world_restored");
+
+    /* S5: Deleting "world_restored" MUST move it to profiles/.trash/ (recoverable!),
+     * remove it from cfg.profiles and world_profile_bindings, and keep GPROG.DAT intact in .trash/. */
+    std::string trash_path;
+    assert(acv::profile_delete(loaded, "world_restored", &err, &trash_path));
+    assert(!trash_path.empty());
+    assert(fs::exists(fs::path(trash_path) / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
+    assert(!fs::exists(restored_dir));
+    for (const auto& p : loaded.profiles) {
+        assert(p.id != "world_restored");
+        assert(p.id != ".trash");
+    }
+    assert(loaded.world_profile_bindings.find("gilgamesh@v.overed.link") == loaded.world_profile_bindings.end());
+    /* Fallback now resolves back to "default". */
+    const int idx2 = acv::find_world_profile_for_account(loaded, "Gilgamesh", "v.overed.link");
+    assert(idx2 == 0 && loaded.profiles[0].id == "default");
+    std::printf("  [PASS] test_s4_world_binding_and_s5_recoverable_trash\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2128,6 +2225,7 @@ int main()
     test_display_and_graphics_settings(tmp);
     test_rpcs3_save_import(tmp);
     test_world_force_upload_and_gprog_online_summary(tmp);
+    test_s4_world_binding_and_s5_recoverable_trash(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

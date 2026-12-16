@@ -474,7 +474,7 @@ static int prev_create_rtts(AcvAcPreviewD3D12* p)
         D3D12_CLEAR_VALUE cv;
         memset(&cv, 0, sizeof cv);
         cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        cv.Color[0] = 0.03f; cv.Color[1] = 0.04f; cv.Color[2] = 0.055f; cv.Color[3] = 1.0f;
+        cv.Color[0] = 0.03f; cv.Color[1] = 0.042f; cv.Color[2] = 0.058f; cv.Color[3] = 1.0f;
 
         if (FAILED(p->dev->lpVtbl->CreateCommittedResource(p->dev, &hp, D3D12_HEAP_FLAG_NONE, &cd,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, &IID_ID3D12Resource, (void**)rtts[i]))) {

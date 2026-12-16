@@ -216,10 +216,22 @@ static void test_save_backup()
     const fs::path save_dir = base / "BLUS30516GAMEDAT0C8";
     fs::create_directories(save_dir);
 
-    /* Missing GPROG.DAT returns false cleanly */
+    /* Missing GPROG.DAT returns NoSave (not Error!) cleanly */
     std::string out_path;
+    assert(acv::backup_world_savedata_ex(base.string(), &out_path) == acv::WorldBackupStatus::NoSave);
     assert(!acv::backup_world_savedata(base.string(), &out_path));
     assert(out_path.empty());
+
+    /* Invalid / symlinked backup_dir returns Error (never NoSave!) */
+    {
+        const fs::path bad_gprog = save_dir / "GPROG.DAT";
+        { std::ofstream f(bad_gprog, std::ios::binary); f << "TINY_SAVE"; }
+        const fs::path bad_bdir = base / "world_backups";
+        { std::ofstream f(bad_bdir, std::ios::binary); f << "not a dir"; }
+        assert(acv::backup_world_savedata_ex(base.string(), &out_path) == acv::WorldBackupStatus::Error);
+        fs::remove(bad_bdir, ec);
+        fs::remove(bad_gprog, ec);
+    }
 
     set_env_var("ACV_WORLD_ACCOUNT", "Raven");
     set_env_var("ACV_WORLD_SERVER", "V.OVERED.LINK:50017");

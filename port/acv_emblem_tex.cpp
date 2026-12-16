@@ -129,16 +129,11 @@ void decode_dxt5_block(const uint8_t* blk, uint8_t* dst, unsigned stride_bytes,
     uint8_t rgb[4][3];
     rgb565_to_rgb8(c0, rgb[0][0], rgb[0][1], rgb[0][2]);
     rgb565_to_rgb8(c1, rgb[1][0], rgb[1][1], rgb[1][2]);
-    if (c0 > c1) {
-        for (int ch = 0; ch < 3; ++ch) {
-            rgb[2][ch] = static_cast<uint8_t>((2 * rgb[0][ch] + rgb[1][ch] + 1) / 3);
-            rgb[3][ch] = static_cast<uint8_t>((rgb[0][ch] + 2 * rgb[1][ch] + 1) / 3);
-        }
-    } else {
-        for (int ch = 0; ch < 3; ++ch) {
-            rgb[2][ch] = static_cast<uint8_t>((rgb[0][ch] + rgb[1][ch]) / 2);
-            rgb[3][ch] = 0u;
-        }
+    /* BC3 (DXT5) color block ALWAYS uses 4-color interpolation regardless of c0 <= c1
+     * (unlike BC1/DXT1, which reserves c0 <= c1 for 1-bit punch-through alpha). */
+    for (int ch = 0; ch < 3; ++ch) {
+        rgb[2][ch] = static_cast<uint8_t>((2 * rgb[0][ch] + rgb[1][ch] + 1) / 3);
+        rgb[3][ch] = static_cast<uint8_t>((rgb[0][ch] + 2 * rgb[1][ch] + 1) / 3);
     }
     const uint32_t cbits = rd_le32(blk + 12);
 

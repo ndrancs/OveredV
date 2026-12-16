@@ -445,7 +445,11 @@ static void jqn_worker_main(unsigned idx)
         while (s_base != s_tail && s_fin[s_base & (JQN_RING - 1u)]) s_fin[s_base++ & (JQN_RING - 1u)] = 0;
         if (s_base != base0 && s_sleepers) jqn_cond_broadcast(&s_cv);
         __atomic_fetch_sub(&s_outstanding, 1, __ATOMIC_SEQ_CST);
-        jqn_wake(&s_wmu, &s_wcv, &s_wwaiters);
+        if (__atomic_load_n(&s_wwaiters, __ATOMIC_SEQ_CST)) {
+            jqn_mutex_unlock(&s_mu);
+            jqn_wake(&s_wmu, &s_wcv, &s_wwaiters);
+            jqn_mutex_lock(&s_mu);
+        }
     }
 }
 

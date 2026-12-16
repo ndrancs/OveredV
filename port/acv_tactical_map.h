@@ -116,6 +116,7 @@ struct WorldResetSaveResult {
     int         prev_grown_parts = 0;
     std::string prev_team_name;
     bool        team_dissolved = false;
+    bool        backup_taken = false;
     std::string message;
     std::string error;
 };

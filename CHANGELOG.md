@@ -3,6 +3,29 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.4.1-beta] - 2026-12-16
+
+### Scan Mode FPS & D3D12 Stability, Mipmaps, Mock Battle AC, KB+M Workshop, Steam Deck & Save Safety Hotfix
+- **Scan Mode FPS Implosion & D3D12/Vulkan Stability (`patches/0098..0101`, `port/acv_overlay_d3d12.c`, `port/acv_tactical_map.{h,cpp}`):**
+  - Masked `vp_sampler_table()` keys by per-draw `fp_used_units` and tracked sampler LRU against `s_rf_serial` / `samp_gpu_drained_serial`, eliminating `>128 sampler combinations` fallbacks and cascading mid-frame GPU stalls in Scan Mode and heavy HUD scenes.
+  - Hardened D3D12 command-allocator fencing (`wait_frame_fence(fi)`, explicit `did_present`, snapshotted `of_mode`, thread-safe FSR 1.0/outfilter shader compiles, transactional `smaa_ready()`, complete `rsx_scale_apply()` state resets), fixed simultaneous DSV+SRV read-only depth binding, fixed Linux `vkd3d` `vkQueueSubmit()` fence waits, and fixed WinHTTP async POST lifetime.
+  - Added `VP_GPU_FETCH` upper-bounds/overflow guards and `+16B` ring tail padding to prevent AMD RDNA / Intel Arc TDR crashes.
+  - Enabled full guest mipmap chain uploads (`RSX_MIPS=1`) and fixed BC3/DXT5 emblem black corruption (`port/acv_emblem_tex.cpp`).
+- **Steam Deck 16:10 Frustum Flicker Fix (`port/acv_camera.{h,cpp}`):**
+  - Fed effective projection `(fov_y, aspect)` from `camera_compute_projection()` into `hook_world_frustum_a06ed8()`, eliminating edge-of-screen geometry flickering on 16:10 displays and with custom FOV offsets.
+- **Mock Battle Custom AC, KB+M Workshop Assembly & Controls (`port/acv_world.cpp`, `port/acv_ui_mouse.{h,cpp}`, `port/acv_input.h`, `port/acv_glyphs.cpp`, `port/acv_fps.cpp`):**
+  - Hooked `FlowObj::GetActiveDoc` (`0x001C3C54`) so Mock Battle respects your custom Workshop AC and briefing AC Data instead of falling back to the Junk Midweight.
+  - Fixed KB+M Workshop Assembly/Shop/Trade lists snapping back to the equipped item by stepping `GridCtrlEx` screens without `0x0104` handlers via native D-Pad `OnBtnAccel`.
+  - Swapped default KB+M arm triggers to **Left Arm = LMB (`L2`)** and **Right Arm = RMB (`R2`)** across presets, glyphs, and the in-game controls legend.
+  - Fixed `acv_fps.cpp` `handle_set_flip_mode` online lock check and `pace_i32_countdown_hook` tail-call drain.
+- **Save Safety, Credential Scoping, Client Network & Setup Hardening (`port/acv_config.{h,cpp}`, `port/acv_menu.cpp`, `port/acv_world.cpp`, `port/overedv_setup_gui.cpp`, `patches/0098`, `patches/0100`):**
+  - Host-scoped `rpcn_cred_host` credentials (replaced TLS heuristic with RFC1918/local check), validated Force Upload saves locally *before* resetting server state, atomic Windows save replacement (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`), fail-closed runtime World Mode backups, recoverable `gamedata/profiles/.trash/` deletions, explicit `world_profile_bindings`, and one-shot `.world_launch_once` eliminating net-mode restart bounces.
+  - Hardened `sysNet.c` socket locking & error returns, `cellSaveData.c` scratch allocation, `sceNp.c` NULL checks, and `ppu_loader.cpp` deep callback stack frames.
+  - Added Setup Wizard gamepad Quit/Cancel confirmation guards, disc path persistence, and extracted `port/acv_setup_engine.h` + clean-room FromSoftware debug/telemetry harness (`port/acv_devtools.{h,cpp}`, `scripts/dev/acv_debug.py`).
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.4.0-beta] - 2026-12-16
 
 ### Live 3D Equipped AC Preview, Official ACV Logo, Dramatic Hangar Lighting & RSX Stutter Fixes

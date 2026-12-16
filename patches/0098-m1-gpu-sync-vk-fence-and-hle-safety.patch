@@ -1,0 +1,905 @@
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+index 6a2a5618..59cd78de 100644
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -127,7 +127,6 @@ s32 sceNpGetNpId(s32 userId, SceNpId* npId)
+ 
+ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
+ {
+-    onlineId = GUEST_PTR(onlineId, SceNpOnlineId*);
+     (void)userId;
+ 
+     if (!s_np_initialized)
+@@ -136,6 +135,7 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
+     if (!onlineId)
+         return SCE_NP_ERROR_INVALID_ARGUMENT;
+ 
++    onlineId = GUEST_PTR(onlineId, SceNpOnlineId*);
+     memset(onlineId, 0, sizeof(SceNpOnlineId));
+     strncpy(onlineId->data, np_psnr_online_id(), SCE_NP_ONLINEID_MAX_LENGTH);
+     onlineId->term = '\0';
+@@ -146,7 +146,6 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
+ 
+ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
+ {
+-    onlineName = GUEST_PTR(onlineName, SceNpOnlineName*);
+     (void)userId;
+ 
+     if (!s_np_initialized)
+@@ -155,6 +154,7 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
+     if (!onlineName)
+         return SCE_NP_ERROR_INVALID_ARGUMENT;
+ 
++    onlineName = GUEST_PTR(onlineName, SceNpOnlineName*);
+     memset(onlineName, 0, sizeof(SceNpOnlineName));
+     strncpy(onlineName->data, np_psnr_online_id(),
+             SCE_NP_ONLINENAME_MAX_LENGTH - 1);
+@@ -166,7 +166,6 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
+ 
+ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
+ {
+-    userInfo = GUEST_PTR(userInfo, SceNpUserInfo*);
+     (void)userId;
+ 
+     if (!s_np_initialized)
+@@ -175,6 +174,7 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
+     if (!userInfo)
+         return SCE_NP_ERROR_INVALID_ARGUMENT;
+ 
++    userInfo = GUEST_PTR(userInfo, SceNpUserInfo*);
+     memset(userInfo, 0, sizeof(SceNpUserInfo));
+     np_build_fake_id(&userInfo->npId);
+     strncpy(userInfo->onlineName.data, np_psnr_online_id(),
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+index 7fc55710..4d878505 100644
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -350,13 +350,6 @@ static int would_block_slot(const net_socket_slot* sk, int32_t flags, short ev)
+     return r == 0;
+ }
+ 
+-static int would_block(int32_t s, int32_t flags, short ev)
+-{
+-    net_socket_slot sk;
+-    if (!snapshot_socket(s, &sk)) return 0;
+-    return would_block_slot(&sk, flags, ev);
+-}
+-
+ static int set_nonblocking(host_socket_t fd, int on)
+ {
+ #ifdef _WIN32
+@@ -386,7 +379,7 @@ int32_t sys_net_initialize_network_ex(void* param)
+ int32_t sys_net_finalize_network(void)
+ {
+     for (int i = 1; i < SYS_NET_MAX_SOCKETS; i++)
+-        if (s_sockets[i].in_use) sys_net_bnet_close(i);   /* (a bound DGRAM_P2P one also lets go of the P2P port) */
++        if (valid_socket(i)) sys_net_bnet_close(i);   /* (a bound DGRAM_P2P one also lets go of the P2P port) */
+     p2p_close_port();
+     return CELL_OK;
+ }
+@@ -398,8 +391,8 @@ int32_t sys_net_finalize_network(void)
+ int32_t sys_net_bnet_socket(int32_t domain, int32_t type, int32_t protocol)
+ {
+     net_startup();
+-    if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
+-    if (domain != SYS_NET_AF_INET) return fail(SYS_NET_EINVAL);
++    if (ps3_net_locked_offline()) return fail_neg1(SYS_NET_ENETDOWN);
++    if (domain != SYS_NET_AF_INET) return fail_neg1(SYS_NET_EINVAL);
+ 
+     int host_type;
+     switch (type) {
+@@ -410,11 +403,11 @@ int32_t sys_net_bnet_socket(int32_t domain, int32_t type, int32_t protocol)
+          * STREAM_P2P socket shares it, and DGRAM_P2P sockets share it by vport
+          * ("P2P datagram vports" below). */
+         case SYS_NET_SOCK_DGRAM_P2P:  host_type = SOCK_DGRAM;  break;
+-        default: return fail(SYS_NET_EINVAL);
++        default: return fail_neg1(SYS_NET_EINVAL);
+     }
+ 
+     host_socket_t fd = socket(AF_INET, host_type, (type >= SYS_NET_SOCK_DGRAM_P2P) ? 0 : protocol);
+-    if (fd == HOST_INVALID_SOCKET) return host_fail();
++    if (fd == HOST_INVALID_SOCKET) return host_fail_neg1();
+ #ifdef _WIN32
+     if (host_type == SOCK_DGRAM) {
+         /* Disable Windows ICMP port-unreachable -> WSAECONNRESET reporting on
+@@ -430,7 +423,7 @@ int32_t sys_net_bnet_socket(int32_t domain, int32_t type, int32_t protocol)
+                           (host_type == SOCK_STREAM));
+     if (slot < 0) {
+         host_closesocket(fd);
+-        return fail(SYS_NET_ENOMEM);
++        return fail_neg1(SYS_NET_ENOMEM);
+     }
+     printf("[sys_net] socket(%d, %d, %d) -> %d\n", domain, type, protocol, slot);
+     return slot;
+@@ -520,9 +513,15 @@ static pthread_mutex_t s_p2p_lock = PTHREAD_MUTEX_INITIALIZER;
+ #  define P2P_UNLOCK() pthread_mutex_unlock(&s_p2p_lock)
+ #endif
+ 
++static int slot_is_p2p_dgram_bound(const net_socket_slot* sk)
++{
++    return sk && sk->in_use && sk->p2p && !sk->stream && sk->lo_port;
++}
++
+ static int p2p_dgram_bound(int s)
+ {
+-    return s_sockets[s].in_use && s_sockets[s].p2p && !s_sockets[s].stream && s_sockets[s].lo_port;
++    net_socket_slot sk;
++    return snapshot_socket(s, &sk) && slot_is_p2p_dgram_bound(&sk);
+ }
+ 
+ static int p2p_send(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
+@@ -540,9 +539,13 @@ static int p2p_send(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t
+  * first bound. Callers hold P2P_LOCK. */
+ static int p2p_target(uint16_t vport)
+ {
+-    if (vport)
+-        for (int i = 1; i < SYS_NET_MAX_SOCKETS; i++)
+-            if (p2p_dgram_bound(i) && s_sockets[i].vport == vport) return i;
++    if (vport) {
++        for (int i = 1; i < SYS_NET_MAX_SOCKETS; i++) {
++            net_socket_slot sk;
++            if (snapshot_socket(i, &sk) && slot_is_p2p_dgram_bound(&sk) && sk.vport == vport)
++                return i;
++        }
++    }
+     return s_p2p_dgram;
+ }
+ 
+@@ -595,7 +598,8 @@ static void p2p_rx(host_socket_t fd, int gen)
+         f[7] = (uint8_t)src;
+         P2P_LOCK();
+         int t = p2p_target(dst);
+-        uint16_t lo = t > 0 ? s_sockets[t].lo_port : 0;
++        net_socket_slot tsk;
++        uint16_t lo = (t > 0 && snapshot_socket(t, &tsk)) ? tsk.lo_port : 0;
+         P2P_UNLOCK();
+         if (net_trace()) {
+             char ip[16];
+@@ -725,19 +729,25 @@ static void p2p_close_port(void)
+ /* A DGRAM_P2P bind: the socket takes `vport` on the P2P port. */
+ static int32_t p2p_bind_dgram(int32_t s, uint16_t vport)
+ {
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     struct sockaddr_in lo;
+     socklen_t len = sizeof(lo);
+     memset(&lo, 0, sizeof(lo));
+     lo.sin_family = AF_INET;
+     lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-    if (bind(s_sockets[s].host_fd, (struct sockaddr*)&lo, sizeof(lo)) == HOST_SOCKET_ERROR ||
+-        getsockname(s_sockets[s].host_fd, (struct sockaddr*)&lo, &len) == HOST_SOCKET_ERROR)
++    if (bind(sk.host_fd, (struct sockaddr*)&lo, sizeof(lo)) == HOST_SOCKET_ERROR ||
++        getsockname(sk.host_fd, (struct sockaddr*)&lo, &len) == HOST_SOCKET_ERROR)
+         return host_fail();
+     P2P_LOCK();
+     int32_t r = p2p_open_port();
+     if (r == 0) {
+-        s_sockets[s].vport = vport;
+-        s_sockets[s].lo_port = ntohs(lo.sin_port);
++        NET_LOCK();
++        if (s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use) {
++            s_sockets[s].vport = vport;
++            s_sockets[s].lo_port = ntohs(lo.sin_port);
++        }
++        NET_UNLOCK();
+         if (s_p2p_dgram < 0) s_p2p_dgram = s;
+     }
+     P2P_UNLOCK();
+@@ -759,6 +769,8 @@ static int reachable(const struct sockaddr_in* a)
+ static int32_t p2p_send_dgram(int32_t s, const void* buf, uint32_t len,
+                               const struct sockaddr_in* to, uint16_t to_vport)
+ {
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     uint8_t small[1536];
+     const int is_rpcn = np_psnr_is_rpcn();
+     const uint32_t hdr_len = is_rpcn ? 6u : P2P_HDR;
+@@ -769,16 +781,16 @@ static int32_t p2p_send_dgram(int32_t s, const void* buf, uint32_t len,
+         /* RPCS3 VPORT_P2P_HEADER_SIZE = 6: dst_vport:le16 | src_vport:le16 | P2P_FLAG_P2P(1):le16 */
+         f[0] = (uint8_t)(to_vport & 0xFFu);
+         f[1] = (uint8_t)(to_vport >> 8);
+-        f[2] = (uint8_t)(s_sockets[s].vport & 0xFFu);
+-        f[3] = (uint8_t)(s_sockets[s].vport >> 8);
++        f[2] = (uint8_t)(sk.vport & 0xFFu);
++        f[3] = (uint8_t)(sk.vport >> 8);
+         f[4] = 1u;
+         f[5] = 0u;
+     } else {
+         memcpy(f, P2P_MAGIC, 4);
+         f[4] = (uint8_t)(to_vport >> 8);
+         f[5] = (uint8_t)to_vport;
+-        f[6] = (uint8_t)(s_sockets[s].vport >> 8);
+-        f[7] = (uint8_t)s_sockets[s].vport;
++        f[6] = (uint8_t)(sk.vport >> 8);
++        f[7] = (uint8_t)sk.vport;
+     }
+     memcpy(f + hdr_len, buf, len);
+     int n;
+@@ -800,15 +812,17 @@ static int32_t p2p_send_dgram(int32_t s, const void* buf, uint32_t len,
+ static int32_t p2p_recv_dgram(int32_t s, uint32_t buf_ea, uint32_t len, int32_t flags,
+                               uint32_t from_ea, uint32_t fromlen_ea)
+ {
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     if (len > P2P_MAX_DGRAM) len = P2P_MAX_DGRAM;   /* (no datagram is longer) */
+     uint8_t* tmp = (uint8_t*)malloc(len + P2P_FWD);
+     if (!tmp) return fail(SYS_NET_ENOMEM);
+     int n;
+     for (;;) {
+-        if (would_block(s, flags, POLLIN)) { free(tmp); return fail(SYS_NET_EWOULDBLOCK); }
++        if (would_block_slot(&sk, flags, POLLIN)) { free(tmp); return fail(SYS_NET_EWOULDBLOCK); }
+         struct sockaddr_in a;
+         socklen_t alen = sizeof(a);
+-        n = recvfrom(s_sockets[s].host_fd, (char*)tmp, (int)(len + P2P_FWD), host_recv_flags(flags),
++        n = recvfrom(sk.host_fd, (char*)tmp, (int)(len + P2P_FWD), host_recv_flags(flags),
+                      (struct sockaddr*)&a, &alen);
+         if (n == HOST_SOCKET_ERROR) {
+ #ifdef _WIN32
+@@ -823,7 +837,7 @@ static int32_t p2p_recv_dgram(int32_t s, uint32_t buf_ea, uint32_t len, int32_t
+             ntohs(a.sin_port) == s_p2p_bound_port)
+             break;
+         if (flags & SYS_NET_MSG_PEEK)   /* take the stray one off, or a peek sees it forever */
+-            recv(s_sockets[s].host_fd, (char*)tmp, (int)(len + P2P_FWD), 0);
++            recv(sk.host_fd, (char*)tmp, (int)(len + P2P_FWD), 0);
+     }
+     struct sockaddr_in from;
+     memset(&from, 0, sizeof(from));
+@@ -836,7 +850,7 @@ static int32_t p2p_recv_dgram(int32_t s, uint32_t buf_ea, uint32_t len, int32_t
+     free(tmp);
+     if (net_trace()) trace("recvfrom", s, n, &from);
+     write_sockaddr(from_ea, fromlen_ea, &from);
+-    if (from_ea) vm_write16(from_ea + 8, src ? src : s_sockets[s].vport);
++    if (from_ea) vm_write16(from_ea + 8, src ? src : sk.vport);
+     return n;
+ }
+ 
+@@ -851,10 +865,10 @@ int32_t sys_net_bnet_close(int32_t s)
+     sk = s_sockets[s];
+     s_sockets[s].in_use = 0;
+     s_sockets[s].host_fd = HOST_INVALID_SOCKET;
++    s_sockets[s].lo_port = 0;
+     NET_UNLOCK();
+     if (sk.p2p && !sk.stream && sk.lo_port) {
+         P2P_LOCK();
+-        s_sockets[s].lo_port = 0;
+         if (s == s_p2p_dgram) {
+             s_p2p_dgram = -1;
+             for (int i = 1; i < SYS_NET_MAX_SOCKETS && s_p2p_dgram < 0; i++)
+@@ -876,15 +890,20 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
+ {
+     (void)addrlen;
+     struct sockaddr_in a;
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     if (read_sockaddr(EA(addr), &a)) return fail(SYS_NET_EINVAL);
+-    if (s_sockets[s].p2p && !s_sockets[s].stream) return p2p_bind_dgram(s, vm_read16(EA(addr) + 8));
+-    if (s_sockets[s].p2p) {
++    if (sk.p2p && !sk.stream) return p2p_bind_dgram(s, vm_read16(EA(addr) + 8));
++    if (sk.p2p) {
+         /* P2P sockets live on this instance's P2P port (PS3_NET_P2P_PORT,
+          * default 3658), whatever port the title names: that is the port psnr
+          * hands to peers, and peers send straight to it. sockaddr_in_p2p keeps
+          * the vport at offset 8. On every interface, as p2p_open_port says. */
+-        s_sockets[s].vport = vm_read16(EA(addr) + 8);
++        uint16_t vp = vm_read16(EA(addr) + 8);
++        NET_LOCK();
++        if (s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use)
++            s_sockets[s].vport = vp;
++        NET_UNLOCK();
+         a.sin_port = htons(np_psnr_p2p_port());
+         a.sin_addr.s_addr = htonl(INADDR_ANY);
+         /* Every P2P stream socket shares that port, the listener and the ones
+@@ -893,32 +912,36 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
+          * host's game setup when it arrives from any port but the one
+          * signaling reported for the host. */
+         int on = 1;
+-        setsockopt(s_sockets[s].host_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
++        setsockopt(sk.host_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+ #ifdef SO_REUSEPORT
+-        setsockopt(s_sockets[s].host_fd, SOL_SOCKET, SO_REUSEPORT, (const char*)&on, sizeof(on));
++        setsockopt(sk.host_fd, SOL_SOCKET, SO_REUSEPORT, (const char*)&on, sizeof(on));
+ #endif
+     }
+-    if (bind(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
++    if (bind(sk.host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
+         /* Last resort for a P2P stream socket that still can't share the
+          * port: an ephemeral one. It connects, but titles that check the
+          * source port will ignore what it sends. */
+-        if (!(s_sockets[s].p2p && s_sockets[s].stream)) return host_fail();
++        if (!(sk.p2p && sk.stream)) return host_fail();
+         a.sin_port = 0;
+-        if (bind(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR)
++        if (bind(sk.host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR)
+             return host_fail();
+     }
+     char ip[16];
+     printf("[sys_net] bind(%d, %s:%u%s)\n", s, ip_str(&a.sin_addr, ip), ntohs(a.sin_port),
+-           s_sockets[s].p2p ? ", p2p" : "");
++           sk.p2p ? ", p2p" : "");
+     return 0;
+ }
+ 
+ int32_t sys_net_bnet_listen(int32_t s, int32_t backlog)
+ {
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    if (listen(s_sockets[s].host_fd, backlog) == HOST_SOCKET_ERROR) return host_fail();
+-    s_sockets[s].listening = 1;
+-    if (s_sockets[s].p2p) np_psnr_set_stream_sink(relayed_stream);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
++    if (listen(sk.host_fd, backlog) == HOST_SOCKET_ERROR) return host_fail();
++    NET_LOCK();
++    if (s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use)
++        s_sockets[s].listening = 1;
++    NET_UNLOCK();
++    if (sk.p2p) np_psnr_set_stream_sink(relayed_stream);
+     printf("[sys_net] listen(%d)\n", s);
+     return 0;
+ }
+@@ -995,18 +1018,24 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
+ {
+     (void)addrlen;
+     struct sockaddr_in a;
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
+     if (read_sockaddr(EA(addr), &a)) return fail(SYS_NET_EINVAL);
+-    if (p2p_dgram_bound(s)) {
++    if (slot_is_p2p_dgram_bound(&sk)) {
+         /* A DGRAM_P2P "connect" only sets where send goes: its host socket is
+          * the loopback hand-off, which a host connect would cut off. */
+-        s_sockets[s].peer = a;
+-        s_sockets[s].peer_vport = vm_read16(EA(addr) + 8);
+-        s_sockets[s].has_peer = 1;
++        uint16_t pvp = vm_read16(EA(addr) + 8);
++        NET_LOCK();
++        if (s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use) {
++            s_sockets[s].peer = a;
++            s_sockets[s].peer_vport = pvp;
++            s_sockets[s].has_peer = 1;
++        }
++        NET_UNLOCK();
+         return 0;
+     }
+-    if (s_sockets[s].p2p && s_sockets[s].stream && vm_read16(EA(addr) + 8)) {
++    if (sk.p2p && sk.stream && vm_read16(EA(addr) + 8)) {
+         /* A stream P2P endpoint is (address, vport): titles put their own
+          * constant in sin_port and the peer's P2P port -- what signaling
+          * reported, 3658 on a console -- in sin_vport. The peer's listener is
+@@ -1017,7 +1046,7 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
+ 
+     char ip[16];
+     printf("[sys_net] connect(%d, %s:%u)\n", s, ip_str(&a.sin_addr, ip), ntohs(a.sin_port));
+-    if (s_sockets[s].p2p && s_sockets[s].stream) {
++    if (sk.p2p && sk.stream) {
+         /* A peer that can't take a direct connection (behind its router or on a
+          * forced-relay server): the stream goes through psnr's relay, and its
+          * socket replaces this one. Check before reachable() so synthetic peer
+@@ -1025,15 +1054,25 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
+         int64_t fd = np_psnr_stream_connect((const uint8_t*)&a.sin_addr, ntohs(a.sin_port));
+         if (fd == -1) return fail(SYS_NET_ECONNREFUSED);
+         if (fd >= 0) {
+-            host_closesocket(s_sockets[s].host_fd);
+-            s_sockets[s].host_fd = (host_socket_t)fd;
+-            set_nonblocking(s_sockets[s].host_fd, s_sockets[s].nonblocking);   /* the mode the title set */
++            host_socket_t old_fd = HOST_INVALID_SOCKET;
++            int nb = sk.nonblocking;
++            NET_LOCK();
++            if (s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use) {
++                old_fd = s_sockets[s].host_fd;
++                s_sockets[s].host_fd = (host_socket_t)fd;
++                nb = s_sockets[s].nonblocking;
++                set_nonblocking((host_socket_t)fd, nb);
++            } else {
++                old_fd = (host_socket_t)fd;
++            }
++            NET_UNLOCK();
++            if (old_fd != HOST_INVALID_SOCKET) host_closesocket(old_fd);
+             return 0;
+         }
+     }
+-    if (!reachable(&a) && !(s_sockets[s].p2p && np_psnr_is_rpcn() && np_psnr_peer_known_addr((const uint8_t*)&a.sin_addr)))
++    if (!reachable(&a) && !(sk.p2p && np_psnr_is_rpcn() && np_psnr_peer_known_addr((const uint8_t*)&a.sin_addr)))
+         return fail(SYS_NET_ECONNREFUSED);
+-    if (connect(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
++    if (connect(sk.host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
+ #ifdef _WIN32
+         if (WSAGetLastError() == WSAEWOULDBLOCK) return fail(SYS_NET_EINPROGRESS);
+ #endif
+@@ -1046,8 +1085,9 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
+ 
+ int32_t sys_net_bnet_shutdown(int32_t s, int32_t how)
+ {
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    if (shutdown(s_sockets[s].host_fd, how) == HOST_SOCKET_ERROR) return host_fail();
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
++    if (shutdown(sk.host_fd, how) == HOST_SOCKET_ERROR) return host_fail();
+     return 0;
+ }
+ 
+@@ -1101,14 +1141,15 @@ static void trace(const char* op, int32_t s, int n, const struct sockaddr_in* a)
+ 
+ int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flags)
+ {
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
+-    if (p2p_dgram_bound(s)) {
+-        if (!s_sockets[s].has_peer) return fail(SYS_NET_ENOTCONN);
+-        return p2p_send_dgram(s, GUEST_PTR(EA(buf), const char*), len, &s_sockets[s].peer, s_sockets[s].peer_vport);
++    if (slot_is_p2p_dgram_bound(&sk)) {
++        if (!sk.has_peer) return fail(SYS_NET_ENOTCONN);
++        return p2p_send_dgram(s, GUEST_PTR(EA(buf), const char*), len, &sk.peer, sk.peer_vport);
+     }
+-    if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+-    int n = send(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
++    if (would_block_slot(&sk, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
++    int n = send(sk.host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0);
+     if (net_trace()) trace("send", s, n, NULL);
+     return n == HOST_SOCKET_ERROR ? host_fail() : n;
+ }
+@@ -1118,19 +1159,20 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
+ {
+     (void)tolen;
+     struct sockaddr_in a;
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
+     if (!to) return sys_net_bnet_send(s, buf, len, flags);   /* connected socket */
+     if (read_sockaddr(EA(to), &a)) return fail(SYS_NET_EINVAL);
+-    if (p2p_dgram_bound(s))
++    if (slot_is_p2p_dgram_bound(&sk))
+         return p2p_send_dgram(s, GUEST_PTR(EA(buf), const char*), len, &a, vm_read16(EA(to) + 8));
+-    if (s_sockets[s].p2p && np_psnr_p2p_route(GUEST_PTR(EA(buf), const char*), len,
+-                                             (const uint8_t*)&a.sin_addr, ntohs(a.sin_port)))
++    if (sk.p2p && np_psnr_p2p_route(GUEST_PTR(EA(buf), const char*), len,
++                                    (const uint8_t*)&a.sin_addr, ntohs(a.sin_port)))
+         return (int32_t)len;   /* went through psnr's relay */
+-    if (!reachable(&a) && !(s_sockets[s].p2p && np_psnr_is_rpcn() && np_psnr_peer_known_addr((const uint8_t*)&a.sin_addr)))
++    if (!reachable(&a) && !(sk.p2p && np_psnr_is_rpcn() && np_psnr_peer_known_addr((const uint8_t*)&a.sin_addr)))
+         return fail(SYS_NET_EHOSTUNREACH);
+-    if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
+-    int n = sendto(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
++    if (would_block_slot(&sk, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
++    int n = sendto(sk.host_fd, GUEST_PTR(EA(buf), const char*), (int)len, 0,
+                    (struct sockaddr*)&a, sizeof(a));
+     if (net_trace()) trace("sendto", s, n, &a);
+     return n == HOST_SOCKET_ERROR ? host_fail() : n;
+@@ -1138,11 +1180,12 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
+ 
+ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
+ {
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
+     if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
+-    if (p2p_dgram_bound(s)) return p2p_recv_dgram(s, EA(buf), len, flags, 0, 0);
+-    if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+-    int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
++    if (slot_is_p2p_dgram_bound(&sk)) return p2p_recv_dgram(s, EA(buf), len, flags, 0, 0);
++    if (would_block_slot(&sk, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
++    int n = recv(sk.host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
+     if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
+     return n == HOST_SOCKET_ERROR ? host_fail() : n;
+ }
+@@ -1215,15 +1258,19 @@ int32_t sys_net_bnet_setsockopt(int32_t s, int32_t level, int32_t optname,
+                                 const void* optval, uint32_t optlen)
+ {
+     uint32_t v_ea = EA(optval);
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    host_socket_t fd = s_sockets[s].host_fd;
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
++    host_socket_t fd = sk.host_fd;
+     int val = (v_ea && optlen >= 4) ? (int)vm_read32(v_ea) : 0;
+     int ret = 0;
+ 
+     if (level == SYS_NET_SOL_SOCKET) {
+         switch (optname) {
+             case SYS_NET_SO_NBIO:
+-                s_sockets[s].nonblocking = val != 0;
++                NET_LOCK();
++                if (s > 0 && s < SYS_NET_MAX_SOCKETS && s_sockets[s].in_use)
++                    s_sockets[s].nonblocking = val != 0;
++                NET_UNLOCK();
+                 ret = set_nonblocking(fd, val);
+                 break;
+             case SYS_NET_SO_REUSEADDR:
+@@ -1268,14 +1315,15 @@ int32_t sys_net_bnet_getsockopt(int32_t s, int32_t level, int32_t optname,
+                                 void* optval, uint32_t* optlen)
+ {
+     uint32_t v_ea = EA(optval), len_ea = EA(optlen);
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    host_socket_t fd = s_sockets[s].host_fd;
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
++    host_socket_t fd = sk.host_fd;
+     int val = 0;
+     socklen_t hl = sizeof(val);
+ 
+     if (level == SYS_NET_SOL_SOCKET) {
+         switch (optname) {
+-            case SYS_NET_SO_NBIO: val = s_sockets[s].nonblocking; break;
++            case SYS_NET_SO_NBIO: val = sk.nonblocking; break;
+             case SYS_NET_SO_ERROR:
+                 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&val, &hl) == HOST_SOCKET_ERROR)
+                     return host_fail();
+@@ -1311,15 +1359,16 @@ int32_t sys_net_bnet_getsockname(int32_t s, sys_net_sockaddr* addr, uint32_t* ad
+ {
+     struct sockaddr_in a;
+     socklen_t len = sizeof(a);
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    if (p2p_dgram_bound(s)) {   /* the P2P port and its vport, not the loopback hand-off */
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
++    if (slot_is_p2p_dgram_bound(&sk)) {   /* the P2P port and its vport, not the loopback hand-off */
+         memset(&a, 0, sizeof(a));
+         a.sin_port = htons(s_p2p_bound_port);
+         write_sockaddr(EA(addr), EA(addrlen), &a);
+-        if (EA(addr)) vm_write16(EA(addr) + 8, s_sockets[s].vport);
++        if (EA(addr)) vm_write16(EA(addr) + 8, sk.vport);
+         return 0;
+     }
+-    if (getsockname(s_sockets[s].host_fd, (struct sockaddr*)&a, &len) == HOST_SOCKET_ERROR)
++    if (getsockname(sk.host_fd, (struct sockaddr*)&a, &len) == HOST_SOCKET_ERROR)
+         return host_fail();
+     write_sockaddr(EA(addr), EA(addrlen), &a);
+     return 0;
+@@ -1329,8 +1378,9 @@ int32_t sys_net_bnet_getpeername(int32_t s, sys_net_sockaddr* addr, uint32_t* ad
+ {
+     struct sockaddr_in a;
+     socklen_t len = sizeof(a);
+-    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+-    if (getpeername(s_sockets[s].host_fd, (struct sockaddr*)&a, &len) == HOST_SOCKET_ERROR)
++    net_socket_slot sk;
++    if (!snapshot_socket(s, &sk)) return fail(SYS_NET_EBADF);
++    if (getpeername(sk.host_fd, (struct sockaddr*)&a, &len) == HOST_SOCKET_ERROR)
+         return host_fail();
+     write_sockaddr(EA(addr), EA(addrlen), &a);
+     return 0;
+@@ -1355,8 +1405,9 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
+ 
+     for (int i = 0; i < n; i++) {
+         grev[i] = 0;
+-        if (!valid_socket(gfd[i])) { grev[i] = SYS_NET_POLLNVAL; nval++; continue; }
+-        hp[nh].fd = s_sockets[gfd[i]].host_fd;
++        net_socket_slot sk;
++        if (!snapshot_socket(gfd[i], &sk)) { grev[i] = SYS_NET_POLLNVAL; nval++; continue; }
++        hp[nh].fd = sk.host_fd;
+         hp[nh].events = 0;
+         if (gev[i] & SYS_NET_POLLIN)  hp[nh].events |= POLLIN;
+         if (gev[i] & SYS_NET_POLLOUT) hp[nh].events |= POLLOUT;
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+index e3ba4466..d33dc65f 100644
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -337,6 +337,7 @@ static s32 marshal_cbresult_read_result(uint32_t addr)
+  */
+ #define SAVEDATA_STATGET_SIZE   1704u
+ #define SAVEDATA_STATSET_SIZE   16u    /* setParam ptr + reCreateMode + indicator ptr */
++#define SAVEDATA_LISTSET_SIZE   24u    /* focusPosition + focusDirName + fixedListNum + fixedList + newData + reserved */
+ #define SAVEDATA_CBRESULT_SIZE  20u    /* s32 + u32 + s32 + char* + void* */
+ 
+ /* CellSaveDataFileGet is 0x44 (excSize + reserved[64]); CellSaveDataFileSet is
+@@ -504,9 +505,9 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
+     scratch_reset();
+     uint32_t cb_ea  = scratch_alloc(SAVEDATA_CBRESULT_SIZE);
+     uint32_t get_ea = scratch_alloc(SAVEDATA_STATGET_SIZE);
+-    uint32_t set_ea = scratch_alloc(SAVEDATA_STATSET_SIZE);
++    uint32_t set_ea = scratch_alloc(SAVEDATA_LISTSET_SIZE);
+     if (!cb_ea || !get_ea || !set_ea) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
+-    for (uint32_t i = 0; i < 24; i += 4) vm_write32(set_ea + i, 0);
++    for (uint32_t i = 0; i < SAVEDATA_LISTSET_SIZE; i += 4) vm_write32(set_ea + i, 0);
+ 
+     uint32_t buf_ea = setBuf_ea ? vm_read32(setBuf_ea + 36) : 0;
+     uint32_t cap = setBuf_ea ? vm_read32(setBuf_ea + 32) / 48u : 0;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 8834660a..ee9235f6 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2795,13 +2795,14 @@ static int ui_aspect_differs(void)
+ }
+ 
+ /* Prepare output-filter pipelines and FSR1 intermediate targets OUTSIDE an
+- * open command list (and with GPU drained before any descriptor heap write). */
+-static void blit_prepare_outfilter(void)
++ * open command list (and with GPU drained before any descriptor heap write).
++ * Returns the snapshotted filter mode so blit_to_window() always uses the exact
++ * mode that was prepared even if the UI thread toggles RSX_OUTFILTER mid-frame. */
++static int blit_prepare_outfilter(void)
+ {
+-    if (!s_d3d.device || !s_d3d.win_w || !s_d3d.win_h || !s_d3d.width || !s_d3d.height) return;
+-    if (s_hdr.active) return;
++    if (!s_d3d.device || !s_d3d.win_w || !s_d3d.win_h || !s_d3d.width || !s_d3d.height) return 0;
+     const int of_mode = knob_outfilter();
+-    if (of_mode <= 0) return;
++    if (s_hdr.active || of_mode <= 0) return of_mode;
+     const float ww = (float)s_d3d.win_w, wh = (float)s_d3d.win_h;
+     const float gh = (float)s_d3d.height;
+     const int un_now = ui_aspect_differs();
+@@ -2810,19 +2811,20 @@ static void blit_prepare_outfilter(void)
+     const float gw = ar > 0.0f ? gh * ar : (float)s_d3d.width;
+     const float k = ww / gw < wh / gh ? ww / gw : wh / gh;
+     const float vw = floorf(gw * k + 0.5f), vh = floorf(gh * k + 0.5f);
+-    if (vw < 1.0f || vh < 1.0f) return;
++    if (vw < 1.0f || vh < 1.0f) return of_mode;
+     if (of_mode == 2 || of_mode == 3) {
+         if (!fsr1_ensure_targets_idle((u32)vw, (u32)vh))
+             (void)of_ready();
+     } else {
+         (void)of_ready();
+     }
++    return of_mode;
+ }
+ 
+ /* Records the scale of the game's frame fi into the window's buffer fi: the
+  * largest rectangle with the frame's aspect ratio (RSX_ASPECT's, when set),
+  * centred, black around it. Both resources are in PRESENT before and after. */
+-static void blit_to_window(u32 fi)
++static void blit_to_window(u32 fi, int of_mode)
+ {
+     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+     D3D12_RESOURCE_BARRIER b[2] = {0};
+@@ -2863,7 +2865,6 @@ static void blit_to_window(u32 fi)
+      * Pipelines and FSR1 intermediates are prepared ahead of command-list recording
+      * in blit_prepare_outfilter(), never mutated mid-command-list. */
+     const int hdr = s_hdr.active;
+-    const int of_mode = knob_outfilter();
+     const u32 inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+         s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     const int use_fsr1 = (!hdr && (of_mode == 2 || of_mode == 3) && vw >= 1.0f && vh >= 1.0f &&
+@@ -4087,7 +4088,9 @@ static int init_d3d12(u32 width, u32 height)
+         { int mb = ps3_env_int("VP_FETCH_RING_MB", 64);
+           if (mb < 4) mb = 4; if (mb > 1024) mb = 1024;
+           s_vf_cap = (u32)mb << 20;
+-          bd.Width = (u64)s_vf_cap * (u64)s_vp_slots;
++          /* +16 bytes tail guard so unaligned ByteAddressBuffer Load(al + 4) at
++           * the end of the final parity slot never reads past the D3D12 buffer. */
++          bd.Width = (u64)s_vf_cap * (u64)s_vp_slots + 16ull;
+           if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+                   D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                   &IID_ID3D12Resource, (void**)&s_d3d.vf_buf)))
+@@ -4298,7 +4301,28 @@ static void lose_device_test(void)
+     }
+ }
+ 
+-static void move_to_next_frame(void)
++static void wait_frame_fence(u32 fi)
++{
++    if (fi >= FRAME_COUNT || !s_d3d.fence) return;
++    const u64 want = s_d3d.fence_values[fi];
++    if (!want) return;
++    const u64 done = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
++    if (done == UINT64_MAX) { check_device("frame fence"); return; }   /* (what a lost device's fences read) */
++    if (done >= want) return;
++    s_d3d.fence->lpVtbl->SetEventOnCompletion(
++        s_d3d.fence, want, s_d3d.fence_event);
++    for (int tries = 0; tries < 5; tries++) {
++        if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT) break;
++        HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
++        const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
++        printf("[D3D12] FENCE STUCK %ds: want %llu got %llu removed=0x%08lX\n",
++               (tries + 1) * 2, (unsigned long long)want, (unsigned long long)got, (long)rr);
++        if (rr != S_OK) { check_device("frame fence wait"); break; }
++        if (got >= want) break;
++    }
++}
++
++static void move_to_next_frame(int did_present)
+ {
+     /* Signal a fresh strictly monotonic fence value AFTER ExecuteCommandLists
+      * so parity_fences[s_rf_parity] and fence_values[old_fi] accurately guard
+@@ -4314,29 +4338,11 @@ static void move_to_next_frame(void)
+     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+ 
+     lose_device_test();
+-    /* Only wait for the next back buffer's previous frame when Present() actually
+-     * rotated to a different swapchain slot (s_rf_present != 0). Non-present
+-     * offscreen/label/ZPASS batches do not flip the swapchain, so GetCurrentBackBufferIndex()
+-     * returns old_fi and waiting here would synchronously drain the entire GPU on
+-     * the FIFO thread; render_frame_exec() already drains via wait_for_gpu() before
+-     * resetting command allocators or reusing upload buffers. */
+-    if (!s_rf_present || s_d3d.frame_index == old_fi) return;
+-    const u64 want = s_d3d.fence_values[s_d3d.frame_index];
+-    const u64 done = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
+-    if (done == UINT64_MAX) check_device("frame fence");   /* (what a lost device's fences read) */
+-    if (want && done < want) {
+-        s_d3d.fence->lpVtbl->SetEventOnCompletion(
+-            s_d3d.fence, want, s_d3d.fence_event);
+-        for (int tries = 0; tries < 5; tries++) {
+-            if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT) break;
+-            HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+-            const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
+-            printf("[D3D12] FENCE STUCK %ds: want %llu got %llu removed=0x%08lX\n",
+-                   (tries + 1) * 2, (unsigned long long)want, (unsigned long long)got, (long)rr);
+-            if (rr != S_OK) { check_device("frame fence wait"); break; }
+-            if (got >= want) break;
+-        }
+-    }
++    /* Wait for the next back buffer's previous frame whenever Present() actually
++     * rotated to a different swapchain slot (explicit did_present, not stale
++     * s_rf_present — overlay_tick presents even when the last RSX batch did not). */
++    if (!did_present || s_d3d.frame_index == old_fi) return;
++    wait_frame_fence(s_d3d.frame_index);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -12219,7 +12225,7 @@ static void vf_grow(u64 want)
+     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+     bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-    bd.Width = cap * (u64)s_vp_slots;                /* parity slots */
++    bd.Width = cap * (u64)s_vp_slots + 16ull;        /* parity slots + 16B tail guard */
+     ID3D12Resource* nb = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
+     if (FAILED(d3d_create_committed(s_d3d.device, &hp,
+             D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+@@ -13394,7 +13400,7 @@ static void smaa_state(ID3D12Resource* r, D3D12_RESOURCE_STATES* st, D3D12_RESOU
+  * made on first use. */
+ static int smaa_ready(void)
+ {
+-    if (s_smaa.pso[2]) return 1;
++    if (s_smaa.pso[2] && s_smaa.rtv && s_smaa.area && s_smaa.search) return 1;
+     if (s_smaa.failed || !s_d3d.device || !s_d3d.srv_heap) return 0;
+     s_smaa.failed = 1;   /* until it is made */
+     LARGE_INTEGER q0, q1, qf;
+@@ -13493,7 +13499,14 @@ static int smaa_ready(void)
+         if (code[i]) code[i]->lpVtbl->Release(code[i]);
+     if (rsb) rsb->lpVtbl->Release(rsb);
+     if (err) err->lpVtbl->Release(err);
+-    if (FAILED(hr) || !s_smaa.pso[2]) {
++    if (FAILED(hr) || !s_smaa.pso[2] || !s_smaa.rtv || !s_smaa.area || !s_smaa.search) {
++        if (s_smaa.search)  { s_smaa.search->lpVtbl->Release(s_smaa.search);   s_smaa.search = NULL; }
++        if (s_smaa.area)    { s_smaa.area->lpVtbl->Release(s_smaa.area);       s_smaa.area = NULL; }
++        if (s_smaa.rtv)     { s_smaa.rtv->lpVtbl->Release(s_smaa.rtv);         s_smaa.rtv = NULL; }
++        if (s_smaa.blend16) { s_smaa.blend16->lpVtbl->Release(s_smaa.blend16); s_smaa.blend16 = NULL; }
++        for (int p = 2; p >= 0; p--)
++            if (s_smaa.pso[p]) { s_smaa.pso[p]->lpVtbl->Release(s_smaa.pso[p]); s_smaa.pso[p] = NULL; }
++        if (s_smaa.rs)      { s_smaa.rs->lpVtbl->Release(s_smaa.rs);           s_smaa.rs = NULL; }
+         printf("[AA] SMAA pipeline failed (0x%08lX): FXAA runs instead\n", (long)hr);
+         return 0;
+     }
+@@ -14309,7 +14322,10 @@ static void render_frame_exec(const AsyncRenderJob* job)
+     /* Prepare output filter pipelines/targets BEFORE opening the command list
+      * so lazy shader compiles or FSR1 target resizes never touch descriptor
+      * heaps or compile shaders mid-recording. */
+-    if (s_rf_present) blit_prepare_outfilter();
++    const int of_mode = s_rf_present ? blit_prepare_outfilter() : 0;
++
++    /* Ensure the command allocator for fi is idle before resetting it. */
++    wait_frame_fence(fi);
+ 
+     /* Reset command allocator and list */
+     if (FAILED(s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi])) ||
+@@ -15470,11 +15486,11 @@ rtt_dump_done:;
+                     s_zeta[cur_z].hw == want_hw && s_zeta[cur_z].hh == want_hh)
+                     wz = cur_z;   /* depth unused: safe to keep matching-size DSV */
+                 /* A draw that samples the depth surface it is bound to and does
+-                 * not write depth (Demon's Souls's light shafts test against
+-                 * the scene depth and fade by it) binds it read-only, so it can
+-                 * be a depth target and a texture at once, as on RSX. */
++                 * not write depth (either DepthWriteMask=0 or DepthEnable=FALSE)
++                 * binds it read-only, so it can be a depth target and a texture
++                 * at once, as on RSX, instead of dropping the depth SRV to NULL. */
+                 int wro = 0;
+-                if (wz >= 0 && !(dr->depth & 2u) && !(dr->clr_flags & 3u))
++                if (wz >= 0 && (!(dr->depth & 1u) || !(dr->depth & 2u)) && !(dr->clr_flags & 3u))
+                     for (int _u = 0; _u < RSX_FP_UNITS; _u++)
+                         if (dr->tex_z[_u] == wz) { wro = 1; break; }
+                 /* Colour target NONE: a depth-only pass. It binds no colour
+@@ -16372,7 +16388,7 @@ skip_dump_consider: ;
+      * overlay's repaints). */
+     if (s_rf_present) {
+         hold_frame(fi);
+-        blit_to_window(fi);
++        blit_to_window(fi, of_mode);
+     }
+ 
+     /* Close and execute */
+@@ -16643,7 +16659,7 @@ skip_dump_consider: ;
+         s_display_cont_rt = s_d3d.render_targets[fi];
+     }
+ 
+-    move_to_next_frame();
++    move_to_next_frame(s_rf_present);
+     fse_apply();
+     swap_resize();
+     if (s_zq_pend) zq_drain_pending(0);
+@@ -20797,7 +20813,8 @@ void rsx_d3d12_overlay_tick(void)
+     /* Claim exclusive D3D12 command-list ownership (s_sub_busy = 2) atomically
+      * under s_sub_lk so rsx_submit_thread_proc cannot run concurrently. */
+     AcquireSRWLockExclusive(&s_sub_lk);
+-    if (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0) {
++    if (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0 ||
++        InterlockedCompareExchange(&s_session_locked, 0, 0) != 0) {
+         ReleaseSRWLockExclusive(&s_sub_lk);
+         return;
+     }
+@@ -20836,12 +20853,15 @@ void rsx_d3d12_overlay_tick(void)
+     if (s_display_cont) goto overlay_done;
+     /* Prepare output filter pipelines/targets BEFORE opening the command list;
+      * if HDR is active, drain GPU before blit_to_window updates blit_srv_heap[2*fi+1]. */
+-    blit_prepare_outfilter();
++    const int of_mode = blit_prepare_outfilter();
+     if (s_hdr.active) wait_for_gpu();
+ 
+     /* The held frame into the game's buffer for this index (cleared by the
+-     * next batch anyway), then into the window's as for any frame. */
++     * next batch anyway), then into the window's as for any frame. Always wait
++     * on fi's fence before resetting cmd_allocators[fi] so rapid overlay repaints
++     * or output-filter swaps never hit COMMAND_ALLOCATOR_SYNC. */
+     const u32 fi = s_d3d.frame_index;
++    wait_frame_fence(fi);
+     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+     if (FAILED(s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi])) ||
+         FAILED(cl->lpVtbl->Reset(cl, s_d3d.cmd_allocators[fi], NULL))) {
+@@ -20875,7 +20895,7 @@ void rsx_d3d12_overlay_tick(void)
+     b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+     cl->lpVtbl->ResourceBarrier(cl, 2, b);
+     s_hdr.frame_t = -1;   /* a held frame: T may hold a later one */
+-    blit_to_window(fi);
++    blit_to_window(fi, of_mode);
+     s_shown_fi = fi;
+     if (FAILED(cl->lpVtbl->Close(cl))) {
+         check_device("overlay cmd close");
+@@ -20886,7 +20906,7 @@ void rsx_d3d12_overlay_tick(void)
+     s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[fi], fi, s_d3d.win_w, s_d3d.win_h);
+     swap_present(0);
+     s_repaints++;
+-    move_to_next_frame();
++    move_to_next_frame(1);
+     fse_apply();
+     swap_resize();
+     if (s_zq_pend) zq_drain_pending(0);
+diff --git a/libs/video/rsx_vkd3d_dxgi.c b/libs/video/rsx_vkd3d_dxgi.c
+index 102f9d13..704143b0 100644
+--- a/libs/video/rsx_vkd3d_dxgi.c
++++ b/libs/video/rsx_vkd3d_dxgi.c
+@@ -155,6 +155,7 @@ typedef struct dxgi_swap_chain {
+     VkCommandBuffer cmd[SC_SLOTS];
+     VkSemaphore acquired[SC_SLOTS];
+     VkFence done[SC_SLOTS];
++    int fence_pending[SC_SLOTS];
+     uint32_t slot;
+ } dxgi_swap_chain;
+ 
+@@ -166,8 +167,10 @@ static dxgi_swap_chain* sc_impl(IDXGISwapChain3* iface)
+ static void sc_idle(dxgi_swap_chain* sc)
+ {
+     VkQueue q = vkd3d_acquire_vk_queue(sc->queue);
+-    vk.QueueWaitIdle(q);
++    VkResult r = vk.QueueWaitIdle(q);
+     vkd3d_release_vk_queue(sc->queue);
++    if (r == VK_SUCCESS)
++        memset(sc->fence_pending, 0, sizeof sc->fence_pending);
+ }
+ 
+ static void buffers_free(dxgi_swap_chain* sc)
+@@ -407,7 +410,10 @@ static HRESULT STDMETHODCALLTYPE sc_Present(IDXGISwapChain3* iface, UINT sync_in
+     if ((!sc->chain || sc->stale || mode != sc->mode) && !chain_make(sc, mode)) return DXGI_STATUS_OCCLUDED;
+ 
+     const uint32_t slot = sc->slot;
+-    vk.WaitForFences(vk.dev, 1, &sc->done[slot], VK_TRUE, UINT64_MAX);
++    if (sc->fence_pending[slot]) {
++        vk.WaitForFences(vk.dev, 1, &sc->done[slot], VK_TRUE, UINT64_MAX);
++        sc->fence_pending[slot] = 0;
++    }
+     uint32_t img = 0;
+     VkResult r = vk.AcquireNextImageKHR(vk.dev, sc->chain, UINT64_MAX, sc->acquired[slot], VK_NULL_HANDLE, &img);
+     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+@@ -474,7 +480,10 @@ static HRESULT STDMETHODCALLTYPE sc_Present(IDXGISwapChain3* iface, UINT sync_in
+     /* On vkd3d's queue, after everything the backend submitted for the frame. */
+     VkQueue q = vkd3d_acquire_vk_queue(sc->queue);
+     r = vk.QueueSubmit(q, 1, &si, sc->done[slot]);
+-    if (r == VK_SUCCESS) r = vk.QueuePresentKHR(q, &pi);
++    if (r == VK_SUCCESS) {
++        sc->fence_pending[slot] = 1;
++        r = vk.QueuePresentKHR(q, &pi);
++    }
+     vkd3d_release_vk_queue(sc->queue);
+     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) sc->stale = 1;
+     else if (r != VK_SUCCESS) {

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -165,6 +166,9 @@ struct LauncherConfig {
     int            world_server_port = 50017;
     std::string    world_pubkey_path;
     bool           user_world_override = false; // runtime-only: preserve explicit ACV_WORLD_SERVER env var
+    // Explicit account@host -> profile_id binding persisted in acv_launcher.ini (S4) so restored
+    // World backup profiles are never silently shadowed by "default".
+    std::map<std::string, std::string> world_profile_bindings;
 
     // Private RPCN account credentials (persisted separately in chmod-0600 rpcn_account.ini,
     // NEVER written to acv_launcher.ini, logged, or exported via OS process environment).
@@ -268,7 +272,11 @@ bool write_profile_world_marker(const std::string& profile_dir, const std::strin
 // Resolve validated World identity and host independently of the World opt-in switch.
 std::string active_world_account(const LauncherConfig& cfg);
 std::string active_world_host(const LauncherConfig& cfg);
-// Case-insensitive identity/host lookup; an empty host on either side matches legacy saves.
+// Explicitly bind (account, host) -> profile_id in cfg.world_profile_bindings (S4).
+void bind_world_profile_for_account(LauncherConfig& cfg, const std::string& account,
+                                    const std::string& host, const std::string& profile_id);
+// Case-insensitive identity/host lookup; honors explicit bindings first, then prefers
+// newer/non-default World slots over legacy "default" shadowing.
 int find_world_profile_for_account(const LauncherConfig& cfg, const std::string& account,
                                    const std::string& host = "");
 // Only switches profiles while World Mode is armed in OVERED or Custom.
@@ -280,6 +288,11 @@ std::string world_profile_id_for(const std::string& account, const std::string& 
 // without mutating "default" or any existing local save.
 bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_profile_id = "",
                                    std::string* out_id = nullptr, std::string* err = nullptr);
+// Pre-flight validation before wiping server World state: verifies src_profile_id exists
+// and contains a readable, structurally valid GPROG.DAT (no symlinks, valid bounds/WORG).
+bool validate_profile_gprog_for_force_upload(const LauncherConfig& cfg,
+                                             const std::string& src_profile_id,
+                                             std::string* err = nullptr);
 // Prepare an isolated World slot seeded from src_profile_id for a clean offline->online upload
 // after the user has explicitly reset their server World record. Never mutates src_profile_id;
 // backs up any existing World slot first, clears GPROG.DAT sync_ts (0x1D028) ONLY on the new
@@ -439,7 +452,8 @@ int active_profile_index(const LauncherConfig& cfg);
 bool profile_create(LauncherConfig& cfg, const std::string& name, std::string* err = nullptr);
 bool profile_clone(LauncherConfig& cfg, const std::string& src_id, const std::string& dst_name,
                    std::string* err = nullptr);
-bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr);
+bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr,
+                    std::string* trash_path_out = nullptr);
 // Safely clear the "default" savedata directory (backing up existing save files into
 // <gamedata>/backups/default_pre_reset_<timestamp>/ first when backup_first is true).
 bool profile_reset_default(LauncherConfig& cfg, bool backup_first = true,

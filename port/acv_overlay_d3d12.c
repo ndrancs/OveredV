@@ -632,9 +632,9 @@ int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
     AcvUiTexSlot* ts = &ui->tex[idx];
     const UINT row_pitch = ((w * 4u) + 255u) & ~255u;
 
-    /* Ensure any prior GPU command list referencing this slot has retired before
-     * modifying its upload staging buffer or recreating the texture resource. */
-    if (ui->fence_seq > 0 && ts->in_use) {
+    /* Ensure any prior GPU command list referencing the shader-visible SRV heap has retired
+     * before modifying a slot's upload buffer, recreating its resource, or writing its SRV. */
+    if (ui->fence_seq > 0) {
         if (!acv_ui_wait_fence(ui, ui->fence_seq, 5000)) return 0;
     }
 
@@ -721,7 +721,7 @@ int acv_ui_tex_bind_external_srv(AcvUiDraw* ui, int slot, void* d3d12_resource,
         return 0;
 
     AcvUiTexSlot* ts = &ui->tex[slot];
-    if (ui->fence_seq > 0 && ts->in_use) {
+    if (ui->fence_seq > 0) {
         if (!acv_ui_wait_fence(ui, ui->fence_seq, 5000)) return 0;
     }
     if (ts->up)  { ts->up->lpVtbl->Release(ts->up);   ts->up = NULL; }

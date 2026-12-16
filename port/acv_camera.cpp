@@ -15,6 +15,7 @@
 #  endif
 #  include "ps3emu/ppu_lift.h"
 #  include "vm.h"
+#  include "acv_devtools.h"
 #  include "acv_game_calls.h"
 extern "C" {
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
@@ -323,6 +324,38 @@ uint32_t camera_compute_cull_width(uint32_t orig_w, uint32_t orig_h, float targe
     return out_w;
 }
 
+WorldFrustumResult camera_compute_world_frustum(uint32_t orig_w, uint32_t orig_h,
+                                                float orig_ar, float orig_fov_rad,
+                                                float target_aspect, int fov_offset_deg)
+{
+    WorldFrustumResult out;
+    out.width     = orig_w;
+    out.fov_y_rad = orig_fov_rad;
+    out.modified  = false;
+
+    if (orig_w == 0u || orig_h == 0u) return out;
+    if (!std::isfinite(orig_ar) || !std::isfinite(orig_fov_rad) ||
+        orig_fov_rad < 0.05f || orig_fov_rad > 2.5f) {
+        return out;
+    }
+    const float buf_ar = static_cast<float>(orig_w) / static_cast<float>(orig_h);
+    if (buf_ar < 1.55f || buf_ar > 1.95f) return out;
+
+    const float orig_fov_deg = orig_fov_rad * kRadToDeg;
+    const CameraProjectionResult proj =
+        camera_compute_projection(orig_ar, orig_fov_deg, target_aspect, fov_offset_deg);
+    const uint32_t new_w = camera_compute_cull_width(orig_w, orig_h, target_aspect);
+    const float new_fov_rad = proj.modified ? (proj.fov_y_deg * kDegToRad) : orig_fov_rad;
+
+    if (new_w == orig_w && std::fabs(new_fov_rad - orig_fov_rad) <= 1e-4f) {
+        return out;
+    }
+    out.width     = new_w;
+    out.fov_y_rad = new_fov_rad;
+    out.modified  = true;
+    return out;
+}
+
 float camera_hud_projection_fov_rad(float cur_fov_rad, float cur_aspect)
 {
     if (!std::isfinite(cur_fov_rad) || cur_fov_rad <= 0.01f || cur_fov_rad >= 3.10f) {
@@ -572,6 +605,14 @@ void hook_cam_desc_get_view(ppu_context* ctx)
             g_aspect_cache.record_write(aspect_ea, new_ar_bits, orig_ar);
         }
     }
+    if (valid_guest_ptr(cam_desc)) {
+        devtools_record_camera(
+            bits_to_float(vm_read32(cam_desc + 0x10u)),
+            bits_to_float(vm_read32(cam_desc + 0x14u)),
+            bits_to_float(vm_read32(cam_desc + 0x18u)),
+            recorded_written_fv,
+            res.aspect);
+    }
 
     if (camera_trace_enabled()) {
         static std::mutex s_trace_mtx;
@@ -796,40 +837,43 @@ void hook_world_frustum_a06ed8(ppu_context* ctx)
     const uint32_t world_obj = static_cast<uint32_t>(ctx->gpr[3]);
     func_00A06ED8(ctx);
 
+    if (!valid_guest_ptr(world_obj)) return;
+    const bool lock_16x9 = any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0);
     const float target_ar = camera_effective_target_aspect(
-        g_target_aspect.load(std::memory_order_acquire),
-        any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
-    if (std::fabs(target_ar - kNativeAspect) <= 0.01f || !valid_guest_ptr(world_obj)) return;
+        g_target_aspect.load(std::memory_order_acquire), lock_16x9);
+    const int fov_off = (lock_16x9 || g_fov_online_locked.load(std::memory_order_acquire))
+        ? 0
+        : g_fov_offset.load(std::memory_order_acquire);
 
     const uint32_t frustum = world_obj + 0x7D0u;
     const uint32_t cur_w   = vm_read32(frustum + 0x4Cu);
     const uint32_t cur_h   = vm_read32(frustum + 0x50u);
-    const uint32_t new_w   = camera_compute_cull_width(cur_w, cur_h, target_ar);
-    if (new_w == cur_w) return;
-
     const float cur_ar = bits_to_float(vm_read32(frustum + 0xC0u));
     const float fov    = bits_to_float(vm_read32(frustum + 0x40u));
     const float near_z = bits_to_float(vm_read32(frustum + 0x44u));
     const float far_z  = bits_to_float(vm_read32(frustum + 0x48u));
-    if (!std::isfinite(cur_ar) || !std::isfinite(fov) || fov < 0.05f || fov > 2.5f ||
-        !std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
+    if (!std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
         return;
     }
+
+    const WorldFrustumResult wf =
+        camera_compute_world_frustum(cur_w, cur_h, cur_ar, fov, target_ar, fov_off);
+    if (!wf.modified) return;
 
     ppu_context sub = *ctx;
     sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
     sub.gpr[3] = frustum;
     sub.gpr[4] = frustum;
-    sub.gpr[8] = new_w;
+    sub.gpr[8] = wf.width;
     sub.gpr[9] = cur_h;
-    sub.fpr[1] = static_cast<double>(fov);
+    sub.fpr[1] = static_cast<double>(wf.fov_y_rad);
     sub.fpr[2] = static_cast<double>(near_z);
     sub.fpr[3] = static_cast<double>(far_z);
     sub.fpr[4] = 1.0;
     vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
     func_00212EE0(&sub);
     trace_cull_hook("A06ED8", 0u, world_obj, target_ar, cur_ar,
-                    bits_to_float(vm_read32(frustum + 0xC0u)), cur_w, new_w);
+                    bits_to_float(vm_read32(frustum + 0xC0u)), cur_w, wf.width);
 }
 
 void hook_combat_csm_a30070(ppu_context* ctx)

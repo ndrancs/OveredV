@@ -575,6 +575,25 @@ void test_mission_map_cursor_and_snap()
     std::printf("  [PASS] test_mission_map_cursor_and_snap\n");
 }
 
+void test_grid_direct_set_cur_policy()
+{
+    constexpr uint32_t kVtGridCtrlEx = 0x01B174E0u;
+    constexpr uint32_t kVtList1D     = 0x01B17200u;
+
+    /* Assembly / Shop / Trade: GridCtrlEx inside Lua scene without 0x0104 selchange handler
+     * must reject direct SetCur and step via D-Pad so AcsisAdministrator::CurSelPartsIndex stays synced. */
+    assert(!acv::list_allows_direct_set_cur_policy(kVtGridCtrlEx, true, false));
+
+    /* Paint / Emblem: GridCtrlEx inside Lua scene WITH 0x0104 handler allows direct SetCur. */
+    assert(acv::list_allows_direct_set_cur_policy(kVtGridCtrlEx, true, true));
+
+    /* Pure C++ dialog (no SceneScriptMessageMap) or non-GridCtrlEx list allows direct SetCur. */
+    assert(acv::list_allows_direct_set_cur_policy(kVtGridCtrlEx, false, false));
+    assert(acv::list_allows_direct_set_cur_policy(kVtList1D, true, false));
+
+    std::printf("  [PASS] test_grid_direct_set_cur_policy\n");
+}
+
 } // namespace
 
 int main()
@@ -587,6 +606,7 @@ int main()
     test_sliders_steppers_and_companion_strip();
     test_decoupled_viewport_wheel_and_cursor_rect();
     test_mission_map_cursor_and_snap();
+    test_grid_direct_set_cur_policy();
     std::printf("ALL acv_ui_mouse TESTS PASSED\n");
     return 0;
 }

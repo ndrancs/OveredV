@@ -438,6 +438,53 @@ static void test_hud_marker_projection_cancellation()
     std::printf("  [PASS] test_hud_marker_projection_cancellation\n");
 }
 
+static void test_world_frustum_1610_and_fov()
+{
+    constexpr float k16x9     = 16.0f / 9.0f;
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float fov45 = 45.0f * kDegToRad;
+
+    /* Native 16:9 with 0 FOV offset -> untouched */
+    {
+        const auto wf = acv::camera_compute_world_frustum(1280, 720, k16x9, fov45, k16x9, 0);
+        assert(!wf.modified);
+        assert(wf.width == 1280);
+        assert(nearf(wf.fov_y_rad, fov45, 1e-5f));
+    }
+    /* Steam Deck 16:10 Vert+ (fov_offset=0): width=1152 AND vertical FOV expanded so
+     * horizontal frustum tan(fov_x/2) = (w/h)*tan(fov_y/2) equals native 16:9 (no edge flicker!). */
+    {
+        const auto wf = acv::camera_compute_world_frustum(1280, 720, k16x9, fov45, 1.6f, 0);
+        assert(wf.modified);
+        assert(wf.width == 1152);
+        assert(wf.fov_y_rad > fov45 + 0.05f);
+        const float orig_tan_x = k16x9 * std::tan(fov45 * 0.5f);
+        const float new_tan_x  = (static_cast<float>(wf.width) / 720.0f) * std::tan(wf.fov_y_rad * 0.5f);
+        assert(nearf(new_tan_x, orig_tan_x, 1e-4f));
+    }
+    /* Native 16:9 with custom +15 deg FOV: frustum FOV MUST update (no longer skipped on 16:9). */
+    {
+        const auto wf = acv::camera_compute_world_frustum(1280, 720, k16x9, fov45, k16x9, 15);
+        assert(wf.modified);
+        assert(wf.width == 1280);
+        assert(nearf(wf.fov_y_rad, 60.0f * kDegToRad, 1e-4f));
+    }
+    /* 21:9 ultrawide with +10 deg FOV: both width AND vertical FOV expand cleanly. */
+    {
+        const float ar219 = 2560.0f / 1080.0f;
+        const auto wf = acv::camera_compute_world_frustum(1280, 720, k16x9, fov45, ar219, 10);
+        assert(wf.modified);
+        assert(wf.width == 1707);
+        assert(nearf(wf.fov_y_rad, 55.0f * kDegToRad, 1e-4f));
+    }
+    /* 1:1 shadow buffer passes through untouched. */
+    {
+        const auto wf = acv::camera_compute_world_frustum(1024, 1024, 1.0f, fov45, 1.6f, 15);
+        assert(!wf.modified);
+    }
+    std::printf("  [PASS] test_world_frustum_1610_and_fov\n");
+}
+
 int main()
 {
     std::printf("Running ACV camera aspect & FOV unit tests...\n");
@@ -447,6 +494,7 @@ int main()
     test_1610_workshop_and_letterbox();
     test_cull_width_scaling();
     test_hud_marker_projection_cancellation();
+    test_world_frustum_1610_and_fov();
     test_persistent_cache_stability();
     test_render_ctx_multipass_no_compounding();
     std::printf("ALL ACV CAMERA TESTS PASSED!\n");

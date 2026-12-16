@@ -335,6 +335,16 @@ bool should_hover_select_list_cell(bool shifts_view, bool list_scrolling)
     return !shifts_view && !list_scrolling;
 }
 
+bool list_allows_direct_set_cur_policy(uint32_t obj_vt, bool has_scene_msg_map,
+                                       bool msg_map_has_selchange)
+{
+    constexpr uint32_t kVtGridCtrlEx = 0x01B174E0u;
+    if (obj_vt == kVtGridCtrlEx && has_scene_msg_map && !msg_map_has_selchange) {
+        return false;
+    }
+    return true;
+}
+
 int step_list_disp_for_wheel(int cur_disp, int vis, int total,
                              int anchor_mode, int scroll_mode, int delta_rows)
 {
@@ -1000,8 +1010,40 @@ bool call_guest_slider_set_pos(ppu_context* ctx, uint32_t obj_va, int32_t new_po
 }
 
 constexpr uint32_t kVtWorldMissionMapDialog = 0x01B1ED98u;
+constexpr uint32_t kVtGridCtrlEx            = 0x01B174E0u;
+constexpr uint32_t kVtSceneScriptMessageMap = 0x01B37490u;
 constexpr uint32_t kFnList2DGetCursorRect   = 0x0049F978u;
 constexpr uint32_t kFnList1DGetCursorRect   = 0x0049FC78u;
+
+bool list_allows_direct_set_cur(uint32_t dlg_va, uint32_t obj_va)
+{
+    if (!valid_guest_ptr(obj_va)) return false;
+    const uint32_t ovt = vm_read32(obj_va);
+    if (ovt != kVtGridCtrlEx) {
+        return list_allows_direct_set_cur_policy(ovt, false, false);
+    }
+    const uint32_t parent_dlg = dlg_va ? dlg_va : vm_read32(obj_va + 0x0Cu);
+    if (!valid_guest_ptr(parent_dlg)) return true;
+    const uint32_t scene_va = vm_read32(parent_dlg + 0x164u);
+    if (!valid_guest_ptr(scene_va)) return true;
+    const uint32_t msg_map = vm_read32(scene_va + 0x38u);
+    if (!valid_guest_ptr(msg_map) || vm_read32(msg_map) != kVtSceneScriptMessageMap) {
+        return true;
+    }
+    const uint32_t begin = vm_read32(msg_map + 0x18u);
+    const uint32_t end   = vm_read32(msg_map + 0x1Cu);
+    bool has_selchange = false;
+    if (begin <= end && (end - begin) <= 512u * 0xC4u) {
+        for (uint32_t p = begin; p + 0xC4u <= end; p += 0xC4u) {
+            if (!valid_guest_ptr(p)) break;
+            if (vm_read32(p + 0x00u) == 0u && vm_read32(p + 0x04u) == 0x0104u) {
+                has_selchange = true;
+                break;
+            }
+        }
+    }
+    return list_allows_direct_set_cur_policy(ovt, true, has_selchange);
+}
 
 ListCtrlKind detect_list_ctrl_kind(uint32_t obj_va)
 {
@@ -1093,6 +1135,7 @@ bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
     if (!valid_guest_ptr(obj_va)) return false;
     if (dlg_va != 0u && vm_read32(obj_va + 0x0Cu) != dlg_va) return false;
     if (detect_list_ctrl_kind(obj_va) != kind) return false;
+    if (!list_allows_direct_set_cur(dlg_va, obj_va)) return false;
 
     const uint32_t vt = vm_read32(obj_va);
     if (!valid_vtable_ptr(vt)) return false;
@@ -2238,7 +2281,7 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                     }
                 }
             }
-            if (scroll_obj != 0u) {
+            if (scroll_obj != 0u && list_allows_direct_set_cur(scroll_dlg, scroll_obj)) {
                 int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
                 read_live_list_pos(scroll_obj, scroll_kind,
                                    &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);

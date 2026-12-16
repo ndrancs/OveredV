@@ -96,10 +96,24 @@ float camera_effective_target_aspect(float target_aspect, bool ui_letterbox_16x9
 CameraProjectionResult camera_compute_projection(float orig_aspect, float orig_fov_deg,
                                                  float target_aspect, int fov_offset_deg);
 
+struct WorldFrustumResult {
+    uint32_t width     = 1280u;
+    float    fov_y_rad = 0.0f;
+    bool     modified  = false;
+};
+
 /* Compute adjusted integer pixel width for ACV's DLFrustum::BuildPerspective (func_00212EE0),
  * which derives culling/occlusion aspect from float(width)/float(height) instead of reading
  * [render_ctx + 0x4C0]. Non-widescreen buffers (e.g. 1:1 shadow maps) pass through untouched. */
 uint32_t camera_compute_cull_width(uint32_t orig_w, uint32_t orig_h, float target_aspect);
+
+/* Compute adjusted world-culling frustum width & vertical FOV (radians) for func_00A06ED8.
+ * Feeds the full Vert+/Hor+ + custom FOV projection into DLFrustum::BuildPerspective so
+ * 16:10 (Steam Deck) expands vertical FOV alongside width=1152 instead of narrowing the
+ * horizontal cull frustum by ~10%, and 16:9 with custom fov_offset > 0 updates frustum FOV. */
+WorldFrustumResult camera_compute_world_frustum(uint32_t orig_w, uint32_t orig_h,
+                                                float orig_ar, float orig_fov_rad,
+                                                float target_aspect, int fov_offset_deg);
 
 /* Compute the native 16:9 vertical FOV (radians) matching the active 3D scene camera so that
  * 2D HUD world-to-screen projectors (func_005D9080: Co-op & Versus Friend AC emblems/arrows)

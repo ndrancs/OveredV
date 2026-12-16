@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -376,9 +377,16 @@ bool write_backup_atomic_nofollow(const std::filesystem::path& dst,
             unlink(tmp_str.c_str());
             return false;
         }
+        if (n == 0) {
+            close(fd);
+            unlink(tmp_str.c_str());
+            return false;
+        }
         written += static_cast<size_t>(n);
     }
-    if (fsync(fd) != 0 || close(fd) != 0) {
+    const int sync_rc = fsync(fd);
+    const int close_rc = close(fd);
+    if (sync_rc != 0 || close_rc != 0) {
         unlink(tmp_str.c_str());
         return false;
     }
@@ -544,12 +552,12 @@ void write_world_synced_marker(const std::filesystem::path& root)
 
 } // namespace
 
-bool backup_world_savedata(const std::string& savedata_root,
-                           std::string* backup_path_out,
-                           size_t max_keep)
+WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
+                                           std::string* backup_path_out,
+                                           size_t max_keep)
 {
     if (backup_path_out) backup_path_out->clear();
-    if (savedata_root.empty() || max_keep == 0u) return false;
+    if (savedata_root.empty() || max_keep == 0u) return WorldBackupStatus::Error;
 
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -558,42 +566,58 @@ bool backup_world_savedata(const std::string& savedata_root,
     const fs::path src = save_dir / "GPROG.DAT";
 
     const auto root_st = fs::symlink_status(root, ec);
-    if (ec || !fs::exists(root_st) || fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
-        return false;
+    if (ec || !fs::exists(root_st)) {
+        return WorldBackupStatus::NoSave;
+    }
+    if (fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
+        return WorldBackupStatus::Error;
     }
     const auto dir_st = fs::symlink_status(save_dir, ec);
-    if (ec || !fs::exists(dir_st) || fs::is_symlink(dir_st) || !fs::is_directory(dir_st)) {
-        return false;
+    if (ec || !fs::exists(dir_st)) {
+        return WorldBackupStatus::NoSave;
+    }
+    if (fs::is_symlink(dir_st) || !fs::is_directory(dir_st)) {
+        return WorldBackupStatus::Error;
     }
     const auto src_st = fs::symlink_status(src, ec);
-    if (ec || !fs::exists(src_st) || fs::is_symlink(src_st) || !fs::is_regular_file(src_st)) {
-        return false;
+    if (ec || !fs::exists(src_st)) {
+        return WorldBackupStatus::NoSave;
+    }
+    if (fs::is_symlink(src_st) || !fs::is_regular_file(src_st)) {
+        return WorldBackupStatus::Error;
     }
 
     std::string payload;
     {
         std::ifstream in(src, std::ios::in | std::ios::binary);
-        if (!in) return false;
+        if (!in) return WorldBackupStatus::Error;
         char buf[8192];
         while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
             const auto got = static_cast<size_t>(in.gcount());
-            if (payload.size() + got > kMaxSaveBytes) return false;
+            if (payload.size() + got > kMaxSaveBytes) return WorldBackupStatus::Error;
             payload.append(buf, got);
             if (!in) break;
         }
-        if (payload.empty()) return false;
+        if (payload.empty()) return WorldBackupStatus::Error;
     }
 
     const fs::path backup_dir = root / "world_backups";
     const auto bdir_st = fs::symlink_status(backup_dir, ec);
     if (!ec && fs::exists(bdir_st)) {
         if (fs::is_symlink(bdir_st) || !fs::is_directory(bdir_st)) {
-            return false;
+            return WorldBackupStatus::Error;
         }
     } else {
         fs::create_directories(backup_dir, ec);
-        if (ec) return false;
+        if (ec) return WorldBackupStatus::Error;
     }
+
+    const std::string my_pid_tag =
+#ifdef _WIN32
+        "." + std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + ".";
+#else
+        "." + std::to_string(static_cast<unsigned long>(getpid())) + ".";
+#endif
 
     auto collect_backups = [&]() {
         std::vector<fs::path> list;
@@ -608,8 +632,22 @@ bool backup_world_savedata(const std::string& savedata_root,
                 list.push_back(entry.path());
             } else if (name.size() > 10u && name.rfind("GPROG_", 0) == 0 &&
                        name.compare(name.size() - 4u, 4u, ".tmp") == 0) {
-                std::error_code rm_ec;
-                fs::remove(entry.path(), rm_ec);
+                // Only clean up temp files belonging to this process or stale (>5 min old).
+                bool stale = (name.find(my_pid_tag) != std::string::npos);
+                if (!stale) {
+                    std::error_code tm_ec;
+                    const auto wt = fs::last_write_time(entry.path(), tm_ec);
+                    if (!tm_ec) {
+                        const auto now_ft = fs::file_time_type::clock::now();
+                        if (now_ft > wt && (now_ft - wt) > std::chrono::minutes(5)) {
+                            stale = true;
+                        }
+                    }
+                }
+                if (stale) {
+                    std::error_code rm_ec;
+                    fs::remove(entry.path(), rm_ec);
+                }
             }
         }
         std::sort(list.begin(), list.end(), [](const fs::path& a, const fs::path& b) {
@@ -631,7 +669,7 @@ bool backup_world_savedata(const std::string& savedata_root,
                     prev_bytes == payload) {
                     write_world_synced_marker(root);
                     if (backup_path_out) *backup_path_out = path_to_u8_world(latest);
-                    return true;
+                    return WorldBackupStatus::BackedUp;
                 }
             }
         }
@@ -678,10 +716,10 @@ bool backup_world_savedata(const std::string& savedata_root,
             break;
         }
     }
-    if (dst.empty()) return false;
+    if (dst.empty()) return WorldBackupStatus::Error;
 
     if (!write_backup_atomic_nofollow(dst, backup_dir, payload)) {
-        return false;
+        return WorldBackupStatus::Error;
     }
 
     /* Re-verify backup_dir is still a real directory before pruning, and NEVER prune dst
@@ -702,7 +740,15 @@ bool backup_world_savedata(const std::string& savedata_root,
 
     write_world_synced_marker(root);
     if (backup_path_out) *backup_path_out = path_to_u8_world(dst);
-    return true;
+    return WorldBackupStatus::BackedUp;
+}
+
+bool backup_world_savedata(const std::string& savedata_root,
+                           std::string* backup_path_out,
+                           size_t max_keep)
+{
+    return backup_world_savedata_ex(savedata_root, backup_path_out, max_keep) ==
+           WorldBackupStatus::BackedUp;
 }
 
 bool restore_clobbered_settings_preserve_voice(
@@ -784,6 +830,7 @@ void restore_ppu_volatiles(ppu_context* ctx, const PpuVolSave& s)
 constexpr uint32_t kGuestAddrLimit           = 0xE0000000u; /* covers 0xD0000000..0xDFFFFFFF PPU stack region */
 constexpr uint32_t kGlobalFlowObjPtr         = 0x01F455D4u;
 constexpr uint32_t kGlobalDesDocPtr          = 0x01E01C00u;
+constexpr uint32_t kAddrFlowObjGetActiveDoc  = 0x001C3C54u;
 constexpr uint32_t kAddrSaveDlcValidate      = 0x001C75E0u;
 constexpr uint32_t kAddrTitleFlowInit        = 0x006DFDACu;
 constexpr uint32_t kAddrWorldSortieEnter     = 0x0082A2E4u;
@@ -971,6 +1018,33 @@ void hook_versus_briefing_action(ppu_context* ctx)
     }
     ACV_LIFTED_FN(0087B3A8)(ctx);
     drain_trampoline(ctx);
+}
+
+/* Virtual FlowObj::GetActiveDoc (X->vt[0], 0x001C3C54, direct_callers=0).
+ * Arms S+0x98=1 BEFORE boot-time 0x0022F2F8 and CreateInitScene() ->
+ * SquadMatchSessionInteraction(0x00F84C54) -> AcvMenuNetworkManager(0x00F29FC0)
+ * permanently freeze SaveDoc* at mgr+0x43C30. Without this, mgr+0x43C30 stays
+ * pinned to offline doc08 (Default Junk Midweight + default controls/voice)
+ * for Mock Battles and Conquest/Territory sorties for the entire session.
+ * Mirrors the exact 6-instruction lifted body so no game-module ABI change is needed. */
+void hook_world_get_active_doc(ppu_context* ctx)
+{
+    const uint32_t x_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    if (g_world_cfg.enabled && guest_range(x_ea, 0xACu) &&
+        vm_read32(x_ea + 0x04u) != 0u && vm_read32(x_ea + 0xA4u) == 0u) {
+        vm_write32(x_ea + 0xA4u, 1u);
+        std::fprintf(stderr,
+                     "[acv-world] FlowObj::GetActiveDoc(0x001C3C54): armed S+0x98=1 "
+                     "(X=0x%08x doc04=0x%08x)\n",
+                     x_ea, vm_read32(x_ea + 0x04u));
+        std::fflush(stderr);
+    }
+    const int32_t flag = guest_range(x_ea, 0xACu) ? static_cast<int32_t>(vm_read32(x_ea + 0xA4u)) : 0;
+    ctx->gpr[0] = static_cast<uint64_t>(static_cast<uint32_t>(flag));
+    ctx->crf[7] = static_cast<uint8_t>((flag < 0) ? 8 : (flag > 0) ? 4 : 2);
+    ctx->gpr[3] = guest_range(x_ea, 0x0Cu)
+                      ? static_cast<uint64_t>(vm_read32(x_ea + (flag != 0 ? 0x04u : 0x08u)))
+                      : 0ull;
 }
 
 /* Virtual Title/Flow init (0x006DFDAC, direct_callers=0).
@@ -1236,6 +1310,7 @@ void world_install_hooks()
             std::fprintf(stderr,
                          "[acv-world] REFUSING to arm World Mode on foreign save slot (bound=%s, active=%s)\n",
                          bound_account.c_str(), req_account.c_str());
+            g_world_cfg.enabled = false;
             return;
         }
         if (!bound_host.empty() && !req_host.empty() &&
@@ -1243,25 +1318,36 @@ void world_install_hooks()
             std::fprintf(stderr,
                          "[acv-world] REFUSING to arm World Mode on foreign-host save slot (bound=%s, active=%s)\n",
                          bound_host.c_str(), req_host.c_str());
+            g_world_cfg.enabled = false;
             return;
         }
         std::string backup_path;
-        if (backup_world_savedata(root_str, &backup_path)) {
+        const WorldBackupStatus bst = backup_world_savedata_ex(root_str, &backup_path);
+        if (bst == WorldBackupStatus::BackedUp) {
             std::fprintf(stderr, "[acv-world] GPROG.DAT pre-session backup ready: %s\n",
                          backup_path.c_str());
-        } else {
+        } else if (bst == WorldBackupStatus::NoSave) {
             /* Fresh/empty profile entering World Mode: still mark it World-synced. */
             write_world_synced_marker(root_path);
+        } else {
+            std::fprintf(stderr,
+                         "[acv-world] ERROR: pre-session GPROG.DAT backup failed; REFUSING to arm World Mode to protect local save\n");
+            g_world_cfg.enabled = false;
+            return;
         }
     } catch (...) {
-        std::fprintf(stderr, "[acv-world] warning: pre-session GPROG.DAT backup skipped\n");
+        std::fprintf(stderr,
+                     "[acv-world] ERROR: exception during pre-session GPROG.DAT backup; REFUSING to arm World Mode\n");
+        g_world_cfg.enabled = false;
+        return;
     }
     std::fprintf(stderr,
                  "[acv-world] experimental World Mode enabled: gate=%s:%u trace=%d\n",
                  g_world_cfg.gate_host.c_str(),
                  static_cast<unsigned>(g_world_cfg.gate_port),
                  g_world_cfg.trace ? 1 : 0);
-    ppu_register_function(kAddrTitleFlowInit,     hook_world_title_flow_init);
+    ppu_register_function(kAddrFlowObjGetActiveDoc, hook_world_get_active_doc);
+    ppu_register_function(kAddrTitleFlowInit,       hook_world_title_flow_init);
     ppu_register_function(kAddrWorldSortieEnter,  hook_world_sortie_enter);
     ppu_register_function(kAddrLobbyManagerEnter, hook_world_lobby_enter);
     ppu_register_function(kAddrSetupJobBuilder,   hook_world_setup_job);

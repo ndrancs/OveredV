@@ -1,0 +1,221 @@
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+index 82b3333..59097eb 100644
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -30,6 +30,7 @@
+  */
+ #include "rsx_vp_decompiler.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ /* ---- little-endian word read (RPCS3-capture native order) --------------- */
+@@ -134,7 +135,11 @@ static void emit_store(Out* b, const char* dst_fmt, u32 idx, const char* m)
+ /* ---- flow control -------------------------------------------------------- */
+ #define RSX_VP_MAX_INSTR 512
+ 
+-static u32 s_vp_branch_base = 0;   /* VP slot the program being decompiled starts at */
++#ifdef _MSC_VER
++static __declspec(thread) u32 s_vp_branch_base = 0;   /* VP slot the program being decompiled starts at */
++#else
++static _Thread_local u32 s_vp_branch_base = 0;        /* VP slot the program being decompiled starts at */
++#endif
+ void rsx_vp_set_branch_base(u32 start_slot) { s_vp_branch_base = start_slot; }
+ 
+ /* BRA BRI CAL CLI RET BRB CLB (scalar opcodes). */
+@@ -305,9 +310,12 @@ static int rsx_vp_decompile_impl(
+ {
+     if (!ucode || !out || out_size < 256) return -1;
+ 
+-    /* Body is built first, preamble/epilogue wrap it. */
+-    static char body[192 * 1024];
+-    Out b = { body, sizeof(body), 0, 0 };
++    /* Body is built first, preamble/epilogue wrap it. Heap-allocated per call
++     * so parallel PSO_THREADS builds never race on shared static scratch. */
++    enum { BODY_CAP = 192 * 1024 };
++    char* body = (char*)malloc(BODY_CAP);
++    if (!body) return -1;
++    Out b = { body, BODY_CAP, 0, 0 };
+     body[0] = '\0';
+ 
+     int n_cond_skipped = 0, n_flow_skipped = 0;
+@@ -324,7 +332,7 @@ static int rsx_vp_decompile_impl(
+      * bounded loop, with a small call stack for CAL/RET. Branch-free programs
+      * are emitted exactly as before. Targets are VP slot addresses; the slot
+      * the program starts at comes from rsx_vp_set_branch_base(). */
+-    static u8 leader[RSX_VP_MAX_INSTR + 1];
++    u8 leader[RSX_VP_MAX_INSTR + 1];
+     memset(leader, 0, sizeof leader);
+     int has_flow = 0;
+     {
+@@ -571,7 +579,7 @@ static int rsx_vp_decompile_impl(
+     }
+     if (block_open) emit(&b, "        _pc = -1;\n    }\n");
+ 
+-    if (b.overflow) return -1;
++    if (b.overflow) { free(body); return -1; }
+ 
+     /* ---- assemble full shader ---- */
+     Out o = { out, out_size, 0, 0 };
+@@ -593,7 +601,7 @@ static int rsx_vp_decompile_impl(
+         emit(&o,
+             "struct VSInput { uint vid:SV_VertexID; };\n"
+             "ByteAddressBuffer vf_raw : register(t20);\n"
+-            "cbuffer VFDraw : register(b2) { uint vf_desc; };\n"
++            "cbuffer VFDraw : register(b2) { uint vf_desc; uint vf_limit; };\n"
+             "uint vf_b8(uint a) { return (vf_raw.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }\n"
+             "uint vf_be16(uint a) { return (vf_b8(a) << 8) | vf_b8(a + 1u); }\n"
+             "uint vf_be32(uint a) {\n"
+@@ -604,14 +612,21 @@ static int rsx_vp_decompile_impl(
+             "}\n"
+             "float4 vf_fetch(uint k, uint vid) {\n"
+             "    if (vid == 0xFFFFFFFFu) return float4(0.0, 0.0, 0.0, 0.0);\n"
+-            "    uint4 d = vf_raw.Load4(vf_desc + k * 32u);\n"
+-            "    float4 r = asfloat(vf_raw.Load4(vf_desc + k * 32u + 16u));\n"
++            "    uint desc_off = vf_desc + k * 32u;\n"
++            "    if (desc_off < vf_desc || desc_off + 32u > vf_limit || desc_off + 32u < desc_off)\n"
++            "        return float4(0.0, 0.0, 0.0, 0.0);\n"
++            "    uint4 d = vf_raw.Load4(desc_off);\n"
++            "    float4 r = asfloat(vf_raw.Load4(desc_off + 16u));\n"
+             "    uint type = d.z & 15u;\n"
+             "    if (type == 0u) return r;\n"
+             "    uint n = min((d.z >> 4) & 7u, 4u), dv = (d.z >> 8) & 3u, fq = max(d.z >> 16, 1u);\n"
+             "    uint ei = dv == 1u ? vid / fq : dv == 2u ? vid % fq : vid;\n"
+             "    if (ei < d.w) return r;\n"
+-            "    uint a = d.x + (ei - d.w) * d.y;\n"
++            "    uint idx = ei - d.w;\n"
++            "    uint elem_bytes = (type == 2u) ? (n * 4u) : ((type == 1u || type == 3u || type == 5u) ? (n * 2u) : n);\n"
++            "    if (d.y > 0u && idx > (vf_limit / d.y)) return r;\n"
++            "    uint a = d.x + idx * d.y;\n"
++            "    if (a < d.x || a + elem_bytes > vf_limit || a + elem_bytes < a) return r;\n"
+             "    [loop] for (uint c = 0u; c < n; c++) {\n"
+             "        float f;\n"
+             "        if (type == 2u) f = asfloat(vf_be32(a + c * 4u));\n"
+@@ -748,6 +763,7 @@ static int rsx_vp_decompile_impl(
+         "    return Out;\n"
+         "}\n");
+ 
++    free(body);
+     (void)n_cond_skipped;
+     (void)n_flow_skipped;
+     if (o.overflow) return -1;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index cd999fb..47fab79 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -3998,13 +3998,13 @@ static int init_d3d12(u32 width, u32 height)
+         }
+ 
+         /* GPU vertex fetch: t20 = the frame's raw guest vertex bytes (vf_buf),
+-         * b2 = one constant, the draw's attribute records' offset in it. */
++         * b2 = two constants: (vf_desc byte offset, vf_limit byte capacity). */
+         rp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+         rp[4].Descriptor.ShaderRegister = 20;
+         rp[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+         rp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+         rp[5].Constants.ShaderRegister = 2;
+-        rp[5].Constants.Num32BitValues = 1;
++        rp[5].Constants.Num32BitValues = 2;
+         rp[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+         D3D12_ROOT_SIGNATURE_DESC rd = {0};
+         rd.NumParameters = 6; rd.pParameters = rp;
+@@ -15378,6 +15378,7 @@ rtt_dump_done:;
+             u32 cur_vcb_slot = ~0u;
+             u32 cur_fpcb_slot = ~0u;
+             u32 cur_fdesc = 0;
++            u32 cur_flimit = 0;
+             int cur_fdesc_valid = 0;
+             int cur_vp_valid = 0;
+             D3D12_VIEWPORT cur_dvp = {0};
+@@ -16032,11 +16033,16 @@ rtt_dump_done:;
+                       s_d3d.cmd_list->lpVtbl->BeginQuery(s_d3d.cmd_list, s_zq_heap,
+                           D3D12_QUERY_TYPE_OCCLUSION, (UINT)zq);
+                   }
+-                if (dr->fetch && (!state_dedup || !cur_fdesc_valid || dr->fdesc != cur_fdesc)) {
+-                    s_d3d.cmd_list->lpVtbl->SetGraphicsRoot32BitConstant(s_d3d.cmd_list, 5,
+-                        dr->fdesc, 0);
+-                    cur_fdesc = dr->fdesc;
+-                    cur_fdesc_valid = 1;
++                if (dr->fetch) {
++                    const u32 flimit = s_d3d.vf_buf ? s_vf_cap : 0u;
++                    if (!state_dedup || !cur_fdesc_valid || dr->fdesc != cur_fdesc || flimit != cur_flimit) {
++                        const u32 vf_consts[2] = { dr->fdesc, flimit };
++                        s_d3d.cmd_list->lpVtbl->SetGraphicsRoot32BitConstants(s_d3d.cmd_list, 5,
++                            2, vf_consts, 0);
++                        cur_fdesc = dr->fdesc;
++                        cur_flimit = flimit;
++                        cur_fdesc_valid = 1;
++                    }
+                 }
+                 /* Match D3D12 primitive topology to the draw: line list (2),
+                  * native triangle strip (1), or triangle list (0). */
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 39b8e93..0c3689e 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -4246,6 +4246,7 @@ static PPU_THREAD_LOCAL uint32_t t_cb_sp_override = 0;
+ static PPU_THREAD_LOCAL uint32_t t_cb_sp_base = 0;
+ static PPU_THREAD_LOCAL uint32_t t_cb_sp_size = 0;
+ static PPU_THREAD_LOCAL uint32_t t_cb_depth = 0;
++static PPU_THREAD_LOCAL uint32_t t_cb_sp_frames[32] = {};
+ static std::atomic<uint32_t (*)(uint32_t)> s_cb_stack_alloc{nullptr};
+ static std::atomic<uint32_t> s_cb_fallback_slot{0};
+ static std::atomic<uint32_t> s_cb_host_tid{1};
+@@ -4279,8 +4280,9 @@ static uint32_t ppu_cb_pick_sp(ppu_context* saved_active)
+                 }
+             }
+             if (!t_cb_sp_base) {
+-                /* Disjoint 64 KB slices at the top of the 256 MB committed VM_STACK region. */
+-                uint32_t slot = s_cb_fallback_slot.fetch_add(1, std::memory_order_relaxed) & 31u;
++                /* Disjoint 64 KB slices at the top of the 256 MB committed VM_STACK region
++                 * (256 slots = 16 MB, avoiding aliasing across >32 host callback threads). */
++                uint32_t slot = s_cb_fallback_slot.fetch_add(1, std::memory_order_relaxed) & 255u;
+                 t_cb_sp_base = (VM_STACK_BASE + VM_STACK_REGION - 0x20000u) - slot * 0x10000u;
+                 t_cb_sp_size = 0x10000u;
+             }
+@@ -4288,13 +4290,25 @@ static uint32_t ppu_cb_pick_sp(ppu_context* saved_active)
+     }
+     uint32_t sp = t_cb_sp_base;
+     if (t_cb_depth > 0) {
++        const uint32_t low = t_cb_sp_base > t_cb_sp_size ? (t_cb_sp_base - t_cb_sp_size + 0x1000u) : 0x1000u;
++        const uint32_t prev_idx = (t_cb_depth - 1u) < 32u ? (t_cb_depth - 1u) : 31u;
++        const uint32_t prev_sp = t_cb_sp_frames[prev_idx] ? t_cb_sp_frames[prev_idx] : t_cb_sp_base;
++        /* Always advance monotonically downward below the previous frame rather than
++         * snapping back to base - size/2 (which collided with depth-2 frames). */
+         uint32_t step = t_cb_depth * 0x4000u;
+-        if (step + 0x1000u < t_cb_sp_size) sp = t_cb_sp_base - step;
+-        else sp = t_cb_sp_base - (t_cb_sp_size / 2u);
++        if (step + 0x1000u < t_cb_sp_size) {
++            sp = t_cb_sp_base - step;
++        } else if (prev_sp > low + 0x1000u) {
++            sp = prev_sp - 0x1000u;
++        } else {
++            sp = low;
++        }
++        if (prev_sp > low + 0x400u && sp >= prev_sp) {
++            sp = prev_sp - 0x400u;
++        }
+         if (saved_active) {
+             uint32_t asp = (uint32_t)saved_active->gpr[1];
+-            uint32_t low = t_cb_sp_base > t_cb_sp_size ? (t_cb_sp_base - t_cb_sp_size + 0x1000u) : 0;
+-            if (asp > low && asp <= t_cb_sp_base && asp - 0x200u < sp)
++            if (asp > low + 0x200u && asp <= t_cb_sp_base && asp - 0x200u < sp)
+                 sp = (asp - 0x200u) & ~0xFu;
+         }
+     }
+@@ -4338,6 +4352,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+ 
+     ppu_context* saved_active = g_active_ctx;
+     uint32_t sp = ppu_cb_pick_sp(saved_active);
++    if (t_cb_depth < 32u) t_cb_sp_frames[t_cb_depth] = sp;
+     t_cb_depth++;
+ 
+     ppu_context ctx;
+@@ -4371,6 +4386,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
+ 
+     ppu_context* saved_active = g_active_ctx;
+     uint32_t sp = ppu_cb_pick_sp(saved_active);
++    if (t_cb_depth < 32u) t_cb_sp_frames[t_cb_depth] = sp;
+     t_cb_depth++;
+ 
+     ppu_context ctx;
