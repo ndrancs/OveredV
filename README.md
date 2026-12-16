@@ -45,7 +45,7 @@ No terminal, Python, or C++ compiler install required — Setup downloads portab
 | **Windows** | `%LOCALAPPDATA%\OveredV\gamedata\savedata\` | `overedv.log` · `setup\build.log` | Create empty `portable.txt` next to `OveredV.exe` |
 
 - **Linux FUSE blocked:** run `APPIMAGE_EXTRACT_AND_RUN=1 ./OveredV-x86_64.AppImage`.
-- **Windows SmartScreen / Defender:** unsigned beta builds trigger SmartScreen (*More info → Run anyway*); temporarily excluding `%LOCALAPPDATA%\OveredV` speeds up local compilation.
+- **Windows SmartScreen:** unsigned beta builds trigger SmartScreen (*More info → Run anyway*).
 - **Found a bug?** Open a [Bug Report](https://github.com/shameless-vibecoder/OveredV/issues/new?template=bug_report.yml) and attach `overedv.log` (or `setup/build.log`). Never upload game files or compiled game modules.
 
 ## Docs & Legal
