@@ -194,6 +194,7 @@ else()
         message(STATUS "Firmware LLE:    none (no work/<module>/lifted + work/gen/prx_glue.c)")
     endif()
 
+    list(APPEND ACV_SPU_HOOK_SOURCES acv_ppu_hooks.c)
     if(PORT_ENABLE_SPU AND SPU_SOURCES)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/spu_0001_at_01A20380/spu_recomp.c" OR
            EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu-lifted/spu_0003_at_01AA1200/spu_recomp.c")

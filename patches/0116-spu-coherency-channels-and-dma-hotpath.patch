@@ -1,0 +1,350 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 0989feca..5ae2321a 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1262,6 +1262,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+                        __builtin_bswap32(o), __builtin_bswap32(n));
+           } }
+         ctx->resv_valid = 0;                           /* reservation consumed */
++        spu_coh_clear_hint(ctx);
+         spu_lockline_unlock_ea(ea & ~127u, MFC_ATOMIC_LINE);
+         if (g_ppu_resv_line_leave) g_ppu_resv_line_leave(ea);
+         if (ctx->atomic_stat == 0) {
+@@ -1285,6 +1286,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * has already overwritten. */
+         spu_coh_notify_write(ea);
+         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
++        spu_coh_clear_hint(ctx);
+         spu_lockline_unlock_ea(ea & ~127u, MFC_ATOMIC_LINE);
+         if (g_ppu_resv_line_leave) g_ppu_resv_line_leave(ea);
+         spu_taskset_line_committed(ea & ~127u);
+@@ -1473,6 +1475,7 @@ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+             ctx->resv_valid = 0;
+             ctx->atomic_stat = 1;
+         }
++        spu_coh_clear_hint(ctx);
+         spu_lockline_unlock_ea(ea, MFC_ATOMIC_LINE);
+         if (g_ppu_resv_line_leave) g_ppu_resv_line_leave(ea);
+         if (ctx->atomic_stat == 0) {
+@@ -1505,6 +1508,7 @@ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+             return 0;
+         }
+         ctx->atomic_stat = 0;
++        spu_coh_clear_hint(ctx);
+         t_llu_n++; t_llu_same++;
+         spu_taskset_line_committed(ea);
+         if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea);
+@@ -1527,6 +1531,7 @@ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+         if (!same) return 0;
+     }
+     ctx->atomic_stat = 0;
++    spu_coh_clear_hint(ctx);
+     t_llu_n++; t_llu_same++;
+     spu_taskset_line_committed(ea);
+     if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea);
+@@ -1573,6 +1578,7 @@ int spu_llar_noop_commit(spu_context* ctx, uint32_t lsa, uint32_t ea)
+     /* No reservation is taken, so nothing races this but a notifier
+      * clearing it too. */
+     if (ctx->resv_valid) __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
++    spu_coh_clear_hint(ctx);
+     ctx->atomic_stat = 0;
+     spu_taskset_line_committed(ea);
+     if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea);
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index eaa35df2..4e6879cd 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -70,7 +70,11 @@ static SPU_LL_INLINE long spu_ll_take(volatile long* l)
+ }
+ static SPU_LL_INLINE void spu_ll_give(volatile long* l)
+ {
+-    (void)__atomic_fetch_add(l, 1L, __ATOMIC_SEQ_CST);
++    /* Caller exclusively owns this stripe (odd sequence value); a release store
++     * to odd+1 orders all guest writes and resv_valid clears before any next
++     * acquirer or lock-free reader observes the stripe even, without a second
++     * locked RMW instruction. */
++    __atomic_store_n(l, __atomic_load_n(l, __ATOMIC_RELAXED) + 1L, __ATOMIC_RELEASE);
+ }
+ static SPU_LL_INLINE long spu_ll_held(volatile long* l)
+ {
+@@ -221,18 +225,32 @@ static SPU_LL_NOINLINE void spu_ll_acquire_wait(unsigned i, int s_st)
+  * a range in one line, in line; 0 sends every acquire and every range through
+  * the out-of-line paths, as before, for A/B. Both take the same stripes, so a
+  * change between a lock and its unlock is harmless. */
++static unsigned s_coh_cfg_gen = ~0u;
++static int      s_coh_ll_one  = 1;
++static int      s_coh_ll_st   = 0;
++static int      s_coh_hint_en = 1;
++static SPU_LL_NOINLINE void spu_coh_cfg_reload(void)
++{
++    const unsigned gen = ps3_env_gen;
++    s_coh_ll_one  = ps3_env_int("SPU_LL_ONE_LINE", 1);
++    s_coh_ll_st   = getenv("SPU_LOCKLINE_STATS") ? 1 : 0;
++    s_coh_hint_en = ps3_env_int("SPU_COH_HINT", 1);
++    s_coh_cfg_gen = gen;
++}
++static SPU_LL_INLINE void spu_coh_cfg_check(void)
++{
++    if (__builtin_expect(s_coh_cfg_gen != ps3_env_gen, 0)) spu_coh_cfg_reload();
++}
+ static SPU_LL_INLINE int spu_ll_one_on(void)
+ {
+-    static int on = 1;
+-    PS3_KNOB(on, ps3_env_int("SPU_LL_ONE_LINE", 1));
+-    return on;
++    spu_coh_cfg_check();
++    return s_coh_ll_one;
+ }
+ static SPU_LL_INLINE void spu_ll_acquire(unsigned i)
+ {
+-    static int s_st = -1;
+-    PS3_KNOB(s_st, getenv("SPU_LOCKLINE_STATS") ? 1 : 0);
+-    if (!s_st && spu_ll_one_on() && !spu_ll_take(&g_ll[i].v)) return;
+-    spu_ll_acquire_wait(i, s_st);
++    spu_coh_cfg_check();
++    if (__builtin_expect(!s_coh_ll_st && s_coh_ll_one && !spu_ll_take(&g_ll[i].v), 1)) return;
++    spu_ll_acquire_wait(i, s_coh_ll_st);
+ }
+ /* The stripes [ea, ea+len) touches, as a bit set. */
+ static unsigned long long spu_ll_set(uint32_t ea, uint32_t len)
+@@ -446,7 +464,14 @@ static void spu_coh_hint_set(int i, uint32_t line_ea)
+ static inline uint64_t spu_coh_hint_match(uint32_t line, int n)
+ {
+     uint64_t m = 0;
+-#if defined(__x86_64__) || defined(_M_X64)
++#if defined(__AVX2__)
++    const __m256i want = _mm256_set1_epi32((int)line);
++    for (int i = 0; i < n; i += 8) {
++        const __m256i h = _mm256_load_si256((const __m256i*)&s_coh_hint.v[i]);
++        m |= (uint64_t)(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(h, want))) << i;
++    }
++    if (n < 64) m &= (1ull << n) - 1;   /* the last group's slots past n */
++#elif defined(__x86_64__) || defined(_M_X64)
+     const __m128i want = _mm_set1_epi32((int)line);
+     for (int i = 0; i < n; i += 4) {
+         const __m128i h = _mm_load_si128((const __m128i*)&s_coh_hint.v[i]);
+@@ -484,6 +509,16 @@ static __thread spu_context* t_coh_ctx = NULL;
+ static __thread int          t_coh_slot = -1;
+ #endif
+ 
++void spu_coh_clear_hint(spu_context* ctx)
++{
++    if (!ctx) return;
++    if (t_coh_ctx == ctx && t_coh_slot >= 0 && t_coh_slot < SPU_COH_MAX_CTX &&
++        __atomic_load_n(&s_coh_ctxs[t_coh_slot], __ATOMIC_RELAXED) == ctx) {
++        if (__atomic_load_n(&s_coh_hint.v[t_coh_slot], __ATOMIC_RELAXED) != 1u)
++            __atomic_store_n(&s_coh_hint.v[t_coh_slot], 1u, __ATOMIC_RELEASE);
++    }
++}
++
+ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+ {
+     /* Store only on a change. Every guest store on every PPU thread reads
+@@ -589,7 +624,7 @@ void spu_coh_unregister(spu_context* ctx)
+     if (!in) return;
+     spu_lockline_lock();
+     for (int i = 0; i < used; i++)
+-        if (s_coh_ctxs[i] == ctx) s_coh_ctxs[i] = NULL;
++        if (s_coh_ctxs[i] == ctx) { s_coh_ctxs[i] = NULL; s_coh_hint.v[i] = 1u; }
+     spu_lockline_unlock();
+ }
+ 
+@@ -614,6 +649,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
+                 fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
+                         (void*)c, s_coh_ctxs[i]->image_id);
+             s_coh_ctxs[i] = NULL;
++            s_coh_hint.v[i] = 1u;
+         }
+     }
+     spu_lockline_unlock();
+@@ -638,36 +674,81 @@ int spu_coh_is_reserved(uint32_t addr)
+  * before notifying; this gives the DMA path the same ability. */
+ /* SPU_COH_HINT=0 (live): a notify checks every used slot, not only the ones
+  * whose hint is its line. */
+-static int spu_coh_hint_on(void)
++static inline int spu_coh_hint_on(void)
+ {
+-    static int s_hint = -1;
+-    PS3_KNOB(s_hint, ps3_env_int("SPU_COH_HINT", 1));
+-    return s_hint;
++    spu_coh_cfg_check();
++    return s_coh_hint_en;
+ }
+ 
+-/* The used slots a store to `line` has to look at. The caller holds the
+- * line's stripe (spu_coh_notify_write says why the hints are then enough). */
+-static inline uint64_t spu_coh_notify_slots(uint32_t line)
+-{
+-    const int used = spu_coh_used();
+-    return spu_coh_hint_on() ? spu_coh_hint_match(line, used) : spu_coh_slots(used);
+-}
++#if defined(_MSC_VER)
++#define SPU_COH_NOINLINE __declspec(noinline)
++#else
++#define SPU_COH_NOINLINE __attribute__((noinline))
++#endif
+ 
+-void spu_coh_notify_write_except(uint32_t ea, const void* self)
++static SPU_COH_NOINLINE void spu_coh_notify_hit(uint32_t line, const void* self, int used, int hint_on)
+ {
+-    uint32_t line = ea & ~127u;
+-    for (uint64_t m = spu_coh_notify_slots(line); m; m &= m - 1) {
++    uint64_t m = hint_on ? spu_coh_hint_match(line, used) : spu_coh_slots(used);
++    for (; m; m &= m - 1) {
+         spu_context* c = s_coh_ctxs[spu_coh_ctz(m)];
+         if (!c || (const void*)c == self) continue;
+         if (c->resv_valid && (c->resv_ea & ~127u) == line) {
+             __atomic_fetch_or(&c->event_status, SPU_EVENT_LR, __ATOMIC_SEQ_CST);   /* the SPU acks without the lock */
+-            c->resv_valid = 0;
++            c->resv_valid = 0;          /* reservation lost, PUTLLC must fail */
++            if (!self) {
++                /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
++                 * always fails for "no reservation" is useless without knowing who
++                 * took it away -- a peer SPU, or the PPU committing to the line. */
++                static int s_w = -1;
++                PS3_KNOB(s_w, getenv("SPU_PUTLLC_WHY") ? 1 : 0);
++                if (s_w) { static unsigned long long n;
++                    if ((++n % 200000) == 1)
++                        fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
++                                n, line, c->image_id, (void*)c); }
++            }
+             g_spu_lr_raise++;
++            /* The event_status store has to be visible before the wake. The
++             * waiter re-polls its predicate on a timeout as well, so a
++             * straggling store costs latency and not the wakeup itself. */
+             spu_ch_wake(c);
+         }
+     }
+ }
+ 
++static inline int spu_coh_hint_any(uint32_t line, int n)
++{
++#if defined(__AVX2__)
++    const __m256i want = _mm256_set1_epi32((int)line);
++    __m256i any = _mm256_setzero_si256();
++    for (int i = 0; i < n; i += 8)
++        any = _mm256_or_si256(any, _mm256_cmpeq_epi32(_mm256_load_si256((const __m256i*)&s_coh_hint.v[i]), want));
++    return _mm256_movemask_epi8(any) != 0;
++#elif defined(__x86_64__) || defined(_M_X64)
++    const __m128i want = _mm_set1_epi32((int)line);
++    __m128i any = _mm_setzero_si128();
++    for (int i = 0; i < n; i += 4)
++        any = _mm_or_si128(any, _mm_cmpeq_epi32(_mm_load_si128((const __m128i*)&s_coh_hint.v[i]), want));
++    return _mm_movemask_epi8(any) != 0;
++#else
++    for (int i = 0; i < n; i++)
++        if (__atomic_load_n(&s_coh_hint.v[i], __ATOMIC_RELAXED) == line) return 1;
++    return 0;
++#endif
++}
++
++void spu_coh_notify_write_except(uint32_t ea, const void* self)
++{
++    const uint32_t line = ea & ~127u;
++    const int used = spu_coh_used();
++    if (__builtin_expect(used <= 0, 0)) return;
++    const int hint_on = spu_coh_hint_on();
++    if (__builtin_expect(hint_on && line != 0u, 1)) {
++        if (__builtin_expect(!spu_coh_hint_any(line, used), 1))
++            return;
++    }
++    spu_coh_notify_hit(line, self, used, hint_on);
++}
++
+ /* A read-modify-write the runtime makes on guest memory an SPU updates
+  * atomically -- the SPURS taskset bitsets, where tasks 0-7 share one byte of
+  * each. Done as vm_read then vm_write, an SPU PUTLLC can commit between the
+@@ -696,7 +777,7 @@ uint32_t spu_coh_rmw32(uint32_t ea, uint32_t set, uint32_t clr)
+ 
+ void spu_coh_notify_write(uint32_t ea)
+ {
+-    uint32_t line = ea & ~127u;
++    const uint32_t line = ea & ~127u;
+     /* Only the slots whose hint is this line (s_coh_hint). Every caller holds
+      * the line's stripe, taken with a locked RMW before this runs. A GETLLAR
+      * that took its reservation under the stripe released it after writing
+@@ -708,28 +789,14 @@ void spu_coh_notify_write(uint32_t ea)
+      * store reads as one that landed after it. A reservation whose GETLLAR
+      * this store overlaps redoes its read under the stripe and sees the
+      * store. SPU_COH_HINT=0 (live) checks every context, as before. */
+-    for (uint64_t m = spu_coh_notify_slots(line); m; m &= m - 1) {
+-        spu_context* c = s_coh_ctxs[spu_coh_ctz(m)];
+-        if (!c) continue;
+-        if (c->resv_valid && (c->resv_ea & ~127u) == line) {
+-            __atomic_fetch_or(&c->event_status, SPU_EVENT_LR, __ATOMIC_SEQ_CST);   /* the SPU acks without the lock */
+-            c->resv_valid = 0;          /* reservation lost, PUTLLC must fail */
+-            /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
+-             * always fails for "no reservation" is useless without knowing who
+-             * took it away -- a peer SPU, or the PPU committing to the line. */
+-            { static int s_w = -1;
+-              PS3_KNOB(s_w, getenv("SPU_PUTLLC_WHY") ? 1 : 0);
+-              if (s_w) { static unsigned long long n;
+-                  if ((++n % 200000) == 1)
+-                      fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
+-                              n, line, c->image_id, (void*)c); } }
+-            g_spu_lr_raise++;
+-            /* The event_status store has to be visible before the wake. The
+-             * waiter re-polls its predicate on a timeout as well, so a
+-             * straggling store costs latency and not the wakeup itself. */
+-            spu_ch_wake(c);
+-        }
++    const int used = spu_coh_used();
++    if (__builtin_expect(used <= 0, 0)) return;
++    const int hint_on = spu_coh_hint_on();
++    if (__builtin_expect(hint_on && line != 0u, 1)) {
++        if (__builtin_expect(!spu_coh_hint_any(line, used), 1))
++            return;
+     }
++    spu_coh_notify_hit(line, NULL, used, hint_on);
+ }
+ 
+ #ifdef __cplusplus
+diff --git a/runtime/spu/spu_coherency.h b/runtime/spu/spu_coherency.h
+index a0ca2b5a..c35c0489 100644
+--- a/runtime/spu/spu_coherency.h
++++ b/runtime/spu/spu_coherency.h
+@@ -66,6 +66,11 @@ int spu_lockline_read_same(uint32_t ea, long seq);
+  * mark costs one locked PPU store to a line the kernel owns anyway. */
+ void spu_coh_reserve(spu_context* ctx, uint32_t ea);
+ 
++/* Clear `ctx`'s line hint once its reservation has been dropped (called only on
++ * `ctx`'s own host thread) so subsequent PPU stores to the line skip touching
++ * `ctx->resv_valid` across cores. */
++void spu_coh_clear_hint(spu_context* ctx);
++
+ /* Is `addr`'s line marked? The PPU store fast path -- a range-free O(1) bitmap
+  * lookup guarded by a global that is zero until the first GETLLAR. */
+ int spu_coh_is_reserved(uint32_t addr);
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 59b65429..cea46b59 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -1242,15 +1242,25 @@ static inline int mfc_fast_xfer(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+         spu->image_id == 22 || spu->image_id == 23 ||
+         !mfc_ea_range_committed(ea, size))
+         return -1;
+-    mfc_repeat_check(mfc, spu, ea32, lsa_raw);
+-    mfc->tag_completed &= ~(1u << tag);
+-    t_spu_xfers++;
+     uint8_t* ls_ptr = &spu->ls[lsa];
+     uint8_t* ea_ptr = vm_base + ea32;
+     if (cmd & 0x40) {
++        mfc_repeat_check(mfc, spu, ea32, lsa_raw);
++        mfc->tag_completed &= ~(1u << tag);
++        t_spu_xfers++;
+         mfc_copy(ls_ptr, ea_ptr, size);
+         mfc_note_get(spu, ea32, (const uint8_t*)ls_ptr, size);
+     } else {
++        /* A small PUT whose payload actually changed (e.g. a ring consumer updating
++         * an advancing cursor while native hooks handle GETs) is making forward
++         * progress, not spinning on identical transfers. */
++        if (size <= 64u && memcmp(ea_ptr, ls_ptr, size) != 0) {
++            mfc->rep_ea = ea32; mfc->rep_lsa = lsa_raw; mfc->rep_n = 0;
++        } else {
++            mfc_repeat_check(mfc, spu, ea32, lsa_raw);
++        }
++        mfc->tag_completed &= ~(1u << tag);
++        t_spu_xfers++;
+         /* The PUT coherence of mfc_do_transfer: see the comment there. */
+         extern void spu_coh_notify_write_except(uint32_t, const void*);
+         extern void spu_lockline_lock_ea(uint32_t, uint32_t);

@@ -36,9 +36,21 @@ void jq_edgegeom_a_spu_func_0000FC60(spu_context* ctx) { (void)ctx; }
 void jq_edgegeom_b_spu_func_0003C3E0(spu_context* ctx) { (void)ctx; }
 void jq_edgegeom_a_spu_func_0000C5C0(spu_context* ctx) { (void)ctx; }
 void jq_edgegeom_b_spu_func_00038D40(spu_context* ctx) { (void)ctx; }
+void jq_edgegeom_a_spu_func_0000E5F0(spu_context* ctx) { (void)ctx; }
+void jq_edgegeom_b_spu_func_0003AD70(spu_context* ctx) { (void)ctx; }
+void jq_edgegeom_a_spu_func_0000D808(spu_context* ctx) { (void)ctx; }
+void jq_edgegeom_b_spu_func_00039F88(spu_context* ctx) { (void)ctx; }
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa)
 { (void)ctx; (void)start_lsa; (void)stop_lsa; return 0u; }
 void spu_0001_at_01A20380_spu_func_00005420(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00006178(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00006680(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00006E58(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00007638(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00007928(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00008128(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00008DA8(spu_context* ctx) { (void)ctx; }
+void spu_0001_at_01A20380_spu_func_00009D50(spu_context* ctx) { (void)ctx; }
 
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = NULL;
 void spu_call_invoke(spu_context* ctx, void (*fn)(spu_context*), uint32_t return_pc) { (void)return_pc; fn(ctx); }
@@ -104,6 +116,7 @@ extern int acv_hook_edge_xform_a(spu_context* ctx);
 extern int acv_hook_edge_skin_a(spu_context* ctx);
 extern int acv_hook_edge_cull_a(spu_context* ctx);
 extern int acv_hook_edge_decomp_v_a(spu_context* ctx);
+extern int acv_hook_edge_offset_idx_a(spu_context* ctx);
 extern int acv_hook_get_wait(spu_context* ctx);
 extern int acv_hook_jq_trysync(spu_context* ctx);
 extern int acv_hook_jq_push(spu_context* ctx);
@@ -111,6 +124,13 @@ extern int acv_hook_ring_post(spu_context* ctx);
 extern int acv_hook_fmod_throttle(spu_context* ctx);
 extern int acv_hook_fmod_mix8(spu_context* ctx);
 extern int acv_hook_ring_fetch(spu_context* ctx);
+extern int acv_hook_spu1_flush_rs0(spu_context* ctx);
+extern int acv_hook_spu1_flush_rs(spu_context* ctx);
+extern int acv_hook_spu1_flush_fp(spu_context* ctx);
+extern int acv_hook_spu1_flush_rs3(spu_context* ctx);
+extern int acv_hook_spu1_flush_rs2(spu_context* ctx);
+extern int acv_hook_spu1_flush_tex(spu_context* ctx);
+extern int acv_hook_spu1_flush_vp_rt(spu_context* ctx);
 
 static void put_be16(uint8_t* p, uint16_t v)
 {
@@ -1162,17 +1182,262 @@ static void test_fmod_spu_hooks(void)
     printf("  [PASS] test_fmod_spu_hooks\n");
 }
 
+static void test_edge_offset_idx(void)
+{
+    spu_context* ctx = make_ctx();
+    const uint32_t eg = 0x1000u;
+    const uint32_t idx_ls = 0x2000u;
+    put_be32(ctx->ls + eg + 0x50u, idx_ls);
+
+    /* 23 indices = 16-index SIMD block + 7-index scalar tail */
+    const uint32_t n = 23u;
+    const uint32_t off = 0x0123u;
+    for (uint32_t i = 0; i < n; i++)
+        put_be16(ctx->ls + idx_ls + i * 2u, (uint16_t)(i * 17u));
+    /* Sentinel just past end must remain untouched */
+    put_be16(ctx->ls + idx_ls + n * 2u, 0xBEEFu);
+
+    ctx->gpr[3] = spu_make_preferred_u32(eg);
+    ctx->gpr[4] = spu_make_preferred_u32(off);
+    ctx->gpr[5] = spu_make_preferred_u32(n);
+    assert(acv_hook_edge_offset_idx_a(ctx) == 1);
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t got = (uint16_t)(((uint32_t)ctx->ls[idx_ls + i * 2u] << 8) | ctx->ls[idx_ls + i * 2u + 1u]);
+        assert(got == (uint16_t)(i * 17u + off));
+    }
+    assert(((uint32_t)ctx->ls[idx_ls + n * 2u] << 8 | ctx->ls[idx_ls + n * 2u + 1u]) == 0xBEEFu);
+
+    /* off == 0 is a no-op returning 1 */
+    ctx->gpr[4] = spu_make_preferred_u32(0u);
+    assert(acv_hook_edge_offset_idx_a(ctx) == 1);
+    assert((((uint32_t)ctx->ls[idx_ls] << 8) | ctx->ls[idx_ls + 1u]) == off);
+
+    /* Unaligned eg falls back to lifted (returns 0) */
+    ctx->gpr[3] = spu_make_preferred_u32(eg + 4u);
+    assert(acv_hook_edge_offset_idx_a(ctx) == 0);
+
+    free(ctx);
+    printf("  [PASS] test_edge_offset_idx\n");
+}
+
+static void test_edge_skin_single_uniform_and_mixed(void)
+{
+    spu_context* ctx = make_ctx();
+    /* Exercise single-bone skinning (flavor 4 = single-bone non-uniform with normalize)
+     * across 24 vertices:
+     *   v0..7   uniform bone 0 (translation +1, +2, +3)
+     *   v8..15  uniform bone 1 (90-deg rot around Z + translation -4, +5, 0)
+     *   v16..23 mixed bones {0, 1, 0, 1, 0, 1, 1, 0} -> mixed8 slow-split path */
+    const uint32_t eg     = 0x08000u;
+    const uint32_t mat_ls = 0x09000u;
+    const uint32_t pos_ls = 0x10000u;
+    const uint32_t idx_ls = 0x11000u;
+    const uint32_t wt_ls  = 0x12000u;
+    const uint32_t nrm_ls = 0x13000u;
+    const uint32_t nv     = 24u;
+
+    /* Bone 0: identity rotation, translation (1, 2, 3) */
+    const float m0[3][4] = {
+        { 1.0f,  0.0f, 0.0f,  1.0f },
+        { 0.0f,  1.0f, 0.0f,  2.0f },
+        { 0.0f,  0.0f, 1.0f,  3.0f },
+    };
+    /* Bone 1: 90-deg rot around Z + translation (-4, +5, 0) */
+    const float m1[3][4] = {
+        { 0.0f, -1.0f, 0.0f, -4.0f },
+        { 1.0f,  0.0f, 0.0f,  5.0f },
+        { 0.0f,  0.0f, 1.0f,  0.0f },
+    };
+    put_mat3x4_rm(ctx->ls + mat_ls + 0u,  m0);
+    put_mat3x4_rm(ctx->ls + mat_ls + 48u, m1);
+
+    const uint32_t bones[24] = {
+        0,0,0,0, 0,0,0,0,
+        1,1,1,1, 1,1,1,1,
+        0,1,0,1, 0,1,1,0
+    };
+    for (uint32_t v = 0; v < nv; v++) {
+        put_be32(ctx->ls + idx_ls + v * 16u + 0u, bones[v]);
+        put_bef32(ctx->ls + pos_ls + v * 16u +  0u, (float)(v + 1u));
+        put_bef32(ctx->ls + pos_ls + v * 16u +  4u, (float)(v) * 0.5f);
+        put_bef32(ctx->ls + pos_ls + v * 16u +  8u, -1.0f);
+        put_bef32(ctx->ls + pos_ls + v * 16u + 12u, 1.0f);
+
+        put_bef32(ctx->ls + nrm_ls + v * 16u +  0u, 1.0f);
+        put_bef32(ctx->ls + nrm_ls + v * 16u +  4u, 0.0f);
+        put_bef32(ctx->ls + nrm_ls + v * 16u +  8u, 0.0f);
+        put_bef32(ctx->ls + nrm_ls + v * 16u + 12u, -1.0f);
+    }
+
+    /* Setup EdgeGeomSpuContext for single-bone uniform skinning (flavor=5, matFmt=0) */
+    memset(ctx->ls + eg, 0, 0x1A0u);
+    ctx->ls[eg + 0x00u] = 0x83u;
+    ctx->ls[eg + 0x06u] = 0x35u; /* idxFlavor=3, skinFlavor=5 (1-bone uniform scale) */
+    ctx->ls[eg + 0x07u] = 0x00u; /* 3x4 row-major */
+    put_be16(ctx->ls + eg + 0x08u, (uint16_t)nv);
+    put_be32(ctx->ls + eg + 0x58u, 0x1000u);
+    put_be32(ctx->ls + eg + 0x5Cu, pos_ls);
+    put_be32(ctx->ls + eg + 0x60u, idx_ls);
+    put_be32(ctx->ls + eg + 0x64u, wt_ls);
+    put_be32(ctx->ls + eg + 0x68u, nrm_ls);
+
+    ctx->gpr[3] = spu_make_preferred_u32(eg);
+    ctx->gpr[4] = spu_make_preferred_u32(mat_ls);
+    ctx->gpr[5] = spu_make_preferred_u32(2u);
+    assert(acv_hook_edge_skin_a(ctx) == 1);
+
+    for (uint32_t v = 0; v < nv; v++) {
+        const float px = (float)(v + 1u);
+        const float py = (float)(v) * 0.5f;
+        const float pz = -1.0f;
+        const float ex = bones[v] ? (-py - 4.0f) : (px + 1.0f);
+        const float ey = bones[v] ? ( px + 5.0f) : (py + 2.0f);
+        const float ez = bones[v] ? pz           : (pz + 3.0f);
+        assert(fabsf(get_bef32(ctx->ls + pos_ls + v * 16u + 0u) - ex) < 1e-4f);
+        assert(fabsf(get_bef32(ctx->ls + pos_ls + v * 16u + 4u) - ey) < 1e-4f);
+        assert(fabsf(get_bef32(ctx->ls + pos_ls + v * 16u + 8u) - ez) < 1e-4f);
+        const float enx = bones[v] ? 0.0f : 1.0f;
+        const float eny = bones[v] ? 1.0f : 0.0f;
+        assert(fabsf(get_bef32(ctx->ls + nrm_ls + v * 16u + 0u) - enx) < 1e-4f);
+        assert(fabsf(get_bef32(ctx->ls + nrm_ls + v * 16u + 4u) - eny) < 1e-4f);
+        assert(fabsf(get_bef32(ctx->ls + nrm_ls + v * 16u + 8u) - 0.0f) < 1e-4f);
+    }
+
+    free(ctx);
+    printf("  [PASS] test_edge_skin_single_uniform_and_mixed\n");
+}
+
+static void test_spu1_flush_hooks(void)
+{
+    spu_context* ctx = make_ctx();
+    memset(s_fake_vm, 0, sizeof(s_fake_vm));
+
+    const uint32_t gcm_ctx    = 0x01000u;
+    const uint32_t wrap       = 0x02000u;
+    const uint32_t fp_buf     = 0x03000u;
+    const uint32_t state_base = 0x18000u;
+    const uint32_t dirty_base = 0x20000u;
+    const uint32_t cmd_cur0   = 0x28000u;
+
+    put_be32(ctx->ls + wrap + 0x20u, fp_buf);
+    put_be32(ctx->ls + wrap + 0x40u, state_base);
+    put_be32(ctx->ls + wrap + 0x50u, dirty_base);
+    put_be32(ctx->ls + gcm_ctx + 8u, cmd_cur0);
+
+    ctx->gpr[3] = spu_make_preferred_u32(gcm_ctx);
+    ctx->gpr[4] = spu_make_preferred_u32(wrap);
+
+    /* 1. Unchanged-state misc flushers (0x6178/0x7638/0x7928/0x8DA8):
+     *    - dirty0 == 0 returns 1 immediately
+     *    - dirty0 == 0x1D with matching shadows clears each sub-flusher's own bit only
+     *    - mismatched shadow returns 0 atomically without clearing dirty0 */
+    put_be32(ctx->ls + dirty_base, 0u);
+    assert(acv_hook_spu1_flush_rs0(ctx) == 1);
+    assert(acv_hook_spu1_flush_rs2(ctx) == 1);
+    assert(acv_hook_spu1_flush_rs3(ctx) == 1);
+    assert(acv_hook_spu1_flush_vp_rt(ctx) == 1);
+
+    /* Initialize vp_rt shadow to match zero state: half_w=0.5f (0x3F000000), v34=(0,0,0x1000,0x1000) */
+    put_be32(ctx->ls + dirty_base + 2528u + 0x170u + 0u, 0x3F000000u);
+    put_be32(ctx->ls + dirty_base + 2528u + 0x170u + 4u, 0x3F000000u);
+    put_be32(ctx->ls + dirty_base + 2528u + 0x160u + 8u, 0x00001000u);
+    put_be32(ctx->ls + dirty_base + 2528u + 0x160u + 12u, 0x00001000u);
+
+    put_be32(ctx->ls + dirty_base, 0x1Du); /* bits 0, 2, 3, 4 set */
+    assert(acv_hook_spu1_flush_rs0(ctx) == 1);
+    assert(get_be32(ctx->ls + dirty_base) == 0x1Cu);
+    assert(acv_hook_spu1_flush_rs2(ctx) == 1);
+    assert(get_be32(ctx->ls + dirty_base) == 0x18u);
+    assert(acv_hook_spu1_flush_rs3(ctx) == 1);
+    assert(get_be32(ctx->ls + dirty_base) == 0x10u);
+    assert(acv_hook_spu1_flush_vp_rt(ctx) == 1);
+    assert(get_be32(ctx->ls + dirty_base) == 0x00u);
+
+    /* Mismatched rs0 shadow falls back atomically without clearing dirty bit 0 */
+    put_be32(ctx->ls + dirty_base, 0x01u);
+    put_be32(ctx->ls + state_base + 10320u + 0x0Cu, 1u);
+    assert(acv_hook_spu1_flush_rs0(ctx) == 0);
+    assert(get_be32(ctx->ls + dirty_base) == 0x01u);
+
+    /* 2. acv_hook_spu1_flush_rs (0x6680) & flush_tex (0x8128): clean dirty bits emit 0 words */
+    put_be32(ctx->ls + dirty_base, 0u);
+    put_be32(ctx->ls + dirty_base + 0x10u, 0u);
+    put_be32(ctx->ls + dirty_base + 0x20u, 0u);
+    assert(acv_hook_spu1_flush_rs(ctx) == 1);
+    assert(acv_hook_spu1_flush_tex(ctx) == 1);
+    assert(get_be32(ctx->ls + gcm_ctx + 8u) == cmd_cur0);
+
+    /* 3. acv_hook_spu1_flush_fp (0x6E58): direct main-RAM constant diff & reservation guard */
+    const uint32_t fp_state  = state_base + 1184u;
+    const uint32_t fp_consts = state_base + 5328u;
+    const uint32_t fp_sh     = dirty_base + 7040u;
+    const uint32_t ea        = 0x20000u;
+
+    /* Put FP program address + 1 constant entry at EA=0x20000 (n_const=1, n_bytes=32) */
+    put_be32(ctx->ls + fp_state + 0x00u, 0x00123400u); /* fp addr */
+    put_be32(ctx->ls + fp_state + 0x18u, 1u);          /* n_const = 1 */
+    put_be32(ctx->ls + fp_state + 0x1Cu, ea);          /* ea */
+    put_be32(ctx->ls + fp_state + 0x24u, 32u);         /* n_bytes = 32 (>= 24) */
+    /* Match fp_sh to fp_state so only constant diff triggers */
+    memcpy(ctx->ls + fp_sh, ctx->ls + fp_state, 32u);
+    /* Desired constant at fp_consts[0] = {0x11223344, ...}, patch index 0 at ea + 16 */
+    put_be32(ctx->ls + fp_consts + 0u,  0x11223344u);
+    put_be32(ctx->ls + fp_consts + 4u,  0x55667788u);
+    put_be32(ctx->ls + fp_consts + 8u,  0x99AABBCCu);
+    put_be32(ctx->ls + fp_consts + 12u, 0xDDEEFF00u);
+    put_be32(s_fake_vm + ea + 16u, 0u); /* patch table entry 0 -> const idx 0 */
+
+    /* When line is reserved -> must fall back atomically without writing RAM or GCM */
+    s_coh_reserved = 1;
+    assert(acv_hook_spu1_flush_fp(ctx) == 0);
+    assert(get_be32(s_fake_vm + ea + 0u) == 0u);
+    assert(get_be32(ctx->ls + gcm_ctx + 8u) == cmd_cur0);
+
+    /* When unreserved -> updates RAM shadow directly (zero MFC!), emits 64B inline patch
+     * (halfword-swapped constants) + 8B 0x000408E4 FP-cache invalidate (72B total). */
+    s_coh_reserved = 0;
+    s_mfc_get_count = 0;
+    s_mfc_put_count = 0;
+    put_be32(s_fake_vm + ea + 20u, 0x00000010u); /* patch byte offset = 0x10 */
+    assert(acv_hook_spu1_flush_fp(ctx) == 1);
+    assert(s_mfc_get_count == 0 && s_mfc_put_count == 0); /* direct RAM diff, zero MFC! */
+    assert(get_be32(s_fake_vm + ea + 0u)  == 0x11223344u);
+    assert(get_be32(s_fake_vm + ea + 4u)  == 0x55667788u);
+    assert(get_be32(s_fake_vm + ea + 8u)  == 0x99AABBCCu);
+    assert(get_be32(s_fake_vm + ea + 12u) == 0xDDEEFF00u);
+    assert(get_be32(ctx->ls + gcm_ctx + 8u) == cmd_cur0 + 72u);
+    assert(get_be32(ctx->ls + cmd_cur0 + 12u) == 0x00123400u); /* aligned target */
+    assert(get_be32(ctx->ls + cmd_cur0 + 32u) == 4u);          /* sub_w = 0x10 >> 2 */
+    assert(get_be32(ctx->ls + cmd_cur0 + 48u) == 0x33441122u); /* halfword-swapped c0 */
+    assert(get_be32(ctx->ls + cmd_cur0 + 52u) == 0x77885566u); /* halfword-swapped c1 */
+    assert(get_be32(ctx->ls + cmd_cur0 + 56u) == 0xBBCC99AAu); /* halfword-swapped c2 */
+    assert(get_be32(ctx->ls + cmd_cur0 + 60u) == 0xFF00DDEEu); /* halfword-swapped c3 */
+    assert(get_be32(ctx->ls + cmd_cur0 + 64u) == 0x000408E4u);
+    assert(get_be32(ctx->ls + cmd_cur0 + 68u) == 0x00123401u);
+
+    /* Second call with identical constants -> emits 0 additional GCM words! */
+    assert(acv_hook_spu1_flush_fp(ctx) == 1);
+    assert(get_be32(ctx->ls + gcm_ctx + 8u) == cmd_cur0 + 72u);
+
+    s_coh_reserved = 1;
+    free(ctx);
+    printf("  [PASS] test_spu1_flush_hooks\n");
+}
+
 int main(void)
 {
     printf("Running ACV SPU & EdgeGeometry hook unit tests...\n");
     test_edge_norm();
     test_edge_xform();
     test_edge_skin();
+    test_edge_skin_single_uniform_and_mixed();
     test_edge_cull();
     test_edge_decomp_v();
+    test_edge_offset_idx();
     test_edge_spu_semantics_and_edges();
     test_spu_get_and_jq_backoff();
     test_spu_ring_post_and_loop();
+    test_spu1_flush_hooks();
     test_fmod_spu_hooks();
     printf("ALL ACV HOOK TESTS PASSED!\n");
     return 0;

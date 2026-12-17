@@ -61,7 +61,7 @@ relift_cmd = (
      'addrs=",".join("0x%05X"%a for a in rets);'
      'subprocess.run([sys.executable,"-B","ps3recomp/tools/build_spu_workloads.py","--images","work/spu","--lifted","work/spu-lifted","--out","work/spu-lifted/spu_workloads.c","--register-fn","acv_spu_register_all","--constructor","--title","acv","--extra-funcs","spu_0003_at_01AA1200="+addrs,"--relift"],check=True);'
      'subprocess.run([sys.executable,"-B","ps3recomp/tools/spu_lifter.py","--auto-functions","work/spu/spu_0000_at_01A06C00.elf","--symbol-prefix","spu_0000_at_01A06C00_","--native-hook","0x8768=spu_hook_inflate_ls","-o","work/spu-lifted/spu_0000_at_01A06C00"],check=True);'
-     'subprocess.run([sys.executable,"-B","ps3recomp/tools/spu_lifter.py","--auto-functions","work/spu/spu_0001_at_01A20380.elf","--regions","--symbol-prefix","spu_0001_at_01A20380_","--bi-switch","0x5548=0x554C:43","--bi-switch","0x9230=0x9234:16","--bi-switch","0x11958=0x1195C:4","--bi-switch","0x12500=0x12504:4","--native-hook","0xA580=spu_hook_put_wait","--native-hook","0xA6F0=acv_hook_get_wait","--native-hook","0x12F90=acv_hook_jq_push","--native-hook","0x131E0=acv_hook_jq_trysync","--native-block","0x5420-0x5524=acv_hook_ring_fetch","--native-block","0x56E8-0x56F8=acv_hook_ring_post","-o","work/spu-lifted/spu_0001_at_01A20380"],check=True)']
+     'subprocess.run([sys.executable,"-B","ps3recomp/tools/spu_lifter.py","--auto-functions","work/spu/spu_0001_at_01A20380.elf","--regions","--symbol-prefix","spu_0001_at_01A20380_","--bi-switch","0x5548=0x554C:43","--bi-switch","0x9230=0x9234:16","--bi-switch","0x11958=0x1195C:4","--bi-switch","0x12500=0x12504:4","--native-hook","0x6178=acv_hook_spu1_flush_rs0","--native-hook","0x6680=acv_hook_spu1_flush_rs","--native-hook","0x6E58=acv_hook_spu1_flush_fp","--native-hook","0x7638=acv_hook_spu1_flush_rs3","--native-hook","0x7928=acv_hook_spu1_flush_rs2","--native-hook","0x8128=acv_hook_spu1_flush_tex","--native-hook","0x8DA8=acv_hook_spu1_flush_vp_rt","--native-hook","0x9D50=acv_hook_spu1_flush_vp","--native-hook","0xA580=spu_hook_put_wait","--native-hook","0xA6F0=acv_hook_get_wait","--native-hook","0x12F90=acv_hook_jq_push","--native-hook","0x131E0=acv_hook_jq_trysync","--native-block","0x5420-0x5524=acv_hook_ring_fetch","--native-block","0x56E8-0x56F8=acv_hook_ring_post","-o","work/spu-lifted/spu_0001_at_01A20380"],check=True)']
     if IS_WIN else ['bash', 'scripts/relift_fmod_master.sh']
 )
 
@@ -69,7 +69,8 @@ elf = 'work/game/EBOOT.elf'
 step('loader', [elf, *tools], ['work/loader/*.json'], [py('ppu_loader', elf, '-o', 'work/loader')])
 step('ppu', [elf, *tools, 'work/loader/EBOOT.functions.json', 'work/loader/EBOOT.imports.json'],
      ['work/recomp/*'], [py('ppu_lifter', elf, '--functions', 'work/loader/EBOOT.functions.json',
-     '--hle-stubs', 'work/loader/EBOOT.imports.json', '--shadow-stack', '--chunk-lines', '150000',
+     '--hle-stubs', 'work/loader/EBOOT.imports.json', '--shadow-stack',
+     '--native-hook', '0x0016BE94=acv_hook_ppu_memcpy', '--chunk-lines', '150000',
      '--output', 'work/recomp', '-j', str(a.jobs))], ['loader'])
 step('spu-extract', [elf, *tools], ['work/spu/*.elf'], [py('extract_spu_images', elf, '-o', 'work/spu')])
 step('spu-lift', [elf, *tools, 'scripts/relift_fmod_master.sh', *Path('work/spu').glob('*.elf')],

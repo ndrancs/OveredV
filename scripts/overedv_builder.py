@@ -2766,6 +2766,7 @@ def compile_freestanding_game_module(
         spu_hook_flags.extend(["-mfma", "-mprefer-vector-width=128"] if not is_win else ["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
     tasks.append(("acv_spu_hooks", src_root / "port" / "acv_spu_hooks.c", spu_hook_flags))
     tasks.append(("acv_edge_hooks", src_root / "port" / "acv_edge_hooks.c", list(spu_hook_flags)))
+    tasks.append(("acv_ppu_hooks", src_root / "port" / "acv_ppu_hooks.c", [*c_flags, "-O3" if not is_win else "/clang:-O3"]))
 
     # 6. Freestanding module glue (game_module.c, game_libc.c, acv_game_module.cpp)
     tasks.append((
@@ -3307,6 +3308,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 "--functions", str(loader_dir / "EBOOT.functions.json"),
                 "--hle-stubs", str(loader_dir / "EBOOT.imports.json"),
                 "--shadow-stack",
+                "--native-hook", "0x0016BE94=acv_hook_ppu_memcpy",
                 "--chunk-lines", "150000",
                 "--output", str(recomp_dir),
                 "-j", str(jobs),
@@ -3467,6 +3469,14 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 "--bi-switch", "0x9230=0x9234:16",
                 "--bi-switch", "0x11958=0x1195C:4",
                 "--bi-switch", "0x12500=0x12504:4",
+                "--native-hook", "0x6178=acv_hook_spu1_flush_rs0",
+                "--native-hook", "0x6680=acv_hook_spu1_flush_rs",
+                "--native-hook", "0x6E58=acv_hook_spu1_flush_fp",
+                "--native-hook", "0x7638=acv_hook_spu1_flush_rs3",
+                "--native-hook", "0x7928=acv_hook_spu1_flush_rs2",
+                "--native-hook", "0x8128=acv_hook_spu1_flush_tex",
+                "--native-hook", "0x8DA8=acv_hook_spu1_flush_vp_rt",
+                "--native-hook", "0x9D50=acv_hook_spu1_flush_vp",
                 "--native-hook", "0xA580=spu_hook_put_wait",
                 "--native-hook", "0xA6F0=acv_hook_get_wait",
                 "--native-hook", "0x12F90=acv_hook_jq_push",

@@ -1,0 +1,517 @@
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 349b6c2d..d975e183 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -195,29 +195,13 @@ static inline double ppu_frsp(double b)
+ static inline uint32_t ppu_vbswap32(uint32_t x) {
+     return (x >> 24) | ((x >> 8) & 0xFF00u) | ((x << 8) & 0xFF0000u) | (x << 24);
+ }
+-static inline void ppu_vldf4(const void* v, float o[4]) {
+-    const uint8_t* p = (const uint8_t*)v;
+-    for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); b = ppu_vbswap32(b); memcpy(&o[i], &b, 4); }
+-}
+-static inline void ppu_vstf4(void* v, const float in[4]) {
+-    uint8_t* p = (uint8_t*)v;
+-    for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, &in[i], 4); b = ppu_vbswap32(b); memcpy(p + i*4, &b, 4); }
+-}
+-static inline void ppu_vldu4(const void* v, uint32_t o[4]) {
+-    const uint8_t* p = (const uint8_t*)v;
+-    for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); o[i] = ppu_vbswap32(b); }
+-}
+-static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
+-    uint8_t* p = (uint8_t*)v;
+-    for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
+-}
+ 
+-/* vperm, vsldoi, vmaxfp, vminfp, vrsqrtefp, lvlx and lvrx. Byte i of a vector
+- * register is guest byte i, so x86 byte lanes are the guest's: vperm is two
+- * pshufb and a blend, vsldoi one palignr, lvlx/lvrx one pshufb; the float
+- * ones swap each lane like ppu_vldf4. Lifted as the loops below (kept for
+- * hosts without SSE4.1), vperm was about 100 x86 instructions and vsldoi a
+- * store-forwarding stall through a temporary on the stack. On arm64 the same
++/* VMX vector helpers: vperm, vsldoi, vmaxfp, vminfp, vrsqrtefp, lvlx, lvrx,
++ * vmaddfp, vnmsubfp, vaddfp, vsubfp, vrefp, vcmp*fp, vcmpequw, vslw, vsrw, and
++ * ppu_vldf4/vstf4/vldu4/vstu4. Byte i of a vector register is guest byte i, so
++ * x86 byte lanes are the guest's: vperm is two pshufb and a blend, vsldoi one
++ * palignr, lvlx/lvrx one pshufb; the float/word helpers swap each 32-bit lane
++ * with pshufb instead of 4-iteration scalar bswap loops. On arm64 the same
+  * intrinsics come from sse2neon (ps3emu/ps3_sse.h).
+  * tools/test_ppu_vmx_helpers.py checks each helper against its loop. */
+ #if !defined(PPU_VMX_NO_SSE41) && defined(__aarch64__)
+@@ -228,6 +212,26 @@ static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
+ #include <smmintrin.h>
+ #endif
+ #define PPU_VMX_SSE41 1  /* which path this build took (the test checks it) */
++static inline __m128i ppu_vld_si128_bswap(const void* p) {
++    return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
++                            _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3));
++}
++static inline void ppu_vst_si128_bswap(void* p, __m128i v) {
++    _mm_storeu_si128((__m128i*)p,
++                     _mm_shuffle_epi8(v, _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3)));
++}
++static inline void ppu_vldf4(const void* v, float o[4]) {
++    _mm_storeu_ps(o, _mm_castsi128_ps(ppu_vld_si128_bswap(v)));
++}
++static inline void ppu_vstf4(void* v, const float in[4]) {
++    ppu_vst_si128_bswap(v, _mm_castps_si128(_mm_loadu_ps(in)));
++}
++static inline void ppu_vldu4(const void* v, uint32_t o[4]) {
++    _mm_storeu_si128((__m128i*)o, ppu_vld_si128_bswap(v));
++}
++static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
++    ppu_vst_si128_bswap(v, _mm_loadu_si128((const __m128i*)in));
++}
+ static inline void ppu_vperm(void* d, const void* a, const void* b, const void* c) {
+     const __m128i A = _mm_loadu_si128((const __m128i*)a), B = _mm_loadu_si128((const __m128i*)b);
+     const __m128i idx = _mm_and_si128(_mm_loadu_si128((const __m128i*)c), _mm_set1_epi8(0x1F));
+@@ -238,12 +242,75 @@ static inline void ppu_vperm(void* d, const void* a, const void* b, const void*
+ /* sh is the instruction's literal: bytes sh..sh+15 of vA||vB */
+ #define PPU_VSLDOI(d, a, b, sh) _mm_storeu_si128((__m128i*)(d), _mm_alignr_epi8(_mm_loadu_si128((const __m128i*)(b)), _mm_loadu_si128((const __m128i*)(a)), (sh)))
+ static inline __m128 ppu_vld_ps(const void* p) {
+-    return _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
+-                                             _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3)));
++    return _mm_castsi128_ps(ppu_vld_si128_bswap(p));
+ }
+ static inline void ppu_vst_ps(void* p, __m128 v) {
+-    _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(_mm_castps_si128(v),
+-                                                   _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3)));
++    ppu_vst_si128_bswap(p, _mm_castps_si128(v));
++}
++static inline void ppu_vmaddfp(void* d, const void* a, const void* b, const void* c) {
++    ppu_vst_ps(d, _mm_add_ps(_mm_mul_ps(ppu_vld_ps(a), ppu_vld_ps(c)), ppu_vld_ps(b)));
++}
++static inline void ppu_vnmsubfp(void* d, const void* a, const void* b, const void* c) {
++    ppu_vst_ps(d, _mm_sub_ps(ppu_vld_ps(b), _mm_mul_ps(ppu_vld_ps(a), ppu_vld_ps(c))));
++}
++static inline void ppu_vaddfp(void* d, const void* a, const void* b) {
++    ppu_vst_ps(d, _mm_add_ps(ppu_vld_ps(a), ppu_vld_ps(b)));
++}
++static inline void ppu_vsubfp(void* d, const void* a, const void* b) {
++    ppu_vst_ps(d, _mm_sub_ps(ppu_vld_ps(a), ppu_vld_ps(b)));
++}
++static inline void ppu_vrefp(void* d, const void* b) {
++    ppu_vst_ps(d, _mm_div_ps(_mm_set1_ps(1.0f), ppu_vld_ps(b)));
++}
++static inline void ppu_vcmpequw(void* d, const void* a, const void* b) {
++    _mm_storeu_si128((__m128i*)d, _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)a), _mm_loadu_si128((const __m128i*)b)));
++}
++static inline void ppu_vcmpequw_rc(void* d, const void* a, const void* b, uint8_t* crf6) {
++    const __m128i r = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)a), _mm_loadu_si128((const __m128i*)b));
++    _mm_storeu_si128((__m128i*)d, r);
++    const int m = _mm_movemask_ps(_mm_castsi128_ps(r));
++    *crf6 = (uint8_t)((m == 15 ? 8u : 0u) | (m == 0 ? 2u : 0u));
++}
++static inline void ppu_vcmpeqfp(void* d, const void* a, const void* b) {
++    _mm_storeu_ps((float*)d, _mm_cmpeq_ps(ppu_vld_ps(a), ppu_vld_ps(b)));
++}
++static inline void ppu_vcmpeqfp_rc(void* d, const void* a, const void* b, uint8_t* crf6) {
++    const __m128 r = _mm_cmpeq_ps(ppu_vld_ps(a), ppu_vld_ps(b));
++    _mm_storeu_ps((float*)d, r);
++    const int m = _mm_movemask_ps(r);
++    *crf6 = (uint8_t)((m == 15 ? 8u : 0u) | (m == 0 ? 2u : 0u));
++}
++static inline void ppu_vcmpgefp(void* d, const void* a, const void* b) {
++    _mm_storeu_ps((float*)d, _mm_cmpge_ps(ppu_vld_ps(a), ppu_vld_ps(b)));
++}
++static inline void ppu_vcmpgefp_rc(void* d, const void* a, const void* b, uint8_t* crf6) {
++    const __m128 r = _mm_cmpge_ps(ppu_vld_ps(a), ppu_vld_ps(b));
++    _mm_storeu_ps((float*)d, r);
++    const int m = _mm_movemask_ps(r);
++    *crf6 = (uint8_t)((m == 15 ? 8u : 0u) | (m == 0 ? 2u : 0u));
++}
++static inline void ppu_vcmpgtfp(void* d, const void* a, const void* b) {
++    _mm_storeu_ps((float*)d, _mm_cmpgt_ps(ppu_vld_ps(a), ppu_vld_ps(b)));
++}
++static inline void ppu_vcmpgtfp_rc(void* d, const void* a, const void* b, uint8_t* crf6) {
++    const __m128 r = _mm_cmpgt_ps(ppu_vld_ps(a), ppu_vld_ps(b));
++    _mm_storeu_ps((float*)d, r);
++    const int m = _mm_movemask_ps(r);
++    *crf6 = (uint8_t)((m == 15 ? 8u : 0u) | (m == 0 ? 2u : 0u));
++}
++static inline void ppu_vslw(void* d, const void* va, const void* vb) {
++    uint32_t a[4], b[4], r[4];
++    ppu_vldu4(va, a); ppu_vldu4(vb, b);
++    r[0] = a[0] << (b[0] & 31u); r[1] = a[1] << (b[1] & 31u);
++    r[2] = a[2] << (b[2] & 31u); r[3] = a[3] << (b[3] & 31u);
++    ppu_vstu4(d, r);
++}
++static inline void ppu_vsrw(void* d, const void* va, const void* vb) {
++    uint32_t a[4], b[4], r[4];
++    ppu_vldu4(va, a); ppu_vldu4(vb, b);
++    r[0] = a[0] >> (b[0] & 31u); r[1] = a[1] >> (b[1] & 31u);
++    r[2] = a[2] >> (b[2] & 31u); r[3] = a[3] >> (b[3] & 31u);
++    ppu_vstu4(d, r);
+ }
+ /* A NaN operand gives itself quieted (vA's first); of equal operands a max
+  * takes the AND of their bits (+0 over -0), a min the OR (-0 over +0). */
+@@ -276,6 +343,22 @@ static inline void ppu_lvrx(void* d, const uint8_t* m, uint32_t sh) {
+ }
+ #else
+ #include <math.h>   /* signbit, sqrtf: the loops below, wherever this block is copied */
++static inline void ppu_vldf4(const void* v, float o[4]) {
++    const uint8_t* p = (const uint8_t*)v;
++    for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); b = ppu_vbswap32(b); memcpy(&o[i], &b, 4); }
++}
++static inline void ppu_vstf4(void* v, const float in[4]) {
++    uint8_t* p = (uint8_t*)v;
++    for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, &in[i], 4); b = ppu_vbswap32(b); memcpy(p + i*4, &b, 4); }
++}
++static inline void ppu_vldu4(const void* v, uint32_t o[4]) {
++    const uint8_t* p = (const uint8_t*)v;
++    for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); o[i] = ppu_vbswap32(b); }
++}
++static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
++    uint8_t* p = (uint8_t*)v;
++    for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
++}
+ static inline void ppu_vperm(void* d, const void* a, const void* b, const void* c) {
+     const uint8_t* pa = (const uint8_t*)a; const uint8_t* pb = (const uint8_t*)b; const uint8_t* pc = (const uint8_t*)c;
+     uint8_t tmp[16];
+@@ -283,6 +366,81 @@ static inline void ppu_vperm(void* d, const void* a, const void* b, const void*
+     memcpy(d, tmp, 16);
+ }
+ #define PPU_VSLDOI(d, a, b, sh) do { uint8_t _t[32]; memcpy(_t, (a), 16); memcpy(_t + 16, (b), 16); memcpy((d), _t + (sh), 16); } while (0)
++static inline void ppu_vmaddfp(void* d, const void* va, const void* vb, const void* vc) {
++    float a[4], b[4], c[4], r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b); ppu_vldf4(vc, c);
++    for (int i = 0; i < 4; i++) r[i] = a[i] * c[i] + b[i];
++    ppu_vstf4(d, r);
++}
++static inline void ppu_vnmsubfp(void* d, const void* va, const void* vb, const void* vc) {
++    float a[4], b[4], c[4], r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b); ppu_vldf4(vc, c);
++    for (int i = 0; i < 4; i++) r[i] = b[i] - a[i] * c[i];
++    ppu_vstf4(d, r);
++}
++static inline void ppu_vaddfp(void* d, const void* va, const void* vb) {
++    float a[4], b[4], r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = a[i] + b[i];
++    ppu_vstf4(d, r);
++}
++static inline void ppu_vsubfp(void* d, const void* va, const void* vb) {
++    float a[4], b[4], r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = a[i] - b[i];
++    ppu_vstf4(d, r);
++}
++static inline void ppu_vrefp(void* d, const void* vb) {
++    float b[4], r[4]; ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = 1.0f / b[i];
++    ppu_vstf4(d, r);
++}
++static inline void ppu_vcmpequw(void* d, const void* va, const void* vb) {
++    uint32_t a[4], b[4], r[4]; ppu_vldu4(va, a); ppu_vldu4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = (a[i] == b[i]) ? ~0u : 0u;
++    memcpy(d, r, 16);
++}
++static inline void ppu_vcmpequw_rc(void* d, const void* va, const void* vb, uint8_t* crf6) {
++    uint32_t a[4], b[4], r[4]; int t = 0; ppu_vldu4(va, a); ppu_vldu4(vb, b);
++    for (int i = 0; i < 4; i++) { int q = (a[i] == b[i]); r[i] = q ? ~0u : 0u; t += q; }
++    memcpy(d, r, 16); *crf6 = (uint8_t)((t == 4 ? 8u : 0u) | (t == 0 ? 2u : 0u));
++}
++static inline void ppu_vcmpeqfp(void* d, const void* va, const void* vb) {
++    float a[4], b[4]; uint32_t r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = (a[i] == b[i]) ? ~0u : 0u;
++    memcpy(d, r, 16);
++}
++static inline void ppu_vcmpeqfp_rc(void* d, const void* va, const void* vb, uint8_t* crf6) {
++    float a[4], b[4]; uint32_t r[4]; int t = 0; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) { int q = (a[i] == b[i]); r[i] = q ? ~0u : 0u; t += q; }
++    memcpy(d, r, 16); *crf6 = (uint8_t)((t == 4 ? 8u : 0u) | (t == 0 ? 2u : 0u));
++}
++static inline void ppu_vcmpgefp(void* d, const void* va, const void* vb) {
++    float a[4], b[4]; uint32_t r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = (a[i] >= b[i]) ? ~0u : 0u;
++    memcpy(d, r, 16);
++}
++static inline void ppu_vcmpgefp_rc(void* d, const void* va, const void* vb, uint8_t* crf6) {
++    float a[4], b[4]; uint32_t r[4]; int t = 0; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) { int q = (a[i] >= b[i]); r[i] = q ? ~0u : 0u; t += q; }
++    memcpy(d, r, 16); *crf6 = (uint8_t)((t == 4 ? 8u : 0u) | (t == 0 ? 2u : 0u));
++}
++static inline void ppu_vcmpgtfp(void* d, const void* va, const void* vb) {
++    float a[4], b[4]; uint32_t r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = (a[i] > b[i]) ? ~0u : 0u;
++    memcpy(d, r, 16);
++}
++static inline void ppu_vcmpgtfp_rc(void* d, const void* va, const void* vb, uint8_t* crf6) {
++    float a[4], b[4]; uint32_t r[4]; int t = 0; ppu_vldf4(va, a); ppu_vldf4(vb, b);
++    for (int i = 0; i < 4; i++) { int q = (a[i] > b[i]); r[i] = q ? ~0u : 0u; t += q; }
++    memcpy(d, r, 16); *crf6 = (uint8_t)((t == 4 ? 8u : 0u) | (t == 0 ? 2u : 0u));
++}
++static inline void ppu_vslw(void* d, const void* va, const void* vb) {
++    uint32_t a[4], b[4], r[4]; ppu_vldu4(va, a); ppu_vldu4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = a[i] << (b[i] & 31u);
++    ppu_vstu4(d, r);
++}
++static inline void ppu_vsrw(void* d, const void* va, const void* vb) {
++    uint32_t a[4], b[4], r[4]; ppu_vldu4(va, a); ppu_vldu4(vb, b);
++    for (int i = 0; i < 4; i++) r[i] = a[i] >> (b[i] & 31u);
++    ppu_vstu4(d, r);
++}
+ static inline void ppu_vmaxfp(void* d, const void* va, const void* vb) {
+     float a[4], b[4], r[4]; ppu_vldf4(va, a); ppu_vldf4(vb, b);
+     for (int i = 0; i < 4; i++)
+@@ -868,6 +1026,10 @@ class PPULifter:
+         # state, so override_syms has to exist from construction.
+         self.override_funcs: dict[int, str] = {}
+         self.override_syms: set[str] = set()
++        # Per-game native hooks: {guest_addr -> host symbol}. Calls `if (sym(ctx)) return;`
++        # at function entry before falling through to the lifted body, mirroring
++        # spu_lifter.py --native-hook.
++        self.native_hooks: dict[int, str] = {}
+         # Per-game instruction hooks: {guest_addr -> host symbol}. The lifted
+         # code calls `sym(ctx, addr)` right after the instruction at addr, so
+         # a title can adjust a value the instruction just produced (e.g. scale
+@@ -2678,9 +2840,7 @@ class PPULifter:
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])   # ops[2] = vB = addend (encoding order)
+             vc = int(ops[3][1:])   # ops[3] = vC = multiplicand
+-            return (f"{{ float a[4],b[4],c[4],d[4]; ppu_vldf4(&ctx->vr[{va}],a); "
+-                    f"ppu_vldf4(&ctx->vr[{vb}],b); ppu_vldf4(&ctx->vr[{vc}],c); "
+-                    f"for(int i=0;i<4;i++) d[i]=a[i]*c[i]+b[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++            return f"ppu_vmaddfp(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}], &ctx->vr[{vc}]);"
+ 
+         if mn == "vnmsubfp":
+             # vD = -(vA*vC - vB) = vB - vA*vC. Encoding order [vD,vA,vB,vC]:
+@@ -2689,19 +2849,15 @@ class PPULifter:
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])   # ops[2] = vB = minuend (encoding order)
+             vc = int(ops[3][1:])   # ops[3] = vC = multiplicand
+-            return (f"{{ float a[4],b[4],c[4],d[4]; ppu_vldf4(&ctx->vr[{va}],a); "
+-                    f"ppu_vldf4(&ctx->vr[{vb}],b); ppu_vldf4(&ctx->vr[{vc}],c); "
+-                    f"for(int i=0;i<4;i++) d[i]=b[i]-a[i]*c[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++            return f"ppu_vnmsubfp(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}], &ctx->vr[{vc}]);"
+ 
+         if mn == "vaddfp":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ float a[4],b[4],d[4]; ppu_vldf4(&ctx->vr[{va}],a); ppu_vldf4(&ctx->vr[{vb}],b); "
+-                    f"for(int i=0;i<4;i++) d[i]=a[i]+b[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++            return f"ppu_vaddfp(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}]);"
+ 
+         if mn == "vsubfp":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ float a[4],b[4],d[4]; ppu_vldf4(&ctx->vr[{va}],a); ppu_vldf4(&ctx->vr[{vb}],b); "
+-                    f"for(int i=0;i<4;i++) d[i]=a[i]-b[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++            return f"ppu_vsubfp(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}]);"
+ 
+         if mn == "vmulfp":
+             # Not a real PPC instruction but some disassemblers emit it
+@@ -2726,25 +2882,13 @@ class PPULifter:
+         # true, 2 = all lanes false), which these ignored: 567 dot-form
+         # compares in Guitar Hero III branched on whatever CR6 last held.
+         # Result masks are all-ones / all-zero, so no swap on the way out.
+-        vcmp_f = {"vcmpeqfp": "a[i]==b[i]", "vcmpgefp": "a[i]>=b[i]",
+-                  "vcmpgtfp": "a[i]>b[i]"}
+-        if mn.rstrip(".") in vcmp_f or mn.rstrip(".") == "vcmpequw":
++        vcmp_ops = ("vcmpeqfp", "vcmpgefp", "vcmpgtfp", "vcmpequw")
++        base_vcmp = mn.rstrip(".")
++        if base_vcmp in vcmp_ops:
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            if mn.rstrip(".") == "vcmpequw":
+-                load = (f"uint32_t a[4],b[4]; ppu_vldu4(&ctx->vr[{va}],a); "
+-                        f"ppu_vldu4(&ctx->vr[{vb}],b); ")
+-                pred = "a[i]==b[i]"
+-            else:
+-                load = (f"float a[4],b[4]; ppu_vldf4(&ctx->vr[{va}],a); "
+-                        f"ppu_vldf4(&ctx->vr[{vb}],b); ")
+-                pred = vcmp_f[mn.rstrip(".")]
+-            body = (f"{{ {load}uint32_t d[4]; int t=0; "
+-                    f"for(int i=0;i<4;i++){{ int r=({pred}); d[i]=r?~0u:0u; t+=r; }} "
+-                    f"memcpy(&ctx->vr[{vd}], d, 16);")
+             if mn.endswith("."):
+-                body += (" uint32_t c6=(t==4?8u:0u)|(t==0?2u:0u); "
+-                         "ctx->crf[6]=(uint8_t)c6;")
+-            return body + " }"
++                return f"ppu_{base_vcmp}_rc(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}], &ctx->crf[6]);"
++            return f"ppu_{base_vcmp}(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}]);"
+ 
+         # VMX shift (vsldoi) — shift left double by octet immediate
+         if mn == "vsldoi":
+@@ -2939,14 +3083,14 @@ class PPULifter:
+                 return (f"{{ uint8_t* p=(uint8_t*)&ctx->vr[{vd}]; uint16_t hv=(uint16_t)((int16_t){simm}); "
+                         f"for(int i=0;i<8;i++){{ p[i*2]=(uint8_t)(hv>>8); p[i*2+1]=(uint8_t)hv; }} }}")
+             else:
+-                return (f"{{ uint32_t v[4]; for(int i=0;i<4;i++) v[i]=(uint32_t)(int32_t){simm}; "
+-                        f"ppu_vstu4(&ctx->vr[{vd}],v); }}")
++                be = int.from_bytes((simm & 0xFFFFFFFF).to_bytes(4, "big"), "little")
++                return (f"{{ uint32_t* d=(uint32_t*)&ctx->vr[{vd}]; "
++                        f"d[0]=d[1]=d[2]=d[3]=0x{be:08X}u; }}")
+ 
+         # Float reciprocal estimate / reciprocal sqrt estimate
+         if mn == "vrefp":
+             vd, vb = int(ops[0][1:]), int(ops[-1][1:])  # vB = last operand (vmx_vx emits vD, vA, vB)
+-            return (f"{{ float b[4],d[4]; ppu_vldf4(&ctx->vr[{vb}],b); "
+-                    f"for(int i=0;i<4;i++) d[i]=1.0f/b[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++            return f"ppu_vrefp(&ctx->vr[{vd}], &ctx->vr[{vb}]);"
+ 
+         if mn == "vrsqrtefp":
+             vd, vb = int(ops[0][1:]), int(ops[-1][1:])  # vB = last operand (vmx_vx emits vD, vA, vB)
+@@ -3130,12 +3274,10 @@ class PPULifter:
+                     f"for(int i=0;i<16;i++) d[i]=(uint8_t)(a[i]<<(b[i]&7u)); }}")
+         if mn == "vslw":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint32_t a[4],b[4],d[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
+-                    f"for(int i=0;i<4;i++) d[i]=a[i]<<(b[i]&31u); ppu_vstu4(&ctx->vr[{vd}],d); }}")
++            return f"ppu_vslw(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}]);"
+         if mn == "vsrw":  # vector shift right word (logical), per-element count = b[i] & 31
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint32_t a[4],b[4],d[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
+-                    f"for(int i=0;i<4;i++) d[i]=a[i]>>(b[i]&31u); ppu_vstu4(&ctx->vr[{vd}],d); }}")
++            return f"ppu_vsrw(&ctx->vr[{vd}], &ctx->vr[{va}], &ctx->vr[{vb}]);"
+         if mn == "vrlb":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+             return (f"{{ uint8_t* d=(uint8_t*)&ctx->vr[{vd}]; uint8_t* a=(uint8_t*)&ctx->vr[{va}]; "
+@@ -3728,6 +3870,9 @@ class PPULifter:
+             lines.append(f"/* {label} */")
+         lines.append(f"void {func.name}(ppu_context* ctx) {{")
+         lines.append(f"    DS_FRAME(0x{func.start_addr:08X});")
++        nh = self.native_hooks.get(func.start_addr)
++        if nh is not None:
++            lines.append(f"    if ({nh}(ctx)) return;  /* --native-hook */")
+         blines = [_STK_STORE_RE.sub(r"vm_write\1_stk(ctx->gpr[1] + ", b) for b in func.body_lines]
+         for bline in _stack_store_runs(blines):
+             lines.append(f"    {bline}" if not bline.endswith(":") else bline)
+@@ -3769,12 +3914,19 @@ class PPULifter:
+         return lines
+ 
+     def _hook_decl_lines(self, funcs) -> list[str]:
+-        """Declarations of the --insn-hooks host functions that `funcs` call,
+-        for the top of the source file that defines them (none, and no lines,
+-        if they call none). A hook call is only emitted inside a function whose
+-        range holds the hooked address, so only those functions are scanned."""
++        """Declarations of the --insn-hooks and --native-hook host functions
++        that `funcs` call, for the top of the source file that defines them."""
++        out: list[str] = []
++        if self.native_hooks:
++            nsyms = sorted({self.native_hooks[f.start_addr]
++                            for f in funcs if f.start_addr in self.native_hooks})
++            if nsyms:
++                out.append("/* --native-hook host functions called in this file */")
++                out.extend(f'extern "C" int {sym}(ppu_context* ctx); /* native hook host impl */'
++                           for sym in nsyms)
++                out.append("")
+         if not self.insn_hooks:
+-            return []
++            return out
+         import bisect
+         hook_addrs = sorted(self.insn_hooks)
+         syms: set[str] = set()
+@@ -3786,8 +3938,9 @@ class PPULifter:
+                 if bline.endswith(_HOOK_MARK):
+                     syms.add(bline.strip().split("(", 1)[0])
+         if not syms:
+-            return []
+-        return (["/* --insn-hooks host functions called in this file (declared here, "
++            return out
++        return (out +
++                ["/* --insn-hooks host functions called in this file (declared here, "
+                  "not in the header, so a hook change rebuilds only the files it touches) */"] +
+                 [f'extern "C" void {sym}(ppu_context* ctx, uint32_t addr); /* insn hook host impl */'
+                  for sym in sorted(syms)] + [""])
+@@ -4568,6 +4721,9 @@ def main() -> None:
+                              "instead of its literal .lib.stub trampoline, and "
+                              "split out as its own 0x20-byte function so direct "
+                              "calls to it dispatch to the HLE handler.")
++    parser.add_argument("--native-hook", action="append", default=[], metavar="ADDR=SYMBOL",
++                        help="Repeatable addr=symbol pair: emit `if (symbol(ctx)) return;` at "
++                             "function entry before the lifted body (mirrors spu_lifter.py).")
+     parser.add_argument("--override-funcs", metavar="LIST", default=None,
+                         help="Comma-separated addr=symbol pairs (e.g. "
+                              "0x167AC88=ds_malloc,0x167AC58=ds_free). Each listed "
+@@ -4593,6 +4749,17 @@ def main() -> None:
+                              "again without a new lift.")
+     args = parser.parse_args()
+ 
++    native_hooks: dict[int, str] = {}
++    for pair in args.native_hook:
++        pair = pair.strip()
++        if not pair:
++            continue
++        addr_s, sep, sym = pair.partition("=")
++        if not sep or not sym.strip():
++            parser.error(f"--native-hook {pair!r}: expected ADDR=SYMBOL")
++        native_hooks[int(addr_s, 0)] = sym.strip()
++    if native_hooks:
++        print(f"  native hooks: {len(native_hooks)} function(s) -> host symbols")
+     override_funcs: dict[int, str] = {}
+     if args.override_funcs:
+         for pair in args.override_funcs.split(","):
+@@ -5070,6 +5237,7 @@ def main() -> None:
+     lifter.shadow_stack = args.shadow_stack
+     lifter.hle_stub_nids = hle_stubs
+     lifter.override_funcs = override_funcs
++    lifter.native_hooks = native_hooks
+     lifter.insn_hooks = insn_hooks
+     lifter.function_entries = _func_entries
+     lifter.jump_tables = jt_dispatchers
+diff --git a/tools/test_ppu_vmx_helpers.py b/tools/test_ppu_vmx_helpers.py
+index 161ee8dc..30a6dfce 100644
+--- a/tools/test_ppu_vmx_helpers.py
++++ b/tools/test_ppu_vmx_helpers.py
+@@ -80,6 +80,43 @@ def old_vrsqrtefp(vd, vb):
+     return (f"{{ float b[4],d[4]; ppu_vldf4(&ctx->vr[{vb}],b); "
+             f"for(int i=0;i<4;i++) d[i]=1.0f/sqrtf(b[i]); ppu_vstf4(&ctx->vr[{vd}],d); }}")
+ 
++def old_vmaddfp(vd, va, vb, vc):
++    return (f"{{ float a[4],b[4],c[4],d[4]; ppu_vldf4(&ctx->vr[{va}],a); "
++            f"ppu_vldf4(&ctx->vr[{vb}],b); ppu_vldf4(&ctx->vr[{vc}],c); "
++            f"for(int i=0;i<4;i++) d[i]=a[i]*c[i]+b[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++
++def old_vnmsubfp(vd, va, vb, vc):
++    return (f"{{ float a[4],b[4],c[4],d[4]; ppu_vldf4(&ctx->vr[{va}],a); "
++            f"ppu_vldf4(&ctx->vr[{vb}],b); ppu_vldf4(&ctx->vr[{vc}],c); "
++            f"for(int i=0;i<4;i++) d[i]=b[i]-a[i]*c[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++
++def old_vfbin(op, vd, va, vb):
++    return (f"{{ float a[4],b[4],d[4]; ppu_vldf4(&ctx->vr[{va}],a); ppu_vldf4(&ctx->vr[{vb}],b); "
++            f"for(int i=0;i<4;i++) d[i]=a[i]{op}b[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++
++def old_vrefp(vd, vb):
++    return (f"{{ float b[4],d[4]; ppu_vldf4(&ctx->vr[{vb}],b); "
++            f"for(int i=0;i<4;i++) d[i]=1.0f/b[i]; ppu_vstf4(&ctx->vr[{vd}],d); }}")
++
++def old_vcmp(mn, vd, va, vb):
++    base = mn.rstrip(".")
++    if base == "vcmpequw":
++        load = f"uint32_t a[4],b[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
++        pred = "a[i]==b[i]"
++    else:
++        load = f"float a[4],b[4]; ppu_vldf4(&ctx->vr[{va}],a); ppu_vldf4(&ctx->vr[{vb}],b); "
++        pred = {"vcmpeqfp": "a[i]==b[i]", "vcmpgefp": "a[i]>=b[i]", "vcmpgtfp": "a[i]>b[i]"}[base]
++    body = (f"{{ {load}uint32_t d[4]; int t=0; "
++            f"for(int i=0;i<4;i++){{ int r=({pred}); d[i]=r?~0u:0u; t+=r; }} "
++            f"memcpy(&ctx->vr[{vd}], d, 16);")
++    if mn.endswith("."):
++        body += " uint32_t c6=(t==4?8u:0u)|(t==0?2u:0u); ctx->crf[6]=(uint8_t)c6;"
++    return body + " }"
++
++def old_vshiftw(op, vd, va, vb):
++    return (f"{{ uint32_t a[4],b[4],d[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
++            f"for(int i=0;i<4;i++) d[i]=a[i]{op}(b[i]&31u); ppu_vstu4(&ctx->vr[{vd}],d); }}")
++
+ def old_lvlx(vd, ra, rb):
+     return (f"{{ uint64_t ea = {_xea(ra, rb)}; "
+             f"uint32_t sh = (uint32_t)(ea & 0xF); "
+@@ -110,6 +147,23 @@ def _cases():
+             CASES.append((vx_form(xo, vd, va, vb), mn, old_maxmin(mn, vd, va, vb), "floats", f"ppu_{mn}("))
+     for vd, vb in ((3, 5), (5, 5)):
+         CASES.append((vx_form(330, vd, 0, vb), "vrsqrtefp", old_vrsqrtefp(vd, vb), "floats", "ppu_vrsqrtefp("))
++        CASES.append((vx_form(266, vd, 0, vb), "vrefp", old_vrefp(vd, vb), "floats", "ppu_vrefp("))
++    for vd, va, vb, vc in ((3, 4, 5, 6), (4, 4, 5, 6), (5, 4, 5, 6), (6, 4, 5, 6), (7, 7, 7, 7)):
++        CASES.append((va_form(46, vd, va, vb, vc), "vmaddfp", old_vmaddfp(vd, va, vb, vc), "floats", "ppu_vmaddfp("))
++        CASES.append((va_form(47, vd, va, vb, vc), "vnmsubfp", old_vnmsubfp(vd, va, vb, vc), "floats", "ppu_vnmsubfp("))
++    for mn, xo, op in (("vaddfp", 10, "+"), ("vsubfp", 74, "-")):
++        for vd, va, vb in ((3, 4, 5), (4, 4, 5), (5, 4, 5), (6, 6, 6)):
++            CASES.append((vx_form(xo, vd, va, vb), mn, old_vfbin(op, vd, va, vb), "floats", f"ppu_{mn}("))
++    for mn, xo, kind in (("vcmpequw", 134, "floats"), ("vcmpequw.", (1 << 10) | 134, "floats"),
++                         ("vcmpeqfp", 198, "floats"), ("vcmpeqfp.", (1 << 10) | 198, "floats"),
++                         ("vcmpgefp", 454, "floats"), ("vcmpgefp.", (1 << 10) | 454, "floats"),
++                         ("vcmpgtfp", 710, "floats"), ("vcmpgtfp.", (1 << 10) | 710, "floats")):
++        call = f"ppu_{mn.rstrip('.')}{'_rc' if mn.endswith('.') else ''}("
++        for vd, va, vb in ((3, 4, 5), (4, 4, 5), (6, 6, 6)):
++            CASES.append((vx_form(xo, vd, va, vb), mn, old_vcmp(mn, vd, va, vb), kind, call))
++    for mn, xo, op in (("vslw", 388, "<<"), ("vsrw", 644, ">>")):
++        for vd, va, vb in ((3, 4, 5), (4, 4, 5), (6, 6, 6)):
++            CASES.append((vx_form(xo, vd, va, vb), mn, old_vshiftw(op, vd, va, vb), "bytes", f"ppu_{mn}("))
+     for mn, xo, old, call in (("lvlx", 519, old_lvlx, "ppu_lvlx("), ("lvlxl", 775, old_lvlx, "ppu_lvlx("),
+                               ("lvrx", 551, old_lvrx, "ppu_lvrx(")):
+         for ra, rb in ((0, 4), (3, 4)):   # rA = 0 is the literal 0, not r0

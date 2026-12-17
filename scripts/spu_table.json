@@ -68,6 +68,14 @@
     "0x12500=0x12504:4"
    ],
    "native_hooks": [
+    "0x6178=acv_hook_spu1_flush_rs0",
+    "0x6680=acv_hook_spu1_flush_rs",
+    "0x6E58=acv_hook_spu1_flush_fp",
+    "0x7638=acv_hook_spu1_flush_rs3",
+    "0x7928=acv_hook_spu1_flush_rs2",
+    "0x8128=acv_hook_spu1_flush_tex",
+    "0x8DA8=acv_hook_spu1_flush_vp_rt",
+    "0x9D50=acv_hook_spu1_flush_vp",
     "0xA580=spu_hook_put_wait",
     "0xA6F0=acv_hook_get_wait",
     "0x12F90=acv_hook_jq_push",
@@ -251,6 +259,8 @@
     "0x0B60": "acv_hook_edge_norm_{slot}",
     "0x45E0": "acv_hook_edge_xform_{slot}",
     "0x49C0": "acv_hook_edge_cull_{slot}",
+    "0x5C08": "acv_hook_edge_offset_idx_{slot}",
+    "0x69F0": "acv_hook_edge_decomp_idx_{slot}",
     "0x7388": "acv_hook_edge_decomp_v_{slot}",
     "0x8060": "acv_hook_edge_skin_{slot}"
    },

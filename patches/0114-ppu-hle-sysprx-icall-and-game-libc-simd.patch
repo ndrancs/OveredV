@@ -1,0 +1,956 @@
+diff --git a/runtime/ppu/game_libc.c b/runtime/ppu/game_libc.c
+index 8e42bbbe..62273e52 100644
+--- a/runtime/ppu/game_libc.c
++++ b/runtime/ppu/game_libc.c
+@@ -46,11 +46,85 @@
+ 
+ /* --- Memory and strings ------------------------------------------------- */
+ #define PS3_GL_FN __attribute__((no_builtin))
++#if defined(__SSE2__) || defined(_M_X64)
++#include <emmintrin.h>
++#endif
++
++typedef uint16_t __attribute__((aligned(1))) ps3_gl_u16;
++typedef uint32_t __attribute__((aligned(1))) ps3_gl_u32;
++typedef uint64_t __attribute__((aligned(1))) ps3_gl_u64;
+ 
+ PS3_GL_FN void* memcpy(void* dst, const void* src, size_t n)
+ {
+-    void* d = dst;
+-    __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(n) : : "memory");
++    unsigned char* d = (unsigned char*)dst;
++    const unsigned char* s = (const unsigned char*)src;
++    if (n <= 16) {
++        if (n >= 8) {
++            const uint64_t a = *(const ps3_gl_u64*)s;
++            const uint64_t b = *(const ps3_gl_u64*)(s + n - 8);
++            *(ps3_gl_u64*)d = a;
++            *(ps3_gl_u64*)(d + n - 8) = b;
++        } else if (n >= 4) {
++            const uint32_t a = *(const ps3_gl_u32*)s;
++            const uint32_t b = *(const ps3_gl_u32*)(s + n - 4);
++            *(ps3_gl_u32*)d = a;
++            *(ps3_gl_u32*)(d + n - 4) = b;
++        } else if (n >= 2) {
++            const uint16_t a = *(const ps3_gl_u16*)s;
++            const uint16_t b = *(const ps3_gl_u16*)(s + n - 2);
++            *(ps3_gl_u16*)d = a;
++            *(ps3_gl_u16*)(d + n - 2) = b;
++        } else if (n == 1) {
++            d[0] = s[0];
++        }
++        return dst;
++    }
++#if defined(__SSE2__) || defined(_M_X64)
++    if (n <= 32) {
++        const __m128i a = _mm_loadu_si128((const __m128i*)s);
++        const __m128i b = _mm_loadu_si128((const __m128i*)(s + n - 16));
++        _mm_storeu_si128((__m128i*)d, a);
++        _mm_storeu_si128((__m128i*)(d + n - 16), b);
++        return dst;
++    }
++    if (n <= 64) {
++        const __m128i a0 = _mm_loadu_si128((const __m128i*)(s + 0));
++        const __m128i a1 = _mm_loadu_si128((const __m128i*)(s + 16));
++        const __m128i b0 = _mm_loadu_si128((const __m128i*)(s + n - 32));
++        const __m128i b1 = _mm_loadu_si128((const __m128i*)(s + n - 16));
++        _mm_storeu_si128((__m128i*)(d + 0), a0);
++        _mm_storeu_si128((__m128i*)(d + 16), a1);
++        _mm_storeu_si128((__m128i*)(d + n - 32), b0);
++        _mm_storeu_si128((__m128i*)(d + n - 16), b1);
++        return dst;
++    }
++    if (n <= 256) {
++        size_t i = 0;
++        for (; i + 64 <= n; i += 64) {
++            const __m128i v0 = _mm_loadu_si128((const __m128i*)(s + i + 0));
++            const __m128i v1 = _mm_loadu_si128((const __m128i*)(s + i + 16));
++            const __m128i v2 = _mm_loadu_si128((const __m128i*)(s + i + 32));
++            const __m128i v3 = _mm_loadu_si128((const __m128i*)(s + i + 48));
++            _mm_storeu_si128((__m128i*)(d + i + 0), v0);
++            _mm_storeu_si128((__m128i*)(d + i + 16), v1);
++            _mm_storeu_si128((__m128i*)(d + i + 32), v2);
++            _mm_storeu_si128((__m128i*)(d + i + 48), v3);
++        }
++        if (i < n) {
++            const size_t t = n - 64;
++            const __m128i v0 = _mm_loadu_si128((const __m128i*)(s + t + 0));
++            const __m128i v1 = _mm_loadu_si128((const __m128i*)(s + t + 16));
++            const __m128i v2 = _mm_loadu_si128((const __m128i*)(s + t + 32));
++            const __m128i v3 = _mm_loadu_si128((const __m128i*)(s + t + 48));
++            _mm_storeu_si128((__m128i*)(d + t + 0), v0);
++            _mm_storeu_si128((__m128i*)(d + t + 16), v1);
++            _mm_storeu_si128((__m128i*)(d + t + 32), v2);
++            _mm_storeu_si128((__m128i*)(d + t + 48), v3);
++        }
++        return dst;
++    }
++#endif
++    __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+     return dst;
+ }
+ 
+@@ -59,23 +133,74 @@ PS3_GL_FN void* memmove(void* dst, const void* src, size_t n)
+     unsigned char* d = (unsigned char*)dst;
+     const unsigned char* s = (const unsigned char*)src;
+     if (n == 0 || d == s) return dst;
++    /* Head+tail loads in memcpy(n <= 64) finish before any store; non-overlapping uses memcpy. */
++    if (n <= 64 || ((uintptr_t)d - (uintptr_t)s >= n && (uintptr_t)s - (uintptr_t)d >= n))
++        return memcpy(dst, src, n);
+     if ((uintptr_t)d - (uintptr_t)s >= n) {
+-        /* d below s, or at or past its end: a forward copy never reads a byte
+-         * it has already written. */
++        /* Overlapping with d < s: strict ascending copy never reads overwritten bytes. */
+         __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+-    } else {
+-        /* d inside [s, s + n): backwards, from the last byte. The direction
+-         * flag is clear again before the return, as the ABI requires. */
+-        d += n - 1;
+-        s += n - 1;
+-        __asm__ volatile("std\n\trep movsb\n\tcld" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
++        return dst;
+     }
++    /* d inside [s, s + n): backwards, from the last byte. The direction
++     * flag is clear again before the return, as the ABI requires. */
++    d += n - 1;
++    s += n - 1;
++    __asm__ volatile("std\n\trep movsb\n\tcld" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+     return dst;
+ }
+ 
+ PS3_GL_FN void* memset(void* dst, int c, size_t n)
+ {
+-    void* d = dst;
++    unsigned char* d = (unsigned char*)dst;
++    const uint8_t b = (uint8_t)c;
++    const uint64_t v64 = (uint64_t)b * 0x0101010101010101ULL;
++    if (n <= 16) {
++        if (n >= 8) {
++            *(ps3_gl_u64*)d = v64;
++            *(ps3_gl_u64*)(d + n - 8) = v64;
++        } else if (n >= 4) {
++            *(ps3_gl_u32*)d = (uint32_t)v64;
++            *(ps3_gl_u32*)(d + n - 4) = (uint32_t)v64;
++        } else if (n >= 2) {
++            *(ps3_gl_u16*)d = (uint16_t)v64;
++            *(ps3_gl_u16*)(d + n - 2) = (uint16_t)v64;
++        } else if (n == 1) {
++            d[0] = b;
++        }
++        return dst;
++    }
++#if defined(__SSE2__) || defined(_M_X64)
++    if (n <= 256) {
++        const __m128i v = _mm_set1_epi8((char)b);
++        if (n <= 32) {
++            _mm_storeu_si128((__m128i*)d, v);
++            _mm_storeu_si128((__m128i*)(d + n - 16), v);
++            return dst;
++        }
++        if (n <= 64) {
++            _mm_storeu_si128((__m128i*)(d + 0), v);
++            _mm_storeu_si128((__m128i*)(d + 16), v);
++            _mm_storeu_si128((__m128i*)(d + n - 32), v);
++            _mm_storeu_si128((__m128i*)(d + n - 16), v);
++            return dst;
++        }
++        size_t i = 0;
++        for (; i + 64 <= n; i += 64) {
++            _mm_storeu_si128((__m128i*)(d + i + 0), v);
++            _mm_storeu_si128((__m128i*)(d + i + 16), v);
++            _mm_storeu_si128((__m128i*)(d + i + 32), v);
++            _mm_storeu_si128((__m128i*)(d + i + 48), v);
++        }
++        if (i < n) {
++            const size_t t = n - 64;
++            _mm_storeu_si128((__m128i*)(d + t + 0), v);
++            _mm_storeu_si128((__m128i*)(d + t + 16), v);
++            _mm_storeu_si128((__m128i*)(d + t + 32), v);
++            _mm_storeu_si128((__m128i*)(d + t + 48), v);
++        }
++        return dst;
++    }
++#endif
+     __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
+     return dst;
+ }
+@@ -84,9 +209,25 @@ PS3_GL_FN int memcmp(const void* a, const void* b, size_t n)
+ {
+     const unsigned char* p = (const unsigned char*)a;
+     const unsigned char* q = (const unsigned char*)b;
++#if defined(__SSE2__) || defined(_M_X64)
++    size_t i = 0;
++    for (; i + 16 <= n; i += 16) {
++        const __m128i va = _mm_loadu_si128((const __m128i*)(p + i));
++        const __m128i vb = _mm_loadu_si128((const __m128i*)(q + i));
++        const unsigned eq = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb));
++        if (eq != 0xFFFFu) {
++            const unsigned k = (unsigned)__builtin_ctz((~eq) & 0xFFFFu);
++            return p[i + k] < q[i + k] ? -1 : 1;
++        }
++    }
++    for (; i < n; i++)
++        if (p[i] != q[i]) return p[i] < q[i] ? -1 : 1;
++    return 0;
++#else
+     for (size_t i = 0; i < n; i++)
+         if (p[i] != q[i]) return p[i] < q[i] ? -1 : 1;
+     return 0;
++#endif
+ }
+ 
+ PS3_GL_FN size_t strlen(const char* s)
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 145c3e1f..a74991e9 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -63,6 +63,7 @@ static int            g_hle_inited = 0;
+ #define HLE_NID_HASH_BITS 13
+ static uint64_t g_hle_nid_hash[1u << HLE_NID_HASH_BITS];
+ static volatile long g_hle_reg_lock = 0;
++static volatile uint32_t g_hle_reg_gen = 1;
+ 
+ static void hle_reg_lock(void)   { while (__atomic_exchange_n(&g_hle_reg_lock, 1, __ATOMIC_ACQUIRE)) { } }
+ static void hle_reg_unlock(void) { __atomic_store_n(&g_hle_reg_lock, 0, __ATOMIC_RELEASE); }
+@@ -104,8 +105,10 @@ extern "C" void ps3_hle_register(uint32_t nid, const char* name, void* handler)
+ {
+     hle_reg_lock();
+     if (!g_hle_inited) { ps3_nid_table_init(&g_hle_nids, g_hle_storage, HLE_NID_CAP); g_hle_inited = 1; }
+-    if (ps3_nid_table_add(&g_hle_nids, nid, name, handler) == 0)
++    if (ps3_nid_table_add(&g_hle_nids, nid, name, handler) == 0) {
+         hle_hash_add(g_hle_nid_hash, HLE_NID_HASH_BITS, nid, g_hle_nids.count - 1);
++        __atomic_fetch_add(&g_hle_reg_gen, 1u, __ATOMIC_RELEASE);
++    }
+     hle_reg_unlock();
+ }
+ 
+@@ -129,6 +132,7 @@ extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn
+         g_ctx[g_ctx_count].name = name ? name : "?";   /* named in the milestone log */
+         hle_hash_add(g_ctx_hash, HLE_CTX_HASH_BITS, nid, g_ctx_count);
+         g_ctx_count++;
++        __atomic_fetch_add(&g_hle_reg_gen, 1u, __ATOMIC_RELEASE);
+     }
+     hle_reg_unlock();
+ }
+@@ -190,6 +194,44 @@ extern "C" const char* g_hle_inflight[PS3_HLE_INFLIGHT_MAX] = { nullptr };
+  * HLE stub. prx_resolve_export returns 0 when no PRX exports the NID, so this is
+  * a no-op when no PRX is loaded. */
+ extern "C" uint32_t prx_resolve_export(uint32_t nid);
++extern "C" uint32_t prx_export_registry_count(void);
++extern "C" uint8_t* vm_base;
++#ifdef PS3_GAME_SPLIT
++extern "C" int*           ps3_split_coh_armed;
++extern "C" unsigned char* ps3_split_coh_bitmap;
++static inline int hle_coh_reserved(uint32_t a)
++{
++    if (!*(volatile int*)ps3_split_coh_armed) return 0;
++    const uint32_t l = a >> 7;
++    return (ps3_split_coh_bitmap[l >> 3] >> (l & 7)) & 1u;
++}
++#else
++extern "C" int spu_coh_is_reserved(uint32_t addr);
++static inline int hle_coh_reserved(uint32_t a) { return spu_coh_is_reserved(a); }
++#endif
++static inline void hle_write64_fast(uint64_t addr, uint64_t val)
++{
++    const uint32_t ea = (uint32_t)addr;
++    if (__builtin_expect(vm_base != nullptr && ea >= 0x10000u && ea < 0xE0000000u &&
++                         !hle_coh_reserved(ea), 1)) {
++        const uint64_t be = __builtin_bswap64(val);
++        memcpy(vm_base + ea, &be, 8);
++        return;
++    }
++    vm_write64(addr, val);
++}
++static inline uint64_t hle_read64_acq(uint32_t ea)
++{
++    uint64_t raw;
++    __atomic_load((const uint64_t*)(vm_base + ea), &raw, __ATOMIC_ACQUIRE);
++    return __builtin_bswap64(raw);
++}
++static inline uint32_t hle_read32_fast(uint32_t ea)
++{
++    uint32_t raw;
++    memcpy(&raw, vm_base + ea, 4);
++    return __builtin_bswap32(raw);
++}
+ extern "C" void     ps3_indirect_call(ppu_context* ctx);
+ extern "C" uint32_t vm_read32(uint64_t a);
+ extern "C" void     vm_write32(uint64_t a, uint32_t v);
+@@ -381,7 +423,252 @@ static void hle_lr_seen(uint32_t nid, const char* name, ppu_context* ctx)
+     }
+ }
+ 
++/* Lean HLE fast-path dispatch (mirrors ps3_indirect_call lean/full split).
++ * Avoids 15+ diagnostic checks, duplicate TOC spills, variadic ps3_msf calls,
++ * 3-table hash probes, and cross-core g_last_hle/g_hle_inflight false sharing
++ * on the hot steady-state path. Any diagnostic env var or waits/trace arming
++ * routes through ps3_hle_call_full() with identical semantics. */
++#if defined(_MSC_VER) && !defined(__clang__)
++#define HLE_NOINLINE __declspec(noinline)
++#else
++#define HLE_NOINLINE __attribute__((noinline))
++#endif
++
++static int      g_hle_diag = 1;
++static unsigned g_hle_diag_gen = ~0u;
++static int      g_hle_lean = 0;
++static int      g_hle_jq_sync_fast = 1;
++static int      g_hle_lle_only_n = -1;
++static uint32_t g_hle_lle_only[64];
++
++static HLE_NOINLINE int hle_diag_load(void)
++{
++    static const char* const names[] = {
++        "HLE_BT_EVERY", "HLE_BT_NID", "HLE_TRACE_AFTER", "YDKJ_TUNERFIX",
++        "PS3_HLE_TRACE", "PS3_HLE_ARGS", "PS3_EXIT_CHAIN", "FLOW_NOSPILL",
++        "HLE_FIRST", "EXIT_ON_HLE", "HLE_LR", "SPURS_TRACE", "YDKJ_FORCE_HLE",
++        "YDKJ_FORCEATTR", "YDKJ_GUESTINIT", "YDKJ_EVFLAG_DIR", "YDKJ_EVFLAG_INIT",
++        "YDKJ_CRI_CREATE_OK", "YDKJ_NO_REENTRY_ISO", "FLOW_SPURSKERNEL",
++        "PS3_HLE_PTRCHECK", "PS3_MILESTONE_OUT", "PPU_WWATCH", "PPU_WVAL",
++        "PS3_NULL_SWEEP",
++    };
++    const unsigned gen = ps3_env_gen;
++    int d = 0;
++    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
++        const char* e = getenv(names[i]);
++        if (e && *e && strcmp(e, "0") != 0) d = 1;
++    }
++    if (ps3_env_int("PS3_HLE_HASH", 1) == 0) d = 1;
++    int n = 0;
++    const char* lo = getenv("LIBSRE_LLE_ONLY");
++    for (const char* q = lo; q && *q && n < 64; ) {
++        char* end;
++        const unsigned long v = strtoul(q, &end, 16);
++        if (end == q) { q++; continue; }
++        g_hle_lle_only[n++] = (uint32_t)v;
++        q = end;
++    }
++    __atomic_store_n(&g_hle_lle_only_n, n, __ATOMIC_RELEASE);
++    g_hle_lean = ps3_env_int("PS3_HLE_FULL", 0) ? 0 : 1;
++    g_hle_jq_sync_fast = ps3_env_int("PS3_JQ_SYNC_FAST", 1) ? 1 : 0;
++    g_hle_diag = d;
++    g_hle_diag_gen = gen;
++    return d;
++}
++
++static uint32_t hle_prx_resolve_lean(uint32_t nid)
++{
++    uint32_t opd = prx_resolve_export(nid);
++    if (!opd) return 0;
++    const int only_n = __atomic_load_n(&g_hle_lle_only_n, __ATOMIC_ACQUIRE);
++    if (only_n > 0) {
++        for (int i = 0; i < only_n; i++)
++            if (g_hle_lle_only[i] == nid) return opd;
++        return 0;
++    }
++    return opd;
++}
++
++enum { HLE_D_EMPTY = 0, HLE_D_CTX = 1, HLE_D_GEN = 2, HLE_D_PRX = 3 };
++struct HleFastSlot {
++    uint32_t nid;
++    uint8_t  kind;
++    uint8_t  leaf;   /* guaranteed non-blocking (or sets inflight on wait); skip global inflight write */
++    uint16_t pad;
++    union {
++        hle_ctx_fn  ctx_fn;
++        hle_generic gen_fn;
++        uint32_t    prx_opd;
++    };
++    const char* name;
++};
++#define HLE_TLS_BITS 8
++#define HLE_TLS_N    (1u << HLE_TLS_BITS)
++
++static inline int hle_is_leaf_nid(uint32_t nid, const char* name)
++{
++    if (nid == 0x1573DC3Fu || /* sys_lwmutex_lock (sets inflight only when blocking) */
++        nid == 0x1BC200F4u || /* sys_lwmutex_unlock */
++        nid == 0x5D9A7034u || /* cellFiberPpuSelf */
++        nid == 0xF80196C1u || /* cellGcmGetLabelAddress */
++        nid == 0x99D397ACu || /* cellGcmGetReport */
++        nid == 0x8461E528u)   /* sys_time_get_system_time */
++        return 1;
++    if (name && (strcmp(name, "sys_lwmutex_trylock") == 0 ||
++                 strcmp(name, "sys_ppu_thread_get_id") == 0))
++        return 1;
++    return 0;
++}
++
++extern "C" void ppu_dump_guest_stack(ppu_context*, const char*);
++extern "C" void ppu_dump_bctrl_ring(uint32_t, const char*);
++extern "C" void ppu_guest_callstack(const char*);
++extern "C" uint64_t vm_read64(uint64_t a);
++
++static HLE_NOINLINE void ps3_hle_call_full(uint32_t nid, ppu_context* ctx);
++
+ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
++{
++    if (__builtin_expect((g_hle_diag_gen == ps3_env_gen ? g_hle_diag : hle_diag_load()) == 0 &&
++                         g_hle_lean && ctx != nullptr, 1)) {
++        /* Special NIDs with custom ABI/diagnostics always take the full path. */
++        if (__builtin_expect(nid != 0xE6F2C1E7u && nid != 0xEFEB2679u &&
++                             nid != 0xD0B1D189u && nid != 0xDC09357Eu &&
++                             nid != 0xACFC8DBCu, 1)) {
++            const uint64_t prof_t0 = __builtin_expect((g_waits_armed | g_trace_armed) != 0, 0)
++                                   ? ppu_waits_now() : 0ull;
++            const uint32_t prof_obj = (uint32_t)ctx->gpr[3];
++            if (ppu_gcm_pump) ppu_gcm_pump();
++            ppu_prof_stamp(ctx, __builtin_return_address(0));
++
++            static PPU_THREAD_LOCAL HleFastSlot t_cache[HLE_TLS_N];
++            static PPU_THREAD_LOCAL uint32_t    t_gen = 0;
++            static PPU_THREAD_LOCAL uint32_t    t_jq_eagain_port = 0;
++            static PPU_THREAD_LOCAL uint32_t    t_jq_eagain_run  = 0;
++
++            const uint32_t cur_gen = (__atomic_load_n(&g_hle_reg_gen, __ATOMIC_ACQUIRE) ^
++                                      (prx_export_registry_count() << 16) ^
++                                      (ps3_env_gen << 8)) | 1u;
++            if (__builtin_expect(t_gen != cur_gen, 0)) {
++                memset(t_cache, 0, sizeof t_cache);
++                t_gen = cur_gen;
++            }
++
++            HleFastSlot* sl = &t_cache[(nid * 0x9E3779B1u) >> (32 - HLE_TLS_BITS)];
++            if (__builtin_expect(sl->nid != nid || sl->kind == HLE_D_EMPTY, 0)) {
++                uint32_t opd = hle_prx_resolve_lean(nid);
++                if (opd) {
++                    sl->nid = nid; sl->kind = HLE_D_PRX; sl->leaf = 0;
++                    sl->prx_opd = opd; sl->name = nullptr;
++                } else {
++                    const int ci = hle_ctx_find(nid);
++                    if (ci >= 0) {
++                        sl->nid = nid; sl->kind = HLE_D_CTX;
++                        sl->ctx_fn = g_ctx[ci].fn; sl->name = g_ctx[ci].name;
++                        sl->leaf = (uint8_t)hle_is_leaf_nid(nid, sl->name);
++                    } else {
++                        ps3_nid_entry* e = hle_nid_find(nid);
++                        if (e && e->handler) {
++                            sl->nid = nid; sl->kind = HLE_D_GEN;
++                            sl->gen_fn = (hle_generic)e->handler; sl->name = e->name;
++                            sl->leaf = (uint8_t)hle_is_leaf_nid(nid, sl->name);
++                        } else {
++                            ps3_hle_call_full(nid, ctx);
++                            return;
++                        }
++                    }
++                }
++            }
++
++            const uint64_t toc = ctx->gpr[2];
++            const uint64_t sp  = ctx->gpr[1];
++
++            /* Fast read-only EAGAIN check for cellSpursJobQueuePort2Sync (0xFACB3CED)
++             * when called with non-blocking flag (flags == 4) on a loaded libspurs_jq.
++             * Avoids ~40k/s ldarx/stdcx64 SPU lock-line kills + cellFiberPpuSelf calls
++             * when jobs are still in flight (exact semantics verified vs libspurs_jq 0x302045D8). */
++            if (__builtin_expect(nid == 0xFACB3CEDu && sl->kind == HLE_D_PRX &&
++                                 g_hle_jq_sync_fast && (uint32_t)ctx->gpr[4] == 4u, 0)) {
++                const uint32_t port = (uint32_t)ctx->gpr[3];
++                if (vm_base && port >= 0x10000u && port < 0xE0000000u && (port & 0x7Fu) == 0u) {
++                    const uint64_t w10 = hle_read64_acq(port + 0x10u);
++                    const uint8_t  lck = (uint8_t)(w10 >> 24);
++                    const uint32_t req = (uint32_t)(w10 >> 32);
++                    if (lck == 0u && req <= 0x0FFFFFFFu) {
++                        const uint64_t w00 = hle_read64_acq(port);
++                        if ((int64_t)w00 >= 0) {
++                            const int32_t avail = (int32_t)((int64_t)(w00 << 3) >> 35);
++                            if (avail - (int32_t)req < 0) {
++                                hle_write64_fast(sp + 0x28, toc);
++                                ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80410A01u;
++                                if (t_jq_eagain_port == port) {
++                                    if (++t_jq_eagain_run >= 8u) {
++                                        for (int k = 0; k < 8; k++) YieldProcessor();
++                                    }
++                                } else {
++                                    t_jq_eagain_port = port;
++                                    t_jq_eagain_run = 1u;
++                                }
++                                if (__builtin_expect(prof_t0 != 0ull, 0)) {
++                                    const uint64_t t1 = ppu_waits_now();
++                                    const unsigned tid = (unsigned)ctx->thread_id;
++                                    if (g_waits_armed) ppu_waits_add(tid, 1, nid, prof_obj, nullptr, t1 - prof_t0);
++                                    if (g_trace_armed) ppu_trace_add(tid, 1, nid, prof_obj, nullptr, prof_t0, t1);
++                                }
++                                return;
++                            }
++                        }
++                    }
++                    t_jq_eagain_run = 0u;
++                }
++            }
++
++            if (sl->kind == HLE_D_CTX) {
++                unsigned t = (unsigned)ctx->thread_id;
++                const int set_if = (!sl->leaf && t < PS3_HLE_INFLIGHT_MAX);
++                if (set_if) g_hle_inflight[t] = sl->name;
++                sl->ctx_fn(ctx);
++                if (set_if) g_hle_inflight[t] = nullptr;
++                ctx->gpr[2] = toc;
++                hle_write64_fast(sp + 0x28, toc);
++            } else if (sl->kind == HLE_D_GEN) {
++                unsigned t = (unsigned)ctx->thread_id;
++                const int set_if = (!sl->leaf && t < PS3_HLE_INFLIGHT_MAX);
++                if (set_if) g_hle_inflight[t] = sl->name;
++                ctx->gpr[3] = sl->gen_fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
++                                         ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
++                if (set_if) g_hle_inflight[t] = nullptr;
++                ctx->gpr[2] = toc;
++                hle_write64_fast(sp + 0x28, toc);
++            } else {
++                /* HLE_D_PRX: real loaded system PRX with reentry stack isolation. */
++                const uint32_t opd = sl->prx_opd;
++                const uint32_t code = (vm_base && opd >= 0x10000u && opd < 0xE0000000u)
++                                    ? hle_read32_fast(opd) : vm_read32(opd);
++                const uint32_t ptoc = (vm_base && opd >= 0x10000u && opd < 0xE0000000u)
++                                    ? hle_read32_fast(opd + 4u) : vm_read32(opd + 4u);
++                hle_write64_fast(sp + 0x28, toc);
++                ctx->gpr[2] = ptoc;
++                ctx->ctr    = code;
++                ctx->gpr[1] = (sp - 0x1000u) & ~0xFull;
++                ps3_indirect_call(ctx);
++                ctx->gpr[1] = sp;
++                ctx->gpr[2] = toc;
++                hle_write64_fast(sp + 0x28, toc);
++            }
++            if (__builtin_expect(prof_t0 != 0ull, 0)) {
++                const uint64_t t1 = ppu_waits_now();
++                const unsigned tid = (unsigned)ctx->thread_id;
++                if (g_waits_armed) ppu_waits_add(tid, 1, nid, prof_obj, sl->name, t1 - prof_t0);
++                if (g_trace_armed) ppu_trace_add(tid, 1, nid, prof_obj, sl->name, prof_t0, t1);
++            }
++            return;
++        }
++    }
++    ps3_hle_call_full(nid, ctx);
++}
++
++static HLE_NOINLINE void ps3_hle_call_full(uint32_t nid, ppu_context* ctx)
+ {
+     /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
+      * call it makes. WAITBT_EVERY only samples threads that are blocking on an
+@@ -395,7 +682,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+           static unsigned n[8] = {0};
+           unsigned t = (unsigned)ctx->thread_id & 7;
+           if ((n[t]++ % (unsigned)every) == 0) {
+-              extern void ppu_dump_guest_stack(ppu_context*, const char*);
+               char tag[64];
+               /* Print the REAL thread id, not the ring index: tid&7 collides
+                * (1, 9 and 17 all land on slot 1) and a stack from a CRI worker
+@@ -404,8 +690,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+               snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
+                        (unsigned long long)ctx->thread_id, nid);
+               ppu_dump_guest_stack(ctx, tag);
+-              { extern void ppu_dump_bctrl_ring(uint32_t, const char*);
+-                ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag); }
++              ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag);
+           }
+       } }
+ 
+@@ -417,7 +702,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                                    bt_nid = e ? (uint32_t)strtoul(e, 0, 16) : 0; }
+       if (bt_nid && nid == bt_nid && ctx && bt_n < 4) {
+           bt_n++;
+-          extern void ppu_dump_guest_stack(ppu_context*, const char*);
+           char tag[64];
+           snprintf(tag, sizeof tag, "nid=0x%08X tid=%llu r3=0x%08X", nid,
+                    (unsigned long long)ctx->thread_id, (uint32_t)ctx->gpr[3]);
+@@ -705,7 +989,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                * (nid 0x87630976) STATs unless struct+0xC==0xFF & +0xE in{1,3}; 0x30015AA4
+                * (0x22AAB31D) validates the same struct. Show what our recomp left there. */
+               if (st && (nid==0x87630976u || nid==0x22AAB31Du)) {
+-                  extern void ppu_guest_callstack(const char*);
+                   ppu_guest_callstack(nid==0x87630976u?"CREATE-nid":"INIT-nid");
+                   extern uint8_t* vm_base; uint32_t s3=(uint32_t)ctx->gpr[3];
+                   #define _RW(o) ((vm_base[s3+(o)]<<24)|(vm_base[s3+(o)+1]<<16)|(vm_base[s3+(o)+2]<<8)|vm_base[s3+(o)+3])
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 0c3689e0..74dc1bd7 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -2382,6 +2382,7 @@ typedef void (*ppu_fn)(ppu_context*);
+ typedef struct { uint32_t addr; ppu_fn fn; } ppu_fn_slot;
+ static ppu_fn_slot g_fslot[PPU_HASH_SIZE];
+ static uint32_t g_fn_count = 0;
++static volatile uint32_t g_fn_reg_gen = 1;
+ static inline uint32_t ppu_fn_home(uint32_t a) { return (a * 2654435761u) >> (32 - PPU_HASH_BITS); }
+ 
+ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
+@@ -2392,8 +2393,8 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
+      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
+     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
+         ppu_fn_slot* s = &g_fslot[i];
+-        if (s->fn == nullptr) { s->addr = a; s->fn = fn; g_fn_count++; return; }
+-        if (s->addr == a) { s->fn = fn; return; }   /* overwrite */
++        if (s->fn == nullptr) { s->addr = a; s->fn = fn; g_fn_count++; __atomic_fetch_add(&g_fn_reg_gen, 1u, __ATOMIC_RELEASE); return; }
++        if (s->addr == a) { s->fn = fn; __atomic_fetch_add(&g_fn_reg_gen, 1u, __ATOMIC_RELEASE); return; }   /* overwrite */
+         i = (i + 1) & PPU_HASH_MASK;
+     }
+     static int warned = 0;
+@@ -2810,16 +2811,21 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+  * lifted function: the recursion depth, the call and the tail-call
+  * trampolines it leaves behind. */
+ static PPU_THREAD_LOCAL int s_icall_depth = 0;
+-static inline void icall_run(ppu_context* ctx, uint32_t addr, ppu_fn fn)
++static VM_HOOK_BODY void icall_drain_trampolines(ppu_context* ctx)
+ {
+-    (void)addr;
+-    s_icall_depth++;
+-    fn(ctx);
+     while (g_trampoline_fn) {
+         void (*tf)(void*) = g_trampoline_fn;
+         g_trampoline_fn = 0;
+         tf(ctx);
+     }
++}
++static inline void icall_run(ppu_context* ctx, uint32_t addr, ppu_fn fn)
++{
++    (void)addr;
++    s_icall_depth++;
++    fn(ctx);
++    if (__builtin_expect(g_trampoline_fn != nullptr, 0))
++        icall_drain_trampolines(ctx);
+     s_icall_depth--;
+ }
+ 
+@@ -2832,7 +2838,7 @@ static int g_icall_diag = 1;
+ static unsigned g_icall_diag_gen = ~0u;
+ /* PPU_ICALL_FULL=1 (live): every call through ps3_indirect_call_full, whose
+  * frame the fast path used to pay (an A/B of the split below). */
+-static int g_icall_lean = 0;
++static int g_icall_fast = 0;
+ static VM_HOOK_BODY int icall_diag_load(void)
+ {
+     static const char* const names[] = {
+@@ -2845,10 +2851,11 @@ static VM_HOOK_BODY int icall_diag_load(void)
+     int d = 0;
+     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+         if (getenv(names[i])) d = 1;
+-    g_icall_lean = getenv("PPU_ICALL_FULL") ? 0 : 1;
++    const int lean = getenv("PPU_ICALL_FULL") ? 0 : 1;
+     g_icall_diag = d;
++    g_icall_fast = (!d && lean) ? 1 : 0;
+     g_icall_diag_gen = gen;
+-    return d;
++    return g_icall_fast;
+ }
+ 
+ /* Everything but the fast path, out of line. In one function with it, the
+@@ -2857,7 +2864,8 @@ static VM_HOOK_BODY int icall_diag_load(void)
+  * Demon's Souls' HighGraphics, which makes most of the calls. */
+ static VM_HOOK_BODY void ps3_indirect_call_full(ppu_context* ctx)
+ {
+-    if ((g_icall_diag_gen == ps3_env_gen ? g_icall_diag : icall_diag_load()) == 0) {
++    if (g_icall_diag_gen != ps3_env_gen) (void)icall_diag_load();
++    if (g_icall_diag == 0) {
+         const uint32_t addr = (uint32_t)ctx->ctr;
+         const ppu_fn fn = addr ? ppu_lookup(addr) : nullptr;
+         if (fn && s_icall_depth <= 4000) {
+@@ -2891,15 +2899,55 @@ static VM_HOOK_BODY void ps3_indirect_call_full(ppu_context* ctx)
+     }
+ }
+ 
++#define ICALL_TLS_BITS 8
++#define ICALL_TLS_N    (1u << ICALL_TLS_BITS)
++struct alignas(32) icall_tls_set { uint32_t a0, a1; ppu_fn f0, f1; };
++static PPU_THREAD_LOCAL icall_tls_set t_icache[ICALL_TLS_N];
++static PPU_THREAD_LOCAL uint32_t      t_icache_gen = 0;
++
++static VM_HOOK_BODY ppu_fn icall_cache_miss(uint32_t addr, uint32_t gen, uint32_t h)
++{
++    ppu_fn fn = ppu_lookup(addr);
++    if (fn) {
++        if (__builtin_expect(t_icache_gen != gen, 0)) {
++            memset(t_icache, 0, sizeof t_icache);
++            t_icache_gen = gen;
++        }
++        icall_tls_set* s = &t_icache[h];
++        s->a1 = s->a0; s->f1 = s->f0;
++        s->a0 = addr;  s->f0 = fn;
++    }
++    return fn;
++}
++
+ extern "C" void ps3_indirect_call(ppu_context* ctx)
+ {
+-    if ((g_icall_diag_gen == ps3_env_gen ? g_icall_diag : icall_diag_load()) == 0 && g_icall_lean) {
++    const int fast = __builtin_expect(g_icall_diag_gen == ps3_env_gen, 1) ? g_icall_fast : icall_diag_load();
++    if (__builtin_expect(fast != 0, 1)) {
+         const uint32_t addr = (uint32_t)ctx->ctr;
+-        const ppu_fn fn = addr ? ppu_lookup(addr) : nullptr;
+-        if (fn && s_icall_depth <= 4000) {
+-            g_active_ctx = ctx;
+-            icall_run(ctx, addr, fn);
+-            return;
++        if (__builtin_expect(addr != 0 && s_icall_depth <= 4000, 1)) {
++            /* Compact 8 KB (256 sets x 2 ways, 32B-aligned) branchless L1D-friendly TLS cache:
++             * keeps L1D footprint at 25% of 32 KB and eliminates 50/50 way-0/way-1 mispredicts. */
++            const uint32_t gen = __atomic_load_n(&g_fn_reg_gen, __ATOMIC_ACQUIRE);
++            const uint32_t h = ((addr >> 2) * 2654435761u) >> (32 - ICALL_TLS_BITS);
++            ppu_fn fn = nullptr;
++            if (__builtin_expect(t_icache_gen == gen, 1)) {
++                const icall_tls_set* s = &t_icache[h];
++                /* Load both ways unconditionally from the single 32B-aligned set
++                 * so Clang emits cmove with zero way-0/way-1 branch mispredicts. */
++                const ppu_fn f0 = s->f0;
++                const ppu_fn f1 = s->f1;
++                const uint32_t a0 = s->a0;
++                const uint32_t a1 = s->a1;
++                fn = (a0 == addr) ? f0 : ((a1 == addr) ? f1 : nullptr);
++            }
++            if (__builtin_expect(fn == nullptr, 0))
++                fn = icall_cache_miss(addr, gen, h);
++            if (__builtin_expect(fn != nullptr, 1)) {
++                g_active_ctx = ctx;
++                icall_run(ctx, addr, fn);
++                return;
++            }
+         }
+     }
+     ps3_indirect_call_full(ctx);
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 739c4dd1..e55c1b9c 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -29,6 +29,40 @@ extern "C" uint32_t vm_read32(uint64_t a);
+ extern "C" uint64_t vm_read64(uint64_t a);
+ extern "C" void     vm_write32(uint64_t a, uint32_t v);
+ extern "C" void     vm_write64(uint64_t a, uint64_t v);
++extern "C" uint32_t g_ww_lo;
++extern "C" const char* g_hle_inflight[];
++#ifdef PS3_GAME_SPLIT
++extern "C" int*           ps3_split_coh_armed;
++extern "C" unsigned char* ps3_split_coh_bitmap;
++static inline int lwm_coh_reserved(uint32_t a)
++{
++    if (!*(volatile int*)ps3_split_coh_armed) return 0;
++    const uint32_t l = a >> 7;
++    return (ps3_split_coh_bitmap[l >> 3] >> (l & 7)) & 1u;
++}
++#else
++extern "C" int spu_coh_is_reserved(uint32_t addr);
++static inline int lwm_coh_reserved(uint32_t a) { return spu_coh_is_reserved(a); }
++#endif
++static inline uint32_t lwm_rd32(uint32_t ea)
++{
++    if (__builtin_expect(vm_base != nullptr && ea >= 0x10000u && ea < 0xE0000000u, 1)) {
++        uint32_t v;
++        memcpy(&v, vm_base + ea, 4);
++        return __builtin_bswap32(v);
++    }
++    return vm_read32(ea);
++}
++static inline void lwm_wr32(uint32_t ea, uint32_t v)
++{
++    if (__builtin_expect(vm_base != nullptr && ea >= 0x10000u && ea < 0xE0000000u &&
++                         !g_ww_lo && !lwm_coh_reserved(ea), 1)) {
++        const uint32_t be = __builtin_bswap32(v);
++        memcpy(vm_base + ea, &be, 4);
++        return;
++    }
++    vm_write32(ea, v);
++}
+ 
+ /* Simple bump allocator for TLS areas, in a free vm region below the stack. */
+ static uint32_t s_tls_next = 0x0E000000u;
+@@ -156,10 +190,20 @@ static void sys_lwmutex_create(ppu_context* ctx)
+ static struct LwmSlot { volatile long addr;
+     volatile long cnt;               /* 1 free, 0 taken */
+     volatile long waiters;           /* lockers asleep on cv, or about to be */
+-    SRWLOCK lk; CONDITION_VARIABLE cv;
++    SRWLOCK lk; CONDITION_VARIABLE cv; } g_lwm[LWM_HASH];
++static struct LwmTrace {
+     volatile long holder; volatile long long acq_us; volatile long long acq_fences;
+-    volatile unsigned long long acq_cpu_us; } g_lwm[LWM_HASH];
+-static inline int lwm_try(LwmSlot* s) { return InterlockedCompareExchange(&s->cnt, 0, 1) == 1; }
++    volatile unsigned long long acq_cpu_us; } g_lwm_trace[LWM_HASH];
++static inline LwmTrace* lwm_trace_for(const LwmSlot* s) { return s ? &g_lwm_trace[s - g_lwm] : nullptr; }
++static inline int lwm_try(LwmSlot* s)
++{
++#ifdef _MSC_VER
++    return InterlockedCompareExchange(&s->cnt, 0, 1) == 1;
++#else
++    long expect = 1;
++    return __atomic_compare_exchange_n(&s->cnt, &expect, 0, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
++#endif
++}
+ /* Take the count, waiting up to ms (INFINITE: forever). 1 if taken. */
+ static int lwm_wait(LwmSlot* s, DWORD ms)
+ {
+@@ -226,7 +270,7 @@ static struct LwmSlot* lwm_find(uint32_t addr){
+         if(cur==0) return nullptr; }
+     return nullptr;
+ }
+-static LwmSlot* lwm_slot(uint32_t addr)
++static LwmSlot* lwm_slot_slow(uint32_t addr)
+ {
+     if (!addr) return nullptr;
+     uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
+@@ -251,6 +295,18 @@ static LwmSlot* lwm_slot(uint32_t addr)
+     }
+     return nullptr;   /* table full (raise LWM_HASH) */
+ }
++/* L1-resident per-thread cache of recently touched lwmutex slots (entries never move/free). */
++static inline LwmSlot* lwm_slot(uint32_t addr)
++{
++    if (!addr) return nullptr;
++    static PPU_THREAD_LOCAL uint32_t t_addr[16];
++    static PPU_THREAD_LOCAL LwmSlot* t_slot[16];
++    const uint32_t h = (addr * 2654435761u) >> 28;
++    if (__builtin_expect(t_addr[h] == addr, 1)) return t_slot[h];
++    LwmSlot* s = lwm_slot_slow(addr);
++    if (s) { t_addr[h] = addr; t_slot[h] = s; }
++    return s;
++}
+ /* Contention-probe window flag: 0 by default (prints stay bounded). A title's
+  * diagnostic code may set it around a suspect wait to uncap the [LWM-BLOCK]
+  * logging during that window only (park hunts: gate on state, not counts). */
+@@ -259,22 +315,20 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+ {
+     uint32_t lwm = (uint32_t)ctx->gpr[3];
+     uint32_t self = LWM_SELF(ctx);
+-    /* lv2 ABI: r4 = timeout in microseconds, 0 = infinite. The real kernel
+-     * returns ETIMEDOUT (0x8001000B) when the wait expires; games rely on that
+-     * (e.g. LBP's resource loader locks with a 2s timeout in a retry loop so a
+-     * contended lock yields to other threads instead of hard-blocking). We had
+-     * been ignoring r4 and always waiting INFINITE, which defeats that pattern. */
+     uint64_t timeout_us = ctx->gpr[4];
+     LwmSlot* s = lwm_slot(lwm);
+-    if (s) {
++    if (__builtin_expect(s != nullptr, 1)) {
+         /* Recursive re-lock by the current holder: bump the count, no wait.
+          * Only the holder ever stamps owner=self, so this check is race-free. */
+-        if (vm_read32(lwm + LWM_OWNER) == self && vm_read32(lwm + LWM_RECUR) > 0) {
+-            vm_write32(lwm + LWM_RECUR, vm_read32(lwm + LWM_RECUR) + 1);
+-            ctx->gpr[3] = 0;
+-            return;
++        if (__builtin_expect(lwm_rd32(lwm + LWM_OWNER) == self, 0)) {
++            uint32_t rc = lwm_rd32(lwm + LWM_RECUR);
++            if (rc > 0) {
++                lwm_wr32(lwm + LWM_RECUR, rc + 1);
++                ctx->gpr[3] = 0;
++                return;
++            }
+         }
+-        if (!lwm_try(s)) {
++        if (__builtin_expect(!lwm_try(s), 0)) {
+             /* Contended: log who we're stuck behind (owner stamped at acquire),
+              * then block. Bounded diagnostics for park hunts; uncapped while the
+              * probe window is open (g_nd_inpump). */
+@@ -282,14 +336,19 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+             if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
+                 (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR),
+                 (unsigned long long)timeout_us);
+-            if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm);
+-                long h = sl ? sl->holder : 0; long long held = (sl && h) ? (lwm_now_us() - sl->acq_us) : 0;
++            if (lwm_trace()) { LwmTrace* tr = lwm_trace_for(s);
++                long h = tr ? tr->holder : 0; long long held = (tr && h) ? (lwm_now_us() - tr->acq_us) : 0;
+                 fprintf(stderr, "[LWM-CONVOY] tid=%llu BLOCKs lwm=0x%08X -> held-by-tid=%ld for %lldus (guest-owner=%u)\n",
+                     (unsigned long long)ctx->thread_id, lwm, h, held, vm_read32(lwm + LWM_OWNER)); fflush(stderr); }
+             long long _blk_start = lwm_trace() ? lwm_now_us() : 0;
+             DWORD ms = INFINITE;
+             if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
+-            if (!lwm_wait(s, ms)) {             /* honor the timeout: ETIMEDOUT, no acquire */
++            unsigned tid = (unsigned)ctx->thread_id;
++            const char* prev_if = (tid < 64u) ? g_hle_inflight[tid] : nullptr;
++            if (tid < 64u) g_hle_inflight[tid] = "sys_lwmutex_lock";
++            const int got = lwm_wait(s, ms);
++            if (tid < 64u) g_hle_inflight[tid] = prev_if;
++            if (!got) {             /* honor the timeout: ETIMEDOUT, no acquire */
+                 if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu TIMED-OUT on lwm=0x%08X after %lldus (ETIMEDOUT, retry)\n",
+                     (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
+                 ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;
+@@ -300,9 +359,9 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+             if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-GOT] tid=%llu lwm=0x%08X\n", (unsigned long long)ctx->thread_id, lwm);
+         }
+     }
+-    if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm); if (sl) { sl->holder = (long)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); } }
+-    vm_write32(lwm + LWM_OWNER, self);
+-    vm_write32(lwm + LWM_RECUR, 1);
++    if (__builtin_expect(lwm_trace(), 0)) { LwmTrace* tr = lwm_trace_for(s ? s : lwm_find(lwm)); if (tr) { tr->holder = (long)self; tr->acq_us = lwm_now_us(); tr->acq_fences = g_gcm_ref_pub_count; tr->acq_cpu_us = ppu_thread_cpu_us(self); } }
++    lwm_wr32(lwm + LWM_OWNER, self);
++    lwm_wr32(lwm + LWM_RECUR, 1);
+     ctx->gpr[3] = 0;   // CELL_OK
+ }
+ static void sys_lwmutex_trylock(ppu_context* ctx)
+@@ -310,46 +369,44 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
+     uint32_t lwm = (uint32_t)ctx->gpr[3];
+     uint32_t self = LWM_SELF(ctx);
+     LwmSlot* s = lwm_slot(lwm);
+-    if (s) {
+-        if (vm_read32(lwm + LWM_OWNER) == self && vm_read32(lwm + LWM_RECUR) > 0) {
+-            vm_write32(lwm + LWM_RECUR, vm_read32(lwm + LWM_RECUR) + 1);
+-            ctx->gpr[3] = 0;
+-            return;
++    if (__builtin_expect(s != nullptr, 1)) {
++        if (__builtin_expect(lwm_rd32(lwm + LWM_OWNER) == self, 0)) {
++            uint32_t rc = lwm_rd32(lwm + LWM_RECUR);
++            if (rc > 0) {
++                lwm_wr32(lwm + LWM_RECUR, rc + 1);
++                ctx->gpr[3] = 0;
++                return;
++            }
+         }
+         if (!lwm_try(s)) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu; return; } // EBUSY
+     }
+-    if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm); if (sl) { sl->holder = (long)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); } }
+-    vm_write32(lwm + LWM_OWNER, self);
+-    vm_write32(lwm + LWM_RECUR, 1);
++    if (__builtin_expect(lwm_trace(), 0)) { LwmTrace* tr = lwm_trace_for(s ? s : lwm_find(lwm)); if (tr) { tr->holder = (long)self; tr->acq_us = lwm_now_us(); tr->acq_fences = g_gcm_ref_pub_count; tr->acq_cpu_us = ppu_thread_cpu_us(self); } }
++    lwm_wr32(lwm + LWM_OWNER, self);
++    lwm_wr32(lwm + LWM_RECUR, 1);
+     ctx->gpr[3] = 0;
+ }
+ static void sys_lwmutex_unlock(ppu_context* ctx)
+ {
+     uint32_t lwm = (uint32_t)ctx->gpr[3];
+-    uint32_t rc = vm_read32(lwm + LWM_RECUR);
+-    if (rc > 1) {                       /* recursive hold: count down, keep the lock */
+-        vm_write32(lwm + LWM_RECUR, rc - 1);
++    uint32_t rc = lwm_rd32(lwm + LWM_RECUR);
++    if (__builtin_expect(rc > 1, 0)) {  /* recursive hold: count down, keep the lock */
++        lwm_wr32(lwm + LWM_RECUR, rc - 1);
+         ctx->gpr[3] = 0;
+         return;
+     }
+-    vm_write32(lwm + LWM_RECUR, 0);
+-    vm_write32(lwm + LWM_OWNER, 0);
+-    if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm);
+-        if (sl && sl->holder) { long long held = lwm_now_us() - sl->acq_us;
++    lwm_wr32(lwm + LWM_RECUR, 0);
++    lwm_wr32(lwm + LWM_OWNER, 0);
++    LwmSlot* s = lwm_slot(lwm);
++    if (__builtin_expect(lwm_trace(), 0)) { LwmTrace* tr = lwm_trace_for(s ? s : lwm_find(lwm));
++        if (tr && tr->holder) { long long held = lwm_now_us() - tr->acq_us;
+             if (held > 100000) {
+-                long long fences = g_gcm_ref_pub_count - sl->acq_fences;
+-                unsigned long long cpu_now = ppu_thread_cpu_us((unsigned)sl->holder);
+-                long long cpu_delta = (cpu_now && sl->acq_cpu_us) ? (long long)(cpu_now - sl->acq_cpu_us) : -1;
++                long long fences = g_gcm_ref_pub_count - tr->acq_fences;
++                unsigned long long cpu_now = ppu_thread_cpu_us((unsigned)tr->holder);
++                long long cpu_delta = (cpu_now && tr->acq_cpu_us) ? (long long)(cpu_now - tr->acq_cpu_us) : -1;
+                 fprintf(stderr, "[LWM-CONVOY] tid=%ld RELEASES lwm=0x%08X after holding %lldus (LONG HOLD) fences=%lld cpu=%lldus (%.0f%% cpu-bound) last-hle-from=0x%08X\n",
+-                    sl->holder, lwm, held, fences, cpu_delta,
++                    tr->holder, lwm, held, fences, cpu_delta,
+                     cpu_delta >= 0 ? 100.0 * (double)cpu_delta / (double)held : -1.0,
+-                    ppu_thread_prof_pc((unsigned)sl->holder));
+-                /* Name the critical section: the unlocker IS the holder, so its
+-                 * guest stack right now is the exit of the long-held region.
+-                 * Back-chain LR slots are 0 under the DRAIN/fragment model, so
+-                 * scan the stack for words in the lifted code range instead
+-                 * (saved return addresses; a lifted func name IS its guest
+-                 * addr). Same idiom as [exit-chain] in ppu_hle.cpp. */
++                    ppu_thread_prof_pc((unsigned)tr->holder));
+                 uint32_t sp = (uint32_t)ctx->gpr[1];
+                 char b[1600]; int p = snprintf(b, sizeof b, "[LWM-CONVOY]   holder-bt sp=0x%08X codeptrs:", sp);
+                 uint32_t prev = 0; int found = 0;
+@@ -360,8 +417,7 @@ static void sys_lwmutex_unlock(ppu_context* ctx)
+                 }
+                 fprintf(stderr, "%s\n", b); fflush(stderr);
+             }
+-            sl->holder = 0; } }
+-    LwmSlot* s = lwm_slot(lwm);
++            tr->holder = 0; } }
+     /* Release works from ANY thread (unlike a CS) -- guest code hands
+      * lwmutex ownership across threads. Over-release (unlock of a free
+      * mutex) leaves it free (lwm_release). */

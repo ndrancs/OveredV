@@ -22,6 +22,7 @@ extern uint8_t* vm_base;
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 #endif
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+void ps3_vblank_set_mhz(int mhz);
 }
 static inline void fps_drain_trampoline(ppu_context* ctx)
 {
@@ -522,6 +523,41 @@ bool fps_havok_dt_enabled()
     return s_en != 0;
 }
 
+/* Optional high-refresh gameplay vblank rate (millihertz) for 120 FPS / uncapped
+ * stretch mode. Applied ONLY while overriding native 30 FPS gameplay (native_mode == 2)
+ * so menus, title screens, Garage (mode 1), and FMVs remain at 59.94 Hz. */
+int fps_gameplay_target_vblank_mhz()
+{
+    static int s_mhz = -1;
+    if (s_mhz < 0) {
+        if (const char* e = std::getenv("ACV_GAMEPLAY_VBLANK_MHZ")) {
+            const int v = std::atoi(e);
+            s_mhz = (v >= 59940 && v <= 480000) ? v : 0;
+        } else if (const char* e120 = std::getenv("ACV_120FPS")) {
+            s_mhz = (e120[0] && e120[0] != '0') ? 120000 : 0;
+        } else {
+            s_mhz = 0;
+        }
+    }
+    return s_mhz;
+}
+
+void sync_gameplay_vblank(bool gameplay_active)
+{
+    const int target = fps_gameplay_target_vblank_mhz();
+    if (target <= 0) return;
+    static std::atomic<int> s_applied_mhz{0};
+    const int want = gameplay_active ? target : 0;
+    const int prev = s_applied_mhz.exchange(want, std::memory_order_acq_rel);
+    if (prev != want) {
+        ps3_vblank_set_mhz(want);
+        if (fps_trace_enabled()) {
+            std::fprintf(stderr, "[ACV-FPS] gameplay vblank -> %d mHz (active=%d)\n",
+                         want, gameplay_active ? 1 : 0);
+        }
+    }
+}
+
 /* True ONLY when ACV natively requested 30 FPS (mode 2 combat/missions) AND
  * 60+ FPS override is active. Native 60 FPS menus/Garage (mode 1) remain untouched. */
 inline bool fps_is_compensating_30fps()
@@ -660,6 +696,7 @@ void handle_set_flip_mode(ppu_context* ctx, FpsControllerTracker& tracker, const
     const int32_t  eff    = tracker.on_set_flip_mode(obj_va, req, en60);
 
     g_last_native_mode.store(req, std::memory_order_release);
+    sync_gameplay_vblank(en60 && req == 2);
     if (req != 2) {
         sync_runtime_patches_for_fps(false, 1.0f / 30.0f);
     }
@@ -691,6 +728,7 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
         g_flip_gen.fetch_add(1ull, std::memory_order_relaxed);
         const uint32_t want_iv = tracker.on_flip(obj_va, cur_iv, en60, &native_mode);
         g_last_native_mode.store(native_mode, std::memory_order_release);
+        sync_gameplay_vblank(en60 && (native_mode == 2));
         sync_runtime_patches_for_fps(en60 && (native_mode == 2), live_dt);
         if (want_iv != 0u && cur_iv != want_iv) {
             vm_write32(obj_va + interval_off, want_iv);
@@ -1222,6 +1260,7 @@ void fps_set_60fps(bool enabled)
         }
         g_live_frame_dt.store(snap_dt, std::memory_order_release);
     }
+    sync_gameplay_vblank(fps_is_compensating_30fps());
     sync_runtime_patches_for_fps(fps_is_compensating_30fps(), get_live_frame_dt());
     if (!enabled) {
         {

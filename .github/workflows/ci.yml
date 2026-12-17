@@ -123,12 +123,13 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0112) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0116) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
           bash scripts/apply_patches.sh ps3recomp
           python3 -B ps3recomp/tools/test_ppu_jumptables.py
+          python3 -B ps3recomp/tools/test_ppu_vmx_helpers.py
           clang -std=gnu17 -w -Ips3recomp/include -Ips3recomp/runtime/spu -Ips3recomp/runtime/platform port/tests/test_spu_taskset_line_filter.c ps3recomp/runtime/spu/spu_drain.c ps3recomp/runtime/spu/spu_lockstep.c ps3recomp/runtime/spu/spu_coherency.c ps3recomp/runtime/spu/spu_channels.c ps3recomp/runtime/spu/spurs_policy.c ps3recomp/runtime/spu/spurs_job.c ps3recomp/runtime/spu/spu_tsp_weak.c ps3recomp/runtime/spu/spu_vm_pagemap.c ps3recomp/runtime/spu/spurs_policy_blob_weak.c ps3recomp/runtime/spu/spu_interp.c ps3recomp/runtime/spu/spu_async_pool.c ps3recomp/runtime/platform/plat_posix.c ps3recomp/runtime/platform/win32_compat.c -lpthread -lm -o /tmp/test_spu_taskset_line_filter
           /tmp/test_spu_taskset_line_filter
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_fma

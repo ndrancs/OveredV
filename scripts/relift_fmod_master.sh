@@ -32,6 +32,14 @@ python3 ps3recomp/tools/spu_lifter.py --auto-functions work/spu/spu_0001_at_01A2
     --bi-switch 0x9230=0x9234:16 \
     --bi-switch 0x11958=0x1195C:4 \
     --bi-switch 0x12500=0x12504:4 \
+    --native-hook 0x6178=acv_hook_spu1_flush_rs0 \
+    --native-hook 0x6680=acv_hook_spu1_flush_rs \
+    --native-hook 0x6E58=acv_hook_spu1_flush_fp \
+    --native-hook 0x7638=acv_hook_spu1_flush_rs3 \
+    --native-hook 0x7928=acv_hook_spu1_flush_rs2 \
+    --native-hook 0x8128=acv_hook_spu1_flush_tex \
+    --native-hook 0x8DA8=acv_hook_spu1_flush_vp_rt \
+    --native-hook 0x9D50=acv_hook_spu1_flush_vp \
     --native-hook 0xA580=spu_hook_put_wait \
     --native-hook 0xA6F0=acv_hook_get_wait \
     --native-hook 0x12F90=acv_hook_jq_push \
