@@ -1124,9 +1124,86 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
         ui->cl->lpVtbl->DrawInstanced(ui->cl, run->count, 1, run->start, 0);
     }
 
-    br.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    br.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-    ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
+    static int s_shot_frames = 0;
+    static int s_shot_done = 0;
+    static int s_trig_init = 0;
+    static const char* s_trig_env = NULL;
+    if (!s_trig_init) {
+        s_trig_env = getenv("ACV_OVERLAY_SHOT_TRIGGER");
+        s_trig_init = 1;
+    }
+    char trig_out[512];
+    trig_out[0] = '\0';
+    int is_trigger_shot = 0;
+    if (s_trig_env && s_trig_env[0] && !hdr) {
+        FILE* tf = fopen(s_trig_env, "rb");
+        if (tf) {
+            if (fgets(trig_out, (int)sizeof trig_out, tf)) {
+                size_t len = strlen(trig_out);
+                while (len > 0 && (trig_out[len - 1] == '\n' || trig_out[len - 1] == '\r' || trig_out[len - 1] == ' ')) {
+                    trig_out[--len] = '\0';
+                }
+                if (len > 0) is_trigger_shot = 1;
+            }
+            fclose(tf);
+            if (is_trigger_shot) {
+                FILE* wf = fopen(s_trig_env, "wb");
+                if (wf) fclose(wf);
+            }
+        }
+    }
+    const char* shot_path = is_trigger_shot ? trig_out : ((!s_shot_done) ? getenv("ACV_OVERLAY_SHOT_PATH") : NULL);
+    ID3D12Resource* shot_rb = NULL;
+    UINT shot_pitch = 0;
+    DXGI_FORMAT shot_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (shot_path && shot_path[0] && !hdr && (is_trigger_shot || ++s_shot_frames >= 45)) {
+        shot_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        {
+            shot_pitch = ((win_w * 4u) + 255u) & ~255u;
+            D3D12_HEAP_PROPERTIES rhp = { D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                          D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+            D3D12_RESOURCE_DESC rbd;
+            memset(&rbd, 0, sizeof rbd);
+            rbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rbd.Width = (UINT64)shot_pitch * (UINT64)win_h;
+            rbd.Height = 1;
+            rbd.DepthOrArraySize = 1;
+            rbd.MipLevels = 1;
+            rbd.SampleDesc.Count = 1;
+            rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (SUCCEEDED(ui->dev->lpVtbl->CreateCommittedResource(
+                    ui->dev, &rhp, D3D12_HEAP_FLAG_NONE, &rbd,
+                    D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&shot_rb)) && shot_rb) {
+                br.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                br.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
+
+                D3D12_TEXTURE_COPY_LOCATION dloc, sloc;
+                memset(&dloc, 0, sizeof dloc);
+                memset(&sloc, 0, sizeof sloc);
+                dloc.pResource = shot_rb;
+                dloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dloc.PlacedFootprint.Footprint.Format = shot_fmt;
+                dloc.PlacedFootprint.Footprint.Width = win_w;
+                dloc.PlacedFootprint.Footprint.Height = win_h;
+                dloc.PlacedFootprint.Footprint.Depth = 1;
+                dloc.PlacedFootprint.Footprint.RowPitch = shot_pitch;
+                sloc.pResource = bb;
+                sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                sloc.SubresourceIndex = 0;
+                ui->cl->lpVtbl->CopyTextureRegion(ui->cl, &dloc, 0, 0, 0, &sloc, NULL);
+
+                br.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                br.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
+            }
+        }
+    }
+    if (!shot_rb) {
+        br.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        br.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        ui->cl->lpVtbl->ResourceBarrier(ui->cl, 1, &br);
+    }
 
     if (SUCCEEDED(ui->cl->lpVtbl->Close(ui->cl))) {
         ID3D12CommandList* lists[1] = { (ID3D12CommandList*)ui->cl };
@@ -1144,6 +1221,52 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
         } else {
             ui->slot_fence[slot] = UINT64_MAX;
         }
+        if (shot_rb) {
+            if (acv_ui_wait_fence(ui, next_seq, 5000)) {
+                void* mapped = NULL;
+                D3D12_RANGE rr = { 0, (SIZE_T)shot_pitch * (SIZE_T)win_h };
+                if (SUCCEEDED(shot_rb->lpVtbl->Map(shot_rb, 0, &rr, &mapped)) && mapped) {
+                    FILE* fp = fopen(shot_path, "wb");
+                    if (fp) {
+                        const uint32_t row_b = ((win_w * 3u) + 3u) & ~3u;
+                        const uint32_t img_sz = row_b * win_h;
+                        const uint32_t file_sz = 54u + img_sz;
+                        uint8_t hdr_bmp[54];
+                        memset(hdr_bmp, 0, sizeof hdr_bmp);
+                        hdr_bmp[0] = 'B'; hdr_bmp[1] = 'M';
+                        memcpy(hdr_bmp + 2, &file_sz, 4);
+                        hdr_bmp[10] = 54; hdr_bmp[14] = 40;
+                        memcpy(hdr_bmp + 18, &win_w, 4);
+                        memcpy(hdr_bmp + 22, &win_h, 4);
+                        hdr_bmp[26] = 1; hdr_bmp[28] = 24;
+                        memcpy(hdr_bmp + 34, &img_sz, 4);
+                        fwrite(hdr_bmp, 1, 54, fp);
+                        uint8_t* row = (uint8_t*)calloc(1, row_b);
+                        const int is_bgra = (shot_fmt == DXGI_FORMAT_B8G8R8A8_UNORM);
+                        for (int y = (int)win_h - 1; y >= 0; --y) {
+                            const uint8_t* src = (const uint8_t*)mapped + (size_t)y * shot_pitch;
+                            for (unsigned x = 0; x < win_w; ++x) {
+                                const uint8_t* p = src + (size_t)x * 4u;
+                                row[x * 3u + 0u] = is_bgra ? p[0] : p[2];
+                                row[x * 3u + 1u] = p[1];
+                                row[x * 3u + 2u] = is_bgra ? p[2] : p[0];
+                            }
+                            fwrite(row, 1, row_b, fp);
+                        }
+                        free(row);
+                        fclose(fp);
+                        fprintf(stderr, "[acv-ui] wrote overlay shot: %s (%ux%u)\n", shot_path, win_w, win_h);
+                        fflush(stderr);
+                    }
+                    D3D12_RANGE wr = { 0, 0 };
+                    shot_rb->lpVtbl->Unmap(shot_rb, 0, &wr);
+                }
+            }
+            shot_rb->lpVtbl->Release(shot_rb);
+            if (!is_trigger_shot) s_shot_done = 1;
+        }
+    } else if (shot_rb) {
+        shot_rb->lpVtbl->Release(shot_rb);
     }
 }
 

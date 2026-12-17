@@ -1,0 +1,299 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 8bf113f8..c9b0116c 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -278,8 +278,9 @@ typedef struct {
+      * (wave's debug tiles) position quads with this, not with constants --
+      * forcing full-target viewports drew every tile window-sized. */
+     u32 vp_x, vp_y, vp_w, vp_h;
+-    /* Guest scissor rect at draw time (target pixels; 0/0 = unset/full). */
++    /* Guest scissor rect at draw time (target pixels; sc_set=0 = unset/full). */
+     u32 sc_x, sc_y, sc_w, sc_h;
++    u8  sc_set;
+     /* Ordered clear op (offscreen surfaces only; display clears stay the
+      * frame-start backbuffer clear). is_clear records also set is_vp so the
+      * legacy replay pass skips them. */
+@@ -347,8 +348,9 @@ typedef struct {
+ #define MAX_OFF_RTS  128 /* titles reuse VRAM offsets + NV3089 GPU-blitted targets */
+ #define RT_SRV_BASE  5   /* SRV heap slots 5..132 hold offscreen-RT SRVs */
+ /* Per-draw SRV windows: each VP draw gets RSX_FP_UNITS consecutive descriptors
+- * (t0-t15) so multi-unit fragment programs see all their textures. */
+-#define DRAW_SRV_BASE (RT_SRV_BASE + MAX_OFF_RTS + 16)
++ * (t0-t15) so multi-unit fragment programs see all their textures. Reserves 32
++ * slots after RT_SRV_BASE+MAX_OFF_RTS for per-parity AA/SMAA descriptors. */
++#define DRAW_SRV_BASE (RT_SRV_BASE + MAX_OFF_RTS + 32)
+ #define VP_SAMP_TABLES (2048 / RSX_FP_UNITS)
+                              /* per-draw sampler tables (D3D12 caps a shader-
+                               * visible sampler heap at 2048 samplers). When all
+@@ -653,10 +655,12 @@ static int  rsx_async_render_on(void);
+ static void rsx_submit_wait(void);
+ static int  rsx_submit_busy(void);
+ 
+-/* FIFO-thread-only 64 KB guest-page epoch table of textures referenced by the
+- * current / in-flight async frame, so 2D engine writes (NV3089/NV308A) that
+- * overlap an in-flight Submit frame's guest textures drain Submit first. */
+-static u32              s_tpg[65536];
++/* FIFO-thread-only double-banked 64 KB guest-page epoch table of textures
++ * referenced by the current vs in-flight async frame, so Frame N+1 recording
++ * cannot overwrite Frame N's frozen page set before Submit finishes uploads. */
++static u32              s_tpg[2][65536];
++static int              s_tpg_bank = 0;
++static int              s_tpg_inf_bank = -1;
+ static u32              s_tpg_ep = 1;
+ static u32              s_tpg_inflight_ep = 0;
+ static int  rsx_submit_has_zq(void);
+@@ -9889,7 +9893,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+                     const u32 p0 = off >> 16;
+                     u32 p1 = (u32)((off + span - 1ull) >> 16);
+                     if (p1 < p0 || p1 >= 65536u) p1 = 65535u;
+-                    for (u32 p = p0; p <= p1; p++) s_tpg[p] = s_tpg_ep;
++                    for (u32 p = p0; p <= p1; p++) s_tpg[s_tpg_bank][p] = s_tpg_ep;
+                 }
+             }
+             ts[_u*4+0] = sx; ts[_u*4+1] = sy; ts[_u*4+2] = 0.0f; ts[_u*4+3] = 0.0f;
+@@ -13279,7 +13283,9 @@ static void rsx_scale_apply(void)
+  * every batch.
+  * -----------------------------------------------------------------------*/
+ #include "rsx_fxaa.h"
+-#define AA_SRV_SLOT  (RT_SRV_BASE + MAX_OFF_RTS)   /* SRV heap: the pass's source */
++#define AA_SRV_STRIDE 7
++#define AA_SRV_BASE(p)  (RT_SRV_BASE + MAX_OFF_RTS + ((u32)(p) % VP_PARITY_MAX) * AA_SRV_STRIDE)
++#define AA_SRV_SLOT     AA_SRV_BASE(s_rf_parity)   /* per-parity SRV: FXAA source */
+ #define AA_MIN_SCENE 16   /* depth-tested draws into T that make a 3D frame */
+ #define AA_FP_MAX    8
+ #define AA_LOG_MAX   100  /* change lines per run at RSX_AA_LOG=1 */
+@@ -13733,6 +13739,17 @@ static void smaa_draw(ID3D12Resource* src, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR
+ /* The filter a w x h target in format fmt (RGBA8 or FP16) gets now: 2 SMAA
+  * (RSX_AA=2), 1 FXAA (RSX_AA=1, or SMAA could not be had), 0 none. What it
+  * needs that is missing is made here, before the caller's snapshot. */
++static int aa_prepare_pipelines(void)
++{
++    const int m = aa_mode();
++    if (m == 2) {
++        if (!smaa_ready()) aa_ready();
++    } else if (m == 1) {
++        aa_ready();
++    }
++    return m;
++}
++
+ static int aa_filter_for(u32 w, u32 h, DXGI_FORMAT fmt)
+ {
+     const int fp16 = fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+@@ -14095,6 +14112,7 @@ static int ui_samples_target(const D3D12DrawRecord* dr)
+ static float ui_tall_batch(int* t, u32* from, float* rx_out)
+ {
+     static int said_lb = -1, said_n;
++    static float s_ui_prev_r = 0.0f, s_ui_prev_rx = 0.0f;
+     const int un = ui_aspect_differs();
+     const float r  = ui_tall_ratio();
+     const float rx = ui_wide_ratio();
+@@ -14102,6 +14120,7 @@ static float ui_tall_batch(int* t, u32* from, float* rx_out)
+     if (rx_out) *rx_out = 0.0f;
+     if (!un) {
+         s_ui_no3d = UI_NO3D_FRAMES;
++        s_ui_prev_r = 0.0f; s_ui_prev_rx = 0.0f;
+         if (!s_ui_letterbox) InterlockedExchange(&s_ui_letterbox, 1);   /* (as a run starts, for the next time) */
+         if (s_ui_lb_active) InterlockedExchange(&s_ui_lb_active, 0);
+         if (s_ui_tall_active) InterlockedExchange(&s_ui_tall_active, 0);
+@@ -14109,7 +14128,29 @@ static float ui_tall_batch(int* t, u32* from, float* rx_out)
+         return 0.0f;
+     }
+     if (!s_ui_tall_active) InterlockedExchange(&s_ui_tall_active, 1);
+-    if (!s_rf_present) return 0.0f;
++    if (!s_rf_present) {
++        /* Persist active 2D UI squeeze across non-present mid-frame batches so
++         * intermediate HUD/overlay targets do not drop back to stretched 16:9.
++         * Compute local last_3d for this batch rather than reusing the prior
++         * frame's draw index (which can exceed this batch's draw count). */
++        if (s_ui_prev_r > 0.0f || s_ui_prev_rx > 0.0f) {
++            const u32 bn = s_rf_draw_count < MAX_DRAWS ? s_rf_draw_count : MAX_DRAWS;
++            u32 b_from = 0;
++            for (u32 d = 0; d < bn; d++) {
++                const D3D12DrawRecord* dr = &s_rf_draws[d];
++                if (dr->is_vp && !dr->is_clear && (dr->depth & 1u) && dr->ctgt != 0 &&
++                    (dr->cmask & 7u) != 0 &&
++                    (dr->rt_w == 0 || dr->rt_h == 0 || dr->rt_w != dr->rt_h)) {
++                    b_from = d + 1;
++                }
++            }
++            *t = 0;
++            *from = b_from;
++            if (rx_out) *rx_out = s_ui_prev_rx;
++            return s_ui_prev_r;
++        }
++        return 0.0f;
++    }
+     const u32 n = s_rf_draw_count < MAX_DRAWS ? s_rf_draw_count : MAX_DRAWS;
+     u32 depth_draws = 0, last_3d = 0;
+     for (u32 d = 0; d < n; d++) {
+@@ -14150,15 +14191,20 @@ static float ui_tall_batch(int* t, u32* from, float* rx_out)
+                    *from, s_rf_draw_count, (double)rx);
+         }
+     }
+-    if (lb) return 0.0f;
+-    if (!has_3d) *from = 0; /* keep 2D pause/overlay unstretched during the 2-frame !has_3d->lb grace window */
++    if (lb) {
++        s_ui_prev_r = 0.0f; s_ui_prev_rx = 0.0f;
++        return 0.0f;
++    }
++    if (!has_3d) *from = 0; /* keep 2D pause/overlay unstretched during the !has_3d->lb grace window */
+     if (r > 0.0f) {
+         *t = 0;
++        s_ui_prev_r = r; s_ui_prev_rx = 0.0f;
+         return r;
+     }
+     if (rx > 0.0f) {
+         *t = 0;
+         if (rx_out) *rx_out = rx;
++        s_ui_prev_r = 0.0f; s_ui_prev_rx = rx;
+     }
+     return 0.0f;
+ }
+@@ -14412,10 +14458,10 @@ static void render_frame_exec(const AsyncRenderJob* job)
+             &IID_ID3D12Resource, (void**)&s_d3d.readback_buf);
+     }
+ 
+-    /* Prepare output filter pipelines/targets BEFORE opening the command list
+-     * so lazy shader compiles or FSR1 target resizes never touch descriptor
+-     * heaps or compile shaders mid-recording. */
++    /* Prepare output filter & AA pipelines BEFORE opening the command list so
++     * lazy shader compiles or FSR1 target resizes never run mid-recording. */
+     const int of_mode = s_rf_present ? blit_prepare_outfilter() : 0;
++    if (s_rf_present) (void)aa_prepare_pipelines();
+ 
+     /* Ensure the command allocator for fi is idle before resetting it. */
+     wait_frame_fence(fi);
+@@ -14740,7 +14786,12 @@ rtt_dump_done:;
+                 s_d3d.off_rt[_s].gfmt = dr->rt_fmt;
+                 s_d3d.off_rt[_s].gpitch = dr->rt_pitch[_m];
+                 s_d3d.off_rt[_s].gdma = dr->rt_dma[_m];
+-                s_d3d.off_rt[_s].is_nv3089_tex = 0;
++                /* Preserve baked square <=512 emblem flag across VP redraws into the same RT. */
++                if (!(s_d3d.off_rt[_s].is_nv3089_tex &&
++                      s_d3d.off_rt[_s].w == s_d3d.off_rt[_s].h &&
++                      s_d3d.off_rt[_s].w <= 512u)) {
++                    s_d3d.off_rt[_s].is_nv3089_tex = 0;
++                }
+                 if (_m == 0) dr->rt_slot = _s;
+                 else         dr->rt_mrt_slot[_m - 1] = _s;
+             }
+@@ -15870,7 +15921,11 @@ rtt_dump_done:;
+                     float sc_t = dvp.TopLeftY;
+                     float sc_r = dvp.TopLeftX + dvp.Width;
+                     float sc_b = dvp.TopLeftY + dvp.Height;
+-                    if (dr->sc_w > 0 && dr->sc_h > 0) {
++                    if (dr->sc_set && (dr->sc_w == 0 || dr->sc_h == 0)) {
++                        /* Explicit zero-width/height guest scissor clips 100% of fragments on RSX. */
++                        sc_r = sc_l;
++                        sc_b = sc_t;
++                    } else if (dr->sc_w > 0 && dr->sc_h > 0) {
+                         float gl = (float)dr->sc_x;
+                         float gt = (float)dr->sc_y;
+                         float gr = (float)(dr->sc_x + dr->sc_w);
+@@ -15895,13 +15950,13 @@ rtt_dump_done:;
+                         if (dsc.right < dsc.left) dsc.right = dsc.left;
+                         if (dsc.bottom < dsc.top) dsc.bottom = dsc.top;
+                     }
+-                    /* Never shift/squeeze offscreen sub-viewport texture bakes (e.g. 64x64/128x128/256x256
+-                     * emblem bakes into 640x360 scratch RT 0x01B00000): shifting by band pushes a 64x64
+-                     * bake completely outside (0,0,64,64) so NV3089 copies blank pixels on 21:9/32:9. */
++                    /* Never shift/squeeze offscreen sub-viewport texture bakes (e.g. 64x64..512x512
++                     * emblem bakes into 640x360 scratch RT 0x01B00000): shifting by band pushes a
++                     * sub-viewport bake outside its target rect so NV3089 copies blank pixels on 21:9/32:9. */
+                     const int is_subvp_bake = (cur_rt >= 0 &&
+                                                (dvp_w < tw * 0.9f || dvp_h < th * 0.9f) &&
+                                                (tw < (float)s_d3d.width ||
+-                                                (dvp_w == dvp_h && dvp_x == 0.0f && dvp_y == 0.0f && dvp_w <= 256.0f)));
++                                                (dvp_w == dvp_h && dvp_x == 0.0f && dvp_y == 0.0f && dvp_w <= 512.0f)));
+                     if ((ui_r > 0.0f || ui_rx > 0.0f) && d >= ui_from && !cur_nocol && !(dr->depth & 1u) &&
+                         !is_subvp_bake && !ui_samples_target(dr) && th > 0.0f &&
+                         fabsf((tw / th) - ((float)s_d3d.width / (float)s_d3d.height)) < 0.05f) {
+@@ -16923,8 +16978,16 @@ static void render_frame(void)
+                           s_dp_left <= 0;
+ 
+     if (can_async && rsx_submit_dispatch(&job)) {
++        s_tpg_inf_bank = s_tpg_bank;
+         s_tpg_inflight_ep = s_tpg_ep;
+-        if (++s_tpg_ep == 0) { memset(s_tpg, 0, sizeof s_tpg); s_tpg_ep = 1; }
++        s_tpg_bank ^= 1;
++        if (++s_tpg_ep == 0) {
++            rsx_submit_wait();
++            memset(s_tpg, 0, sizeof s_tpg);
++            s_tpg_ep = 1;
++            s_tpg_inf_bank = -1;
++            s_tpg_inflight_ep = 0;
++        }
+         s_async_n++;
+         if (perf_print() && ((s_async_n + s_sync_n) % 120u) == 0u) {
+             fprintf(stderr, "[ASYNC] async=%llu sync=%llu rf_wait=%.2fms zq_wait=%.2fms(%llu) lbl_wait=%.2fms(%llu) /120f\n",
+@@ -16959,6 +17022,7 @@ static void render_frame(void)
+     }
+ 
+     if (s_vp_slots > 2) {
++        s_tpg_inf_bank = -1;
+         s_tpg_inflight_ep = 0;
+         if (++s_tpg_ep == 0) { memset(s_tpg, 0, sizeof s_tpg); s_tpg_ep = 1; }
+     }
+@@ -18069,13 +18133,14 @@ static void vpj_sync_write_hook(u32 ea, u32 len)
+ {
+     static int on = -1;
+     PS3_KNOB(on, ps3_env_int("VF_SYNC_2D", 1));
+-    if (s_vp_slots > 2 && rsx_submit_busy() && s_tpg_inflight_ep && len) {
++    if (s_vp_slots > 2 && rsx_submit_busy() && s_tpg_inf_bank >= 0 && s_tpg_inflight_ep && len) {
+         const u32 p0 = ea >> 16;
+         u32 p1 = (ea + len - 1u) >> 16;
+         if (p1 < p0 || p1 >= 65536u) p1 = 65535u;
+         for (u32 p = p0; p <= p1; p++) {
+-            if (s_tpg[p] == s_tpg_inflight_ep) {
++            if (s_tpg[s_tpg_inf_bank][p] == s_tpg_inflight_ep) {
+                 rsx_submit_wait();
++                s_tpg_inf_bank = -1;
+                 s_tpg_inflight_ep = 0;
+                 break;
+             }
+@@ -19825,9 +19890,11 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                     dr->sc_y = s_d3d.current_rsx_state->scissor_y;
+                     dr->sc_w = s_d3d.current_rsx_state->scissor_w;
+                     dr->sc_h = s_d3d.current_rsx_state->scissor_h;
++                    dr->sc_set = 1u;
+                 } else {
+                     dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0;
+                     dr->sc_x = dr->sc_y = dr->sc_w = dr->sc_h = 0;
++                    dr->sc_set = 0u;
+                 }
+                 dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+@@ -19977,9 +20044,11 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                 dr->sc_y = s_d3d.current_rsx_state->scissor_y;
+                 dr->sc_w = s_d3d.current_rsx_state->scissor_w;
+                 dr->sc_h = s_d3d.current_rsx_state->scissor_h;
++                dr->sc_set = 1u;
+             } else {
+                 dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0;
+                 dr->sc_x = dr->sc_y = dr->sc_w = dr->sc_h = 0;
++                dr->sc_set = 0u;
+             }
+             dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+@@ -20232,9 +20301,11 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+             dr->sc_y = s_d3d.current_rsx_state->scissor_y;
+             dr->sc_w = s_d3d.current_rsx_state->scissor_w;
+             dr->sc_h = s_d3d.current_rsx_state->scissor_h;
++            dr->sc_set = 1u;
+         } else {
+             dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0;
+             dr->sc_x = dr->sc_y = dr->sc_w = dr->sc_h = 0;
++            dr->sc_set = 0u;
+         }
+         dr->cb_slot = s_d3d.draw_count;
+                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+@@ -20526,6 +20597,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+     memset(&s_d3d, 0, sizeof(s_d3d));
+     s_vp_slots = rsx_async_render_on() ? 3u : 2u;
+     memset(s_tpg, 0, sizeof s_tpg);
++    s_tpg_bank = 0;
++    s_tpg_inf_bank = -1;
+     s_tpg_ep = 1;
+     s_tpg_inflight_ep = 0;
+     for (u32 _i = 0; _i < s_vp_slots; _i++)

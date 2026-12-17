@@ -195,7 +195,110 @@ int main()
         /* 30 FPS or 60 FPS disabled always returns 1.0f. */
         assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 12ull, 1.0f / 30.0f, true) - 1.0f) < 1e-6f);
         assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 12ull, dt60, false) - 1.0f) < 1e-6f);
+
+        /* 120 FPS (dt = 1/120) must scale to 0.25, and 240 FPS to 0.125 (not clamped at 0.25!). */
+        const float dt120 = 1.0f / 120.0f;
+        const float dt240 = 1.0f / 240.0f;
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 13ull, dt120, true) - 1.0f) < 1e-6f);
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 13ull, dt120, true) - 0.25f) < 1e-4f);
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 14ull, dt240, true) - 1.0f) < 1e-6f);
+        assert(std::fabs(ow.scale_for_call(ctrl, param, sp, 14ull, dt240, true) - 0.125f) < 1e-4f);
         ow.reset();
+    }
+
+    /* Slice 4B: Variable-FPS continuity (no 35 FPS cliff!), 45/60/120 FPS parity, rollback & dt estimator. */
+    {
+        const float dt32  = 1.0f / 32.0f;
+        const float dt45  = 1.0f / 45.0f;
+        const float dt60  = 1.0f / 60.0f;
+        const float dt120 = 1.0f / 120.0f;
+
+        /* Vertical Euler drag: smooth continuity at 32 FPS and exact 4-step parity at 120 FPS! */
+        const float c32 = acv::fps_equivalent_euler_drag_60(0.25f, dt32);
+        assert(c32 > 0.25f && c32 < 0.27f);
+        for (float c : { 0.05f, 0.15f, 0.25f, 0.35f }) {
+            const float c120 = acv::fps_equivalent_euler_drag_60(c, dt120);
+            const float retain30 = 1.0f - 2.0f * c;
+            const float step120  = 1.0f - c120 * dt120 * 60.0f;
+            const float retain120 = step120 * step120 * step120 * step120;
+            assert(std::fabs(retain120 - retain30) < 1e-4f);
+        }
+
+        /* Variable-FPS multiplicative decay & lerp (30 / 45 / 60 / 120 FPS). */
+        const float r120 = acv::fps_equivalent_decay(0.80f, dt120);
+        assert(std::fabs(r120 * r120 * r120 * r120 - 0.80f) < 1e-5f);
+        const float l60  = acv::fps_equivalent_lerp(0.20f, dt60);
+        const float l120 = acv::fps_equivalent_lerp(0.20f, dt120);
+        assert(std::fabs(l60 - 0.10557281f) < 1e-5f);
+        assert(std::fabs(std::pow(1.0f - l120, 4.0f) - 0.80f) < 1e-5f);
+        assert(std::fabs(acv::fps_equivalent_lerp(0.20f, 1.0f / 30.0f) - 0.20f) < 1e-6f);
+
+        /* Integer frame-count scaling (3 frames @ 30 Hz = 100 ms). */
+        assert(acv::fps_scale_frame_count(3u, 1.0f / 30.0f, true)  == 3u);
+        assert(acv::fps_scale_frame_count(3u, dt60,         true)  == 6u);
+        assert(acv::fps_scale_frame_count(3u, dt120,        true)  == 12u);
+        assert(acv::fps_scale_frame_count(3u, dt45,         true)  == 5u);
+        assert(acv::fps_scale_frame_count(3u, dt60,         false) == 3u);
+
+        /* FpsDamageDelayTracker: 120 FPS (delay=2 arms on tick 8 = 66.7ms), 32 FPS no cliff,
+         * and rollback_last prevents early-exit ticks from drifting phase! */
+        acv::FpsDamageDelayTracker dt{};
+        const uint32_t obj120 = 0x43000010u;
+        int32_t delay = 2;
+        int arm_tick = 0;
+        for (int tick = 1; tick <= 12; ++tick) {
+            if (!dt.should_suppress_decrement(obj120, delay, dt120, true)) {
+                if (--delay <= 0) {
+                    dt.on_completed(obj120);
+                    arm_tick = tick;
+                    break;
+                }
+            }
+        }
+        assert(arm_tick == 8);
+
+        /* 32 FPS (was broken by old 35 FPS cliff): first tick MUST suppress (accum = 30/32 = 0.9375 < 1). */
+        const uint32_t obj32 = 0x43000020u;
+        assert(dt.should_suppress_decrement(obj32, 2, dt32, true));
+        assert(!dt.should_suppress_decrement(obj32, 2, dt32, true));
+
+        /* Early-exit rollback: repeating suppressed ticks with rollback keeps accum pinned at 0! */
+        const uint32_t obj_rb = 0x43000030u;
+        for (int i = 0; i < 5; ++i) {
+            float prev_acc = -1.0f;
+            const bool sup = dt.should_suppress_decrement(obj_rb, 2, dt60, true, &prev_acc);
+            assert(sup);
+            assert(std::fabs(prev_acc) < 1e-6f);
+            dt.rollback_last(obj_rb, prev_acc);
+        }
+        /* Next genuine tick still suppresses (accum -> 0.5), then tick after decrements (accum -> 1.0)! */
+        assert(dt.should_suppress_decrement(obj_rb, 2, dt60, true));
+        assert(!dt.should_suppress_decrement(obj_rb, 2, dt60, true));
+
+        /* 512-object capacity stress test. */
+        for (uint32_t i = 0; i < 550u; ++i) {
+            (void)dt.should_suppress_decrement(0x44000000u + i * 0x10u, 3, dt60, true);
+        }
+        dt.reset();
+
+        /* FpsDtEstimator: converges to 1/60, rejects >250ms pause, clamps extreme dt. */
+        acv::FpsDtEstimator est{};
+        uint64_t t = 1000000ull;
+        est.record(t);
+        for (int i = 0; i < 20; ++i) {
+            t += 16667ull;
+            est.record(t);
+        }
+        assert(std::fabs(est.smooth_dt - dt60) < 1e-4f);
+        /* 1-second pause must be ignored! */
+        t += 1000000ull;
+        const float after_pause = est.record(t);
+        assert(std::fabs(after_pause - dt60) < 1e-4f);
+        /* Snap immediately jumps to target dt. */
+        est.snap(dt120);
+        assert(std::fabs(est.smooth_dt - dt120) < 1e-6f);
+        est.reset();
+        assert(std::fabs(est.smooth_dt - (1.0f / 30.0f)) < 1e-6f);
     }
 
     std::printf("ALL acv_fps TESTS PASSED\n");

@@ -44,9 +44,15 @@
     X(0049F978) /* CMenuGridCtrl::GetCursorRect */ \
     X(0049FC78) /* CMenuListCtrl::GetCursorRect */ \
     X(004A0CD0) /* CMenuListCtrl::SetCur */ \
+    X(004F0924) /* EmblemPieceSelect / EmblemSelect ScrollBar updater */ \
+    X(00500AF4) /* ShortKeyGuide::GetTextObj(mgr, slot_idx) */ \
+    X(00500BB0) /* ShortKeyGuide::GetIconObj(mgr, slot_idx) */ \
+    X(00500C70) /* ShortKeyGuide::Draw virtual (vtbl 0x01B1BB88 +0x1C) */ \
+    X(00500FCC) /* ShortKeyGuide::SetObjText(mgr, obj, utf16_be) */ \
     X(005E4B6C) /* Garage scene GetClearColor virtual (inside func_00A273E0) */ \
     X(0060D238) /* MissionFrontend Co-op Friend AC Emblem/Arrow Update (vtbl 0x01B22880 +0x08) */ \
     X(0062F928) /* VsFE_Player Versus Friend AC Emblem/Arrow Update (vtbl 0x01B23168 +0x08) */ \
+    X(0065A0B4) /* CMenuText::GetText(obj, out_utf16_be, max_chars) */ \
     X(006DFDAC) /* Boot/Title GameFlow init (resets S+0x98) */ \
     X(006F1538) /* Base scene/dialog Update (called by func_0092CE50) */ \
     X(00825E48) /* WelcomeTips::Init */ \
@@ -54,12 +60,17 @@
     X(0082A2E4) /* WorldSortieScene::OnEnter virtual (re-arms World Mode S+0x98 before Mock Battle/Briefing) */ \
     X(0087B3A8) /* VersusBriefingScene::OnAction virtual (resets stale DesDoc on r4==1 AC Data) */ \
     X(0088E368) /* LobbySceneManager::Enter (online jobs & lobby gate) */ \
+    X(00920888) /* DecalPasteScene::Update virtual (DecalPasteFront / DecalApply KB+M canvas) */ \
     X(0092CBF4) /* DecalPartSelect::SelectPart (tail-called by func_0092CE50) */ \
+    X(0092EEB0) /* DecalSetScene::Update virtual (vtbl 0x01B44E00 +0x20, OK/Cancel mouse focus) */ \
+    X(0092F940) /* DecalSetScene::SetState(scene_va, state: 0=slots, 1=picker, 2=OK/Cancel) */ \
+    X(00936DB8) /* EmblemEditScene::Update virtual (EmblemPieceEdit1 KB+M canvas) */ \
     X(00986250) /* Boot message task Start */ \
     X(009890A8) /* SetupJob builder (World Mode S+0x98 gate) */ \
     X(009FCAD4) /* Combat scene GetClearColor virtual (inside func_00A273E0) */ \
     X(00A06ED8) /* IngameWorldImpl frustum sync virtual (vtbl 0x01B4D8D0 +0x18) */ \
     X(00A0B950) /* Ingame HUD render pass pure virtual (ACV_SniperMode detection) */ \
+    X(00A0BF80) /* Combat camera controller Update virtual (60 FPS 0x01BE71FC lerp bracket -> 00DCA860) */ \
     X(00A2E238) /* Occlusion query buffer update virtual entrypoint */ \
     X(00A30070) /* Combat CSM shadow cascade splitter virtual (vtbl 0x01B4E8D0 +0x00) */ \
     X(00A3CC1C) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
@@ -71,6 +82,7 @@
     X(00B4E098) /* AC Action/TAE helper virtual (60 FPS [r11+0x8] countdown pacer) */ \
     X(00B7C194) /* AcBehavior +0xDC4 3-frame timer setter virtual (60 FPS 3->6 window) */ \
     X(00BAD7D8) /* Enemy/Blade behavior Update virtual (60 FPS +0x4EC countdown pacer) */ \
+    X(00BADBE8) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BAD7D8, +0x4EC) */ \
     X(00BB943C) /* Enemy behavior Update virtual (60 FPS +0x49C countdown pacer) */ \
     X(00BE3134) /* Enemy/Weapon 2-frame trigger Update virtual (60 FPS +0x10 countdown pacer) */ \
     X(00C5CF18) /* Enemy/Blade behavior Update virtual (60 FPS +0xC countdown pacer) */ \
@@ -79,7 +91,14 @@
     X(00DC3BF8) /* CamDesc::GetViewMatrix (camera aspect & FOV hook) */ \
     X(00DC9EC8) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
     X(00DCA0AC) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
+    X(00DCA2FC) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
     X(00FCF1E8) /* AcvServerInterface::Initialize */ \
+    X(0102BA48) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BADBE8 -> 00BAD7D8, +0x4EC) */ \
+    X(0102BAC4) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BADBE8 -> 00BAD7D8, +0x4EC) */ \
+    X(0102BD74) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BAD7D8, +0x4EC) */ \
+    X(0102BDF0) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BAD7D8, +0x4EC) */ \
+    X(0102FD9C) /* Sub-MoveCtrl Update wrapper virtual (direct-calls 00A92F9C, +0x170) */ \
+    X(0102FFC8) /* Sub-MoveCtrl Update wrapper virtual (direct-calls 00A92F9C, +0x170) */ \
     X(010D3640) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \
     X(0117ABE0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
     X(0117AE68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
@@ -136,9 +155,15 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_0049F978 acv_game_calls::f_0049F978
 #define func_0049FC78 acv_game_calls::f_0049FC78
 #define func_004A0CD0 acv_game_calls::f_004A0CD0
+#define func_004F0924 acv_game_calls::f_004F0924
+#define func_00500AF4 acv_game_calls::f_00500AF4
+#define func_00500BB0 acv_game_calls::f_00500BB0
+#define func_00500C70 acv_game_calls::f_00500C70
+#define func_00500FCC acv_game_calls::f_00500FCC
 #define func_005E4B6C acv_game_calls::f_005E4B6C
 #define func_0060D238 acv_game_calls::f_0060D238
 #define func_0062F928 acv_game_calls::f_0062F928
+#define func_0065A0B4 acv_game_calls::f_0065A0B4
 #define func_006DFDAC acv_game_calls::f_006DFDAC
 #define func_006F1538 acv_game_calls::f_006F1538
 #define func_00825E48 acv_game_calls::f_00825E48
@@ -146,12 +171,17 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_0082A2E4 acv_game_calls::f_0082A2E4
 #define func_0087B3A8 acv_game_calls::f_0087B3A8
 #define func_0088E368 acv_game_calls::f_0088E368
+#define func_00920888 acv_game_calls::f_00920888
 #define func_0092CBF4 acv_game_calls::f_0092CBF4
+#define func_0092EEB0 acv_game_calls::f_0092EEB0
+#define func_0092F940 acv_game_calls::f_0092F940
+#define func_00936DB8 acv_game_calls::f_00936DB8
 #define func_00986250 acv_game_calls::f_00986250
 #define func_009890A8 acv_game_calls::f_009890A8
 #define func_009FCAD4 acv_game_calls::f_009FCAD4
 #define func_00A06ED8 acv_game_calls::f_00A06ED8
 #define func_00A0B950 acv_game_calls::f_00A0B950
+#define func_00A0BF80 acv_game_calls::f_00A0BF80
 #define func_00A2E238 acv_game_calls::f_00A2E238
 #define func_00A30070 acv_game_calls::f_00A30070
 #define func_00A3CC1C acv_game_calls::f_00A3CC1C
@@ -163,6 +193,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00B4E098 acv_game_calls::f_00B4E098
 #define func_00B7C194 acv_game_calls::f_00B7C194
 #define func_00BAD7D8 acv_game_calls::f_00BAD7D8
+#define func_00BADBE8 acv_game_calls::f_00BADBE8
 #define func_00BB943C acv_game_calls::f_00BB943C
 #define func_00BE3134 acv_game_calls::f_00BE3134
 #define func_00C5CF18 acv_game_calls::f_00C5CF18
@@ -171,7 +202,14 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00DC3BF8 acv_game_calls::f_00DC3BF8
 #define func_00DC9EC8 acv_game_calls::f_00DC9EC8
 #define func_00DCA0AC acv_game_calls::f_00DCA0AC
+#define func_00DCA2FC acv_game_calls::f_00DCA2FC
 #define func_00FCF1E8 acv_game_calls::f_00FCF1E8
+#define func_0102BA48 acv_game_calls::f_0102BA48
+#define func_0102BAC4 acv_game_calls::f_0102BAC4
+#define func_0102BD74 acv_game_calls::f_0102BD74
+#define func_0102BDF0 acv_game_calls::f_0102BDF0
+#define func_0102FD9C acv_game_calls::f_0102FD9C
+#define func_0102FFC8 acv_game_calls::f_0102FFC8
 #define func_010D3640 acv_game_calls::f_010D3640
 #define func_0117ABE0 acv_game_calls::f_0117ABE0
 #define func_0117AE68 acv_game_calls::f_0117AE68

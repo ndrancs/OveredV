@@ -13,7 +13,7 @@
 
 OveredV is a clean-room static recompilation of *Armored Core V* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.4.1-beta`** — Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem, FMVs, 60 FPS, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable. Supports **US `BLUS30516` v01.03 only** (`BLES01440` and `BLJM60378` are unsupported).
+**Current release:** **`v0.5.0-beta`** — Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, 60 FPS, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable. Supports **US `BLUS30516` v01.03 only** (`BLES01440` and `BLJM60378` are unsupported).
 
 ## Quick Start
 
@@ -22,8 +22,8 @@ No terminal, Python, or C++ compiler install required — Setup downloads portab
 1. Download the latest build from [Releases](https://github.com/shameless-vibecoder/OveredV/releases/latest):
    - **Linux / Steam Deck:** `OveredV-x86_64.AppImage` (mark executable and run)
    - **Windows 10/11 (x64, DX12):** `OveredV-win64.zip` (extract and run `OveredV.exe`)
-2. Point the **Setup Wizard** at your legal `BLUS30516` dump (`PS3_GAME/` folder or decrypted `.iso` / `.dec.iso`) and PS3 firmware (`dev_flash/` — auto-detected from RPCS3).
-3. Click **Build & Play** once to compile your local game module. Future launches open the **Overed Hub** so you can pick **OVERED** (World Mode / Crossplay) or **Independent** saves and adjust settings before starting (or enable *Skip Launcher* to boot straight in; run with `--setup` to re-open Setup).
+2. Open the **Overed Hub** and click **Armored Core V** to run inline Setup — point it at your legal `BLUS30516` dump (`PS3_GAME/` folder or decrypted `.iso` / `.dec.iso`) and PS3 firmware (`dev_flash/` — auto-detected from RPCS3), and optionally import any RPCS3 save.
+3. Click **Build Game** once to compile your local game module. Once built, sign in to **OVERED** (World Mode / Crossplay) or launch **Independent** directly from the Hub (or enable *Skip Launcher* to boot straight in; use **Setup / Game Files** or `--setup` anytime to reconfigure).
 
 **Requirements:** Your own `BLUS30516` (US) PS3 dump, PS3 firmware (`libsre.sprx` + `libspurs_jq.sprx`), **RPCS3** for one-time decryption (skipped if your files are already decrypted), and a 64-bit x86-64 PC with Vulkan 1.1+ (Linux) or DirectX 12 (Windows).
 

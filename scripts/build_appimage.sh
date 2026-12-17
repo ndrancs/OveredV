@@ -644,12 +644,24 @@ export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONDONTWRITEBYTECODE=1
 
 FORCE_SETUP=0
+LEGACY_SETUP=0
 SETUP_EXTRA_ARGS=()
 GAME_ARGS=()
-if [ $# -gt 0 ] && { [ "$1" = "--setup" ] || [ "$1" = "--reconfigure" ]; }; then
+if [ $# -gt 0 ] && [ "$1" = "--legacy-setup" ]; then
+    LEGACY_SETUP=1
+    shift
+    SETUP_EXTRA_ARGS=("$@")
+elif [ $# -gt 0 ] && { [ "$1" = "--setup" ] || [ "$1" = "--reconfigure" ]; }; then
     FORCE_SETUP=1
     shift
     SETUP_EXTRA_ARGS=("$@")
+    for _arg in "${SETUP_EXTRA_ARGS[@]}"; do
+        case "$_arg" in
+            --screenshot|--mock-state|-h|--help)
+                LEGACY_SETUP=1
+                ;;
+        esac
+    done
 else
     GAME_ARGS=("$@")
 fi
@@ -786,14 +798,16 @@ is_ready_to_play() {
 
 resolve_game_paths
 
-if [ "$FORCE_SETUP" = "1" ] || ! is_ready_to_play; then
+export OVEREDV_SRC_ROOT="$HERE/usr/share/overedv"
+export OVEREDV_PS3RECOMP_DIR="$HERE/usr/share/overedv/ps3recomp"
+
+if [ "$LEGACY_SETUP" = "1" ]; then
     "$HERE/usr/bin/overedv-setup" \
         --src-root "$HERE/usr/share/overedv" \
         --ps3recomp "$HERE/usr/share/overedv/ps3recomp" \
         --data-dir "$DATA_BASE" \
         "${SETUP_EXTRA_ARGS[@]}"
     SETUP_RC=$?
-    # Exit code 42 means the user clicked "LAUNCH OVEREDV" after a completed build.
     if [ "$SETUP_RC" -ne 42 ]; then
         exit "$SETUP_RC"
     fi
@@ -804,15 +818,24 @@ if [ "$FORCE_SETUP" = "1" ] || ! is_ready_to_play; then
     fi
 fi
 
+SETUP_DEFERRED=0
+if [ "$FORCE_SETUP" = "1" ] || ! is_ready_to_play; then
+    SETUP_DEFERRED=1
+    export OVEREDV_SETUP_ONLY=1
+    if [ "$FORCE_SETUP" = "1" ]; then
+        export OVEREDV_OPEN_SETUP=1
+    fi
+fi
+
 if ! cd "$DATA_BASE"; then
     echo "ERROR: Failed to enter data directory: $DATA_BASE" >&2
     exit 1
 fi
 
-export PS3_GAME_MODULE="$GAME_MOD"
-export PS3_LIBSRE_IMAGE
-export PS3_LIBSPURS_JQ_IMAGE
-export PS3_VFS_ROOT
+if [ -n "${GAME_MOD:-}" ]; then export PS3_GAME_MODULE="$GAME_MOD"; fi
+if [ -n "${PS3_LIBSRE_IMAGE:-}" ]; then export PS3_LIBSRE_IMAGE; fi
+if [ -n "${PS3_LIBSPURS_JQ_IMAGE:-}" ]; then export PS3_LIBSPURS_JQ_IMAGE; fi
+if [ -n "${PS3_VFS_ROOT:-}" ]; then export PS3_VFS_ROOT; fi
 export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DATA_DIR/dev_hdd0}"
 export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DATA_DIR/dev_hdd1}"
 export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DATA_DIR/savedata}"
@@ -895,7 +918,11 @@ if [ ! -t 1 ] && [ -z "${OVEREDV_STDOUT:-}" ]; then
         fi
     fi
 fi
-exec "$HERE/usr/bin/OveredV" "$EBOOT" "${GAME_ARGS[@]}"
+if [ "$SETUP_DEFERRED" = "1" ] || [ -z "${EBOOT:-}" ]; then
+    exec "$HERE/usr/bin/OveredV" "${GAME_ARGS[@]}"
+else
+    exec "$HERE/usr/bin/OveredV" "$EBOOT" "${GAME_ARGS[@]}"
+fi
 EOF
 chmod 0755 "$APPDIR/AppRun"
 bash -n "$APPDIR/AppRun"

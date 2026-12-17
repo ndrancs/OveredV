@@ -70,12 +70,12 @@ struct FpsTelemetryTracker {
  * vertical damping during upward/negative-accel kicks. */
 float fps_equivalent_euler_drag_60(float c, float dt);
 
-/* Per-DamageObj 30 Hz frame-delay pacer (unit-tested standalone) for
- * DamageObj::Update (func_00C895E0), which decrements *(int8_t*)(obj + 0x29A)
- * by 1 per frame with no dt (arming kick/attack hitshapes in 33 ms instead of
- * 67 ms at 60 FPS). */
+/* Per-object 30 Hz frame-delay pacer (unit-tested standalone) for
+ * DamageObj::Update (func_00C895E0, *(int8_t*)(obj + 0x29A)) and 30 Hz
+ * per-frame i32 countdown fields. Supports variable frame rates (31..240 FPS)
+ * with early-exit rollback so non-decrementing ticks do not drift the phase. */
 struct FpsDamageDelayTracker {
-    static constexpr int kMaxObjects = 256;
+    static constexpr int kMaxObjects = 512;
     struct Entry {
         uint32_t obj_va   = 0u;
         float    accum    = 0.0f;
@@ -85,17 +85,40 @@ struct FpsDamageDelayTracker {
     Entry    entries[kMaxObjects]{};
     uint32_t gen = 0u;
 
-    /* Returns true when this 60 Hz tick should suppress a raw per-frame
-     * decrement so the countdown advances at 30 Hz. */
-    bool should_suppress_decrement(uint32_t obj_va, int32_t cur_delay, float dt, bool fps60_active);
+    /* Returns true when this tick should suppress a raw per-frame decrement
+     * so the countdown advances at 30 Hz. If out_prev_accum is non-null, writes
+     * the pre-step accumulator so callers can roll back on early-exit paths. */
+    bool should_suppress_decrement(uint32_t obj_va, int32_t cur_delay, float dt, bool fps60_active,
+                                   float* out_prev_accum = nullptr);
+    void rollback_last(uint32_t obj_va, float prev_accum);
     void on_completed(uint32_t obj_va);
     void reset();
 };
 
-/* Pure 60 Hz -> 30 Hz multiplicative decay conversion:
- * Given a per-frame 30 Hz retention factor r30 in (0, 1) (e.g. 0.80f),
- * returns r60 = sqrt(r30) so two 60 Hz steps equal one 30 Hz step. */
+/* Pure variable-FPS multiplicative decay & lerp conversions (unit-tested standalone):
+ * Given a 30 Hz retention factor r30 in (0, 1) and live frame dt (seconds),
+ * returns r30^(dt * 30) so any frame rate (30/45/60/120+ FPS) matches 30 Hz decay. */
+float fps_equivalent_decay(float r30, float dt);
 float fps_equivalent_decay_60(float r30);
+float fps_equivalent_lerp(float alpha30, float dt);
+
+/* Convert a 30 Hz integer frame counter (e.g. 3 frames at 30 Hz = 100 ms) to
+ * the equivalent integer count at live frame dt. */
+uint32_t fps_scale_frame_count(uint32_t frames30, float dt, bool fps60_active);
+
+/* Pure smoothed frame-dt estimator (rejects >250ms pauses, clamps [1/240, 1/20]). */
+struct FpsDtEstimator {
+    static constexpr float kMinDt     = 1.0f / 240.0f;
+    static constexpr float kMaxDt     = 1.0f / 20.0f;
+    static constexpr float kDefaultDt = 1.0f / 30.0f;
+    uint64_t last_us  = 0ull;
+    float    smooth_dt = kDefaultDt;
+    bool     primed   = false;
+
+    float record(uint64_t now_us);
+    void  snap(float dt);
+    void  reset();
+};
 
 /* Pure zero-desync Overed Weapon per-tick charge call tracker for
  * func_00B34A40 -> r4->vt[+0xC]() (0x001FDD08, vtbl 0x01B541C0).

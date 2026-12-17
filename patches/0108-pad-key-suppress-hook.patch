@@ -1,0 +1,26 @@
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -108,6 +108,10 @@
+ static volatile int      s_menu_layer;
+ static volatile unsigned s_wheel_bits[2];
+ 
++/* Optional title-registered keyboard suppression callback (returns non-zero to
++ * suppress a watched Win32 VK in pad_poll_keyboard_once without affecting pads). */
++int (*g_pad_key_suppress_hook)(int vk) = NULL;
++
+ /* Pressure values for hosts with digital buttons: 0 or 255. */
+ static void pad_press_from_buttons(PadHostState* hs)
+ {
+@@ -623,7 +627,11 @@
+     memset(down, 0, sizeof down);
+     memset(claimed, 0, sizeof claimed);
+     memset(chorded, 0, sizeof chorded);
+-    for (int i = 0; i < s_nwatch; i++) down[s_watch[i]] = (u8)pad_host_key_down(s_watch[i]);
++    for (int i = 0; i < s_nwatch; i++) {
++        const u16 vk = s_watch[i];
++        down[vk] = (g_pad_key_suppress_hook && g_pad_key_suppress_hook((int)vk))
++            ? 0u : (u8)pad_host_key_down(vk);
++    }
+     const unsigned mouse = s_mouse_buttons;
+     for (int i = 0; i < 5; i++) down[PAD_IN_MOUSE + i] = (u8)((mouse >> i) & 1);
+     const int menu = s_menu_layer;

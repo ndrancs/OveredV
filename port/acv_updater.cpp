@@ -1031,8 +1031,12 @@ bool download(std::string url, const std::string& path, uint64_t cap, int second
         std::wstring resource(parts.lpszUrlPath, parts.dwUrlPathLength);
         if (parts.dwExtraInfoLength)
             resource.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-        InternetHandle session(WinHttpOpen(L"OveredV-Updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        InternetHandle session(WinHttpOpen(L"OveredV-Updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+        if (!session.handle) {
+            session.handle = WinHttpOpen(L"OveredV-Updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        }
         if (!session.handle)
             return fail("WinHTTP unavailable");
         WinHttpSetTimeouts(session.handle, 10000, 10000, 15000, 30000);
@@ -1476,7 +1480,7 @@ bool updater_start_install(const std::string& data_dir) {
                 CloseHandle(metadata);
                 if (!committed || !MoveFileExW(pending_tmp.c_str(),
                                                (stage.parent_path() / "update.pending").c_str(),
-                                               MOVEFILE_WRITE_THROUGH))
+                                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                     throw std::runtime_error("Cannot commit pending update");
                 pending_tmp.clear();
                 stage.clear();

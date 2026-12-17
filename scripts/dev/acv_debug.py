@@ -222,6 +222,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # so debug runs NEVER touch real user saves or connect to live servers.
         env["PS3_SAVEDATA_ROOT"] = str(save_dir)
         env["ACV_DEFAULT_SAVEDATA_ROOT"] = str(save_dir)
+        env.setdefault("OVEREDV_DATA_DIR", str(tmp_dir))
         env["ACV_SKIP_MENU"] = "1"
         env["ACV_OSK_OVERLAY"] = "0"
         env["RSX_BORDERLESS"] = "0"
@@ -236,7 +237,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.menu_debug:
             env["ACV_MENU_DEBUG"] = "1"
         if args.fps is not None:
-            env["ACV_FPS_60"] = "1" if args.fps == 60 else "0"
+            fps_v = "1" if args.fps == 60 else "0"
+            env["ACV_60FPS"] = fps_v
+            env["ACV_SP_60FPS"] = fps_v
         if args.telemetry is not None:
             args.telemetry.parent.mkdir(parents=True, exist_ok=True)
             env["ACV_TELEMETRY_LOG"] = str(args.telemetry)

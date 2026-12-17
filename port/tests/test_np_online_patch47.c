@@ -191,9 +191,46 @@ int np_psnr_world_list(uint32_t* out, int max_count)
 }
 uint32_t np_psnr_world_id(void) { return s_mock_world_id; }
 void np_psnr_set_world_id(uint32_t world_id) { if (world_id) s_mock_world_id = world_id; }
+static np_room_opts s_mock_room_opts;
+static int s_mock_has_room_opts = 0;
+static np_search_opts s_mock_search_opts;
+static int s_mock_has_search_opts = 0;
+static np_room_meta s_mock_room_meta;
+static int s_mock_has_room_meta = 0;
+static int s_mock_has_member_meta = 0;
+static uint8_t s_mock_member_team_id = 0;
+static uint8_t s_mock_member_group_id = 0;
+static uint32_t s_mock_member_flag_attr = 0;
 void np_psnr_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask)
 {
     (void)pwd; (void)has_pwd; (void)slot_mask;
+}
+void np_psnr_set_room_opts(const np_room_opts* opts)
+{
+    if (opts) { s_mock_room_opts = *opts; s_mock_has_room_opts = 1; }
+    else { memset(&s_mock_room_opts, 0, sizeof(s_mock_room_opts)); s_mock_has_room_opts = 0; }
+}
+void np_psnr_set_search_opts(const np_search_opts* opts)
+{
+    if (opts) { s_mock_search_opts = *opts; s_mock_has_search_opts = 1; }
+    else { memset(&s_mock_search_opts, 0, sizeof(s_mock_search_opts)); s_mock_has_search_opts = 0; }
+}
+int np_psnr_get_room_meta(uint64_t room_id, np_room_meta* out)
+{
+    (void)room_id;
+    if (!s_mock_has_room_meta || !out) return 0;
+    *out = s_mock_room_meta;
+    return 1;
+}
+int np_psnr_get_member_meta(uint64_t room_id, uint16_t member_id,
+                            uint8_t* out_team_id, uint8_t* out_group_id, uint32_t* out_flag_attr)
+{
+    (void)room_id; (void)member_id;
+    if (!s_mock_has_member_meta) return 0;
+    if (out_team_id) *out_team_id = s_mock_member_team_id;
+    if (out_group_id) *out_group_id = s_mock_member_group_id;
+    if (out_flag_attr) *out_flag_attr = s_mock_member_flag_attr;
+    return 1;
 }
 void np_psnr_pump(void) { if (s_mock_tick_fn) s_mock_tick_fn(); }
 void np_psnr_on_push(void (*fn)(const psnr_msg*)) { s_mock_push_fn = fn; }
@@ -989,6 +1026,205 @@ static void test_np_matching2_multiroom_and_search(void)
     printf("  [PASS] test_np_matching2_multiroom_and_search\n");
 }
 
+static void test_np_matching2_conquest_wire_fields(void)
+{
+    assert(sceNp2Init(0, 0) == CELL_OK);
+    assert(sceNpMatching2Init2(0, 0, 0) == CELL_OK);
+    u32 comm = 0x70000u, ctx_out = 0x70040u;
+    memset(vm_base + comm, 0, 16);
+    memcpy(vm_base + comm, "NPWR03050", 9);
+    assert(sceNpMatching2CreateContext(0, comm, 0, ctx_out, 0) == CELL_OK);
+    u16 ctx = vm_read16(ctx_out);
+
+    u32 def_opt = 0x70100u;
+    memset(vm_base + def_opt, 0, 24);
+    vm_write32(def_opt + 0, 0x01C05555u);
+    assert(sceNpMatching2SetDefaultRequestOptParam(ctx, def_opt) == CELL_OK);
+    assert(sceNpMatching2RegisterRoomEventCallback(ctx, 0x01C06666u, 0x1234u) == CELL_OK);
+    assert(sceNpMatching2ContextStart(ctx) == CELL_OK);
+
+    /* 1. CreateJoinRoom preserves groupConfig, joinRoomGroupLabel, teamId, sigOptParam */
+    u32 creq = 0x71000u, gc_ea = 0x71200u, jgl_ea = 0x71300u, sig_ea = 0x71320u, tid_ea = 0x71340u;
+    memset(vm_base + creq, 0, 112);
+    memset(vm_base + gc_ea, 0, 32);
+    vm_write32(gc_ea + 0, 5u);
+    vm_write8(gc_ea + 4, 1u);
+    memcpy(vm_base + gc_ea + 5, "ATKTEAM1", 8);
+    vm_write8(gc_ea + 13, 0u);
+    vm_write32(gc_ea + 16, 5u);
+    vm_write8(gc_ea + 20, 1u);
+    memcpy(vm_base + gc_ea + 21, "DEFTEAM2", 8);
+    vm_write8(gc_ea + 29, 1u);
+    memcpy(vm_base + jgl_ea, "ATKTEAM1", 8);
+    vm_write8(sig_ea + 0, 2u);  /* STAR */
+    vm_write8(sig_ea + 1, 1u);
+    vm_write16(sig_ea + 2, 1u); /* hubMemberId = 1 */
+
+    vm_write32(creq + 0, 65537u);
+    vm_write32(creq + 16, 10u);
+    vm_write32(creq + 60, gc_ea);
+    vm_write32(creq + 64, 2u);
+    vm_write32(creq + 88, jgl_ea);
+    vm_write8(creq + 100, 2u);  /* teamId = 2 */
+    vm_write32(creq + 104, sig_ea);
+
+    s_mock_has_room_opts = 0;
+    s_mock_has_room_meta = 1;
+    memset(&s_mock_room_meta, 0, sizeof(s_mock_room_meta));
+    s_mock_room_meta.group_count = 2;
+    s_mock_room_meta.groups[0].group_id = 1;
+    s_mock_room_meta.groups[0].with_label = 1;
+    memcpy(s_mock_room_meta.groups[0].label, "ATKTEAM1", 8);
+    s_mock_room_meta.groups[0].slot_num = 5;
+    s_mock_room_meta.groups[0].cur_member_num = 1;
+    s_mock_room_meta.groups[1].group_id = 2;
+    s_mock_room_meta.groups[1].with_label = 1;
+    s_mock_room_meta.groups[1].with_password = 1;
+    memcpy(s_mock_room_meta.groups[1].label, "DEFTEAM2", 8);
+    s_mock_room_meta.groups[1].slot_num = 5;
+    s_mock_room_meta.sig_type = 2;
+    s_mock_room_meta.sig_flag = 1;
+    s_mock_room_meta.sig_hub_member_id = 1;
+    s_mock_has_member_meta = 1;
+    s_mock_member_team_id = 2;
+    s_mock_member_group_id = 1;
+    s_mock_member_flag_attr = 0x00000010u;
+
+    assert(sceNpMatching2CreateJoinRoom(ctx, creq, 0u, tid_ea) == CELL_OK);
+    assert(s_mock_has_room_opts == 1);
+    assert(s_mock_room_opts.group_count == 2u);
+    assert(s_mock_room_opts.groups[0].slot_num == 5u && memcmp(s_mock_room_opts.groups[0].label, "ATKTEAM1", 8) == 0);
+    assert(s_mock_room_opts.groups[1].with_password == 1u);
+    assert(s_mock_room_opts.has_join_group_label == 1 && memcmp(s_mock_room_opts.join_group_label, "ATKTEAM1", 8) == 0);
+    assert(s_mock_room_opts.team_id == 2u);
+    assert(s_mock_room_opts.has_sig_opt == 1 && s_mock_room_opts.sig_type == 2u && s_mock_room_opts.sig_hub_member_id == 1u);
+
+    /* Deliver ROOM_JOINED and inspect RoomDataInternal + RoomMemberDataInternal ABI */
+    u8 rj[128];
+    u8* w = rj;
+    w = psnr_put64(w, 888ull);
+    w = psnr_put16(w, 1u); w = psnr_put16(w, 1u);
+    *w++ = 10u; w = psnr_put32(w, 0u);
+    w = psnr_put16(w, 0u); w = psnr_put16(w, 0u);
+    *w++ = 1u;
+    w = psnr_put16(w, 1u); w = psnr_put32(w, 42u);
+    memset(w, 0, 16); memcpy(w, "TestRaven", 9); w += 16;
+    *w++ = 10u; *w++ = 0u; *w++ = 0u; *w++ = 1u;
+    w = psnr_put16(w, 3658u); *w++ = 1u; w = psnr_put16(w, 0u);
+    s_cb_opd = 0;
+    deliver_reply(PSNR_ROOM_JOINED, rj, (u32)(w - rj));
+    assert(s_cb_opd == 0x01C05555u && s_cb_args[2] == 0x0101u);
+    u32 ev_key = (u32)s_cb_args[3];
+    u32 out_ea = 0x72000u;
+    assert(sceNpMatching2GetEventData(ctx, ev_key, out_ea, 4096u) > 0);
+    u32 rdi = vm_read32(out_ea);
+    assert(rdi != 0u);
+    assert(vm_read32(rdi + 56) == 2u); /* roomGroupNum */
+    u32 rg = vm_read32(rdi + 52);
+    assert(rg != 0u && vm_read8(rg + 0) == 1u && vm_read32(rg + 12) == 5u);
+    assert(vm_read8(rdi + 72) == 2u && vm_read8(rdi + 73) == 1u && vm_read16(rdi + 74) == 1u);
+    u32 me = vm_read32(rdi + 44);
+    assert(me != 0u && vm_read8(me + 58) == 2u); /* teamId */
+    assert(vm_read32(me + 60) == rg);           /* roomGroup* -> group 1 */
+    assert((vm_read32(me + 68) & 0x80000010u) == 0x80000010u);
+
+    /* 2. JoinRoom preserves joinRoomGroupLabel (+12) and teamId (+44) */
+    u32 jreq = 0x73000u;
+    memset(vm_base + jreq, 0, 48);
+    vm_write64(jreq + 0, 888ull);
+    vm_write32(jreq + 12, jgl_ea);
+    vm_write8(jreq + 44, 3u);
+    s_mock_has_room_opts = 0;
+    assert(sceNpMatching2JoinRoom(ctx, jreq, 0u, tid_ea) == CELL_OK);
+    assert(s_mock_has_room_opts == 1 && s_mock_room_opts.team_id == 3u && s_mock_room_opts.has_join_group_label == 1);
+
+    /* 3. SearchRoom forwards range/flags/intFilter/binFilter/attrId AND RPCN page 2 isn't double-skipped */
+    s_mock_rpcn_ticket_mode = 1;
+    u32 sreq = 0x74000u, ifl_ea = 0x74100u, bfl_ea = 0x74200u, bval_ea = 0x74240u, aids_ea = 0x74260u;
+    memset(vm_base + sreq, 0, 56);
+    vm_write32(sreq + 0, 1u);
+    vm_write32(sreq + 4, 65537u);
+    vm_write32(sreq + 16, 21u); /* startIndex = 21 (page 2!) */
+    vm_write32(sreq + 20, 10u); /* max = 10 */
+    vm_write32(sreq + 24, 0x00000003u);
+    vm_write32(sreq + 28, 0x00000001u);
+    memset(vm_base + ifl_ea, 0, 12);
+    vm_write8(ifl_ea + 0, 1u);
+    vm_write16(ifl_ea + 4, 0x4Cu);
+    vm_write32(ifl_ea + 8, 7u);
+    vm_write32(sreq + 32, ifl_ea);
+    vm_write32(sreq + 36, 1u);
+    memset(vm_base + bfl_ea, 0, 16);
+    memcpy(vm_base + bval_ea, "CQ", 2);
+    vm_write8(bfl_ea + 0, 1u);
+    vm_write16(bfl_ea + 4, 0x54u);
+    vm_write32(bfl_ea + 8, bval_ea);
+    vm_write32(bfl_ea + 12, 2u);
+    vm_write32(sreq + 40, bfl_ea);
+    vm_write32(sreq + 44, 1u);
+    vm_write16(aids_ea, 0x58u);
+    vm_write32(sreq + 48, aids_ea);
+    vm_write32(sreq + 52, 1u);
+
+    s_mock_has_search_opts = 0;
+    assert(sceNpMatching2SearchRoom(ctx, sreq, 0u, tid_ea) == CELL_OK);
+    assert(s_mock_has_search_opts == 1);
+    assert(s_mock_search_opts.start_index == 21u && s_mock_search_opts.max_results == 10u);
+    assert(s_mock_search_opts.flag_filter == 3u && s_mock_search_opts.flag_attr == 1u);
+    assert(s_mock_search_opts.int_filter_count == 1 && s_mock_search_opts.int_filters[0].id == 0x4Cu && s_mock_search_opts.int_filters[0].num == 7u);
+    assert(s_mock_search_opts.bin_filter_count == 1 && s_mock_search_opts.bin_filters[0].id == 0x54u && s_mock_search_opts.bin_filters[0].len == 2u);
+    assert(s_mock_search_opts.attr_id_count == 1 && s_mock_search_opts.attr_ids[0] == 0x58u);
+
+    /* Deliver 1 matching room from RPCN page 2 (total=25, count=1) -> must list 1 room and total=25! */
+    u8 slist[128];
+    w = slist;
+    w = psnr_put16(w, 25u); w = psnr_put16(w, 1u);
+    w = psnr_put64(w, 999ull);
+    memset(w, 0, 16); memcpy(w, "CQHost", 6); w += 16;
+    *w++ = 1u; *w++ = 8u;
+    w = psnr_put32(w, 1u); /* matches flagAttr */
+    /* ext blob: int 0x4C=7 (7B) + bin 0x54="CQ" (7B) = 14B */
+    w = psnr_put16(w, 14u);
+    w = psnr_put16(w, 0x4Cu); *w++ = 0u; w = psnr_put32(w, 7u);
+    w = psnr_put16(w, 0x54u); *w++ = 1u; w = psnr_put16(w, 2u); memcpy(w, "CQ", 2); w += 2;
+    s_cb_opd = 0;
+    deliver_reply(PSNR_ROOM_LIST, slist, (u32)(w - slist));
+    assert(s_cb_opd == 0x01C05555u && s_cb_args[2] == 0x0106u);
+    assert(sceNpMatching2GetEventData(ctx, (u32)s_cb_args[3], out_ea, 4096u) > 0);
+    assert(vm_read32(out_ea + 0) == 21u && vm_read32(out_ea + 4) == 25u && vm_read32(out_ea + 8) == 1u);
+
+    /* 4. PSNR_MEMBER_DATA push delivers ROOM_EV_UpdatedRoomMemberDataInternal (0x1107) */
+    u8 mp[64];
+    w = mp;
+    w = psnr_put64(w, 888ull);
+    w = psnr_put16(w, 1u); /* member_id */
+    *w++ = 4u;             /* new team_id */
+    *w++ = 2u;             /* prev team_id */
+    *w++ = 2u;             /* new group_id */
+    w = psnr_put32(w, 0x00000020u);
+    w = psnr_put32(w, 0x00000010u);
+    /* bin attr 0x59 = "AB" (7B) */
+    w = psnr_put16(w, 7u);
+    w = psnr_put16(w, 0x59u); *w++ = 1u; w = psnr_put16(w, 2u); memcpy(w, "AB", 2); w += 2;
+    s_cb_opd = 0;
+    psnr_msg pmsg = { PSNR_MEMBER_DATA, 0u, mp, (u32)(w - mp) };
+    s_mock_push_fn(&pmsg);
+    assert(s_cb_opd == 0x01C06666u && s_cb_args[2] == 0x1107u);
+    assert(sceNpMatching2GetEventData(ctx, (u32)s_cb_args[3], out_ea, 4096u) > 0);
+    u32 new_m = vm_read32(out_ea + 0);
+    u32 new_tid_ptr = vm_read32(out_ea + 12);
+    assert(new_m != 0u && vm_read8(new_m + 58) == 4u);
+    assert(new_tid_ptr != 0u && vm_read8(new_tid_ptr) == 4u);
+    assert(vm_read32(out_ea + 20) == 1u); /* 1 updated bin attr */
+
+    assert(sceNpMatching2Term2() == CELL_OK);
+    assert(sceNpTerm() == CELL_OK);
+    s_mock_rpcn_ticket_mode = 0;
+    s_mock_has_room_meta = 0;
+    s_mock_has_member_meta = 0;
+    printf("  [PASS] test_np_matching2_conquest_wire_fields\n");
+}
+
 int main(void)
 {
     vm_base = (uint8_t*)calloc(1, 1u << 20);
@@ -998,6 +1234,7 @@ int main(void)
     test_np_matching2_and_np();
     test_np_matching2_abi_and_signaling();
     test_np_matching2_multiroom_and_search();
+    test_np_matching2_conquest_wire_fields();
     test_np_online_ticket();
     test_cell_voice_queues();
     free(vm_base);

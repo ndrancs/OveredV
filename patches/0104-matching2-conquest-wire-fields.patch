@@ -1,0 +1,1050 @@
+diff --git a/libs/network/np_psnr.c b/libs/network/np_psnr.c
+index b68fabb5..b680e75b 100644
+--- a/libs/network/np_psnr.c
++++ b/libs/network/np_psnr.c
+@@ -428,6 +428,29 @@ void np_psnr_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_
+     if (np_rpcn_enabled()) np_rpcn_set_room_password(pwd, has_pwd, slot_mask);
+ }
+ 
++void np_psnr_set_room_opts(const np_room_opts* opts)
++{
++    if (np_rpcn_enabled()) np_rpcn_set_room_opts(opts);
++}
++
++void np_psnr_set_search_opts(const np_search_opts* opts)
++{
++    if (np_rpcn_enabled()) np_rpcn_set_search_opts(opts);
++}
++
++int np_psnr_get_room_meta(uint64_t room_id, np_room_meta* out)
++{
++    if (np_rpcn_enabled()) return np_rpcn_get_room_meta(room_id, out);
++    return 0;
++}
++
++int np_psnr_get_member_meta(uint64_t room_id, uint16_t member_id,
++                            uint8_t* out_team_id, uint8_t* out_group_id, uint32_t* out_flag_attr)
++{
++    if (np_rpcn_enabled()) return np_rpcn_get_member_meta(room_id, member_id, out_team_id, out_group_id, out_flag_attr);
++    return 0;
++}
++
+ int np_psnr_local_ip(uint8_t ip[4])
+ {
+     if (np_rpcn_enabled()) return np_rpcn_local_ip(ip);
+diff --git a/libs/network/np_psnr.h b/libs/network/np_psnr.h
+index bfb63699..9267cbb7 100644
+--- a/libs/network/np_psnr.h
++++ b/libs/network/np_psnr.h
+@@ -51,6 +51,11 @@ int np_psnr_world_list(uint32_t* out, int max_count);
+ uint32_t np_psnr_world_id(void);
+ void np_psnr_set_world_id(uint32_t world_id);
+ void np_psnr_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask);
++void np_psnr_set_room_opts(const np_room_opts* opts);
++void np_psnr_set_search_opts(const np_search_opts* opts);
++int  np_psnr_get_room_meta(uint64_t room_id, np_room_meta* out);
++int  np_psnr_get_member_meta(uint64_t room_id, uint16_t member_id,
++                             uint8_t* out_team_id, uint8_t* out_group_id, uint32_t* out_flag_attr);
+ 
+ /* What the NP manager reports as signed in: online with psnr, or online with
+  * a name of the player's own (--username or PS3_NP_ONLINE_ID) and no psnr --
+diff --git a/libs/network/psnr/psnr.h b/libs/network/psnr/psnr.h
+index 5a6901fe..88e3ecb8 100644
+--- a/libs/network/psnr/psnr.h
++++ b/libs/network/psnr/psnr.h
+@@ -41,8 +41,55 @@ enum {
+ 
+     /* the relay (docs/api.md, "Relay") */
+     PSNR_STREAM_CONNECT = 0x30, PSNR_STREAM_ACCEPT = 0x31, PSNR_STREAM_READY = 0x96,
+-    PSNR_STREAM_OFFER = 0xA6, PSNR_ROUTE = 0xA7, PSNR_INVITE_RECEIVED = 0xA8
++    PSNR_STREAM_OFFER = 0xA6, PSNR_ROUTE = 0xA7, PSNR_INVITE_RECEIVED = 0xA8,
++    PSNR_MEMBER_DATA = 0xA9
+ };
++
++/* Shared Matching2 sideband metadata (room groups, teamId, signaling topology, search filters). */
++#define NP_ROOM_GROUPS_MAX 8
++
++typedef struct {
++    uint8_t  group_id;
++    uint8_t  with_password;
++    uint8_t  with_label;
++    uint8_t  label[8];
++    uint32_t slot_num;
++    uint32_t cur_member_num;
++} np_room_group_info;
++
++typedef struct {
++    uint8_t            team_id;
++    int                has_join_group_label;
++    uint8_t            join_group_label[8];
++    uint32_t           group_count;
++    np_room_group_info groups[NP_ROOM_GROUPS_MAX];
++    int                has_sig_opt;
++    uint8_t            sig_type;
++    uint8_t            sig_flag;
++    uint16_t           sig_hub_member_id;
++} np_room_opts;
++
++typedef struct {
++    int      option;
++    uint32_t start_index;
++    uint32_t max_results;
++    uint32_t flag_filter;
++    uint32_t flag_attr;
++    int      int_filter_count;
++    struct { uint8_t op; uint16_t id; uint32_t num; } int_filters[8];
++    int      bin_filter_count;
++    struct { uint8_t op; uint16_t id; uint16_t len; uint8_t data[256]; } bin_filters[4];
++    int      attr_id_count;
++    uint16_t attr_ids[16];
++} np_search_opts;
++
++typedef struct {
++    uint32_t           group_count;
++    np_room_group_info groups[NP_ROOM_GROUPS_MAX];
++    uint8_t            sig_type;
++    uint8_t            sig_flag;
++    uint16_t           sig_hub_member_id;
++} np_room_meta;
+ #define PSNR_ROUTE_STREAM_RELAY 1   /* ROUTE flags: streams to that player go through the relay */
+ #define PSNR_ROUTE_UDP_RELAY    2   /* ROUTE flags: UDP datagrams to that player go through the relay immediately */
+ 
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+index 9c24deb6..50135f5e 100644
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -153,17 +153,25 @@ typedef struct {
+ } r_attrs;
+ 
+ typedef struct {
+-    int      in_use;
+-    uint64_t room_id;
+-    uint16_t my_member_id;
+-    uint16_t owner_member_id;
+-    int      relay_bound;
+-    uint64_t relay_bind_sent_ms;
++    int                in_use;
++    uint64_t           room_id;
++    uint16_t           my_member_id;
++    uint16_t           owner_member_id;
++    int                relay_bound;
++    uint64_t           relay_bind_sent_ms;
++    uint32_t           group_count;
++    np_room_group_info groups[NP_ROOM_GROUPS_MAX];
++    uint8_t            sig_type;
++    uint8_t            sig_flag;
++    uint16_t           sig_hub_member_id;
+ } r_room;
+ 
+ typedef struct {
+     uint64_t room_id;
+     uint16_t member_id;
++    uint8_t  team_id;
++    uint8_t  group_id;
++    uint32_t flag_attr;
+     char     npid[17];
+     uint8_t  ip[4];           /* live direct UDP IP (updated by SIGN v3 / Refresh / SignalingHelper) */
+     uint16_t port;            /* live direct UDP port */
+@@ -211,6 +219,10 @@ static uint32_t          s_world_id = 65537;
+ static int               s_room_has_pwd = 0;
+ static uint8_t           s_room_pwd[8] = {0};
+ static uint64_t          s_room_pwd_mask = 0;
++static int               s_has_room_opts = 0;
++static np_room_opts      s_room_opts;
++static int               s_has_search_opts = 0;
++static np_search_opts    s_search_opts;
+ static uint32_t          s_next_req = 1;
+ 
+ static uint16_t          s_owner_member_id = 0;
+@@ -830,6 +842,68 @@ static int parse_pb_signaling_addr(const uint8_t* data, size_t len, uint8_t out_
+     return !r.err;
+ }
+ 
++static int parse_pb_room_group(const uint8_t* data, size_t len, np_room_group_info* out)
++{
++    memset(out, 0, sizeof(*out));
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            out->group_id = (uint8_t)v;
++        } else if (f == 2 && wt == PB_WT_VARINT) {
++            uint64_t v = 0;
++            if (!pb_r_varint(&r, &v)) return 0;
++            out->with_password = v ? 1 : 0;
++        } else if (f == 3 && wt == PB_WT_LEN) {
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            if (bl > 0) {
++                out->with_label = 1;
++                size_t c = bl > 8 ? 8 : bl;
++                memcpy(out->label, bp, c);
++            }
++        } else if (f == 4 && wt == PB_WT_VARINT) {
++            uint64_t v = 0;
++            if (!pb_r_varint(&r, &v)) return 0;
++            out->slot_num = (uint32_t)v;
++        } else if (f == 5 && wt == PB_WT_VARINT) {
++            uint64_t v = 0;
++            if (!pb_r_varint(&r, &v)) return 0;
++            out->cur_member_num = (uint32_t)v;
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
++static int parse_pb_opt_param(const uint8_t* data, size_t len, uint8_t* out_type, uint8_t* out_flag, uint16_t* out_hub)
++{
++    *out_type = 1;
++    *out_flag = 0;
++    *out_hub = 0;
++    pb_r r;
++    pb_r_init(&r, data, len);
++    uint32_t f = 0, wt = 0;
++    while (pb_r_next(&r, &f, &wt)) {
++        if (f == 1 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            *out_type = (uint8_t)v;
++        } else if (f == 2 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            *out_flag = (uint8_t)v;
++        } else if (f == 3 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            *out_hub = (uint16_t)v;
++        } else if (!pb_r_skip(&r, wt)) return 0;
++    }
++    return !r.err;
++}
++
+ static int parse_pb_member_internal(const uint8_t* data, size_t len, r_peer* out)
+ {
+     memset(out, 0, sizeof(*out));
+@@ -844,6 +918,19 @@ static int parse_pb_member_internal(const uint8_t* data, size_t len, r_peer* out
+             uint64_t v = 0;
+             if (!pb_r_varint(&r, &v)) return 0;
+             out->member_id = (uint16_t)v;
++        } else if (f == 4 && wt == PB_WT_LEN) {
++            uint32_t v = 0;
++            if (!pb_r_uint_msg(&r, &v)) return 0;
++            out->team_id = (uint8_t)v;
++        } else if (f == 5 && wt == PB_WT_LEN) {
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            np_room_group_info g;
++            if (parse_pb_room_group(bp, bl, &g)) out->group_id = g.group_id;
++        } else if (f == 7 && wt == PB_WT_VARINT) {
++            uint64_t v = 0;
++            if (!pb_r_varint(&r, &v)) return 0;
++            out->flag_attr = (uint32_t)v;
+         } else if (f == 8 && wt == PB_WT_LEN) {
+             /* RoomMemberBinAttrInternal { 1: updateDate, 2: BinAttr data } */
+             const uint8_t* bp = NULL; size_t bl = 0;
+@@ -866,19 +953,25 @@ static int parse_pb_member_internal(const uint8_t* data, size_t len, r_peer* out
+ }
+ 
+ typedef struct {
+-    uint32_t world_id;
+-    uint64_t room_id;
+-    uint16_t owner_id;
+-    uint8_t  max_slot;
+-    uint32_t flag_attr;
+-    r_attrs  in_attrs;
+-    r_peer   members[RPCN_ROOM_MEMBER_MAX];
+-    int      member_count;
++    uint32_t           world_id;
++    uint64_t           room_id;
++    uint16_t           owner_id;
++    uint8_t            max_slot;
++    uint32_t           flag_attr;
++    r_attrs            in_attrs;
++    r_peer             members[RPCN_ROOM_MEMBER_MAX];
++    int                member_count;
++    uint32_t           group_count;
++    np_room_group_info groups[NP_ROOM_GROUPS_MAX];
++    uint8_t            sig_type;
++    uint8_t            sig_flag;
++    uint16_t           sig_hub_member_id;
+ } parsed_room_internal;
+ 
+ static int parse_pb_room_internal(const uint8_t* data, size_t len, parsed_room_internal* out)
+ {
+     memset(out, 0, sizeof(*out));
++    out->sig_type = 1; /* default MESH */
+     pb_r r;
+     pb_r_init(&r, data, len);
+     uint32_t f = 0, wt = 0;
+@@ -902,6 +995,13 @@ static int parse_pb_room_internal(const uint8_t* data, size_t len, parsed_room_i
+         } else if (f == 8 && wt == PB_WT_LEN) {
+             uint32_t v = 0; if (!pb_r_uint_msg(&r, &v)) return 0;
+             out->owner_id = (uint16_t)v;
++        } else if (f == 9 && wt == PB_WT_LEN) {
++            const uint8_t* bp = NULL; size_t bl = 0;
++            if (!pb_r_bytes(&r, &bp, &bl)) return 0;
++            if (out->group_count < NP_ROOM_GROUPS_MAX) {
++                np_room_group_info g;
++                if (parse_pb_room_group(bp, bl, &g)) out->groups[out->group_count++] = g;
++            }
+         } else if (f == 10 && wt == PB_WT_VARINT) {
+             uint64_t v = 0; if (!pb_r_varint(&r, &v)) return 0;
+             out->flag_attr = (uint32_t)v;
+@@ -1605,6 +1705,12 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+     int room_has_pwd = 0;
+     uint8_t room_pwd[8] = {0};
+     uint64_t room_pwd_mask = 0;
++    int has_room_opts = 0;
++    np_room_opts room_opts;
++    memset(&room_opts, 0, sizeof(room_opts));
++    int has_search_opts = 0;
++    np_search_opts search_opts;
++    memset(&search_opts, 0, sizeof(search_opts));
+     if (psnr_type == PSNR_CREATE_ROOM || psnr_type == PSNR_JOIN_ROOM) {
+         room_has_pwd = s_room_has_pwd;
+         memcpy(room_pwd, s_room_pwd, 8);
+@@ -1612,6 +1718,19 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+         s_room_has_pwd = 0;
+         memset(s_room_pwd, 0, sizeof(s_room_pwd));
+         s_room_pwd_mask = 0;
++        if (s_has_room_opts) {
++            has_room_opts = 1;
++            room_opts = s_room_opts;
++            s_has_room_opts = 0;
++            memset(&s_room_opts, 0, sizeof(s_room_opts));
++        }
++    } else if (psnr_type == PSNR_SEARCH_ROOMS) {
++        if (s_has_search_opts) {
++            has_search_opts = 1;
++            search_opts = s_search_opts;
++            s_has_search_opts = 0;
++            memset(&s_search_opts, 0, sizeof(s_search_opts));
++        }
+     }
+     RUNLOCK();
+ 
+@@ -1626,11 +1745,62 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+     if (psnr_type == PSNR_SEARCH_ROOMS) {
+         rpcn_cmd = RPCN_CMD_SEARCH_ROOM;
+         pb_w pb; pb_w_init(&pb);
+-        pb_w_u32(&pb, 1, 3);    /* option = NPID(1) | onlineName(2) so owner is populated */
++        int32_t opt_bits = 3; /* option = NPID(1) | onlineName(2) so owner is populated */
++        uint32_t start_idx = 1;
++        uint32_t max_res = 20;
++        if (has_search_opts) {
++            opt_bits |= (int32_t)search_opts.option;
++            if (search_opts.start_index >= 1) start_idx = search_opts.start_index;
++            if (search_opts.max_results >= 1) {
++                max_res = search_opts.max_results > 20 ? 20 : search_opts.max_results;
++            }
++        }
++        pb_w_i32(&pb, 1, opt_bits);
+         pb_w_u32(&pb, 2, world_id);
+-        pb_w_u32(&pb, 4, 1);    /* startIndex = 1 */
+-        pb_w_u32(&pb, 5, 20);   /* max = 20 (SCE_NP_MATCHING2_RANGE_FILTER_MAX) */
+-        for (uint16_t id = 0x4C; id <= 0x56; id++) pb_w_uint16_msg(&pb, 10, id);
++        pb_w_u32(&pb, 4, start_idx);
++        pb_w_u32(&pb, 5, max_res);
++        if (has_search_opts) {
++            uint32_t fmask = search_opts.flag_filter & ~0x04000000u; /* ignore NAT_TYPE_RESTRICTION */
++            if (fmask) {
++                pb_w_u32(&pb, 6, fmask);
++                pb_w_u32(&pb, 7, search_opts.flag_attr & fmask);
++            }
++            for (int i = 0; i < search_opts.int_filter_count && i < 8; i++) {
++                pb_w flt; pb_w_init(&flt);
++                pb_w_uint8_msg(&flt, 1, search_opts.int_filters[i].op);
++                pb_write_int_attr(&flt, 2, search_opts.int_filters[i].id, search_opts.int_filters[i].num);
++                pb_w_sub(&pb, 8, &flt);
++                pb_w_free(&flt);
++            }
++            for (int i = 0; i < search_opts.bin_filter_count && i < 4; i++) {
++                pb_w flt; pb_w_init(&flt);
++                pb_w_uint8_msg(&flt, 1, search_opts.bin_filters[i].op);
++                pb_write_bin_attr(&flt, 2, search_opts.bin_filters[i].id,
++                                  search_opts.bin_filters[i].data, search_opts.bin_filters[i].len);
++                pb_w_sub(&pb, 9, &flt);
++                pb_w_free(&flt);
++            }
++        }
++        /* Request union of default searchable/external attrs (0x4C..0x56) and title-requested attrIds */
++        uint16_t emitted_ids[32];
++        int n_emitted = 0;
++        for (uint16_t id = 0x4C; id <= 0x56; id++) {
++            pb_w_uint16_msg(&pb, 10, id);
++            emitted_ids[n_emitted++] = id;
++        }
++        if (has_search_opts) {
++            for (int i = 0; i < search_opts.attr_id_count && i < 16; i++) {
++                uint16_t aid = search_opts.attr_ids[i];
++                int dup = 0;
++                for (int k = 0; k < n_emitted; k++) {
++                    if (emitted_ids[k] == aid) { dup = 1; break; }
++                }
++                if (!dup && n_emitted < 32) {
++                    pb_w_uint16_msg(&pb, 10, aid);
++                    emitted_ids[n_emitted++] = aid;
++                }
++            }
++        }
+         wire = pack_com_and_pb(cid, &pb, &wire_len);
+         pb_w_free(&pb);
+     } else if (psnr_type == PSNR_CREATE_ROOM && p && len >= 11) {
+@@ -1673,7 +1843,25 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+         }
+         if (room_has_pwd) {
+             pb_w_bytes(&pb, 9, room_pwd, 8);
+-            if (room_pwd_mask) pb_w_u64(&pb, 11, room_pwd_mask);
++        }
++        if (has_room_opts && room_opts.group_count > 0) {
++            uint32_t gn = room_opts.group_count > NP_ROOM_GROUPS_MAX ? NP_ROOM_GROUPS_MAX : room_opts.group_count;
++            for (uint32_t i = 0; i < gn; i++) {
++                pb_w gc; pb_w_init(&gc);
++                pb_w_u32(&gc, 1, room_opts.groups[i].slot_num);
++                if (room_opts.groups[i].with_label) {
++                    pb_w_bytes(&gc, 2, room_opts.groups[i].label, 8);
++                }
++                pb_w_bool(&gc, 3, room_opts.groups[i].with_password ? 1 : 0);
++                pb_w_sub(&pb, 10, &gc);
++                pb_w_free(&gc);
++            }
++        }
++        if (room_has_pwd && room_pwd_mask) {
++            pb_w_u64(&pb, 11, room_pwd_mask);
++        }
++        if (has_room_opts && room_opts.has_join_group_label) {
++            pb_w_bytes(&pb, 14, room_opts.join_group_label, 8);
+         }
+         int wrote_mine = 0;
+         for (int i = 0; i < mine.n && !wrote_mine; i++) {
+@@ -1683,13 +1871,16 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+                 wrote_mine = 1;
+             }
+         }
+-        /* teamId (required Uint8) + sigOptParam = MESH (type=1, flag=0 -> active signaling, hub=0).
+-         * NOTE: flag bit 0 is SCE_NP_MATCHING2_SIGNALING_OPT_FLAG_STOP_SIGNALING; must be 0! */
+-        pb_w_uint8_msg(&pb, 16, 0);
++        /* Preserve caller's teamId + sigOptParam (default MESH, type=1, flag=0, hub=0). */
++        uint8_t team_id = has_room_opts ? room_opts.team_id : 0;
++        uint8_t sig_type = (has_room_opts && room_opts.has_sig_opt && room_opts.sig_type) ? room_opts.sig_type : 1;
++        uint8_t sig_flag = (has_room_opts && room_opts.has_sig_opt) ? room_opts.sig_flag : 0;
++        uint16_t sig_hub = (has_room_opts && room_opts.has_sig_opt) ? room_opts.sig_hub_member_id : 0;
++        pb_w_uint8_msg(&pb, 16, team_id);
+         pb_w opt; pb_w_init(&opt);
+-        pb_w_uint8_msg(&opt, 1, 1);  /* SignalingMesh */
+-        pb_w_uint8_msg(&opt, 2, 0);  /* flag = 0 (signaling enabled) */
+-        pb_w_uint16_msg(&opt, 3, 0); /* hubMemberId */
++        pb_w_uint8_msg(&opt, 1, sig_type);
++        pb_w_uint8_msg(&opt, 2, sig_flag);
++        pb_w_uint16_msg(&opt, 3, sig_hub);
+         pb_w_sub(&pb, 17, &opt);
+         pb_w_free(&opt);
+ 
+@@ -1706,6 +1897,9 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+         pb_w pb; pb_w_init(&pb);
+         pb_w_u64(&pb, 1, room_id);
+         if (room_has_pwd) pb_w_bytes(&pb, 2, room_pwd, 8);
++        if (has_room_opts && room_opts.has_join_group_label) {
++            pb_w_bytes(&pb, 3, room_opts.join_group_label, 8);
++        }
+         int wrote_mine = 0;
+         for (int i = 0; i < mine.n && !wrote_mine; i++) {
+             if (mine.a[i].kind == 1 && mine.a[i].id == 0x59) {
+@@ -1714,7 +1908,7 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+                 wrote_mine = 1;
+             }
+         }
+-        pb_w_uint8_msg(&pb, 6, 0); /* teamId (required Uint8) */
++        pb_w_uint8_msg(&pb, 6, has_room_opts ? room_opts.team_id : 0);
+         wire = pack_com_and_pb(cid, &pb, &wire_len);
+         pb_w_free(&pb);
+     } else if (psnr_type == PSNR_LEAVE_ROOM && p && len >= 8) {
+@@ -2016,6 +2210,9 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
+             if (f == 1 && wt == PB_WT_LEN) {
+                 const uint8_t* bp = NULL; size_t bl = 0;
+                 if (pb_r_bytes(&r, &bp, &bl)) parse_pb_room_internal(bp, bl, &ri);
++            } else if (pend->psnr_type == PSNR_CREATE_ROOM && f == 2 && wt == PB_WT_LEN) {
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_opt_param(bp, bl, &ri.sig_type, &ri.sig_flag, &ri.sig_hub_member_id);
+             } else if (pend->psnr_type == PSNR_JOIN_ROOM && f == 2 && wt == PB_WT_LEN) {
+                 /* Matching2SignalingInfo { 1: uint16 member_id, 2: SignalingAddr addr } */
+                 const uint8_t* bp = NULL; size_t bl = 0;
+@@ -2032,6 +2229,9 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
+                     }
+                     nsig++;
+                 }
++            } else if (pend->psnr_type == PSNR_JOIN_ROOM && f == 3 && wt == PB_WT_LEN) {
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_opt_param(bp, bl, &ri.sig_type, &ri.sig_flag, &ri.sig_hub_member_id);
+             } else pb_r_skip(&r, wt);
+         }
+ 
+@@ -2062,6 +2262,13 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
+         if (ri.world_id) s_world_id = ri.world_id;
+         s_owner_member_id = ri.owner_id;
+         r_room* rm = room_upsert_locked(ri.room_id, my_mid, ri.owner_id);
++        if (rm) {
++            rm->group_count = ri.group_count;
++            memcpy(rm->groups, ri.groups, sizeof(rm->groups));
++            rm->sig_type = ri.sig_type ? ri.sig_type : 1;
++            rm->sig_flag = ri.sig_flag;
++            rm->sig_hub_member_id = ri.sig_hub_member_id;
++        }
+         room_remove_peers_locked(ri.room_id);
+         for (int i = 0; i < ri.member_count && s_peer_count < RPCN_MAX_PEERS; i++) {
+             int idx = s_peer_count++;
+@@ -2331,6 +2538,15 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
+                 if (pb_r_bytes(&r, &bp, &bl)) parse_pb_room_internal(bp, bl, &ri);
+             } else pb_r_skip(&r, wt);
+         }
++        if (ri.group_count > 0) {
++            RLOCK();
++            r_room* rm = room_find_locked(rid);
++            if (rm) {
++                rm->group_count = ri.group_count;
++                memcpy(rm->groups, ri.groups, sizeof(rm->groups));
++            }
++            RUNLOCK();
++        }
+         /* Push updated flags (which=2) and internal bin attrs (which=1) */
+         uint8_t fb[15];
+         psnr_put64(fb, rid); fb[8] = 2; psnr_put16(fb + 9, 4); psnr_put32(fb + 11, ri.flag_attr);
+@@ -2344,7 +2560,58 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
+             push_fn(&pm2);
+         }
+     } else if (ntf->cmd == RPCN_NTF_UPDATED_MEMBER_DATA_INTERNAL && l >= 12) {
+-        /* UpdatedRoomMemberDataInternal: ignored in psnr translation layer (no equivalent push). */
++        /* RoomMemberDataInternalUpdateInfo { 1: newRoomMemberDataInternal, 2: prevFlagAttr, 3: prevTeamId, 4: attrIds } */
++        uint64_t rid = rpcn_get64(d);
++        uint32_t plen = rpcn_get32(d + 8);
++        if (plen > l - 12u) return;
++        r_peer mp; memset(&mp, 0, sizeof(mp));
++        uint32_t prev_flag_attr = 0;
++        uint8_t prev_team_id = 0;
++        int has_member = 0;
++        pb_r r; pb_r_init(&r, d + 12, plen);
++        uint32_t f = 0, wt = 0;
++        while (pb_r_next(&r, &f, &wt)) {
++            if (f == 1 && wt == PB_WT_LEN) {
++                const uint8_t* bp = NULL; size_t bl = 0;
++                if (pb_r_bytes(&r, &bp, &bl) && parse_pb_member_internal(bp, bl, &mp)) has_member = 1;
++            } else if (f == 2 && wt == PB_WT_VARINT) {
++                uint64_t v = 0; pb_r_varint(&r, &v); prev_flag_attr = (uint32_t)v;
++            } else if (f == 3 && wt == PB_WT_LEN) {
++                uint32_t v = 0; pb_r_uint_msg(&r, &v); prev_team_id = (uint8_t)v;
++            } else pb_r_skip(&r, wt);
++        }
++        if (!has_member || mp.member_id == 0) return;
++        RLOCK();
++        for (int i = 0; i < s_peer_count; i++) {
++            if (s_peers[i].room_id == rid && s_peers[i].member_id == mp.member_id) {
++                s_peers[i].team_id = mp.team_id;
++                if (mp.group_id) s_peers[i].group_id = mp.group_id;
++                s_peers[i].flag_attr = mp.flag_attr;
++                if (mp.data.n > 0) s_peers[i].data = mp.data;
++                break;
++            }
++        }
++        RUNLOCK();
++        if (push_fn) {
++            /* PSNR_MEMBER_DATA: room:u64 | mid:u16 | team:u8 | prev_team:u8 | group_id:u8 |
++             *                   flag_attr:u32 | prev_flag_attr:u32 | data_len:u16 | attrs_blob */
++            uint8_t mb[4096], tmp[3072];
++            size_t dl = pack_psnr_attrs(&mp.data, tmp, sizeof(tmp));
++            if (23u + dl <= sizeof(mb)) {
++                uint8_t* wp = mb;
++                wp = psnr_put64(wp, rid);
++                wp = psnr_put16(wp, mp.member_id);
++                *wp++ = mp.team_id;
++                *wp++ = prev_team_id;
++                *wp++ = mp.group_id;
++                wp = psnr_put32(wp, mp.flag_attr);
++                wp = psnr_put32(wp, prev_flag_attr);
++                wp = psnr_put16(wp, (uint16_t)dl);
++                if (dl) { memcpy(wp, tmp, dl); wp += dl; }
++                psnr_msg pm = { PSNR_MEMBER_DATA, 0, mb, (uint32_t)(wp - mb) };
++                push_fn(&pm);
++            }
++        }
+     } else if (ntf->cmd == RPCN_NTF_ROOM_MESSAGE_RECEIVED && l >= 14) {
+         uint64_t rid = rpcn_get64(d);
+         uint16_t from_mid = rpcn_get16(d + 8);
+@@ -3496,6 +3763,65 @@ void np_rpcn_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_
+     RUNLOCK();
+ }
+ 
++void np_rpcn_set_room_opts(const np_room_opts* opts)
++{
++    RLOCK();
++    if (opts) {
++        s_room_opts = *opts;
++        s_has_room_opts = 1;
++    } else {
++        s_has_room_opts = 0;
++        memset(&s_room_opts, 0, sizeof(s_room_opts));
++    }
++    RUNLOCK();
++}
++
++void np_rpcn_set_search_opts(const np_search_opts* opts)
++{
++    RLOCK();
++    if (opts) {
++        s_search_opts = *opts;
++        s_has_search_opts = 1;
++    } else {
++        s_has_search_opts = 0;
++        memset(&s_search_opts, 0, sizeof(s_search_opts));
++    }
++    RUNLOCK();
++}
++
++int np_rpcn_get_room_meta(uint64_t room_id, np_room_meta* out)
++{
++    if (!out) return 0;
++    memset(out, 0, sizeof(*out));
++    RLOCK();
++    r_room* rm = room_find_locked(room_id);
++    if (!rm) { RUNLOCK(); return 0; }
++    out->group_count = rm->group_count;
++    memcpy(out->groups, rm->groups, sizeof(out->groups));
++    out->sig_type = rm->sig_type ? rm->sig_type : 1;
++    out->sig_flag = rm->sig_flag;
++    out->sig_hub_member_id = rm->sig_hub_member_id;
++    RUNLOCK();
++    return 1;
++}
++
++int np_rpcn_get_member_meta(uint64_t room_id, uint16_t member_id,
++                            uint8_t* out_team_id, uint8_t* out_group_id, uint32_t* out_flag_attr)
++{
++    RLOCK();
++    for (int i = 0; i < s_peer_count; i++) {
++        if (s_peers[i].room_id == room_id && s_peers[i].member_id == member_id) {
++            if (out_team_id) *out_team_id = s_peers[i].team_id;
++            if (out_group_id) *out_group_id = s_peers[i].group_id;
++            if (out_flag_attr) *out_flag_attr = s_peers[i].flag_attr;
++            RUNLOCK();
++            return 1;
++        }
++    }
++    RUNLOCK();
++    return 0;
++}
++
+ /* ---- Server-backed Friend commands ---- */
+ 
+ int np_rpcn_add_friend(const char* npid)
+diff --git a/libs/network/rpcn/np_rpcn.h b/libs/network/rpcn/np_rpcn.h
+index 0e2b97e5..180d559a 100644
+--- a/libs/network/rpcn/np_rpcn.h
++++ b/libs/network/rpcn/np_rpcn.h
+@@ -70,6 +70,11 @@ int  np_rpcn_world_list(uint32_t* out, int max_count);
+ uint32_t np_rpcn_world_id(void);
+ void np_rpcn_set_world_id(uint32_t world_id);
+ void np_rpcn_set_room_password(const uint8_t pwd[8], int has_pwd, uint64_t slot_mask);
++void np_rpcn_set_room_opts(const np_room_opts* opts);
++void np_rpcn_set_search_opts(const np_search_opts* opts);
++int  np_rpcn_get_room_meta(uint64_t room_id, np_room_meta* out);
++int  np_rpcn_get_member_meta(uint64_t room_id, uint16_t member_id,
++                             uint8_t* out_team_id, uint8_t* out_group_id, uint32_t* out_flag_attr);
+ 
+ /* Live server-backed RPCN friends & friend requests (for Page 2 Mini-XMB + sceNpBasic) */
+ int  np_rpcn_add_friend(const char* npid);
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index 5741ae80..e201f785 100644
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -70,6 +70,7 @@ enum {
+ 
+     ROOM_EV_MemberJoined = 0x1101, ROOM_EV_MemberLeft = 0x1102, ROOM_EV_Kickedout = 0x1103,
+     ROOM_EV_RoomOwnerChanged = 0x1105, ROOM_EV_UpdatedRoomDataInternal = 0x1106,
++    ROOM_EV_UpdatedRoomMemberDataInternal = 0x1107,
+     ROOM_MSG_EV_Message = 0x2102,
+     SIG_EV_Dead = 0x5101, SIG_EV_Established = 0x5102,
+     CTX_EV_StartOver = 0x6F01, CTX_EV_Start = 0x6F02, CTX_EV_Stop = 0x6F03,
+@@ -148,6 +149,9 @@ typedef struct { m2_attr a[ATTR_MAX]; int n; } m2_attrs;
+ typedef struct {
+     u16 id;
+     u32 user;
++    u8  team_id;
++    u8  group_id;
++    u32 flag_attr;
+     char online_id[17];
+     u8  ip[4];
+     u16 port;
+@@ -162,6 +166,10 @@ typedef struct {
+     u16 me, owner;
+     u8  max;
+     u32 flags;
++    u32 group_count;
++    np_room_group_info groups[NP_ROOM_GROUPS_MAX];
++    u8  sig_type, sig_flag;
++    u16 sig_hub_member_id;
+     m2_attrs ext, in_attrs;
+     m2_member m[MEMBER_MAX];
+     int n;
+@@ -245,6 +253,8 @@ typedef struct {
+     /* SetRoomDataInternal: what changed, for the owner's own update event */
+     u32 prev_flags;
+     u8  flags_changed, bins_changed;
++    /* CreateJoinRoom / JoinRoom options (preserved in local/PSNR fallback & RPCN) */
++    np_room_opts req_opts;
+ } m2_op;
+ 
+ static void answer(const m2_op* op, s32 err, rb_t* img)
+@@ -575,26 +585,76 @@ static void rb_userinfo(rb_t* r, u32 at, const char* online_id)
+     rb_ptr(r, at + 40, url);
+ }
+ 
++/* SceNpMatching2RoomGroup                                                  20 bytes (0x14)
++ *   0 groupId u8 | 1 withPassword u8 | 2 withLabel u8 | 3 pad
++ *   4 label[8] | 12 slotNum u32 | 16 curGroupMemberNum u32 */
++static u32 rb_room_groups(rb_t* r, const m2_room* room)
++{
++    if (!room || room->group_count == 0) return 0;
++    u32 gn = room->group_count > NP_ROOM_GROUPS_MAX ? NP_ROOM_GROUPS_MAX : room->group_count;
++    u32 arr = rb_alloc(r, gn * 20u, 4);
++    for (u32 i = 0; i < gn; i++) {
++        u32 go = arr + i * 20u;
++        const np_room_group_info* g = &room->groups[i];
++        rb_8(r, go + 0, g->group_id);
++        rb_8(r, go + 1, g->with_password ? 1 : 0);
++        rb_8(r, go + 2, g->with_label ? 1 : 0);
++        if (r->b && go + 12 <= r->cap) memcpy(r->b + go + 4, g->label, 8);
++        rb_32(r, go + 12, g->slot_num);
++        rb_32(r, go + 16, g->cur_member_num);
++    }
++    return arr;
++}
++
++static u32 rb_find_member_group_ptr(rb_t* r, const m2_room* room, u8 group_id, u32 groups_arr)
++{
++    if (!room || !group_id) return 0;
++    u32 gn = room->group_count > NP_ROOM_GROUPS_MAX ? NP_ROOM_GROUPS_MAX : room->group_count;
++    for (u32 i = 0; i < gn; i++) {
++        if (room->groups[i].group_id == group_id) {
++            if (groups_arr) return groups_arr + i * 20u;
++            u32 go = rb_alloc(r, 20u, 4);
++            const np_room_group_info* g = &room->groups[i];
++            rb_8(r, go + 0, g->group_id);
++            rb_8(r, go + 1, g->with_password ? 1 : 0);
++            rb_8(r, go + 2, g->with_label ? 1 : 0);
++            if (r->b && go + 12 <= r->cap) memcpy(r->b + go + 4, g->label, 8);
++            rb_32(r, go + 12, g->slot_num);
++            rb_32(r, go + 16, g->cur_member_num);
++            return go;
++        }
++    }
++    return 0;
++}
++
+ /* SceNpMatching2RoomMemberDataInternal                                     80 bytes (0x50)
+  *   0 next | 4 userInfo (44) | 48 joinDate u64 | 56 memberId u16 | 58 teamId u8 | 59 pad
+  *   60 roomGroup* | 64 natType u8 | 65 pad[3] | 68 flagAttr u32
+  *   72 roomMemberBinAttrInternal* | 76 roomMemberBinAttrInternalNum u32
+  * Matches PS3 SDK / RPCS3 ABI (verified against BLUS30516 RPCS3 Matching2 dump). */
+-static u32 rb_member(rb_t* r, const m2_room* room, const m2_member* m)
++static u32 rb_member_ex(rb_t* r, const m2_room* room, const m2_member* m, u32 groups_arr)
+ {
+     u32 o = rb_alloc(r, 80, 8);
+     rb_userinfo(r, o + 4, m->online_id);
+     rb_64(r, o + 48, m->joined);
+     rb_16(r, o + 56, m->id);
+-    /* +58 teamId = 0, +60 roomGroup = NULL */
++    rb_8(r, o + 58, m->team_id);
++    u32 gptr = rb_find_member_group_ptr(r, room, m->group_id, groups_arr);
++    if (gptr) rb_ptr(r, o + 60, gptr);
+     rb_8(r, o + 64, 2);   /* NAT type 2 */
+-    rb_32(r, o + 68, m->id == room->owner ? MEMBER_FLAG_OWNER : 0);
++    u32 mflags = m->flag_attr | (m->id == room->owner ? MEMBER_FLAG_OWNER : 0);
++    rb_32(r, o + 68, mflags);
+     u32 n, arr = rb_member_bin_attrs_internal(r, &m->data, m->joined, &n);
+     if (n) rb_ptr(r, o + 72, arr);
+     rb_32(r, o + 76, n);
+     return o;
+ }
+ 
++static u32 rb_member(rb_t* r, const m2_room* room, const m2_member* m)
++{
++    return rb_member_ex(r, room, m, 0);
++}
++
+ /* SceNpMatching2RoomDataInternal                                           80 bytes (0x50)
+  *   0 serverId u16 | 4 worldId | 8 lobbyId u64 | 16 roomId u64
+  *   24 passwordSlotMask u64 | 32 maxSlot | 36 memberList {members, num, me, owner}
+@@ -607,9 +667,15 @@ static u32 rb_room_internal(rb_t* r, const m2_room* room)
+     rb_32(r, o + 4, room->world_id ? room->world_id : WORLD_ID);
+     rb_64(r, o + 16, room->id);
+     rb_32(r, o + 32, room->max);
++    u32 garr = rb_room_groups(r, room);
++    u32 gn = room->group_count > NP_ROOM_GROUPS_MAX ? NP_ROOM_GROUPS_MAX : room->group_count;
++    if (garr && gn) {
++        rb_ptr(r, o + 52, garr);
++        rb_32(r, o + 56, gn);
++    }
+     u32 prev = 0, first = 0;
+     for (int i = 0; i < room->n; i++) {
+-        u32 mo = rb_member(r, room, &room->m[i]);
++        u32 mo = rb_member_ex(r, room, &room->m[i], garr);
+         if (prev) rb_ptr(r, prev, mo); else first = mo;
+         prev = mo;
+         if (room->m[i].id == room->me) rb_ptr(r, o + 44, mo);
+@@ -621,7 +687,9 @@ static u32 rb_room_internal(rb_t* r, const m2_room* room)
+     u32 n, arr = rb_room_bin_attrs_internal(r, &room->in_attrs, now_usec(), room->owner, &n);
+     if (n) rb_ptr(r, o + 64, arr);
+     rb_32(r, o + 68, n);
+-    rb_8(r, o + 72, 1);   /* SCE_NP_MATCHING2_SIGNALING_TYPE_MESH */
++    rb_8(r, o + 72, room->sig_type ? room->sig_type : 1);
++    rb_8(r, o + 73, room->sig_flag);
++    rb_16(r, o + 74, room->sig_hub_member_id);
+     return o;
+ }
+ 
+@@ -962,6 +1030,12 @@ static void on_push(const psnr_msg* m)
+         u8 new_ip[4]; memcpy(new_ip, nm->ip, 4);
+         u16 new_port = nm->port;
+         char new_oid[17]; memcpy(new_oid, nm->online_id, 17);
++        u8 tid = 0, gid = 0; u32 mflags = 0;
++        if (np_psnr_get_member_meta(rid, new_mid, &tid, &gid, &mflags)) {
++            nm->team_id = tid;
++            nm->group_id = gid;
++            nm->flag_attr = mflags;
++        }
+         rb_t img = {0};
+         build_member_event_img(&img, r, nm, 0);
+         u32 size = img.len, key = store_event_locked(&img);
+@@ -1032,6 +1106,11 @@ static void on_push(const psnr_msg* m)
+         if (which == 0) { attrs_unpack(&r->ext, p + 3, l); UNLOCK(); return; }   /* external: no event */
+         if (which == 1) attrs_unpack(&r->in_attrs, p + 3, l);
+         if (which == 2 && l == 4) r->flags = psnr_get32(p + 3);
++        np_room_meta rmeta;
++        if (np_psnr_get_room_meta(rid, &rmeta) && rmeta.group_count > 0) {
++            r->group_count = rmeta.group_count;
++            memcpy(r->groups, rmeta.groups, sizeof(r->groups));
++        }
+         rb_t img = {0};
+         build_internal_updated_img(&img, r, which == 2, prev_flags, which == 1);
+         u32 size = img.len, key = store_event_locked(&img);
+@@ -1041,6 +1120,56 @@ static void on_push(const psnr_msg* m)
+         queue_cb(room_cb, cid, rid, ROOM_EV_UpdatedRoomDataInternal, key, 0, size, room_arg, 0);
+         return;
+     }
++    case PSNR_MEMBER_DATA: {
++        /* mid:u16 | team:u8 | prev_team:u8 | group_id:u8 | flag_attr:u32 | prev_flag_attr:u32 | data_len:u16 | attrs */
++        if (end - p < 15) { UNLOCK(); return; }
++        u16 mid = psnr_get16(p);
++        u8 new_team = p[2], prev_team = p[3], new_group = p[4];
++        u32 new_flags = psnr_get32(p + 5), prev_flags = psnr_get32(p + 9);
++        u16 dl = psnr_get16(p + 13);
++        if (p + 15 + dl > end) { UNLOCK(); return; }
++        m2_member* mm = room_member(r, mid);
++        if (!mm) { UNLOCK(); return; }
++        u8 old_team = mm->team_id;
++        u32 old_flags = mm->flag_attr;
++        mm->team_id = new_team;
++        if (new_group) mm->group_id = new_group;
++        mm->flag_attr = new_flags;
++        if (dl > 0) attrs_unpack(&mm->data, p + 15, dl);
++        /* SceNpMatching2RoomMemberDataInternalUpdateInfo                   24 bytes
++         *   0 newRoomMemberDataInternal* | 4 newFlagAttr* | 8 prevFlagAttr*
++         *   12 newTeamId* | 16 newRoomMemberBinAttrInternal** | 20 num */
++        rb_t img = {0};
++        u32 o = rb_alloc(&img, 24, 8);
++        rb_ptr(&img, o + 0, rb_member(&img, r, mm));
++        if (new_flags != prev_flags || new_flags != old_flags) {
++            u32 f = rb_alloc(&img, 8, 4);
++            rb_32(&img, f + 0, new_flags);
++            rb_32(&img, f + 4, prev_flags ? prev_flags : old_flags);
++            rb_ptr(&img, o + 4, f + 0);
++            rb_ptr(&img, o + 8, f + 4);
++        }
++        if (new_team != prev_team || new_team != old_team) {
++            u32 tp = rb_alloc(&img, 4, 4);
++            rb_8(&img, tp, new_team);
++            rb_ptr(&img, o + 12, tp);
++        }
++        if (dl > 0) {
++            u32 n, arr = rb_member_bin_attrs_internal(&img, &mm->data, now_usec(), &n);
++            if (n) {
++                u32 pp = rb_alloc(&img, n * 4, 4);
++                for (u32 i = 0; i < n; i++) rb_ptr(&img, pp + i * 4, arr + i * 20);
++                rb_ptr(&img, o + 16, pp);
++            }
++            rb_32(&img, o + 20, n);
++        }
++        u32 size = img.len, key = store_event_locked(&img);
++        UNLOCK();
++        printf("[sceNpMatching2] -> room event 0x%04X room %llu member %u\n",
++               ROOM_EV_UpdatedRoomMemberDataInternal, (unsigned long long)rid, mid);
++        queue_cb(room_cb, cid, rid, ROOM_EV_UpdatedRoomMemberDataInternal, key, 0, size, room_arg, 0);
++        return;
++    }
+     case PSNR_ROOM_MSG: {
+         if (end - p < 6) { UNLOCK(); return; }
+         u16 from = psnr_get16(p), to = psnr_get16(p + 2), l = psnr_get16(p + 4);
+@@ -1382,7 +1511,9 @@ static void on_search(void* user, const psnr_msg* m)
+         return;
+     }
+     const u8 *p = m->data + 4, *end = m->data + m->len;
++    u16 srv_total = psnr_get16(m->data);
+     u16 count = psnr_get16(m->data + 2);
++    int is_rpcn = np_psnr_is_rpcn();
+ 
+     /* SceNpMatching2SearchRoomResponse { Range { startIndex, total, size }; u32 roomDataExternal } */
+     rb_t img = {0};
+@@ -1414,7 +1545,9 @@ static void on_search(void* user, const psnr_msg* m)
+             ok = a && a->kind == 1 && bin_match(op->bfl[f].op, a->bin, a->len, op->bfl[f].bin, op->bfl[f].len);
+         }
+         if (!ok) continue;
+-        if (++matched < op->start || listed >= op->max) continue;
++        ++matched;
++        /* RPCN already applied startIndex/max pagination server-side; don't double-skip page > 1. */
++        if ((!is_rpcn && matched < op->start) || listed >= op->max) continue;
+ 
+         /* SceNpMatching2RoomDataExternal                                   88 bytes
+          *   0 next | 4 serverId u16 | 8 worldId | 12 publicSlotNum u16 | 14 privateSlotNum
+@@ -1458,7 +1591,7 @@ static void on_search(void* user, const psnr_msg* m)
+         listed++;
+     }
+     rb_32(&img, o, op->start);
+-    rb_32(&img, o + 4, matched);
++    rb_32(&img, o + 4, (is_rpcn && srv_total > matched) ? srv_total : matched);
+     rb_32(&img, o + 8, listed);
+     printf("[sceNpMatching2] SearchRoom: %u of %u rooms match, %u listed\n", matched, count, listed);
+     answer(op, 0, &img);
+@@ -1475,6 +1608,7 @@ s32 sceNpMatching2SearchRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     REQUIRE_STARTED(c, ctxId);
+     if (!req) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+     m2_op* op = op_new(c, ctxId, EV_SearchRoom, opt, reqId);
++    int req_opt = (int)vm_read32(req + 0);
+     op->world_id = vm_read32(req + 4);
+     if (op->world_id) np_psnr_set_world_id(op->world_id);
+     op->start = vm_read32(req + 16);
+@@ -1506,6 +1640,31 @@ s32 sceNpMatching2SearchRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     u32 ids = vm_read32(req + 48), nids = vm_read32(req + 52);
+     for (u32 i = 0; i < nids && i < 16 && ids; i++) op->attr_ids[op->nattr++] = vm_read16(ids + i * 2);
+ 
++    /* Forward search range, flags, int/bin filters, and attrIds to RPCN server-side query. */
++    np_search_opts sopts;
++    memset(&sopts, 0, sizeof(sopts));
++    sopts.option = req_opt;
++    sopts.start_index = op->start;
++    sopts.max_results = op->max ? op->max : 20u;
++    sopts.flag_filter = op->flag_filter;
++    sopts.flag_attr = op->flag_attr;
++    sopts.int_filter_count = op->nifl;
++    for (int i = 0; i < op->nifl; i++) {
++        sopts.int_filters[i].op = op->ifl[i].op;
++        sopts.int_filters[i].id = op->ifl[i].id;
++        sopts.int_filters[i].num = op->ifl[i].num;
++    }
++    sopts.bin_filter_count = op->nbfl;
++    for (int i = 0; i < op->nbfl; i++) {
++        sopts.bin_filters[i].op = op->bfl[i].op;
++        sopts.bin_filters[i].id = op->bfl[i].id;
++        sopts.bin_filters[i].len = op->bfl[i].len;
++        if (op->bfl[i].len) memcpy(sopts.bin_filters[i].data, op->bfl[i].bin, op->bfl[i].len);
++    }
++    sopts.attr_id_count = op->nattr;
++    for (int i = 0; i < op->nattr; i++) sopts.attr_ids[i] = op->attr_ids[i];
++    np_psnr_set_search_opts(&sopts);
++
+     u8 body[4];
+     psnr_put16(body, 0);
+     psnr_put16(body + 2, 100);   /* ponytail: first 100 rooms, filtered here */
+@@ -1532,6 +1691,32 @@ static void on_joined(void* user, const psnr_msg* m)
+     }
+     u32 wid = op->world_id ? op->world_id : np_psnr_world_id();
+     tmp->world_id = wid ? wid : WORLD_ID;
++    /* Populate room groups, signaling topology, and member teamId/groupId from RPCN
++     * (falling back to caller's request opts in local/PSNR mode). */
++    np_room_meta rmeta;
++    if (np_psnr_get_room_meta(tmp->id, &rmeta)) {
++        tmp->group_count = rmeta.group_count;
++        memcpy(tmp->groups, rmeta.groups, sizeof(tmp->groups));
++        tmp->sig_type = rmeta.sig_type ? rmeta.sig_type : 1;
++        tmp->sig_flag = rmeta.sig_flag;
++        tmp->sig_hub_member_id = rmeta.sig_hub_member_id;
++    } else {
++        tmp->group_count = op->req_opts.group_count;
++        memcpy(tmp->groups, op->req_opts.groups, sizeof(tmp->groups));
++        tmp->sig_type = (op->req_opts.has_sig_opt && op->req_opts.sig_type) ? op->req_opts.sig_type : 1;
++        tmp->sig_flag = op->req_opts.has_sig_opt ? op->req_opts.sig_flag : 0;
++        tmp->sig_hub_member_id = op->req_opts.has_sig_opt ? op->req_opts.sig_hub_member_id : 0;
++    }
++    for (int i = 0; i < tmp->n; i++) {
++        u8 tid = 0, gid = 0; u32 mflags = 0;
++        if (np_psnr_get_member_meta(tmp->id, tmp->m[i].id, &tid, &gid, &mflags)) {
++            tmp->m[i].team_id = tid;
++            tmp->m[i].group_id = gid;
++            tmp->m[i].flag_attr = mflags;
++        } else if (tmp->m[i].id == tmp->me) {
++            tmp->m[i].team_id = op->req_opts.team_id;
++        }
++    }
+ 
+     struct { u16 id; u8 ip[4]; u16 port; } peers[MEMBER_MAX];
+     int n_peers = 0;
+@@ -1627,14 +1812,41 @@ s32 sceNpMatching2CreateJoinRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     } else {
+         np_psnr_set_room_password(NULL, 0, 0);
+     }
++    /* Preserve groupConfig (+60/+64), joinRoomGroupLabel (+88), teamId (+100), sigOptParam (+104). */
++    memset(&op->req_opts, 0, sizeof(op->req_opts));
++    u32 gc_ea = vm_read32(req + 60), gc_num = vm_read32(req + 64);
++    for (u32 i = 0; i < gc_num && i < NP_ROOM_GROUPS_MAX && gc_ea; i++) {
++        u32 base = gc_ea + i * 16u;
++        np_room_group_info* g = &op->req_opts.groups[op->req_opts.group_count++];
++        g->group_id = (u8)(i + 1);
++        g->slot_num = vm_read32(base + 0);
++        g->with_label = vm_read8(base + 4) ? 1 : 0;
++        if (g->with_label) memcpy(g->label, vm_ptr8(base + 5), 8);
++        g->with_password = vm_read8(base + 13) ? 1 : 0;
++    }
++    u32 jgl_ea = vm_read32(req + 88);
++    if (jgl_ea) {
++        op->req_opts.has_join_group_label = 1;
++        memcpy(op->req_opts.join_group_label, vm_ptr8(jgl_ea), 8);
++    }
++    op->req_opts.team_id = vm_read8(req + 100);
++    u32 sig_ea = vm_read32(req + 104);
++    if (sig_ea) {
++        op->req_opts.has_sig_opt = 1;
++        op->req_opts.sig_type = vm_read8(sig_ea + 0);
++        op->req_opts.sig_flag = vm_read8(sig_ea + 1);
++        op->req_opts.sig_hub_member_id = vm_read16(sig_ea + 2);
++    }
++    np_psnr_set_room_opts(&op->req_opts);
+     u32 sent = np_psnr_request(PSNR_CREATE_ROOM, body, (u32)(p - body), on_joined, op);
+     free(body);
+     if (!sent) { free(op); return (s32)SCE_NP_MATCHING2_ERROR_NOT_CONNECTED; }
+     return CELL_OK;
+ }
+ 
+-/* SceNpMatching2JoinRoomRequest { u64 roomId; u32 roomPassword*; u32 joinRoomGroupLabel*;
+- *   u32 roomMemberBinAttrInternal*; u32 num; PresenceOptionData optData; u8 teamId; ... } */
++/* SceNpMatching2JoinRoomRequest (48 bytes):
++ *   0 roomId u64 | 8 roomPassword* | 12 joinRoomGroupLabel* |
++ *   16 roomMemberBinAttrInternal* | 20 num | 24 optData (20) | 44 teamId u8 | 45 pad[3] */
+ s32 sceNpMatching2JoinRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
+ {
+     REQUIRE_STARTED(c, ctxId);
+@@ -1653,6 +1865,14 @@ s32 sceNpMatching2JoinRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     } else {
+         np_psnr_set_room_password(NULL, 0, 0);
+     }
++    memset(&op->req_opts, 0, sizeof(op->req_opts));
++    u32 jgl_ea = vm_read32(req + 12);
++    if (jgl_ea) {
++        op->req_opts.has_join_group_label = 1;
++        memcpy(op->req_opts.join_group_label, vm_ptr8(jgl_ea), 8);
++    }
++    op->req_opts.team_id = vm_read8(req + 44);
++    np_psnr_set_room_opts(&op->req_opts);
+     u32 sent = np_psnr_request(PSNR_JOIN_ROOM, body, (u32)(p - body), on_joined, op);
+     free(body);
+     if (!sent) { free(op); return (s32)SCE_NP_MATCHING2_ERROR_NOT_CONNECTED; }

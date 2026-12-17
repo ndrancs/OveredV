@@ -142,15 +142,18 @@ void test_boost_distortion_rules()
     assert(approx(fpk[2 * 4 + 0], 0.0f));
     assert(approx(fpk[5 * 4 + 3], 0.0f));
 
-    /* Boost streak overlay (0xb4a532c9274041f4). */
+    /* Regression guard: AlphaAnimSprite HUD gauge shader (0xb4a532c9274041f4)
+     * carries threshold = 1.0 - ratio in k[0] for all 4 circular FCS reticle
+     * quadrant meters (AP, EN, L-Weapon, R-Weapon, S-Weapon) and MUST NEVER
+     * be modified by Screen Distortion modes (Reduced or Off). */
     ctx.fp_hash64 = 0xb4a532c9274041f4ull;
-    float sfpk[4] = { 0.12988f, 0.12988f, 0.12988f, 0.12988f };
+    float hud_fpk[4] = { 0.42f, 0.42f, 0.42f, 0.42f };
     cfg.distortion = acv::ScreenDistortionMode::Reduced;
-    assert(acv::visual_clarity_apply_draw(cfg, ctx, sfpk, 1));
-    assert(approx(sfpk[0], 0.35f * 0.12988f));
+    assert(!acv::visual_clarity_apply_draw(cfg, ctx, hud_fpk, 1));
+    assert(approx(hud_fpk[0], 0.42f) && approx(hud_fpk[3], 0.42f));
     cfg.distortion = acv::ScreenDistortionMode::Off;
-    assert(acv::visual_clarity_apply_draw(cfg, ctx, sfpk, 1));
-    assert(approx(sfpk[0], 0.0f) && approx(sfpk[3], 0.0f));
+    assert(!acv::visual_clarity_apply_draw(cfg, ctx, hud_fpk, 1));
+    assert(approx(hud_fpk[0], 0.42f) && approx(hud_fpk[3], 0.42f));
 
     /* Unknown shader is never touched. */
     ctx.fp_hash64 = 0xdeadbeefcafebabeull;

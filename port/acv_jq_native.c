@@ -166,11 +166,15 @@ static inline int  jqn_cond_timedwait(jqn_cond_t* cv, jqn_mutex_t* m, const jqn_
 {
     return pthread_cond_timedwait(cv, m, dl);
 }
-static inline unsigned long long jqn_mono_ms(void)
+static inline uint64_t jqn_mono_us(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)ts.tv_nsec / 1000000ULL;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+static inline unsigned long long jqn_mono_ms(void)
+{
+    return (unsigned long long)(jqn_mono_us() / 1000ULL);
 }
 static inline void jqn_sleep_ms(unsigned ms)
 {
@@ -620,12 +624,14 @@ static int jqn_wait_until(int limit, unsigned usec)
     if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
     const int wm = jqn_wait_mode();
     if (wm == 0) {
+        const uint64_t dl_us = jqn_mono_us() + (uint64_t)usec;
         unsigned spin = 16u;
-        for (unsigned i = 0; i < usec / 8u; i++) {
+        unsigned iter = 0u;
+        while (jqn_mono_us() < dl_us) {
             for (unsigned k = 0; k < spin; k++) JQN_PAUSE();
             if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
             if (spin < 256u) spin <<= 1;
-            else if ((i & 7u) == 7u) jqn_yield();
+            else if ((++iter & 7u) == 0u) jqn_yield();
         }
         return __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit;
     }

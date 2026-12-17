@@ -3,6 +3,32 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.5.0-beta] - 2026-12-17
+
+### Inline Hub Setup, RSX GPU Pipelining, Dynamic-dt 60/120 FPS Physics, Reticle/Decal/Emblem Bake & Decoration KB+M Overhaul
+- **Inline 4-Box Overed Hub Setup & Unified Save/Launch Flow (`patches/0103`, `port/acv_launch_plan.h`, `port/acv_menu.cpp`, `port/acv_setup_engine.h`, `scripts/overedv_builder.py`, `scripts/build_appimage.sh`):**
+  - Decoupled Overed Hub startup from `ps3_game_load()` so first-time users launch straight into the Hub and click Armored Core V to complete inline **ISO / Update 01.03 / RPCS3 Saves (all user IDs) / PS3 Firmware** setup & local compilation without an external setup window (accessible anytime via **Setup / Game Files**; `--legacy-setup` retains the standalone wizard).
+  - Replaced scattered launch flags with `acv_launch_plan.h` (`resolve_launch_plan`), added a clear pre-launch slot summary pill, separated `[WORLD]` profiles from Independent lists, and added a unified **Backups & Restore** modal covering `.zip`, `world_backups/`, `pre_force_upload_*`, and `default_pre_reset_*` snapshots.
+- **RSX GPU Pipelining & True Dynamic-`dt` 60/120 FPS Physics (`patches/0105`, `port/acv_fps.{h,cpp}`, `port/acv_jq_native.c`, `port/CMakeLists.txt`):**
+  - Enabled 3-parity GPU pipelining (`RSX_GPU_OVERLAP=1` default) replacing unconditional `wait_for_gpu()` stalls with per-parity fence retirement, deferred placed-heap texture graveyards, deferred SRV generation bumps, `vfo_find()` reuse pre-checks, explicit `TEXTURE_CONTROL3` linear texture pitch, and 6-face cubemap checksums.
+  - Replaced static 60 Hz patches with continuous dynamic-`dt` physics decoupling (combat-only `native_mode == 2` gating, Havok `1/30` step literals `0x01BCE300`/`0x01BEE0F8`, 7 direct-call virtual wrapper hooks, 4 camera follow lerp hooks, clean `0x00B4E098` sub-tick suppression, `FpsDamageDelayTracker` early-exit rollback, and verified `BodyCol` stack `v_close` telemetry).
+  - Upgraded `acv_jq_native` spin deadlines to monotonic clocks and enabled `ACV_ENABLE_FMA=ON` by default on Windows x86_64 builds.
+- **4-Quadrant FCS Reticle Fix, Decal/Emblem Bake & RSX Polish (`patches/0102`, `patches/0106`, `patches/0107`, `port/acv_visual_clarity.cpp`):**
+  - Fixed `NV4097_SET_SCISSOR` / HUD viewport clipping so all 4 circular FCS reticle arc meters (including the combat EN gauge reported in [#4](https://github.com/shameless-vibecoder/OveredV/issues/4)) drain and refill accurately.
+  - Fixed depth-only clear zeta dimensions and shared-offset `RSX_DEPTH_AS_COLOR` disambiguation so live **Decal Paste / Decal Preview** projections render cleanly on AC parts (`patches/0106`).
+  - Added `NV3089 LOCAL→MAIN` scaled GPU blit and square RGBA8 `LOCAL` bake writeback (`patches/0107`), fixing custom `64×64` emblem/decal thumbnails, `128×128` AC Data previews, and jet-black decal-baked COREs in missions.
+  - Hardened lock-free `RSX_AA` (`FXAA`/`SMAA`), froze per-submission texture-page banks (`tpg`), closed remaining ultrawide pause/emblem stretch edge cases, and added the **ACV Beta Monochrome (UAV)** Scan Mode filter option.
+- **Decoration Menus KB+M Overhaul & Native Top-Bar Navigation (`patches/0108`, `port/acv_ui_mouse.{h,cpp}`, `port/acv_input.{h,cpp}`, `port/acv_glyphs.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Added direct canvas mouse gestures, 1:1 piece drag, clickable toolbars (including a 2-row 14-button `DecalPaste` toolbar), and keyboard micro-step nudging with `cellPad` key suppression (`patches/0108`) across **Emblem Editor** and **Decal Editor**.
+  - Fixed multi-panel focus arbitration on `EmblemPieceSelect` and 3-panel `Decal Set` (slots / picker / OK & Cancel), synced scrollbars across all 4 Emblem/Decal grids, added clickable `Ac45DesignDialog` tabs (`USER 01..04`/`TRADE`/`ALL`), and fixed Shop category hover descriptions.
+  - Injected native-styled clickable top-bar `ShortKeyGuide` slots (including `[RMB] Back` with crisp mouse icon) gated to KB+M and active screens (including `Select Mission` / `@MissionInfo`).
+- **Conquest Matching2 Wire Fields & Windows Platform Hardening (`patches/0104`, `port/acv_input.cpp`, `port/acv_updater.cpp`, `port/overedv_setup_gui.cpp`):**
+  - Preserved room-group configs, `teamId`, `sigOptParam`, `SearchRoom` filters, and `RPCN_NTF_UPDATED_MEMBER_DATA_INTERNAL` for World Mode Conquest.
+  - Migrated Windows Mouse Look to Raw Input (`WM_INPUT` with `WM_MOUSEMOVE` fallback), fixed DXGI `fse_apply()` exit error handling, added WinHTTP `AUTOMATIC_PROXY` + atomic `MoveFileExW` replacement, and added a PowerShell `Expand-Archive` fallback when `tar.exe` is absent.
+- **No game module rebuild needed** (`abi=4`, `spu_schema=4` unchanged from `v0.3.0-beta`).
+
+---
+
 ## [v0.4.1-beta] - 2026-12-16
 
 ### Scan Mode FPS & D3D12 Stability, Mipmaps, Mock Battle AC, KB+M Workshop, Steam Deck & Save Safety Hotfix

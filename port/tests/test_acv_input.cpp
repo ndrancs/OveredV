@@ -1398,6 +1398,181 @@ void test_win32_synchronous_capture_reentrancy()
     std::printf("  [PASS] test_win32_synchronous_capture_reentrancy\n");
 }
 
+void test_decoration_canvas_mouse_gestures()
+{
+    g_mock = MockHost{};
+    g_mock.ui_active = true;
+    g_mock.ui_lclick_hits = false; /* clicks land on canvas */
+    g_mock.wire_lock_sight = true;
+    g_mock.cam.active = false;     /* non-3D menu screen */
+
+    static uint8_t  s_dmode = 0;
+    static unsigned s_mods  = 0;
+    static int      s_drag_calls = 0;
+    static uint8_t  s_drag_kind  = 0;
+    static float    s_drag_dx    = 0.0f;
+    static float    s_drag_dy    = 0.0f;
+    static unsigned s_drag_mods  = 0;
+    static int      s_wheel_ex    = 0;
+    static unsigned s_wheel_mods  = 0;
+    static int      s_nudge_calls = 0;
+    static uint8_t  s_nudge_act   = 0;
+    static unsigned s_nudge_mods  = 0;
+    s_dmode = 1u; /* EmblemEdit */
+    s_mods = 0u;
+    s_drag_calls = 0;
+    s_drag_kind = 0;
+    s_drag_dx = s_drag_dy = 0.0f;
+    s_drag_mods = 0u;
+    s_wheel_ex = 0;
+    s_wheel_mods = 0u;
+    s_nudge_calls = 0;
+    s_nudge_act   = 0;
+    s_nudge_mods  = 0u;
+
+    acv::InputHostOps ops = make_ops();
+    ops.ui_decoration_mode = []() -> uint8_t { return s_dmode; };
+    ops.query_mod_keys     = []() -> unsigned { return s_mods; };
+    ops.ui_decoration_drag = [](uint8_t k, float dx, float dy, unsigned m) {
+        s_drag_calls++;
+        s_drag_kind = k;
+        s_drag_dx  += dx;
+        s_drag_dy  += dy;
+        s_drag_mods = m;
+    };
+    ops.ui_decoration_nudge = [](uint8_t act, unsigned m) -> bool {
+        s_nudge_calls++;
+        s_nudge_act  = act;
+        s_nudge_mods = m;
+        return true;
+    };
+    ops.ui_menu_wheel_ex   = [](int n, unsigned m) -> bool {
+        s_wheel_ex += n;
+        s_wheel_mods = m;
+        return true;
+    };
+
+    acv::InputController ic(ops);
+    acv::MouseLookConfig cfg{};
+    cfg.invert_y = true; /* verify DecalPaste Left-Stick Pan does NOT invert Y */
+    ic.set_config(cfg);
+    void* hwnd = reinterpret_cast<void*>(0x2468);
+
+    auto pack = [](int x, int y) -> long long {
+        return (static_cast<long long>(y & 0xFFFF) << 16) | static_cast<long long>(x & 0xFFFF);
+    };
+
+    /* 1. EmblemEdit: LMB drag -> Move (kind=1), zero stick injection. */
+    assert(ic.handle_window_msg(hwnd, 0x0201u, 1, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0200u, 1, pack(925, 370)) == 1);
+    assert(s_drag_calls == 1 && s_drag_kind == 1u);
+    assert(std::fabs(s_drag_dx - 25.0f) < 0.01f && std::fabs(s_drag_dy - 20.0f) < 0.01f);
+    assert(ic.handle_window_msg(hwnd, 0x0202u, 0, pack(925, 370)) == 1);
+    assert(g_mock.stick_calls == 0);
+
+    /* 2. EmblemEdit: Ctrl+LMB drag -> ScaleXY (kind=3). */
+    s_mods = 2u; /* Ctrl */
+    s_drag_calls = 0; s_drag_dx = s_drag_dy = 0.0f;
+    assert(ic.handle_window_msg(hwnd, 0x0201u, 1, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0200u, 1, pack(915, 340)) == 1);
+    assert(s_drag_calls == 1 && s_drag_kind == 3u && s_drag_mods == 2u);
+    assert(ic.handle_window_msg(hwnd, 0x0202u, 0, pack(915, 340)) == 1);
+    s_mods = 0u;
+
+    /* 3. EmblemEdit: short RMB click (<6px) fires Back (ui_rclicks==1), zero Rotate drag. */
+    s_drag_calls = 0;
+    assert(ic.handle_window_msg(hwnd, 0x0204u, 2, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0200u, 2, pack(902, 351)) == 1);
+    assert(g_mock.ui_rclicks == 0 && s_drag_calls == 0);
+    assert(ic.handle_window_msg(hwnd, 0x0205u, 0, pack(902, 351)) == 1);
+    assert(g_mock.ui_rclicks == 1 && s_drag_calls == 0);
+
+    /* 4. EmblemEdit: RMB drag (>=6px) emits Rotate (kind=2) and suppresses Back on release! */
+    assert(ic.handle_window_msg(hwnd, 0x0204u, 2, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0200u, 2, pack(920, 350)) == 1);
+    assert(s_drag_calls == 1 && s_drag_kind == 2u);
+    assert(ic.handle_window_msg(hwnd, 0x0205u, 0, pack(920, 350)) == 1);
+    assert(g_mock.ui_rclicks == 1); /* unchanged: drag did NOT cancel! */
+
+    /* 5. Wheel forwards Shift modifier to ui_menu_wheel_ex. */
+    s_mods = 1u; /* Shift */
+    assert(ic.handle_window_msg(hwnd, 0x020Au, static_cast<unsigned long long>(static_cast<uint16_t>(120)) << 16, 0) == 1);
+    assert(s_wheel_ex == 1 && s_wheel_mods == 1u);
+    s_mods = 0u;
+
+    /* 6. DecalPaste (dmode=3): LMB drag -> Left Stick (stick 0) Pan, non-inverted Y! */
+    s_dmode = 3u;
+    g_mock.stick_calls = 0;
+    assert(ic.handle_window_msg(hwnd, 0x0201u, 1, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0200u, 1, pack(960, 410)) == 1); /* down-right */
+    g_mock.clock_us += 25000;
+    ic.poll_pad_hook();
+    assert(g_mock.stick_calls >= 1 && g_mock.last_stick == 0);
+    assert(g_mock.last_sx > 160 && g_mock.last_sy > 160); /* +Y downward, NOT inverted! */
+    assert(ic.handle_window_msg(hwnd, 0x0202u, 0, pack(960, 410)) == 1);
+    assert(g_mock.last_stick == 0 && g_mock.last_sx == 128 && g_mock.last_sy == 128);
+
+    /* 7. DecalPaste: Shift + RMB drag -> Right Stick (stick 1) Orbit + kPadL1 (0x0400) Z-Roll! */
+    s_mods = 1u; /* Shift */
+    assert(ic.handle_window_msg(hwnd, 0x0204u, 2, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0200u, 2, pack(960, 350)) == 1);
+    g_mock.clock_us += 25000;
+    const unsigned roll_bits = ic.poll_pad_hook();
+    assert(g_mock.last_stick == 1 && g_mock.last_sx > 160);
+    assert((roll_bits & 0x0400u) != 0u); /* L1 held for Z-axis roll */
+    assert(ic.handle_window_msg(hwnd, 0x0205u, 0, pack(960, 350)) == 1);
+    assert(g_mock.ui_rclicks == 1); /* drag did NOT fire Back */
+    assert(g_mock.last_stick == 1 && g_mock.last_sx == 128 && g_mock.last_sy == 128);
+
+    /* 8. DecalPaste: short RMB click fires Back (ui_rclicks==2). */
+    s_mods = 0u;
+    assert(ic.handle_window_msg(hwnd, 0x0204u, 2, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0205u, 0, pack(900, 350)) == 1);
+    assert(g_mock.ui_rclicks == 2);
+
+    /* 9. DecalPaste keyboard incremental nudging (Arrows / Q,E / R,F / [,] / -,= + Shift). */
+    s_mods = 1u; /* Shift = fine step */
+    assert(ic.handle_window_msg(hwnd, 0x0100u, 0x27u /* VK_RIGHT */, 0) == 1);
+    assert(s_nudge_calls == 1 && s_nudge_act == 15u /* DecalPanR */ && s_nudge_mods == 1u);
+    assert(ic.handle_window_msg(hwnd, 0x0100u, 'E', 0) == 1);
+    assert(s_nudge_calls == 2 && s_nudge_act == 19u /* DecalYawR */ && s_nudge_mods == 1u);
+    s_mods = 0u;
+    assert(ic.handle_window_msg(hwnd, 0x0100u, 0xDBu /* '[' */, 0) == 1);
+    assert(s_nudge_calls == 3 && s_nudge_act == 22u /* DecalRollL */ && s_nudge_mods == 0u);
+    assert(ic.handle_window_msg(hwnd, 0x0100u, 0xBBu /* '=' */, 0) == 1);
+    assert(s_nudge_calls == 4 && s_nudge_act == 24u /* DecalZoomIn */ && s_nudge_mods == 0u);
+
+    /* 9b. Decoration canvas cellPad keyboard suppression prevents double-firing D-Pad/L1/R1/L3/Square. */
+    assert(!acv::should_suppress_pad_key_for_decor(0u, 0x25));
+    assert(!acv::should_suppress_pad_key_for_decor(0u, 'Q'));
+    assert(!acv::should_suppress_pad_key_for_decor(0u, 0xA0));
+    assert(acv::should_suppress_pad_key_for_decor(1u, 0xA0));   /* EmblemEdit suppresses LShift */
+    assert(!acv::should_suppress_pad_key_for_decor(1u, 0x25));  /* EmblemEdit keeps Arrow keys */
+    assert(acv::should_suppress_pad_key_for_decor(3u, 0x25));   /* DecalPaste suppresses Left Arrow */
+    assert(acv::should_suppress_pad_key_for_decor(3u, 'Q'));    /* DecalPaste suppresses Q (Yaw) */
+    assert(acv::should_suppress_pad_key_for_decor(3u, 'E'));    /* DecalPaste suppresses E (Yaw) */
+    assert(acv::should_suppress_pad_key_for_decor(3u, 'R'));    /* DecalPaste suppresses R (Pitch) */
+    assert(acv::should_suppress_pad_key_for_decor(3u, 'F'));    /* DecalPaste suppresses F (Pitch) */
+    assert(acv::should_suppress_pad_key_for_decor(3u, 0xA0));   /* DecalPaste suppresses LShift (Fine Step) */
+    assert(acv::should_suppress_pad_key_for_decor(3u, 0xA2));   /* DecalPaste suppresses LCtrl (Ctrl+Wheel) */
+    assert(!acv::should_suppress_pad_key_for_decor(3u, 0x20));  /* DecalPaste keeps Space (Confirm) */
+    assert(!acv::should_suppress_pad_key_for_decor(3u, 'W'));   /* DecalPaste keeps WASD smooth pan */
+    assert(!acv::should_suppress_pad_key_for_decor(3u, 0x08));  /* DecalPaste keeps Backspace (Back) */
+
+    /* 10. Leaving canvas mid-drag (dmode -> 0) auto-clears Left Stick cleanly. */
+    assert(ic.handle_window_msg(hwnd, 0x0201u, 1, pack(900, 350)) == 1);
+    assert(ic.handle_window_msg(hwnd, 0x0200u, 1, pack(970, 350)) == 1);
+    g_mock.clock_us += 25000;
+    ic.poll_pad_hook();
+    assert(g_mock.last_stick == 0 && g_mock.last_sx > 160);
+    s_dmode = 0u;
+    g_mock.clock_us += 25000;
+    ic.poll_pad_hook();
+    assert(g_mock.last_stick == 0 && g_mock.last_sx == 128 && g_mock.last_sy == 128);
+
+    std::printf("  [PASS] test_decoration_canvas_mouse_gestures\n");
+}
+
 } // namespace
 
 int main()
@@ -1417,6 +1592,7 @@ int main()
     test_steam_deck_keys_out_mouse();
     test_kbm_presets_remapping_zoom_and_gyro();
     test_win32_synchronous_capture_reentrancy();
+    test_decoration_canvas_mouse_gestures();
     std::printf("ALL acv_input TESTS PASSED\n");
     return 0;
 }

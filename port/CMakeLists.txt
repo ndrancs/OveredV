@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.4.1
+    VERSION 0.5.0
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
 )
@@ -312,6 +312,10 @@ if(SPU_SOURCES)
                 if(_acv_cpuinfo MATCHES "[ \t]fma([ \t\r\n]|$)")
                     set(_acv_fma_default ON)
                 endif()
+            elseif(WIN32)
+                # Windows x86_64 hosts lack /proc/cpuinfo; default FMA on to match
+                # overedv_builder.py (every x86_64 CPU since Haswell/Piledriver supports FMA3).
+                set(_acv_fma_default ON)
             endif()
             option(ACV_ENABLE_FMA "Enable x86_64 FMA for lifted SPU code (requires FMA-capable host CPU)" ${_acv_fma_default})
             if(MSVC)
@@ -452,6 +456,9 @@ if(WIN32)
         winmm
         winhttp
         shell32
+        comdlg32
+        ole32
+        uuid
     )
     if(PS3RECOMP_STATIC_CRT)
         # Hybrid CRT: static VC++ runtime (/MT) + system UCRT (ucrt.lib) so no VC++

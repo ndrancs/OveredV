@@ -54,6 +54,11 @@ __thread unsigned g_ds_sp = 0;
 __thread unsigned g_ds_stk[8192];
 #endif
 
+int ps3_title_hub_setup_boot(char* elf_out, size_t elf_cap)
+{
+    return acv_launcher_hub_setup_boot(elf_out, elf_cap);
+}
+
 void ps3_title_options_init(void)
 {
     acv_launcher_options_init();

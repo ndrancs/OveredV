@@ -594,6 +594,175 @@ void test_grid_direct_set_cur_policy()
     std::printf("  [PASS] test_grid_direct_set_cur_policy\n");
 }
 
+void test_top_bar_back_prompt_rect()
+{
+    acv::UiSubRect r{};
+
+    /* 1-slot Paint/Emblem/Decal header (Button Guide at x=1089): fits cleanly to its left. */
+    assert(acv::compute_top_bar_back_rect(1089.0f, 57.0f, 79.0f, &r));
+    assert(r.right <= 1089.0f - 19.0f && r.left >= 520.0f);
+    assert(std::fabs((r.top + r.bottom) * 0.5f - 68.0f) < 0.1f);
+    assert(acv::point_in_subrect(r, (r.left + r.right) * 0.5f, 68.0f));
+    assert(!acv::point_in_subrect(r, r.left - 1.0f, 68.0f));
+
+    /* 3-slot World Menu / Workshop header (leftmost Icon at x=878): clear of title & Workshop. */
+    assert(acv::compute_top_bar_back_rect(878.0f, 57.0f, 79.0f, &r));
+    assert(r.right < 860.0f && r.left > 750.0f);
+
+    /* 4-slot Shop header (leftmost Icon at x=774): clear of Buy Parts title. */
+    assert(acv::compute_top_bar_back_rect(774.0f, 57.0f, 79.0f, &r));
+    assert(r.right < 756.0f && r.left >= 650.0f);
+
+    /* Crowded 5-slot / narrow left bound (< 480 after gap+width): rejects cleanly to avoid title overlap. */
+    assert(!acv::compute_top_bar_back_rect(560.0f, 57.0f, 79.0f, &r));
+
+    std::printf("  [PASS] test_top_bar_back_prompt_rect\n");
+}
+
+void test_decoration_transforms_and_toolbar()
+{
+    /* 1. Emblem piece transform clamping, 1-deg quantization, wrap, and 15-deg snap. */
+    acv::EmblemPieceTransform t{};
+    acv::apply_emblem_transform_deltas(&t, 300, -400, 200, -50, 2960, -150, false);
+    assert(t.pos_x == 255 && t.pos_y == -255);
+    assert(t.scale_x == 127 && t.scale_y == 1);
+    assert(t.opacity == 0);
+    /* +2960 wraps by -5760 to -2800 (-175 deg). */
+    assert(t.angle_fixed4 == -2800);
+
+    /* 15-deg snap (240 fixed4 units) from 0 + 180 -> snaps to 240 (+15 deg). */
+    t.angle_fixed4 = 0;
+    acv::apply_emblem_transform_deltas(&t, 0, 0, 0, 0, 180, 0, true);
+    assert(t.angle_fixed4 == 240);
+
+    /* 2. Decal size clamping, 4-step quantization, and aspect-locked resize. */
+    int32_t dx = 128, dy = 64;
+    acv::apply_decal_size_deltas(&dx, &dy, 16, 16, true);
+    assert(dx == 144 && dy == 72); /* exact 2:1 aspect preserved */
+    acv::apply_decal_size_deltas(&dx, &dy, 300, 0, false);
+    assert(dx == 256 && dy == 72);
+    acv::apply_decal_size_deltas(&dx, &dy, 0, -200, false);
+    assert(dx == 256 && dy == 4);
+
+    /* 3. Toolbar layout & hit-testing across EmblemEdit, EmblemPreview, DecalPaste, DecalPreview. */
+    acv::DecorToolButton btns[8]{};
+    acv::UiSubRect panel{};
+    const int n_em = acv::build_decoration_toolbar(acv::DecorationEditMode::EmblemEdit, 1u, btns, 8, &panel);
+    assert(n_em == 7);
+    assert(btns[1].action == acv::DecorActionId::EmblemFlipH && btns[1].active);
+    assert(btns[2].action == acv::DecorActionId::EmblemFlipV && !btns[2].active);
+    for (int i = 0; i < n_em; i++) {
+        assert(btns[i].rect.left >= panel.left && btns[i].rect.right <= panel.right);
+        assert(btns[i].rect.top >= panel.top && btns[i].rect.bottom <= panel.bottom);
+        if (i > 0) assert(btns[i].rect.left > btns[i - 1].rect.right);
+        const float cx = 0.5f * (btns[i].rect.left + btns[i].rect.right);
+        const float cy = 0.5f * (btns[i].rect.top  + btns[i].rect.bottom);
+        assert(acv::hit_test_decoration_toolbar(acv::DecorationEditMode::EmblemEdit, 1u, cx, cy) == btns[i].action);
+    }
+    assert(acv::hit_test_decoration_toolbar(acv::DecorationEditMode::EmblemEdit, 1u, 960.0f, 360.0f) ==
+           acv::DecorActionId::None);
+
+    const int n_dp = acv::build_decoration_toolbar(acv::DecorationEditMode::DecalPaste, 0u, btns, 8, &panel);
+    assert(n_dp == 6);
+    assert(btns[0].action == acv::DecorActionId::DecalSizeDown);
+    assert(btns[5].action == acv::DecorActionId::DecalConfirm && btns[5].primary);
+
+    /* Full 2-row DecalPaste toolbar (row 1: 6 controls, row 2: 8 incremental micro-step buttons). */
+    acv::DecorToolButton dp16[16]{};
+    const int n_dp16 = acv::build_decoration_toolbar(acv::DecorationEditMode::DecalPaste, 0u, dp16, 16, &panel);
+    assert(n_dp16 == 14);
+    assert(dp16[6].action == acv::DecorActionId::DecalPanL);
+    assert(dp16[13].action == acv::DecorActionId::DecalRollR);
+    for (int i = 0; i < n_dp16; i++) {
+        assert(dp16[i].rect.left >= panel.left && dp16[i].rect.right <= panel.right);
+        assert(dp16[i].rect.top >= panel.top && dp16[i].rect.bottom <= panel.bottom);
+        if (i >= 6) assert(dp16[i].rect.top > dp16[0].rect.bottom);
+        if (i > 0 && i != 6) assert(dp16[i].rect.left > dp16[i - 1].rect.right);
+        const float cx = 0.5f * (dp16[i].rect.left + dp16[i].rect.right);
+        const float cy = 0.5f * (dp16[i].rect.top  + dp16[i].rect.bottom);
+        assert(acv::hit_test_decoration_toolbar(acv::DecorationEditMode::DecalPaste, 0u, cx, cy) == dp16[i].action);
+    }
+
+    /* 4. Incremental DecalPaste 4x4 rotation steps preserve orthonormality and close 360 deg. */
+    float mat[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int step = 0; step < 72; ++step) {
+            acv::apply_decal_rot_step(mat, axis, 5.0f);
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                const float expect = (r == c) ? 1.0f : 0.0f;
+                assert(std::fabs(mat[r * 4 + c] - expect) < 1e-3f);
+            }
+        }
+    }
+    /* Invalid axis / NaN / nullptr safely no-op. */
+    acv::apply_decal_rot_step(nullptr, 0, 5.0f);
+    acv::apply_decal_rot_step(mat, 3, 5.0f);
+    acv::apply_decal_rot_step(mat, 0, std::numeric_limits<float>::quiet_NaN());
+    assert(std::fabs(mat[0] - 1.0f) < 1e-5f && std::fabs(mat[15] - 1.0f) < 1e-5f);
+
+    assert(acv::build_decoration_toolbar(acv::DecorationEditMode::EmblemPreview, 0u, btns, 8, &panel) == 1);
+    assert(acv::build_decoration_toolbar(acv::DecorationEditMode::DecalPreview, 0u, btns, 8, &panel) == 3);
+    assert(acv::build_decoration_toolbar(acv::DecorationEditMode::None, 0u, btns, 8, &panel) == 0);
+
+    std::printf("  [PASS] test_decoration_transforms_and_toolbar\n");
+}
+
+void test_short_key_guide_slots_and_mapping()
+{
+    /* 1. s1_ps3.ccm icon char -> PS3 cellPad digital bit mapping. */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'k') == 0x0400u); /* L1 */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'i') == 0x0800u); /* R1 */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'l') == 0x0100u); /* L2 */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'j') == 0x0200u); /* R2 */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'p') == 0x0001u); /* Select / Button Guide */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'o') == 0x0008u); /* Start / Save */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'e') == 0x2000u); /* Circle / Back */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'f') == 0x4000u); /* Cross */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'g') == 0x1000u); /* Triangle */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'h') == 0x8000u); /* Square */
+    assert(acv::short_key_guide_icon_char_to_pad_bit(u'z') == 0u);
+    assert(acv::short_key_guide_icon_char_to_pad_bit(0u) == 0u);
+
+    /* 2. Native Back/Cancel/Return duplicate detection. */
+    const uint16_t s_back[]   = { u'B', u'a', u'c', u'k', 0 };
+    const uint16_t s_cancel[] = { u' ', u'C', u'A', u'N', u'C', u'E', u'L', 0 };
+    const uint16_t s_team[]   = { u'T', u'e', u'a', u'm', 0 };
+    assert(acv::short_key_guide_text_is_back_label(s_back, 4));
+    assert(acv::short_key_guide_text_is_back_label(s_cancel, 7));
+    assert(!acv::short_key_guide_text_is_back_label(s_team, 4));
+    assert(!acv::short_key_guide_text_is_back_label(nullptr, 0));
+
+    /* 3. Multi-slot top-bar hit-testing (Back + Team + World + Button Guide) & modal gating. */
+    acv::TopBarGuideState tb{};
+    tb.visible    = true;
+    tb.slot_count = 4;
+    tb.slots[0]   = { { 1000.0f, 57.0f, 1164.0f, 79.0f }, { 1000.0f, 57.0f, 1028.0f, 79.0f }, 0x0001u, false, false };
+    tb.slots[1]   = { {  888.0f, 57.0f,  981.0f, 79.0f }, {  888.0f, 57.0f,  916.0f, 79.0f }, 0x0800u, false, false };
+    tb.slots[2]   = { {  784.0f, 57.0f,  869.0f, 79.0f }, {  784.0f, 57.0f,  812.0f, 79.0f }, 0x0400u, false, false };
+    tb.slots[3]   = { {  685.0f, 57.0f,  765.0f, 79.0f }, {  685.0f, 57.0f,  713.0f, 79.0f }, 0x2000u, true,  false };
+
+    assert(acv::hit_test_top_bar_slots(tb, 720.0f, 68.0f) == 3);
+    assert(acv::hit_test_top_bar_slots(tb, 825.0f, 68.0f) == 2);
+    assert(acv::hit_test_top_bar_slots(tb, 930.0f, 68.0f) == 1);
+    assert(acv::hit_test_top_bar_slots(tb, 1080.0f, 68.0f) == 0);
+    assert(acv::hit_test_top_bar_slots(tb, 640.0f, 360.0f) == -1);
+
+    tb.modal_active = true;
+    assert(acv::hit_test_top_bar_slots(tb, 720.0f, 68.0f) == -1);
+    tb.modal_active = false;
+    tb.visible = false;
+    assert(acv::hit_test_top_bar_slots(tb, 720.0f, 68.0f) == -1);
+
+    std::printf("  [PASS] test_short_key_guide_slots_and_mapping\n");
+}
+
 } // namespace
 
 int main()
@@ -607,6 +776,9 @@ int main()
     test_decoupled_viewport_wheel_and_cursor_rect();
     test_mission_map_cursor_and_snap();
     test_grid_direct_set_cur_policy();
+    test_top_bar_back_prompt_rect();
+    test_decoration_transforms_and_toolbar();
+    test_short_key_guide_slots_and_mapping();
     std::printf("ALL acv_ui_mouse TESTS PASSED\n");
     return 0;
 }

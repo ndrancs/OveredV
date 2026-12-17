@@ -54,6 +54,15 @@ void glyph_rasterize_atlas_rgba8(
     uint64_t ps3_region_hash,
     uint8_t* out_rgba8);
 
+/* Rasterize a single clean-room SDF mouse button icon (highlight: 1=LMB, 2=RMB, 3=MMB)
+ * using the exact same SDF style as s1_ps3.ccm (square w==h draws silhouette only;
+ * wide w > h*1.35 draws silhouette + sculpted pill badge, e.g. 160x96 -> [Mouse][RMB]). */
+void glyph_rasterize_mouse_icon_rgba8(
+    int highlight,
+    uint32_t w,
+    uint32_t h,
+    uint8_t* out_rgba8);
+
 /* Pure unit-testable scheme arbitration (Auto vs explicit KB+M/PS3/Xbox360/SteamDeck). */
 class GlyphSchemeTracker {
 public:
@@ -84,6 +93,8 @@ void glyphs_notify_kbm_activity();
 void glyphs_notify_gamepad_activity(GlyphScheme pad_scheme = GlyphScheme::PlayStation);
 
 /* Updates controller-port ownership state used by Auto glyph arbitration. */
-void glyphs_tick(bool keys_out);
+void        glyphs_tick(bool keys_out);
+/* Returns the currently active prompt glyph scheme (Kbm vs PlayStation/Xbox360/SteamDeck). */
+GlyphScheme glyphs_active_scheme();
 
 } // namespace acv

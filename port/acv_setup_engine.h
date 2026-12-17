@@ -632,6 +632,26 @@ inline void open_file_in_os(const std::string& path)
 #endif
 }
 
+inline void cleanup_aborted_iso_extracts(const std::string& data_dir)
+{
+    if (data_dir.empty()) return;
+    std::error_code ec;
+    const auto gd = u8_path(data_dir) / "gamedata";
+    if (!std::filesystem::is_directory(gd, ec)) return;
+    for (std::filesystem::directory_iterator it(gd, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        const std::string nm = path_u8(it->path().filename());
+        if (nm.rfind(".PS3_GAME.extract.", 0) == 0) {
+            std::error_code rec;
+            std::filesystem::remove_all(it->path(), rec);
+        }
+    }
+}
+
+struct Rpcs3SaveEntry {
+    std::string user_id;
+    std::string path;
+};
+
 struct ScanState {
     bool loaded = false;
     bool disc_ok = false;
@@ -658,6 +678,7 @@ struct ScanState {
     std::string compiler_msg = "Scanning...";
 
     std::string rpcs3_save;
+    std::vector<Rpcs3SaveEntry> rpcs3_saves;
     std::string dlc_rap;
     bool already_built = false;
     bool can_build = false;
@@ -683,6 +704,8 @@ struct SetupApp {
     std::string override_eboot;
     std::string override_fw;
     std::string override_rpcs3;
+    std::string override_rpcs3_save;
+    int selected_rpcs3_save_idx = 0;
     bool import_save = true;
 
     /* Live shared state */
@@ -773,7 +796,7 @@ struct SetupApp {
             argv.push_back("--ps3recomp");
             argv.push_back(ps3recomp_dir);
         }
-        std::string ov_disc, ov_eboot, ov_fw, ov_rpcs3;
+        std::string ov_disc, ov_eboot, ov_fw, ov_rpcs3, ov_rpcs3_save;
         bool want_import_save = false;
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -781,6 +804,11 @@ struct SetupApp {
             ov_eboot = override_eboot;
             ov_fw = override_fw;
             ov_rpcs3 = override_rpcs3;
+            ov_rpcs3_save = override_rpcs3_save;
+            if (ov_rpcs3_save.empty() && !scan.rpcs3_saves.empty()) {
+                const int idx = std::clamp(selected_rpcs3_save_idx, 0, static_cast<int>(scan.rpcs3_saves.size()) - 1);
+                ov_rpcs3_save = scan.rpcs3_saves[static_cast<size_t>(idx)].path;
+            }
             want_import_save = import_save;
         }
         if (!ov_disc.empty()) {
@@ -801,6 +829,10 @@ struct SetupApp {
         }
         if (std::strcmp(mode_flag, "--build") == 0 && want_import_save) {
             argv.push_back("--import-save");
+            if (!ov_rpcs3_save.empty()) {
+                argv.push_back("--rpcs3-save-path");
+                argv.push_back(ov_rpcs3_save);
+            }
         }
         return argv;
     }
@@ -849,6 +881,44 @@ struct SetupApp {
             const std::string ex = json_get_object(line, "extras");
             s.rpcs3_save = json_get_string(ex, "rpcs3_save");
             s.dlc_rap = json_get_string(ex, "dlc_rap");
+            size_t arr_pos = 0;
+            if (json_find_key_value_span(ex, "rpcs3_saves", arr_pos) && arr_pos < ex.size() && ex[arr_pos] == '[') {
+                size_t p = arr_pos + 1;
+                while (p < ex.size() && ex[p] != ']') {
+                    while (p < ex.size() && (ex[p] == ' ' || ex[p] == ',' || ex[p] == '\t' || ex[p] == '\n' || ex[p] == '\r')) ++p;
+                    if (p >= ex.size() || ex[p] != '{') break;
+                    int depth = 0;
+                    bool in_s = false;
+                    size_t start = p;
+                    for (; p < ex.size(); ++p) {
+                        char c = ex[p];
+                        if (in_s) {
+                            if (c == '\\') { ++p; continue; }
+                            if (c == '"') in_s = false;
+                            continue;
+                        }
+                        if (c == '"') in_s = true;
+                        else if (c == '{') ++depth;
+                        else if (c == '}') {
+                            if (--depth == 0) {
+                                const std::string item = ex.substr(start, p - start + 1);
+                                Rpcs3SaveEntry ent;
+                                ent.user_id = json_get_string(item, "user_id");
+                                ent.path = json_get_string(item, "path");
+                                if (!ent.path.empty()) s.rpcs3_saves.push_back(std::move(ent));
+                                ++p;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (s.rpcs3_saves.empty() && !s.rpcs3_save.empty()) {
+                s.rpcs3_saves.push_back({"00000001", s.rpcs3_save});
+            }
+            if (selected_rpcs3_save_idx >= static_cast<int>(s.rpcs3_saves.size())) {
+                selected_rpcs3_save_idx = 0;
+            }
 
             s.already_built = json_get_bool(line, "already_built");
             s.can_build = json_get_bool(line, "can_build");
@@ -1565,6 +1635,9 @@ struct SetupApp {
         auto argv = base_builder_argv("--build");
         worker_thread = std::thread([this, argv]() {
             int rc = run_builder_sync(argv);
+            if (cancel_requested.load()) {
+                cleanup_aborted_iso_extracts(data_dir);
+            }
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 if (cancel_requested.load()) {

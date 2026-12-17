@@ -193,12 +193,13 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
     /* 2. Boost / velocity radial screen distortion pass:
      *    fp64 = 0x4c83462429063a85 (fp 0x033D0281), 640x360, blend=1, fpk_count >= 6.
      *    Combat idle neutral: k[0].w = k[4].w = k[5].w = 0, k[2].xy = (0, 0).
-     *    Boost active: k[0,4,5].w > 0, k[2].xy != (0, 0). */
+     *    Boost active: k[0,4,5].w > 0, k[2].xy != (0, 0).
+     *    NOTE: Do NOT touch fp64 = 0xb4a532c9274041f4 (fp 0x01AFD301) — that is
+     *    FromSoft's AlphaAnimSprite HUD gauge shader (Gauge_AP / Gauge_EN /
+     *    Gauge_LWeapon / Gauge_RWeapon / Gauge_SWeapon) whose k[0] = 1.0 - ratio
+     *    is the alpha-discard threshold! Zeroing or scaling k[0] freezes all 4
+     *    circular FCS reticle quadrant meters at 100% full. */
     constexpr uint64_t kFpBoostDistort    = 0x4c83462429063a85ull;
-    /* 3. Boost motion streak / radial glare overlay (6x 640x360 + 6x 1280x720):
-     *    fp64 = 0xb4a532c9274041f4 (fp 0x01AFD301), blend=1, fpk_count >= 1.
-     *    Combat idle neutral: k[0] = (0, 0, 0, 0). Boost active: k[0] = (a,a,a,a). */
-    constexpr uint64_t kFpBoostStreak     = 0xb4a532c9274041f4ull;
 
     if (cfg.scan_tint != ScanTintMode::Vanilla &&
         visual_clarity_is_scan_mode_draw(ctx, fpk, fpk_count)) {
@@ -262,20 +263,6 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
                 fpk[5 * 4 + 3] = lerp_neutral(fpk[5 * 4 + 3], 0.0f, s);
                 fpk[2 * 4 + 0] = lerp_neutral(fpk[2 * 4 + 0], 0.0f, s);
                 fpk[2 * 4 + 1] = lerp_neutral(fpk[2 * 4 + 1], 0.0f, s);
-                return true;
-            }
-        }
-        if (ctx.fp_hash64 == kFpBoostStreak &&
-            ctx.blend != 0u &&
-            fpk_count >= 1) {
-            const bool active = (std::fabs(fpk[0]) > 1e-6f) ||
-                                (std::fabs(fpk[1]) > 1e-6f) ||
-                                (std::fabs(fpk[2]) > 1e-6f) ||
-                                (std::fabs(fpk[3]) > 1e-6f);
-            if (active) {
-                for (int c = 0; c < 4; ++c) {
-                    fpk[c] = lerp_neutral(fpk[c], 0.0f, s);
-                }
                 return true;
             }
         }

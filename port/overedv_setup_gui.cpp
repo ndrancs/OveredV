@@ -630,7 +630,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.4.1-beta"
+#  define OVEREDV_VERSION_STR "v0.5.0-beta"
 #endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
@@ -1291,30 +1291,67 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
             const UINT n = GetSystemDirectoryW(system, MAX_PATH);
             return n && n < MAX_PATH ? fs::path(system) / name : fs::path();
         };
-        const fs::path tar = win_sys32_tool(L"tar.exe");
-        if (tar.empty())
-            return fail(L"Windows tar.exe was not found.");
-        std::wstring cmd = quote_win_arg_w(tar.wstring()) + L" -xf " + quote_win_arg_w(zip.wstring()) +
-                           L" -C " + quote_win_arg_w(unpacked.wstring());
-        std::vector<wchar_t> args(cmd.begin(), cmd.end());
-        args.push_back(0);
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(tar.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                            nullptr, &si, &pi))
-            return fail(L"Could not start Windows tar.exe.");
-        const DWORD waited = WaitForSingleObject(pi.hProcess, 60000);
-        DWORD result = 1;
-        if (waited == WAIT_OBJECT_0)
-            GetExitCodeProcess(pi.hProcess, &result);
-        else
+        auto run_extract_tool = [&](const fs::path &exe, const std::wstring &cmdline) -> DWORD
         {
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, 5000);
+            std::vector<wchar_t> args(cmdline.begin(), cmdline.end());
+            args.push_back(0);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                nullptr, nullptr, &si, &pi))
+                return static_cast<DWORD>(-1);
+            const DWORD waited = WaitForSingleObject(pi.hProcess, 60000);
+            DWORD rc = 1;
+            if (waited == WAIT_OBJECT_0)
+                GetExitCodeProcess(pi.hProcess, &rc);
+            else
+            {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 5000);
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return rc;
+        };
+        auto ps_single_quote = [](const std::wstring &s) -> std::wstring
+        {
+            std::wstring out = L"'";
+            for (wchar_t c : s)
+            {
+                if (c == L'\'')
+                    out += L"''";
+                else
+                    out.push_back(c);
+            }
+            out.push_back(L'\'');
+            return out;
+        };
+        const fs::path tar = win_sys32_tool(L"tar.exe");
+        DWORD result = static_cast<DWORD>(-1);
+        if (!tar.empty() && fs::is_regular_file(tar, ec))
+        {
+            const std::wstring cmd = quote_win_arg_w(tar.wstring()) + L" -xf " +
+                                     quote_win_arg_w(zip.wstring()) + L" -C " +
+                                     quote_win_arg_w(unpacked.wstring());
+            result = run_extract_tool(tar, cmd);
         }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        if (result == static_cast<DWORD>(-1))
+        {
+            // Fallback for pre-1803 Windows 10 where System32\tar.exe is absent.
+            const fs::path ps = win_sys32_tool(L"WindowsPowerShell\\v1.0\\powershell.exe");
+            if (ps.empty() || !fs::is_regular_file(ps, ec))
+                return fail(L"Neither Windows tar.exe nor PowerShell was found.");
+            const std::wstring ps_script =
+                L"Expand-Archive -LiteralPath " + ps_single_quote(zip.wstring()) +
+                L" -DestinationPath " + ps_single_quote(unpacked.wstring()) + L" -Force";
+            const std::wstring ps_cmd = quote_win_arg_w(ps.wstring()) +
+                                        L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command " +
+                                        quote_win_arg_w(ps_script);
+            result = run_extract_tool(ps, ps_cmd);
+            if (result == static_cast<DWORD>(-1))
+                return fail(L"Could not start Windows PowerShell for ZIP extraction.");
+        }
         if (result)
             return fail(L"ZIP extraction failed or timed out.");
         std::vector<fs::path> files;
@@ -1536,8 +1573,13 @@ int win_launch_host(const std::filesystem::path& host_exe,
         }
     }
 
-    std::wstring cmd = quote_win_arg_w(host_exe.wstring()) + L" " +
-                       quote_win_arg_w(utf8_to_wide(env_map.at("ACV_EBOOT")));
+    set_ev("OVEREDV_SRC_ROOT", path_u8(src_root));
+    const fs::path pr_dir = src_root / "ps3recomp";
+    if (fs::is_directory(pr_dir, ec)) set_ev("OVEREDV_PS3RECOMP_DIR", path_u8(pr_dir));
+    std::wstring cmd = quote_win_arg_w(host_exe.wstring());
+    if (env_map.count("ACV_EBOOT") && !env_map.at("ACV_EBOOT").empty()) {
+        cmd += L" " + quote_win_arg_w(utf8_to_wide(env_map.at("ACV_EBOOT")));
+    }
     for (const auto& a : extra_args) cmd += L" " + quote_win_arg_w(utf8_to_wide(a));
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -1673,6 +1715,7 @@ int main(int argc, char** argv)
     std::string screenshot_path;
     std::string mock_state;
     bool force_setup = false;
+    bool legacy_setup = false;
     bool portable_cli = false;
     std::vector<std::string> game_args;
 
@@ -1682,9 +1725,10 @@ int main(int argc, char** argv)
             if (i + 1 < argc) dst = argv[++i];
         };
         if (a == "-h" || a == "--help") {
-            std::printf("Usage: overedv-setup [--setup] [--portable] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
+            std::printf("Usage: overedv-setup [--setup] [--legacy-setup] [--portable] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
             return 0;
-        } else if (a == "--setup" || a == "--reconfigure") force_setup = true;
+        } else if (a == "--legacy-setup") legacy_setup = true;
+        else if (a == "--setup" || a == "--reconfigure") force_setup = true;
         else if (a == "--portable") portable_cli = true;
         else if (a == "--python") { need(app.python_bin); app.python_explicit = true; }
         else if (a == "--builder") need(app.builder_script);
@@ -1762,19 +1806,24 @@ int main(int argc, char** argv)
     std::error_code win_ec;
     const std::filesystem::path win_host_exe = std::filesystem::path(utf8_to_wide(exe_dir)) / "bin" / "OveredV-Host.exe";
     const bool has_win_host = std::filesystem::is_regular_file(win_host_exe, win_ec);
-    if (has_win_host && !force_setup && screenshot_path.empty()) {
+    if (has_win_host && !legacy_setup && screenshot_path.empty()) {
         std::map<std::string, std::string> env_map;
         const std::filesystem::path dd(utf8_to_wide(app.data_dir));
-        if (win_game_ready(dd, env_map)) {
-            const std::filesystem::path cached_py = dd / "tools" / "python" / "python.exe";
-            std::string py_use = std::filesystem::is_regular_file(cached_py, win_ec)
-                ? wide_to_utf8(cached_py.wstring()) : app.python_bin;
-            return win_launch_host(win_host_exe, dd, std::filesystem::path(utf8_to_wide(app.src_root)),
-                                   py_use, env_map, game_args);
+        const bool ready = win_game_ready(dd, env_map);
+        if (!ready || force_setup) {
+            setup_export("OVEREDV_SETUP_ONLY", "1");
+            if (force_setup) setup_export("OVEREDV_OPEN_SETUP", "1");
+            env_map.erase("ACV_EBOOT");
         }
+        const std::filesystem::path cached_py = dd / "tools" / "python" / "python.exe";
+        std::string py_use = std::filesystem::is_regular_file(cached_py, win_ec)
+            ? wide_to_utf8(cached_py.wstring()) : app.python_bin;
+        return win_launch_host(win_host_exe, dd, std::filesystem::path(utf8_to_wide(app.src_root)),
+                               py_use, env_map, game_args);
     }
 #else
     (void)force_setup;
+    (void)legacy_setup;
     (void)game_args;
 #endif
 

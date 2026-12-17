@@ -65,17 +65,14 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 5 — Next Priorities (Post-`v0.4.0-beta`)
+## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.5.0-beta` & Remaining Follow-Ups
 
-1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1):**
-   - Harden Windows atomic `GPROG.DAT` writes (`MoveFileExW`), Force Upload pre-flight validation, strict World/Independent save routing, and HTTPS enforcement for custom servers.
-   - Fix rapid Output Filter / menu toggle D3D12 command-allocator synchronization (`0097`), `VP_GPU_FETCH` bounds guards (AMD/Intel TDR), Steam Deck 16:10 frustum edge flicker, and remaining ultrawide pause/emblem stretch cases.
-   - Fix client `sysNet` / `cellSaveData` / `sceNp` HLE edge cases and `OveredLink` Free Enlistment team-join, Admin TUI/CLI, and Conquest state-machine bugs.
-2. **HIGH PRIORITY — Inline Overed Hub Setup:**
-   - Replace the separate external first-run setup window with an inline 4-box setup flow directly inside the Overed Hub when ACV is not yet built (`ISO / Disc`, `Update 01.03`, `RPCS3 / Save Import`, `Firmware`) → live build progress → `Sign In to OVERED` / `Play Independent`, plus a `Re-run Setup` entry in Settings.
-3. **True 60 FPS Performance & Complete Physics Decoupling:**
-   - Remove the per-batch `wait_for_gpu()` stall on triple-buffered upload rings and enable proper mipmap chains on regular RSX textures so Texture LOD bias works and GPU texture cache thrashing drops.
-   - Complete binary-verified 60 FPS decoupling for Boost-Kick vertical ascent, `BodyCol` kick damage/hitboxes, Havok/Collision `1/30` steps, and all remaining direct-call hook bypasses; validate via automated telemetry tests before re-evaluating online 60 FPS.
-4. **Community Vet QoL & Multi-Title Hub Architecture:**
-   - Toggleable competitive/fair-play options (mouse aim reticle toggle, beta-style monochrome Scan Mode filter, future optional competitive room rules).
-   - Extract Layer 1 (`overed-core`) cleanly and split the thin multi-title Hub host from per-title runtime executables (see [`docs/hub-architecture.md`](hub-architecture.md)).
+1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.5.0-beta`):**
+   - Hardened Windows atomic `GPROG.DAT` writes (`MoveFileExW`), Force Upload pre-flight validation, unified `LaunchPlan` save routing, HTTPS enforcement, `RSX_AA`/tpg-bank/ultrawide polish, 4-quadrant FCS reticle fix, `VP_GPU_FETCH` bounds guards, Steam Deck 16:10 frustum fix, Decal depth/projection & `NV3089` emblem/AC Data/CORE bake fixes, and Matching2 Conquest wire fields.
+2. **Inline Overed Hub Setup & Decoration KB+M Overhaul — SHIPPED (`v0.5.0-beta`):**
+   - Replaced the external first-run setup handoff with an inline 4-box setup flow directly inside the Overed Hub (`ISO / Disc`, `Update 01.03`, `RPCS3 / Save Import`, `Firmware`) → live build progress → `Sign In to OVERED` / `Play Independent`, plus unified Backups & Restore and full Emblem/Decal KB+M canvas & native top-bar `ShortKeyGuide` navigation.
+3. **True 60 FPS GPU Pipelining & Dynamic-`dt` Physics Decoupling — SHIPPED OFFLINE (`v0.5.0-beta`):**
+   - Shipped `RSX_GPU_OVERLAP=1` 3-parity GPU pipelining, full mipmap chains (`RSX_MIPS=1`) + linear `CONTROL3` pitch + 6-face cubemap checksums, and continuous dynamic-`dt` physics & Havok decoupling (`0x01BCE300`/`0x01BEE0F8`, 7 direct-call wrappers, `BodyCol` stack probe, automated 30 vs 60 FPS AC Test Arena verification). Online remains locked to 30 FPS pending community combat verification.
+4. **Next Follow-Ups (`v0.5.1-beta` / `v0.6.0-beta`):**
+   - Playtest Round 2 & GitHub polish: damage screen-distortion audit & clarity coverage (`#9`), Launcher emblem layer order, edited-emblem `64×64` thumbnail refresh, customizable part buy dialog `< Type >` stepper, snappy Shop mouse navigation, Team Chat mouse navigation, and 30 FPS Laser Blades in Mercenary Registration live trace.
+   - Optional Competitive/Ranked room ruleset preset and Layer 1 (`overed-core`) extraction + thin multi-title Hub split (see [`docs/hub-architecture.md`](hub-architecture.md)).

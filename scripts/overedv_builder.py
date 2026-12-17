@@ -264,7 +264,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.4.1",
+            "-U", "OveredV-Setup/0.5.0",
             "-O", dl_tmp.name,
             url,
         ]
@@ -276,7 +276,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.4.1",
+            "-A", "OveredV-Setup/0.5.0",
             "-o", dl_tmp.name,
             url,
         ]
@@ -375,7 +375,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.4.1"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.5.0"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -893,7 +893,7 @@ def ensure_update_0103_pkg(
                         else:
                             req = urllib.request.Request(
                                 UPDATE_0103_PKG_URL,
-                                headers={"User-Agent": "OveredV-Setup/0.4.1"},
+                                headers={"User-Agent": "OveredV-Setup/0.5.0"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
@@ -2220,18 +2220,36 @@ def scan_environment(
             else "Not found - install PS3 firmware in RPCS3 or browse to dev_flash/"
         )
 
-    # 4. Optional DLC .rap and RPCS3 save
+    # 4. Optional DLC .rap and RPCS3 saves (scan ALL dev_hdd0/home/* user IDs, not just 00000001)
     dlc_rap = None
     rpcs3_save = None
+    rpcs3_saves: list[dict[str, str]] = []
+    seen_rpcs3_saves: set[str] = set()
     rap_cands: list[Path] = [
         data_dir / "gamedata" / "exdata" / DLC_RAP_NAME,
         src_root / "gamedata" / "exdata" / DLC_RAP_NAME,
     ]
     for rd in rpcs3_dirs:
-        rap_cands.append(rd / "dev_hdd0" / "home" / "00000001" / "exdata" / DLC_RAP_NAME)
-        sv = rd / "dev_hdd0" / "home" / "00000001" / "savedata" / SAVE_DIR_NAME
-        if not rpcs3_save and (sv / "GPROG.DAT").is_file():
-            rpcs3_save = str(sv.resolve())
+        home_dir = rd / "dev_hdd0" / "home"
+        if not home_dir.is_dir():
+            continue
+        try:
+            user_dirs = sorted(
+                (p for p in home_dir.iterdir() if p.is_dir()),
+                key=lambda p: (0 if p.name == "00000001" else 1, p.name),
+            )
+        except OSError:
+            user_dirs = []
+        for udir in user_dirs:
+            rap_cands.append(udir / "exdata" / DLC_RAP_NAME)
+            sv = udir / "savedata" / SAVE_DIR_NAME
+            if (sv / "GPROG.DAT").is_file():
+                resolved_sv = str(sv.resolve())
+                if resolved_sv not in seen_rpcs3_saves:
+                    seen_rpcs3_saves.add(resolved_sv)
+                    rpcs3_saves.append({"user_id": udir.name, "path": resolved_sv})
+                    if not rpcs3_save:
+                        rpcs3_save = resolved_sv
     for c in rap_cands:
         if c.is_file() and c.stat().st_size == 16:
             dlc_rap = str(c.resolve())
@@ -2332,6 +2350,7 @@ def scan_environment(
         "extras": {
             "dlc_rap": dlc_rap,
             "rpcs3_save": rpcs3_save,
+            "rpcs3_saves": rpcs3_saves,
         },
         "already_built": already_built,
         "game_module": str(mod_path) if already_built else None,
@@ -3219,17 +3238,39 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         rap_dst = data_dir / "gamedata" / "exdata" / DLC_RAP_NAME
         stage_file(Path(info["extras"]["dlc_rap"]), rap_dst)
 
-    # Optionally import RPCS3 save (never overwrites existing OveredV save!)
-    if args.import_save and info["extras"]["rpcs3_save"]:
-        sv_src = Path(info["extras"]["rpcs3_save"])
-        sv_dst = data_dir / "gamedata" / "savedata" / SAVE_DIR_NAME
-        if not (sv_dst / "GPROG.DAT").is_file():
-            em.emit("log", line=f"Importing RPCS3 save from {sv_src}...")
-            shutil.copytree(sv_src, sv_dst, dirs_exist_ok=True)
-            paint_src = sv_src.parent / "BLUS30516PAINT014"
-            paint_dst = sv_dst.parent / "BLUS30516PAINT014"
-            if paint_src.is_dir() and not paint_dst.exists():
-                shutil.copytree(paint_src, paint_dst, dirs_exist_ok=True)
+    # Optionally import RPCS3 save (never overwrites existing OveredV save; if default
+    # already has GPROG.DAT, imports into a new named Independent profile instead of no-oping!)
+    rpcs3_save_chosen = getattr(args, "rpcs3_save_path", None) or info["extras"]["rpcs3_save"]
+    if args.import_save and rpcs3_save_chosen:
+        sv_src = Path(rpcs3_save_chosen)
+        if sv_src.is_dir() and (sv_src / SAVE_DIR_NAME / "GPROG.DAT").is_file():
+            sv_src = sv_src / SAVE_DIR_NAME
+        if (sv_src / "GPROG.DAT").is_file():
+            sv_dst_default = data_dir / "gamedata" / "savedata" / SAVE_DIR_NAME
+            if not (sv_dst_default / "GPROG.DAT").is_file():
+                dst_root = data_dir / "gamedata" / "savedata"
+                label_dst = "default save"
+            else:
+                uid_hint = sv_src.parent.parent.name if sv_src.parent.name == "savedata" else "import"
+                uid_clean = "".join(ch for ch in uid_hint if ch.isalnum() or ch in ("_", "-"))[:16] or "import"
+                prof_base = f"rpcs3_{uid_clean}"
+                profs_root = data_dir / "gamedata" / "profiles"
+                dst_root = profs_root / prof_base
+                suffix = 2
+                while dst_root.exists():
+                    dst_root = profs_root / f"{prof_base}_{suffix}"
+                    suffix += 1
+                label_dst = f"profile '{dst_root.name}'"
+            em.emit("log", line=f"Importing RPCS3 save from {sv_src} -> {label_dst}...")
+            shutil.copytree(sv_src, dst_root / SAVE_DIR_NAME, dirs_exist_ok=True)
+            for sib in sv_src.parent.iterdir():
+                if not sib.is_dir():
+                    continue
+                nm = sib.name.upper()
+                if nm.startswith("BLUS30516PAINT014") or nm.startswith("BLUS30516DESDOC"):
+                    dst_sib = dst_root / sib.name
+                    if not dst_sib.exists():
+                        shutil.copytree(sib, dst_sib, dirs_exist_ok=True)
 
     em.emit("progress", fraction=1.0, done=1, total=1, label="Inputs verified")
 
@@ -3599,6 +3640,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--clang", default=None, help="explicit path to clang / clang-cl")
     ap.add_argument("--jobs", type=int, default=0, help="parallel compile jobs (0 = auto RAM-aware)")
     ap.add_argument("--import-save", action="store_true", help="import RPCS3 ACV save if present")
+    ap.add_argument("--rpcs3-save-path", default=None, help="explicit RPCS3 savedata/BLUS30516GAMEDAT0C8 path to import")
     args = ap.parse_args(argv)
 
     data_dir = Path(args.data_dir).resolve()

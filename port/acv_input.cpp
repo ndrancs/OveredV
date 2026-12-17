@@ -57,6 +57,7 @@ int  cellPad_host_keys_out(void);
 int  cellPad_host_pads_on(void);
 int  cellPad_host_controllers(char* out, int n);
 extern unsigned (*g_pad_title_hook)(void);
+extern int (*g_pad_key_suppress_hook)(int vk);
 extern volatile unsigned g_pad0_buttons;
 /* Matches ps3recomp/libs/input/pad_hid_sony.h (raw HID on Windows, SDL open controllers on Linux). */
 struct PadHidSonyState {
@@ -80,6 +81,7 @@ enum : unsigned {
     kMsgSize            = 0x0005,
     kMsgSetFocus        = 0x0007,
     kMsgKillFocus       = 0x0008,
+    kMsgInput           = 0x00FF, /* WM_INPUT (Win32 Raw Input mouse deltas) */
     kMsgKeyDown         = 0x0100,
     kMsgMouseMove       = 0x0200,
     kMsgLButtonDown     = 0x0201,
@@ -97,11 +99,26 @@ enum : unsigned {
 };
 
 enum : unsigned {
-    kVkEscape = 0x1B,
-    kVkF2     = 0x71,
+    kVkEscape   = 0x1B,
+    kVkLeft     = 0x25,
+    kVkUp       = 0x26,
+    kVkRight    = 0x27,
+    kVkDown     = 0x28,
+    kVkKeyE     = 0x45,
+    kVkKeyF     = 0x46,
+    kVkKeyQ     = 0x51,
+    kVkKeyR     = 0x52,
+    kVkF2       = 0x71,
+    kVkOemPlus  = 0xBB,
+    kVkOemMinus = 0xBD,
+    kVkOemLBrk  = 0xDB,
+    kVkOemRBrk  = 0xDD,
 };
 
 constexpr uint64_t kPollMinIntervalUs = 8000;   /* <= 125 Hz cadence; prevents duplicate drain double-stepping */
+#ifdef _WIN32
+std::atomic<bool> g_win32_raw_mouse_active{false};
+#endif
 constexpr uint64_t kPollIdleResetUs   = 60000;  /* treat motion after >60 ms pause as a fresh 30 Hz stroke */
 constexpr uint64_t kMicroAccumHoldUs  = 140000; /* preserve slow 1-count/frame micro-aim deltas across polls */
 constexpr float    kDirectDecayTauSec = 0.036f; /* short leaky tail so micro-gaps between OS reports never zero stick */
@@ -372,14 +389,24 @@ MouseLookConfig InputController::config() const
     return cfg_;
 }
 
-void InputController::start_orbit_drag(void* hwnd, unsigned btn, int x, int y)
+void InputController::start_orbit_drag(void* hwnd, unsigned btn, int x, int y,
+                                       int stick, uint8_t decor_kind)
 {
-    orbit_drag_active_ = true;
-    orbit_drag_btn_    = btn;
-    orbit_anchor_x_    = x;
-    orbit_anchor_y_    = y;
-    orbit_cur_x_       = x;
-    orbit_cur_y_       = y;
+    if (orbit_stick_active_ && orbit_stick_idx_ != stick) {
+        orbit_stick_active_ = false;
+        if (ops_.set_stick) ops_.set_stick(orbit_stick_idx_, 128, 128, 1);
+    }
+    orbit_drag_active_     = true;
+    orbit_drag_btn_        = btn;
+    orbit_drag_stick_      = stick;
+    orbit_drag_decor_kind_ = decor_kind;
+    orbit_drag_moved_      = false;
+    orbit_anchor_x_        = x;
+    orbit_anchor_y_        = y;
+    orbit_prev_x_          = x;
+    orbit_prev_y_          = y;
+    orbit_cur_x_           = x;
+    orbit_cur_y_           = y;
     if (!orbit_drag_captured_ && ops_.set_drag_capture) {
         orbit_drag_captured_ = true;
         if (ops_.set_drag_capture(hwnd, 1) != 0) {
@@ -391,21 +418,31 @@ void InputController::start_orbit_drag(void* hwnd, unsigned btn, int x, int y)
 void InputController::clear_orbit_drag(void* hwnd, bool release_os)
 {
     const bool had_capture = orbit_drag_captured_;
-    orbit_drag_active_   = false;
-    orbit_drag_captured_ = false;
-    orbit_drag_btn_      = 0;
-    orbit_anchor_x_      = 0;
-    orbit_anchor_y_      = 0;
-    orbit_cur_x_         = 0;
-    orbit_cur_y_         = 0;
-    orbit_last_poll_us_  = 0;
+    orbit_drag_active_     = false;
+    orbit_drag_captured_   = false;
+    orbit_drag_btn_        = 0;
+    orbit_drag_stick_      = 1;
+    orbit_drag_decor_kind_ = 0;
+    orbit_drag_moved_      = false;
+    orbit_anchor_x_        = 0;
+    orbit_anchor_y_        = 0;
+    orbit_prev_x_          = 0;
+    orbit_prev_y_          = 0;
+    orbit_cur_x_           = 0;
+    orbit_cur_y_           = 0;
+    orbit_last_poll_us_    = 0;
     if (had_capture && release_os && ops_.set_drag_capture) {
         ops_.set_drag_capture(hwnd, 0);
     }
     if (orbit_stick_active_) {
         orbit_stick_active_ = false;
-        if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        if (ops_.set_stick) ops_.set_stick(orbit_stick_idx_, 128, 128, 1);
     }
+}
+
+unsigned InputController::current_mod_keys() const
+{
+    return ops_.query_mod_keys ? ops_.query_mod_keys() : 0u;
 }
 
 void InputController::clear_mouse_state(void* hwnd)
@@ -726,34 +763,51 @@ void InputController::poll_orbit_drag(float /*dt*/)
 {
     if (!orbit_drag_active_ && !orbit_stick_active_) return;
 
+    /* Direct Emblem canvas drags mutate guest coordinates on mouse-move, never sticks. */
+    if (!orbit_drag_active_ || orbit_drag_stick_ < 0 ||
+        (orbit_drag_btn_ == 3u && !orbit_drag_moved_)) {
+        if (orbit_stick_active_) {
+            orbit_stick_active_ = false;
+            if (ops_.set_stick) ops_.set_stick(orbit_stick_idx_, 128, 128, 1);
+        }
+        return;
+    }
+
     /* Continuous displacement-from-click-origin virtual joystick: dragging off the initial
-     * click point holds smooth, steady camera rotation until the mouse button is released. */
+     * click point holds smooth, steady camera/part motion until the mouse button is released. */
     constexpr float kOrbitDeadbandPx = 5.0f;
     const float off_x = static_cast<float>(orbit_cur_x_ - orbit_anchor_x_);
     const float off_y = static_cast<float>(orbit_cur_y_ - orbit_anchor_y_);
     const float dist  = std::hypot(off_x, off_y);
 
-    if (!orbit_drag_active_ || dist < kOrbitDeadbandPx) {
+    if (dist < kOrbitDeadbandPx) {
         if (orbit_stick_active_) {
             orbit_stick_active_ = false;
-            if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+            if (ops_.set_stick) ops_.set_stick(orbit_stick_idx_, 128, 128, 1);
         }
         return;
     }
 
+    const int   stick   = (orbit_drag_stick_ == 0) ? 0 : 1;
     const float sens    = std::clamp(cfg_.sensitivity, 25, 300) / 100.0f;
-    const float ymul    = std::clamp(cfg_.y_scale, 50, 200) / 100.0f;
-    const float full_px = std::clamp(110.0f / sens, 35.0f, 240.0f);
+    const float ymul    = (stick == 1) ? (std::clamp(cfg_.y_scale, 50, 200) / 100.0f) : 1.0f;
+    const float inv_y   = (stick == 1 && cfg_.invert_y) ? -1.0f : 1.0f;
+    const bool  fine    = (stick == 0) && ((current_mod_keys() & 1u /* Shift */) != 0u);
+    const float full_px = std::clamp((fine ? 220.0f : 110.0f) / sens, 35.0f, 320.0f);
     const float eff     = (dist - kOrbitDeadbandPx) / full_px;
     const float sx      = (off_x / dist) * eff;
-    const float sy      = (off_y / dist) * eff * ymul * (cfg_.invert_y ? -1.0f : 1.0f);
+    const float sy      = (off_y / dist) * eff * ymul * inv_y;
     const StickBytePair st = map_vector_to_stick(sx, sy, std::hypot(sx, sy), cfg_.deadzone, cfg_.gamma);
     if (st.active) {
-        if (ops_.set_stick) ops_.set_stick(1, st.x, st.y, 4);
+        if (orbit_stick_active_ && orbit_stick_idx_ != stick && ops_.set_stick) {
+            ops_.set_stick(orbit_stick_idx_, 128, 128, 1);
+        }
+        orbit_stick_idx_ = stick;
+        if (ops_.set_stick) ops_.set_stick(stick, st.x, st.y, 4);
         orbit_stick_active_ = true;
     } else if (orbit_stick_active_) {
         orbit_stick_active_ = false;
-        if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
+        if (ops_.set_stick) ops_.set_stick(orbit_stick_idx_, 128, 128, 1);
     }
 }
 
@@ -891,6 +945,8 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
     sync_menu_handoff(hwnd, menu_active, in_3d);
 
     if (menu_active) {
+        const uint8_t dmode = ops_.ui_decoration_mode ? ops_.ui_decoration_mode() : 0u;
+        const bool in_decor_canvas = (dmode == 1u || dmode == 3u || dmode == 4u);
         switch (msg) {
         case kMsgKillFocus:
             restore_capture_after_menu_ = false;
@@ -913,6 +969,27 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             if (!repeat && (wp == kVkEscape || wp == kVkF2)) {
                 restore_capture_after_menu_ = false;
             }
+            if ((dmode == 3u || dmode == 4u) && ops_.ui_decoration_nudge) {
+                uint8_t act = 0u;
+                switch (static_cast<unsigned>(wp)) {
+                case kVkLeft:     act = static_cast<uint8_t>(DecorActionId::DecalPanL);    break;
+                case kVkRight:    act = static_cast<uint8_t>(DecorActionId::DecalPanR);    break;
+                case kVkUp:       act = static_cast<uint8_t>(DecorActionId::DecalPanU);    break;
+                case kVkDown:     act = static_cast<uint8_t>(DecorActionId::DecalPanD);    break;
+                case kVkKeyQ:     act = static_cast<uint8_t>(DecorActionId::DecalYawL);    break;
+                case kVkKeyE:     act = static_cast<uint8_t>(DecorActionId::DecalYawR);    break;
+                case kVkKeyR:     act = static_cast<uint8_t>(DecorActionId::DecalPitchU);  break;
+                case kVkKeyF:     act = static_cast<uint8_t>(DecorActionId::DecalPitchD);  break;
+                case kVkOemLBrk:  act = static_cast<uint8_t>(DecorActionId::DecalRollL);   break;
+                case kVkOemRBrk:  act = static_cast<uint8_t>(DecorActionId::DecalRollR);   break;
+                case kVkOemPlus:  act = static_cast<uint8_t>(DecorActionId::DecalZoomIn);  break;
+                case kVkOemMinus: act = static_cast<uint8_t>(DecorActionId::DecalZoomOut); break;
+                default: break;
+                }
+                if (act != 0u && ops_.ui_decoration_nudge(act, current_mod_keys())) {
+                    return 1;
+                }
+            }
             return 0;
         }
         case kMsgMouseMove: {
@@ -924,12 +1001,32 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
                 ops_.ui_menu_lbutton_up();
             }
             if (orbit_drag_active_ &&
-                ((orbit_drag_btn_ == 1 && (wp & 0x0001u) == 0u) ||
-                 (orbit_drag_btn_ == 2 && (wp & 0x0010u) == 0u))) {
+                ((orbit_drag_btn_ == 1u && (wp & 0x0001u) == 0u) ||
+                 (orbit_drag_btn_ == 2u && (wp & 0x0010u) == 0u) ||
+                 (orbit_drag_btn_ == 3u && (wp & 0x0002u) == 0u))) {
                 clear_orbit_drag(hwnd);
             }
 #endif
             if (orbit_drag_active_) {
+                const float dist = std::hypot(
+                    static_cast<float>(imx - orbit_anchor_x_),
+                    static_cast<float>(imy - orbit_anchor_y_));
+                if (!orbit_drag_moved_ && dist >= 6.0f) {
+                    orbit_drag_moved_ = true;
+                }
+                if (orbit_drag_stick_ < 0) {
+                    const float dx = static_cast<float>(imx - orbit_prev_x_);
+                    const float dy = static_cast<float>(imy - orbit_prev_y_);
+                    orbit_prev_x_ = imx;
+                    orbit_prev_y_ = imy;
+                    orbit_cur_x_  = imx;
+                    orbit_cur_y_  = imy;
+                    if (ops_.ui_decoration_drag &&
+                        (orbit_drag_btn_ != 3u || orbit_drag_moved_)) {
+                        ops_.ui_decoration_drag(orbit_drag_decor_kind_, dx, dy, current_mod_keys());
+                    }
+                    return 1;
+                }
                 orbit_cur_x_ = imx;
                 orbit_cur_y_ = imy;
                 return 1;
@@ -944,9 +1041,20 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             if (ops_.ui_menu_lclick && ops_.ui_menu_lclick(static_cast<float>(imx), static_cast<float>(imy))) {
                 return 1;
             }
-            /* Clicked empty space (e.g. 3D AC preview in Workshop/Shop): drag to rotate camera! */
+            /* Clicked empty space / canvas:
+             *  - Emblem Edit (1): direct 1:1 Move (or Ctrl+LMB = Scale X/Y)
+             *  - Decal Paste / Preview (3 / 4): Left Stick Pan 3D AC part
+             *  - Workshop / Paint / Shop: Right Stick Orbit 3D AC preview */
             if (!in_3d) {
-                start_orbit_drag(hwnd, 1, imx, imy);
+                if (dmode == 1u) {
+                    const unsigned mods = current_mod_keys();
+                    const uint8_t dk = ((mods & 2u /* Ctrl */) != 0u) ? 3u /* ScaleXY */ : 1u /* Move */;
+                    start_orbit_drag(hwnd, 1u, imx, imy, -1, dk);
+                } else if (dmode == 3u || dmode == 4u) {
+                    start_orbit_drag(hwnd, 1u, imx, imy, 0, 0u);
+                } else {
+                    start_orbit_drag(hwnd, 1u, imx, imy, 1, 0u);
+                }
                 return 1;
             }
             return 0;
@@ -955,13 +1063,17 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             if (!in_3d) {
                 int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
                 int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
-                start_orbit_drag(hwnd, 2, imx, imy);
+                if (dmode == 1u) {
+                    start_orbit_drag(hwnd, 2u, imx, imy, -1, 3u /* ScaleXY */);
+                } else {
+                    start_orbit_drag(hwnd, 2u, imx, imy, 1, 0u);
+                }
                 return 1;
             }
             return 0;
         }
         case kMsgLButtonUp:
-            if (orbit_drag_active_ && orbit_drag_btn_ == 1) {
+            if (orbit_drag_active_ && orbit_drag_btn_ == 1u) {
                 clear_orbit_drag(hwnd);
             }
             if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
@@ -971,7 +1083,7 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             }
             return 1;
         case kMsgMButtonUp:
-            if (orbit_drag_active_ && orbit_drag_btn_ == 2) {
+            if (orbit_drag_active_ && orbit_drag_btn_ == 2u) {
                 clear_orbit_drag(hwnd);
             }
             if (mouse_mask_ != 0) {
@@ -979,7 +1091,21 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
                 if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
             }
             return 1;
-        case kMsgRButtonUp:
+        case kMsgRButtonUp: {
+            bool fire_back = false;
+            if (orbit_drag_active_ && orbit_drag_btn_ == 3u) {
+                fire_back = !orbit_drag_moved_;
+                clear_orbit_drag(hwnd);
+            }
+            if (mouse_mask_ != 0) {
+                mouse_mask_ = 0;
+                if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
+            }
+            if (fire_back && ops_.ui_menu_rclick) {
+                ops_.ui_menu_rclick();
+            }
+            return 1;
+        }
         case kMsgXButtonUp:
             if (mouse_mask_ != 0) {
                 mouse_mask_ = 0;
@@ -987,6 +1113,18 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             }
             return 1;
         case kMsgRButtonDown:
+            if (!in_3d && in_decor_canvas) {
+                /* In Emblem Edit / Decal Paste: RMB drag rotates/orbits; short RMB click (<6px) goes Back! */
+                int imx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
+                int imy = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
+                if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
+                if (dmode == 1u) {
+                    start_orbit_drag(hwnd, 3u, imx, imy, -1, 2u /* Rotate */);
+                } else {
+                    start_orbit_drag(hwnd, 3u, imx, imy, 1, 0u);
+                }
+                return 1;
+            }
             clear_orbit_drag(hwnd);
             if (ops_.ui_menu_lbutton_up) ops_.ui_menu_lbutton_up();
             if (ops_.ui_menu_rclick && ops_.ui_menu_rclick()) return 1;
@@ -997,7 +1135,11 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             int notches = wheel_rem_ / 120;
             if (notches != 0) {
                 wheel_rem_ -= notches * 120;
-                if (ops_.ui_menu_wheel && ops_.ui_menu_wheel(notches)) return 1;
+                if (ops_.ui_menu_wheel_ex) {
+                    if (ops_.ui_menu_wheel_ex(notches, current_mod_keys())) return 1;
+                } else if (ops_.ui_menu_wheel && ops_.ui_menu_wheel(notches)) {
+                    return 1;
+                }
             }
             return 1;
         }
@@ -1199,6 +1341,29 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
     }
 
 #if defined(_WIN32) && !defined(ACV_INPUT_UNIT_TEST)
+    case kMsgInput: {
+        if (!captured_ || !cfg_.mouse_look) return 0;
+        RAWINPUT raw{};
+        UINT sz = sizeof(raw);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT,
+                            &raw, &sz, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
+            return 0;
+        }
+        if (raw.header.dwType != RIM_TYPEMOUSE) return 0;
+        if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) return 0;
+        const int dx = std::clamp(static_cast<int>(raw.data.mouse.lLastX), -2000, 2000);
+        const int dy = std::clamp(static_cast<int>(raw.data.mouse.lLastY), -2000, 2000);
+        if (dx != 0 || dy != 0) {
+            record_mouse_motion(false, 0, 0);
+            if (cfg_.chase_reticle) {
+                apply_chase_delta(dx, dy);
+            } else {
+                accum_dx_ = std::clamp(accum_dx_ + dx, -4000, 4000);
+                accum_dy_ = std::clamp(accum_dy_ + dy, -4000, 4000);
+            }
+        }
+        return 1;
+    }
     case kMsgMouseMove: {
         if (!captured_ || !cfg_.mouse_look || !hwnd) {
             if (!captured_ && cfg_.mouse_menus && ops_.ui_menu_move) {
@@ -1208,6 +1373,12 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
                 ops_.ui_menu_move(mx, my);
             }
             return 0;
+        }
+        /* When Win32 Raw Input is active, WM_INPUT delivers unaccelerated HID
+         * deltas directly without SetCursorPos warp feedback; skip WM_MOUSEMOVE
+         * deltas to avoid double-counting while keeping ClipCursor confinement. */
+        if (g_win32_raw_mouse_active.load(std::memory_order_acquire)) {
+            return 1;
         }
         int mx = static_cast<int>(static_cast<int16_t>(lp & 0xFFFF));
         int my = static_cast<int>(static_cast<int16_t>((lp >> 16) & 0xFFFF));
@@ -1372,8 +1543,18 @@ unsigned InputController::poll_pad_hook()
             if (ops_.set_mouse_buttons) ops_.set_mouse_buttons(0);
         }
         poll_gyro_aim(CameraSightSample{}, false);
+        const uint8_t dmode = ops_.ui_decoration_mode ? ops_.ui_decoration_mode() : 0u;
+        if (orbit_drag_active_ && (orbit_drag_stick_ != 1 || orbit_drag_btn_ == 3u) && dmode == 0u) {
+            clear_orbit_drag(nullptr, false);
+        }
         step_orbit_if_needed();
-        return ops_.ui_menu_poll_pad ? ops_.ui_menu_poll_pad() : 0u;
+        unsigned pad_bits = ops_.ui_menu_poll_pad ? ops_.ui_menu_poll_pad() : 0u;
+        /* In Decal Paste (mode 3), holding Shift during RMB/MMB orbit drag engages L1 (Z-axis roll). */
+        if (orbit_drag_active_ && orbit_drag_stick_ == 1 && orbit_stick_active_ &&
+            dmode == 3u && (current_mod_keys() & 1u /* Shift */) != 0u) {
+            pad_bits |= 0x0400u /* CELL_PAD_CTRL_L1 */;
+        }
+        return pad_bits;
     }
     if (menu_was_active_) {
         menu_was_active_ = false;
@@ -1825,8 +2006,23 @@ int host_set_relative_mouse_impl(void* hwnd, int on)
         ClipCursor(&clip);
         SetCursorPos((tl.x + br.x) / 2, (tl.y + br.y) / 2);
         SetCursor(NULL);
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01; /* HID_USAGE_PAGE_GENERIC */
+        rid.usUsage     = 0x02; /* HID_USAGE_GENERIC_MOUSE */
+        rid.dwFlags     = 0;
+        rid.hwndTarget  = static_cast<HWND>(hwnd);
+        const BOOL raw_ok = RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        g_win32_raw_mouse_active.store(raw_ok != FALSE, std::memory_order_release);
         return 0;
     } else {
+        if (g_win32_raw_mouse_active.exchange(false, std::memory_order_acq_rel)) {
+            RAWINPUTDEVICE rid{};
+            rid.usUsagePage = 0x01;
+            rid.usUsage     = 0x02;
+            rid.dwFlags     = RIDEV_REMOVE;
+            rid.hwndTarget  = nullptr;
+            RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        }
         ClipCursor(NULL);
         return 0;
     }
@@ -2219,6 +2415,37 @@ const char* host_get_pad_keys()
     return std::getenv("PAD_KEYS");
 }
 
+static uint8_t host_ui_decoration_mode()
+{
+    return static_cast<uint8_t>(ui_mouse_get_decoration_mode());
+}
+
+static void host_ui_decoration_drag(uint8_t kind, float dx, float dy, unsigned mods)
+{
+    ui_mouse_on_decoration_drag(static_cast<DecorDragKind>(kind), dx, dy, mods);
+}
+
+static bool host_ui_decoration_nudge(uint8_t action, unsigned mods)
+{
+    return ui_mouse_on_decoration_nudge(static_cast<DecorActionId>(action), mods);
+}
+
+static unsigned host_query_mod_keys()
+{
+    unsigned m = 0u;
+    if (input_shift_held()) m |= kModShift;
+    if (input_ctrl_held())  m |= kModCtrl;
+    if (input_alt_held())   m |= kModAlt;
+    return m;
+}
+
+static int acv_pad_key_suppress_cb(int vk)
+{
+    const uint8_t dmode = static_cast<uint8_t>(ui_mouse_get_decoration_mode());
+    if (dmode == 0u) return 0;
+    return should_suppress_pad_key_for_decor(dmode, vk) ? 1 : 0;
+}
+
 void ensure_input_locked()
 {
     if (!g_input) {
@@ -2241,6 +2468,11 @@ void ensure_input_locked()
         ops.ui_menu_lbutton_up   = ui_mouse_on_lbutton_up;
         ops.ui_menu_rclick       = ui_mouse_on_rclick;
         ops.ui_menu_wheel        = ui_mouse_on_wheel;
+        ops.ui_menu_wheel_ex     = ui_mouse_on_wheel_ex;
+        ops.ui_decoration_mode   = host_ui_decoration_mode;
+        ops.ui_decoration_drag   = host_ui_decoration_drag;
+        ops.ui_decoration_nudge  = host_ui_decoration_nudge;
+        ops.query_mod_keys       = host_query_mod_keys;
         ops.ui_menu_poll_pad     = ui_mouse_poll_pad_bits;
         ops.ui_menu_reset_pulses = ui_mouse_reset_pulses;
         ops.query_window_size    = host_query_window_size;
@@ -2248,6 +2480,7 @@ void ensure_input_locked()
         ops.query_gyro           = host_query_gyro;
         g_input = new InputController(ops);
         g_pad_title_hook = acv_pad_title_hook_cb;
+        g_pad_key_suppress_hook = acv_pad_key_suppress_cb;
     }
 }
 
@@ -2976,6 +3209,19 @@ bool input_shift_held()
            (ks[SDL_SCANCODE_LSHIFT] != 0 || ks[SDL_SCANCODE_RSHIFT] != 0);
 #else
     return (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+#endif
+}
+
+bool input_alt_held()
+{
+#if !defined(_WIN32)
+    if ((SDL_GetModState() & KMOD_ALT) != 0) return true;
+    int num = 0;
+    const Uint8* ks = SDL_GetKeyboardState(&num);
+    return ks && num > SDL_SCANCODE_RALT &&
+           (ks[SDL_SCANCODE_LALT] != 0 || ks[SDL_SCANCODE_RALT] != 0);
+#else
+    return (GetKeyState(VK_MENU) & 0x8000) != 0;
 #endif
 }
 

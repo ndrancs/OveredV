@@ -184,14 +184,16 @@ FpsTelemetry FpsTelemetryTracker::snapshot() const
     return out;
 }
 
+static constexpr float kDt30Threshold = (1.0f / 30.0f) - 1e-4f;
+
 float fps_equivalent_euler_drag_60(float c, float dt)
 {
     if (!std::isfinite(c) || !std::isfinite(dt) || c <= 0.0f || dt <= 0.0f) {
         return std::clamp(std::isfinite(c) ? c : 0.0f, 0.0f, 1.0f);
     }
     const float c_clamped = std::clamp(c, 0.0f, 1.0f);
-    /* Only compensate when running faster than ~35 FPS (30 FPS dt = 1/30 s passes through). */
-    if (dt >= (1.0f / 35.0f)) {
+    /* Compensate smoothly for any frame rate faster than 30 FPS (continuous at dt = 1/30). */
+    if (dt >= kDt30Threshold) {
         return c_clamped;
     }
     const float r30 = std::max(0.0f, 1.0f - 2.0f * c_clamped);
@@ -202,10 +204,12 @@ float fps_equivalent_euler_drag_60(float c, float dt)
 }
 
 bool FpsDamageDelayTracker::should_suppress_decrement(uint32_t obj_va, int32_t cur_delay,
-                                                      float dt, bool fps60_active)
+                                                      float dt, bool fps60_active,
+                                                      float* out_prev_accum)
 {
+    if (out_prev_accum) *out_prev_accum = 0.0f;
     if (!fps60_active || obj_va == 0u || cur_delay <= 0 || !std::isfinite(dt) || dt <= 0.0f ||
-        dt >= (1.0f / 35.0f)) {
+        dt >= kDt30Threshold) {
         if (obj_va != 0u) on_completed(obj_va);
         return false;
     }
@@ -231,14 +235,26 @@ bool FpsDamageDelayTracker::should_suppress_decrement(uint32_t obj_va, int32_t c
         slot->accum    = 0.0f;
         slot->used     = true;
     }
+    if (out_prev_accum) *out_prev_accum = slot->accum;
     slot->last_gen = gen;
-    slot->accum += dt * 30.0f;
+    slot->accum += std::clamp(dt * 30.0f, 0.02f, 1.0f);
     if (slot->accum + 1e-4f < 1.0f) {
         return true;
     }
     slot->accum -= 1.0f;
     if (slot->accum < 0.0f) slot->accum = 0.0f;
     return false;
+}
+
+void FpsDamageDelayTracker::rollback_last(uint32_t obj_va, float prev_accum)
+{
+    if (obj_va == 0u) return;
+    for (int i = 0; i < kMaxObjects; ++i) {
+        if (entries[i].used && entries[i].obj_va == obj_va) {
+            entries[i].accum = std::clamp(std::isfinite(prev_accum) ? prev_accum : 0.0f, 0.0f, 1.0f);
+            return;
+        }
+    }
 }
 
 void FpsDamageDelayTracker::on_completed(uint32_t obj_va)
@@ -258,18 +274,84 @@ void FpsDamageDelayTracker::reset()
     gen = 0u;
 }
 
-float fps_equivalent_decay_60(float r30)
+float fps_equivalent_decay(float r30, float dt)
 {
     if (!std::isfinite(r30) || r30 <= 0.0f) return 0.0f;
     if (r30 >= 1.0f) return 1.0f;
-    return std::sqrt(r30);
+    if (!std::isfinite(dt) || dt <= 0.0f || dt >= kDt30Threshold) return r30;
+    const float exp_scale = std::clamp(dt * 30.0f, 1.0f / 8.0f, 1.0f);
+    const float r = std::pow(r30, exp_scale);
+    return std::isfinite(r) ? std::clamp(r, 0.0f, 1.0f) : r30;
+}
+
+float fps_equivalent_decay_60(float r30)
+{
+    return fps_equivalent_decay(r30, 1.0f / 60.0f);
+}
+
+float fps_equivalent_lerp(float alpha30, float dt)
+{
+    if (!std::isfinite(alpha30) || alpha30 <= 0.0f) return 0.0f;
+    const float a = std::clamp(alpha30, 0.0f, 1.0f);
+    if (!std::isfinite(dt) || dt <= 0.0f || dt >= kDt30Threshold) return a;
+    if (a >= 1.0f) return 1.0f;
+    return 1.0f - fps_equivalent_decay(1.0f - a, dt);
+}
+
+uint32_t fps_scale_frame_count(uint32_t frames30, float dt, bool fps60_active)
+{
+    if (!fps60_active || frames30 == 0u || !std::isfinite(dt) || dt <= 0.0f ||
+        dt >= kDt30Threshold) {
+        return frames30;
+    }
+    const float clamped_dt = std::clamp(dt, FpsDtEstimator::kMinDt, 1.0f / 30.0f);
+    const double scaled = std::round(static_cast<double>(frames30) * ((1.0 / 30.0) / static_cast<double>(clamped_dt)) + 1e-4);
+    const uint32_t out = static_cast<uint32_t>(std::max<double>(static_cast<double>(frames30), scaled));
+    return out;
+}
+
+float FpsDtEstimator::record(uint64_t now_us)
+{
+    if (last_us == 0ull || now_us <= last_us) {
+        last_us = now_us;
+        return smooth_dt;
+    }
+    const uint64_t dt_us = now_us - last_us;
+    last_us = now_us;
+    /* Reject multi-frame stalls / modal pauses (>250ms) so physics dt stays clean. */
+    if (dt_us > 250000ull) {
+        return smooth_dt;
+    }
+    const float raw_dt = std::clamp(static_cast<float>(dt_us) * 1e-6f, kMinDt, kMaxDt);
+    if (!primed) {
+        smooth_dt = raw_dt;
+        primed = true;
+    } else {
+        smooth_dt = smooth_dt * 0.75f + raw_dt * 0.25f;
+    }
+    return smooth_dt;
+}
+
+void FpsDtEstimator::snap(float dt)
+{
+    if (std::isfinite(dt) && dt > 0.0f) {
+        smooth_dt = std::clamp(dt, kMinDt, kMaxDt);
+        primed = true;
+    }
+}
+
+void FpsDtEstimator::reset()
+{
+    last_us = 0ull;
+    smooth_dt = kDefaultDt;
+    primed = false;
 }
 
 float FpsOwChargeTracker::scale_for_call(uint32_t ow_ctrl, uint32_t param_obj, uint32_t sp,
                                          uint64_t flip_gen, float dt, bool fps60_active)
 {
     if (!fps60_active || ow_ctrl == 0u || param_obj == 0u || !std::isfinite(dt) ||
-        dt <= 0.0f || dt >= (1.0f / 35.0f)) {
+        dt <= 0.0f || dt >= kDt30Threshold) {
         return 1.0f;
     }
     Entry* slot = nullptr;
@@ -284,7 +366,7 @@ float FpsOwChargeTracker::scale_for_call(uint32_t ow_ctrl, uint32_t param_obj, u
     if (slot && slot->flip_gen == flip_gen && slot->param_obj == param_obj && slot->sp == sp) {
         /* 2nd call inside the exact same func_00B34A40 tick = un-dt'd charge buildup. */
         slot->flip_gen = ~0ull; /* consume so a hypothetical 3rd call stays untouched */
-        return std::clamp(dt * 30.0f, 0.25f, 1.0f);
+        return std::clamp(dt * 30.0f, 0.05f, 1.0f);
     }
     if (!slot) slot = free_slot ? free_slot : &entries[0];
     slot->ow_ctrl   = ow_ctrl;
@@ -309,16 +391,18 @@ constexpr uint32_t kAddrDefaultSetFlipMode = 0x0117AE68u;
 constexpr uint32_t kAddrSkipFlip           = 0x011ABD60u;
 constexpr uint32_t kAddrSkipSetFlipMode    = 0x011AC518u;
 
-/* Offline 60 FPS Boost-Charge Kick physics & hitbox parity (BLUS30516 v01.03):
+/* Offline 60+ FPS physics, Havok step, camera, and timer parity (BLUS30516 v01.03):
  *  - 0x01BD83E4: literal pool float 1/60.0f (0x3C888889) read exclusively by
- *    func_00B69894/func_00B698A0 (TAE bone/kick deferred hitshape teardown) per
- *    frame with no dt. At 60 FPS, swapping to 1/120.0f (0x3C088889) restores exact
- *    30 FPS real-time hitshape duration (0.50 timer-units/s).
+ *    func_00B69894/func_00B698A0 (FFX/FMOD deferred teardown step) per frame with
+ *    no dt. Scaled dynamically by (dt * 30.0f).
+ *  - 0x01BCE300 / 0x01BEE0F8: exclusive single-reader 1/30.0f (0x3D088889) step
+ *    constants in func_00991EA0 and func_00FA0C60 (Havok/collision step). Scaled
+ *    to live clamped dt when overriding native 30 FPS combat.
  *  - 0x00C895E0 (DamageObj::Update, virtual): decrements *(int8_t*)(this+0x29A)
  *    by 1/frame with no dt (2-frame activation delay -> 33ms @ 60 vs 67ms @ 30).
  *  - 0x00A8B6F0 (AcMoveCtrl::PostUpdate, virtual): calls VerticalIntegrate
  *    (func_00A847C8) whose single-step explicit Euler vertical air drag
- *    (vy *= 1 - c*dt*60 when ay < 0) under-damps at 60 FPS. */
+ *    (vy *= 1 - c*dt*60 when ay < 0) under-damps above 30 FPS. */
 constexpr uint32_t kAddrMoveCtrlPostUpdate = 0x00A8B6F0u;
 constexpr uint32_t kAddrMoveCtrlKickMove   = 0x00A8C4D8u;
 constexpr uint32_t kAddrBodyColEntry       = 0x00B01680u;
@@ -327,42 +411,65 @@ constexpr uint32_t kAddrOwParamRateGetter  = 0x001FDD08u;
 constexpr uint32_t kVtOwParam              = 0x01B541C0u;
 constexpr uint32_t kAddrAcBehaviorTimerSet = 0x00B7C194u;
 constexpr uint32_t kAddrSubMoveCtrlUpdate  = 0x00A92F9Cu;
+constexpr uint32_t kAddrSubMoveWrap1       = 0x0102FD9Cu;
+constexpr uint32_t kAddrSubMoveWrap2       = 0x0102FFC8u;
 constexpr uint32_t kAddrAcActionHelper     = 0x00B4E098u;
 constexpr uint32_t kAddrEnemyBladeUpdate1  = 0x00BAD7D8u;
+constexpr uint32_t kAddrEnemyBladeWrap0    = 0x00BADBE8u;
+constexpr uint32_t kAddrEnemyBladeWrap1    = 0x0102BA48u;
+constexpr uint32_t kAddrEnemyBladeWrap2    = 0x0102BAC4u;
+constexpr uint32_t kAddrEnemyBladeWrap3    = 0x0102BD74u;
+constexpr uint32_t kAddrEnemyBladeWrap4    = 0x0102BDF0u;
 constexpr uint32_t kAddrEnemyBehavUpdate   = 0x00BB943Cu;
 constexpr uint32_t kAddrEnemyWeaponTrig    = 0x00BE3134u;
 constexpr uint32_t kAddrEnemyBladeUpdate2  = 0x00C5CF18u;
 constexpr uint32_t kAddrCamFollowUpdate1   = 0x00DC9EC8u;
 constexpr uint32_t kAddrCamFollowUpdate2   = 0x00DCA0ACu;
+constexpr uint32_t kAddrCamFollowUpdate3   = 0x00DCA2FCu;
+constexpr uint32_t kAddrCamCtrlUpdate      = 0x00A0BF80u;
 
-/* Exclusive literal-pool float live-patches (verified bit-for-bit in BLUS30516 v01.03 EBOOT.elf):
- *  - 0x01BD83E4: 1/60.0f -> 1/120.0f  (TAE deferred kick/hitshape teardown step)
- *  - 0x01BD7020: 0.80f   -> sqrt(0.80) (Overed Weapon charge decay per frame)
- *  - 0x01BD378C: 0.01f   -> 1-sqrt(0.99) (Enemy/Boss/MT vertical overspeed drag 1)
- *  - 0x01BD3794: 0.03f   -> 1-sqrt(0.97) (Enemy/Boss/MT vertical overspeed drag 2)
- *  - 0x01BD4440: -0.35f  -> -(1-sqrt(0.65)) (func_00AA7A7C action/recoil damping) */
-struct FpsLiteralPatch {
-    uint32_t    ea;
-    uint32_t    bits_30;
-    uint32_t    bits_60;
-    const char* name;
+enum class LiteralPatchKind : uint8_t {
+    FfxFmodTeardown,  /* 0x01BD83E4: 1/60.0f -> (1/60) * (dt * 30) = dt * 0.5f */
+    OwChargeDecay,    /* 0x01BD7020: 0.80f   -> pow(0.80, dt * 30) */
+    EnemyVDrag01,     /* 0x01BD378C: 0.01f   -> 1 - pow(0.99, dt * 30) */
+    EnemyVDrag03,     /* 0x01BD3794: 0.03f   -> 1 - pow(0.97, dt * 30) */
+    FfxParticleFade,  /* 0x01BD4440: -0.35f  -> -(1 - pow(0.65, dt * 30)) */
+    HavokFixedStep,   /* 0x01BCE300 / 0x01BEE0F8: 1/30.0f -> clamp(dt, 1/240, 1/30) */
 };
-constexpr FpsLiteralPatch kLiteralPatches[] = {
-    { 0x01BD83E4u, 0x3C888889u, 0x3C088889u, "hitshape-teardown" },
-    { 0x01BD7020u, 0x3F4CCCCDu, 0x3F64F92Eu, "ow-charge-decay"   },
-    { 0x01BD378Cu, 0x3C23D70Au, 0x3BA43FC1u, "enemy-vdrag-0.01"  },
-    { 0x01BD3794u, 0x3CF5C28Fu, 0x3C77A6ECu, "enemy-vdrag-0.03"  },
-    { 0x01BD4440u, 0xBEB33333u, 0xBE466DC1u, "recoil-damp-0.35"  },
+
+/* Exclusive single-reader literal-pool float live-patches (verified bit-for-bit in BLUS30516 v01.03 EBOOT.elf): */
+struct FpsLiteralPatchState {
+    uint32_t         ea;
+    uint32_t         bits_30;
+    LiteralPatchKind kind;
+    const char*      name;
+    bool             armed;
+    uint32_t         last_bits;
 };
-/* Shared camera follow smoothing literal (bracketed only across 0x00DC9EC8 / 0x00DCA0AC):
- * 0.20f (0x3E4CCCCD) <-> 1.0f - sqrtf(0.80f) = 0.10557281f (0x3DD83651). */
+
+std::mutex g_patch_mtx;
+FpsLiteralPatchState g_literal_patches[] = {
+    { 0x01BD83E4u, 0x3C888889u, LiteralPatchKind::FfxFmodTeardown, "ffx-fmod-teardown", false, 0x3C888889u },
+    { 0x01BD7020u, 0x3F4CCCCDu, LiteralPatchKind::OwChargeDecay,   "ow-charge-decay",   false, 0x3F4CCCCDu },
+    { 0x01BD378Cu, 0x3C23D70Au, LiteralPatchKind::EnemyVDrag01,    "enemy-vdrag-0.01",  false, 0x3C23D70Au },
+    { 0x01BD3794u, 0x3CF5C28Fu, LiteralPatchKind::EnemyVDrag03,    "enemy-vdrag-0.03",  false, 0x3CF5C28Fu },
+    { 0x01BD4440u, 0xBEB33333u, LiteralPatchKind::FfxParticleFade, "ffx-particle-fade", false, 0xBEB33333u },
+    { 0x01BCE300u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-991EA0", false, 0x3D088889u },
+    { 0x01BEE0F8u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-FA0C60", false, 0x3D088889u },
+};
+
+/* Shared camera follow smoothing literal (bracketed across combat camera follow virtuals):
+ * 0.20f (0x3E4CCCCD) <-> 1.0f - pow(0.80f, dt * 30.0f). */
 constexpr uint32_t kAddrCamLerpConst  = 0x01BE71FCu;
 constexpr uint32_t kCamLerp30Bits     = 0x3E4CCCCDu;
-constexpr uint32_t kCamLerp60Bits     = 0x3DD83651u;
+std::mutex g_cam_lerp_mtx;
+int        g_cam_lerp_depth   = 0;
+bool       g_cam_lerp_patched = false;
 
 std::atomic<bool>     g_60fps_active{false};
 std::atomic<bool>     g_fps_online_locked{false};
 std::atomic<float>    g_measured_fps{0.0f};
+std::atomic<float>    g_live_frame_dt{1.0f / 30.0f};
 std::atomic<int32_t>  g_last_native_mode{0};
 std::atomic<uint64_t> g_flip_gen{1ull};
 
@@ -370,6 +477,8 @@ std::mutex            g_damage_delay_mtx;
 FpsDamageDelayTracker g_damage_delay_tracker{};
 std::mutex            g_ow_charge_mtx;
 FpsOwChargeTracker    g_ow_charge_tracker{};
+std::mutex            g_dt_est_mtx;
+FpsDtEstimator        g_dt_estimator{};
 
 inline float vm_read_f32(uint32_t ea)
 {
@@ -386,6 +495,13 @@ inline void vm_write_f32(uint32_t ea, float f)
     vm_write32(ea, bits);
 }
 
+inline uint32_t f32_to_bits(float f)
+{
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
 bool fps_trace_enabled()
 {
     static int s_trace = -1;
@@ -396,18 +512,86 @@ bool fps_trace_enabled()
     return s_trace != 0;
 }
 
-void sync_runtime_patches_for_fps(bool fps60_active)
+bool fps_havok_dt_enabled()
+{
+    static int s_en = -1;
+    if (s_en < 0) {
+        const char* e = std::getenv("ACV_FPS_HAVOK_DT");
+        s_en = (e && e[0] == '0') ? 0 : 1;
+    }
+    return s_en != 0;
+}
+
+/* True ONLY when ACV natively requested 30 FPS (mode 2 combat/missions) AND
+ * 60+ FPS override is active. Native 60 FPS menus/Garage (mode 1) remain untouched. */
+inline bool fps_is_compensating_30fps()
+{
+    return fps_is_60fps_active() && (g_last_native_mode.load(std::memory_order_acquire) == 2);
+}
+
+inline float get_live_frame_dt()
+{
+    const float dt = g_live_frame_dt.load(std::memory_order_acquire);
+    return (std::isfinite(dt) && dt > 0.0f) ? dt : (1.0f / 30.0f);
+}
+
+uint32_t compute_literal_patch_bits(const FpsLiteralPatchState& lp, bool compensate_active, float dt)
+{
+    if (!compensate_active || !std::isfinite(dt) || dt <= 0.0f || dt >= kDt30Threshold) {
+        return lp.bits_30;
+    }
+    const float clamped_dt = std::clamp(dt, FpsDtEstimator::kMinDt, 1.0f / 30.0f);
+    switch (lp.kind) {
+    case LiteralPatchKind::FfxFmodTeardown:
+        return f32_to_bits(clamped_dt * 0.5f);
+    case LiteralPatchKind::OwChargeDecay:
+        return f32_to_bits(fps_equivalent_decay(0.80f, clamped_dt));
+    case LiteralPatchKind::EnemyVDrag01:
+        return f32_to_bits(fps_equivalent_lerp(0.01f, clamped_dt));
+    case LiteralPatchKind::EnemyVDrag03:
+        return f32_to_bits(fps_equivalent_lerp(0.03f, clamped_dt));
+    case LiteralPatchKind::FfxParticleFade:
+        return f32_to_bits(-fps_equivalent_lerp(0.35f, clamped_dt));
+    case LiteralPatchKind::HavokFixedStep:
+        return fps_havok_dt_enabled() ? f32_to_bits(clamped_dt) : lp.bits_30;
+    }
+    return lp.bits_30;
+}
+
+void sync_runtime_patches_for_fps(bool compensate_active, float live_dt)
 {
     if (!vm_base) return;
-    for (const auto& lp : kLiteralPatches) {
+    std::lock_guard<std::mutex> lk(g_patch_mtx);
+    static bool  s_last_comp = false;
+    static float s_last_dt   = 0.0f;
+    static bool  s_have_sync = false;
+    const float  eff_dt      = std::clamp(std::isfinite(live_dt) && live_dt > 0.0f ? live_dt : (1.0f / 30.0f),
+                                          FpsDtEstimator::kMinDt, 1.0f / 30.0f);
+    if (s_have_sync && s_last_comp == compensate_active &&
+        (!compensate_active || std::fabs(eff_dt - s_last_dt) < 0.0005f)) {
+        return;
+    }
+    s_have_sync = true;
+    s_last_comp = compensate_active;
+    s_last_dt   = eff_dt;
+    for (auto& lp : g_literal_patches) {
         const uint32_t cur = vm_read32(lp.ea);
-        if (cur != lp.bits_30 && cur != lp.bits_60) continue;
-        const uint32_t want = fps60_active ? lp.bits_60 : lp.bits_30;
+        if (!lp.armed) {
+            if (cur != lp.bits_30) continue;
+            lp.armed = true;
+            lp.last_bits = lp.bits_30;
+        } else if (cur != lp.last_bits && cur != lp.bits_30) {
+            continue;
+        }
+        const uint32_t want = compute_literal_patch_bits(lp, compensate_active, eff_dt);
         if (cur != want) {
             vm_write32(lp.ea, want);
+            lp.last_bits = want;
             if (fps_trace_enabled()) {
-                std::fprintf(stderr, "[acv-fps] patch %-18s @0x%08X: 0x%08X -> 0x%08X (%s)\n",
-                             lp.name, lp.ea, cur, want, fps60_active ? "60Hz" : "30Hz");
+                float wf = 0.0f;
+                std::memcpy(&wf, &want, sizeof(wf));
+                std::fprintf(stderr, "[acv-fps] patch %-18s @0x%08X: 0x%08X -> 0x%08X (%.6f, comp=%d dt=%.4f)\n",
+                             lp.name, lp.ea, cur, want, wf, compensate_active ? 1 : 0, eff_dt);
             }
         }
     }
@@ -484,14 +668,20 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     uint32_t cur_iv = 0u;
     int32_t  native_mode = 0;
+    float    live_dt = 1.0f / 30.0f;
+    {
+        std::lock_guard<std::mutex> lk(g_dt_est_mtx);
+        live_dt = g_dt_estimator.record(now_us());
+    }
+    g_live_frame_dt.store(live_dt, std::memory_order_release);
     if (valid_guest_ptr(obj_va)) {
         cur_iv = vm_read32(obj_va + interval_off);
         const bool en60 = !g_fps_online_locked.load(std::memory_order_acquire) &&
                           g_60fps_active.load(std::memory_order_acquire);
-        sync_runtime_patches_for_fps(en60);
         g_flip_gen.fetch_add(1ull, std::memory_order_relaxed);
         const uint32_t want_iv = tracker.on_flip(obj_va, cur_iv, en60, &native_mode);
         g_last_native_mode.store(native_mode, std::memory_order_release);
+        sync_runtime_patches_for_fps(en60 && (native_mode == 2), live_dt);
         if (want_iv != 0u && cur_iv != want_iv) {
             vm_write32(obj_va + interval_off, want_iv);
             cur_iv = want_iv;
@@ -535,10 +725,10 @@ void hook_move_ctrl_post_update(ppu_context* ctx)
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[4]);
     bool patched = false;
     uint32_t saved_drag_bits = 0u;
-    if (fps_is_60fps_active() && vm_base && valid_guest_ptr(this_va)) {
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(this_va)) {
         const float ay = vm_read_f32(this_va + 0x1E8u);
         const float dt = vm_read_f32(this_va + 0x1ECu);
-        if (ay < 0.0f && dt > 0.0f && dt < (1.0f / 35.0f)) {
+        if (ay < 0.0f && dt > 0.0f && dt < kDt30Threshold) {
             saved_drag_bits = vm_read32(this_va + 0x1A4u);
             float c = 0.0f;
             std::memcpy(&c, &saved_drag_bits, sizeof(c));
@@ -572,8 +762,7 @@ void hook_damage_obj_update(ppu_context* ctx)
 {
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     const float dt = static_cast<float>(ctx->fpr[1]);
-    const bool active60 = fps_is_60fps_active();
-    if (!active60 || !vm_base || !valid_guest_ptr(obj_va)) {
+    if (!fps_is_compensating_30fps() || !vm_base || !valid_guest_ptr(obj_va)) {
         func_00C895E0(ctx);
         return;
     }
@@ -583,19 +772,24 @@ void hook_damage_obj_update(ppu_context* ctx)
         return;
     }
     bool suppress = false;
+    float prev_accum = 0.0f;
     {
         std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
-        suppress = g_damage_delay_tracker.should_suppress_decrement(obj_va, pre_delay, dt, true);
+        suppress = g_damage_delay_tracker.should_suppress_decrement(obj_va, pre_delay, dt, true, &prev_accum);
     }
     if (suppress) {
         vm_write8(obj_va + 0x29Au, static_cast<uint8_t>(pre_delay + 1));
     }
     func_00C895E0(ctx);
+    fps_drain_trampoline(ctx);
     const int8_t post_delay = static_cast<int8_t>(vm_read8(obj_va + 0x29Au));
     if (suppress && post_delay == pre_delay + 1) {
-        /* Early-exit path did not decrement; restore exact pre-call value. */
+        /* Early-exit path did not decrement; restore exact pre-call value & roll back accumulator. */
         vm_write8(obj_va + 0x29Au, static_cast<uint8_t>(pre_delay));
-    } else if (!suppress && post_delay <= 0) {
+        std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
+        g_damage_delay_tracker.rollback_last(obj_va, prev_accum);
+    } else if ((!suppress && post_delay <= 0) ||
+               (post_delay != pre_delay && post_delay != pre_delay - 1 && post_delay != pre_delay + 1)) {
         std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
         g_damage_delay_tracker.on_completed(obj_va);
     }
@@ -603,7 +797,7 @@ void hook_damage_obj_update(ppu_context* ctx)
 
 void pace_i32_countdown_hook(ppu_context* ctx, uint32_t field_ea, float dt, void (*orig)(ppu_context*))
 {
-    if (!fps_is_60fps_active() || !vm_base || !valid_guest_ptr(field_ea)) {
+    if (!fps_is_compensating_30fps() || !vm_base || !valid_guest_ptr(field_ea)) {
         orig(ctx);
         return;
     }
@@ -613,9 +807,10 @@ void pace_i32_countdown_hook(ppu_context* ctx, uint32_t field_ea, float dt, void
         return;
     }
     bool suppress = false;
+    float prev_accum = 0.0f;
     {
         std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
-        suppress = g_damage_delay_tracker.should_suppress_decrement(field_ea, pre, dt, true);
+        suppress = g_damage_delay_tracker.should_suppress_decrement(field_ea, pre, dt, true, &prev_accum);
     }
     if (suppress) {
         vm_write32(field_ea, static_cast<uint32_t>(pre + 1));
@@ -625,7 +820,10 @@ void pace_i32_countdown_hook(ppu_context* ctx, uint32_t field_ea, float dt, void
     const int32_t post = static_cast<int32_t>(vm_read32(field_ea));
     if (suppress && post == pre + 1) {
         vm_write32(field_ea, static_cast<uint32_t>(pre));
-    } else if (!suppress && post <= 0) {
+        std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
+        g_damage_delay_tracker.rollback_last(field_ea, prev_accum);
+    } else if ((!suppress && post <= 0) ||
+               (post != pre && post != pre - 1 && post != pre + 1)) {
         std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
         g_damage_delay_tracker.on_completed(field_ea);
     }
@@ -637,7 +835,7 @@ void hook_ow_param_rate_getter(ppu_context* ctx)
     const uint32_t ow_ctrl  = static_cast<uint32_t>(ctx->gpr[31]);
     const uint32_t sp       = static_cast<uint32_t>(ctx->gpr[1]);
     const float    dt       = static_cast<float>(ctx->fpr[31]);
-    const bool is_ow_param  = fps_is_60fps_active() && vm_base && valid_guest_ptr(param_va) &&
+    const bool is_ow_param  = fps_is_compensating_30fps() && vm_base && valid_guest_ptr(param_va) &&
                               vm_read32(param_va) == kVtOwParam;
     func_001FDD08(ctx);
     if (!is_ow_param) return;
@@ -656,9 +854,9 @@ void hook_ac_behavior_timer_set(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
     func_00B7C194(ctx);
-    if (fps_is_60fps_active() && vm_base && valid_guest_ptr(this_va) &&
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) &&
         vm_read32(this_va + 0xDC4u) == 3u) {
-        vm_write32(this_va + 0xDC4u, 6u);
+        vm_write32(this_va + 0xDC4u, fps_scale_frame_count(3u, get_live_frame_dt(), true));
     }
 }
 
@@ -681,23 +879,60 @@ void hook_sub_move_ctrl_update(ppu_context* ctx)
     pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x170u) : 0u, dt, func_00A92F9C);
 }
 
-void hook_ac_action_helper(ppu_context* ctx)
+void hook_sub_move_wrap1(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
-    uint32_t field_ea = 0u;
-    if (vm_base && valid_guest_ptr(this_va)) {
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x170u) : 0u, dt, func_0102FD9C);
+}
+
+void hook_sub_move_wrap2(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x170u) : 0u, dt, func_0102FFC8);
+}
+
+void hook_ac_action_helper(ppu_context* ctx)
+{
+    /* func_00B4E098: if (sub->0x0 == 0 && sub->0x8 > 0) { sub->0x8--; sub->0x4=0; sub->0x0=1; vt[+8](); return 1; }
+     * Simply pre-incrementing sub->0x8 still triggers sub->0x0=1 & vt[+8]() immediately!
+     * On suppressed sub-ticks, return 0 directly so the action waits for the 30 Hz step. */
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(this_va)) {
         const uint32_t sub = vm_read32(this_va + 0x4u);
         if (valid_guest_ptr(sub) && vm_read32(sub) == 0u) {
-            field_ea = sub + 0x8u;
+            const uint32_t field_ea = sub + 0x8u;
+            const int32_t pre = static_cast<int32_t>(vm_read32(field_ea));
+            if (pre > 0) {
+                bool suppress = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
+                    suppress = g_damage_delay_tracker.should_suppress_decrement(
+                        field_ea, pre, get_live_frame_dt(), true);
+                }
+                if (suppress) {
+                    ctx->gpr[3] = 0;
+                    return;
+                }
+                func_00B4E098(ctx);
+                fps_drain_trampoline(ctx);
+                if (static_cast<int32_t>(vm_read32(field_ea)) <= 0) {
+                    std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
+                    g_damage_delay_tracker.on_completed(field_ea);
+                }
+                return;
+            }
         }
     }
-    pace_i32_countdown_hook(ctx, field_ea, 1.0f / 60.0f, func_00B4E098);
+    func_00B4E098(ctx);
 }
 
 void hook_enemy_behav_update(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
-    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x49Cu) : 0u, 1.0f / 60.0f, func_00BB943C);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x49Cu) : 0u,
+                            get_live_frame_dt(), func_00BB943C);
 }
 
 void hook_enemy_blade_update1(ppu_context* ctx)
@@ -705,6 +940,41 @@ void hook_enemy_blade_update1(ppu_context* ctx)
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
     const float dt = static_cast<float>(ctx->fpr[1]);
     pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x4ECu) : 0u, dt, func_00BAD7D8);
+}
+
+void hook_enemy_blade_wrap0(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x4ECu) : 0u, dt, func_00BADBE8);
+}
+
+void hook_enemy_blade_wrap1(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x4ECu) : 0u, dt, func_0102BA48);
+}
+
+void hook_enemy_blade_wrap2(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x4ECu) : 0u, dt, func_0102BAC4);
+}
+
+void hook_enemy_blade_wrap3(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x4ECu) : 0u, dt, func_0102BD74);
+}
+
+void hook_enemy_blade_wrap4(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x4ECu) : 0u, dt, func_0102BDF0);
 }
 
 void hook_enemy_blade_update2(ppu_context* ctx)
@@ -716,19 +986,40 @@ void hook_enemy_blade_update2(ppu_context* ctx)
 
 void bracket_cam_lerp_hook(ppu_context* ctx, void (*orig)(ppu_context*))
 {
-    bool patched = false;
-    if (fps_is_60fps_active() && vm_base && vm_read32(kAddrCamLerpConst) == kCamLerp30Bits) {
-        vm_write32(kAddrCamLerpConst, kCamLerp60Bits);
-        patched = true;
+    bool entered = false;
+    if (fps_is_compensating_30fps() && vm_base) {
+        const float live_dt = get_live_frame_dt();
+        const uint32_t want_bits = f32_to_bits(fps_equivalent_lerp(0.20f, live_dt));
+        if (want_bits != kCamLerp30Bits) {
+            std::lock_guard<std::mutex> lk(g_cam_lerp_mtx);
+            if (g_cam_lerp_depth == 0) {
+                if (vm_read32(kAddrCamLerpConst) == kCamLerp30Bits) {
+                    vm_write32(kAddrCamLerpConst, want_bits);
+                    g_cam_lerp_patched = true;
+                    g_cam_lerp_depth = 1;
+                    entered = true;
+                }
+            } else {
+                ++g_cam_lerp_depth;
+                entered = true;
+            }
+        }
     }
     orig(ctx);
-    if (patched) {
-        vm_write32(kAddrCamLerpConst, kCamLerp30Bits);
+    fps_drain_trampoline(ctx);
+    if (entered) {
+        std::lock_guard<std::mutex> lk(g_cam_lerp_mtx);
+        if (g_cam_lerp_depth > 0 && --g_cam_lerp_depth == 0 && g_cam_lerp_patched) {
+            vm_write32(kAddrCamLerpConst, kCamLerp30Bits);
+            g_cam_lerp_patched = false;
+        }
     }
 }
 
 void hook_cam_follow_update1(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, func_00DC9EC8); }
 void hook_cam_follow_update2(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, func_00DCA0AC); }
+void hook_cam_follow_update3(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, func_00DCA2FC); }
+void hook_cam_ctrl_update(ppu_context* ctx)    { bracket_cam_lerp_hook(ctx, func_00A0BF80); }
 
 void hook_kick_move_trace(ppu_context* ctx)
 {
@@ -758,12 +1049,21 @@ void hook_kick_move_trace(ppu_context* ctx)
 
 void hook_body_col_trace(ppu_context* ctx)
 {
-    /* Capture incoming BodyCol* BEFORE calling func_00B01680 (which repurposes r3). */
-    const uint32_t col_va = static_cast<uint32_t>(ctx->gpr[3]);
+    /* func_00B01680 allocates a 0x460-byte stack frame and builds its BodyCol
+     * payload at (sp_inside + 0x330), where func_00B01098 stores the km/h
+     * closing velocity returned by func_00AFBE4C at +0x0C (sp_entry - 0x124). */
+    const uint32_t col_va   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t sp_entry = static_cast<uint32_t>(ctx->gpr[1]);
+    const bool can_probe_stk = vm_base && (sp_entry >= 0xD0000460u) && ((sp_entry & 0xFu) == 0u);
+    const uint32_t vclose_ea = can_probe_stk ? (sp_entry - 0x460u + 0x33Cu) : 0u;
+    if (vclose_ea) {
+        vm_write32(vclose_ea, 0u);
+    }
     func_00B01680(ctx);
-    if (!vm_base || !valid_guest_ptr(col_va)) return;
-    const float v_close = vm_read_f32(col_va + 0x0Cu);
-    if (v_close > 0.01f) {
+    fps_drain_trampoline(ctx);
+    if (!vclose_ea) return;
+    const float v_close = vm_read_f32(vclose_ea);
+    if (std::isfinite(v_close) && v_close > 0.01f && v_close < 5000.0f) {
         devtools_record_body_col(v_close);
         if (fps_trace_enabled()) {
             std::fprintf(stderr, "[acv-fps-col] 60=%d obj=0x%08X v_close=%.2f km/h\n",
@@ -786,12 +1086,21 @@ void fps_install_hooks()
     ppu_register_function(kAddrAcBehaviorTimerSet, hook_ac_behavior_timer_set);
     ppu_register_function(kAddrEnemyWeaponTrig,    hook_enemy_weapon_trig);
     ppu_register_function(kAddrSubMoveCtrlUpdate,  hook_sub_move_ctrl_update);
+    ppu_register_function(kAddrSubMoveWrap1,       hook_sub_move_wrap1);
+    ppu_register_function(kAddrSubMoveWrap2,       hook_sub_move_wrap2);
     ppu_register_function(kAddrAcActionHelper,     hook_ac_action_helper);
     ppu_register_function(kAddrEnemyBehavUpdate,   hook_enemy_behav_update);
     ppu_register_function(kAddrEnemyBladeUpdate1,  hook_enemy_blade_update1);
+    ppu_register_function(kAddrEnemyBladeWrap0,    hook_enemy_blade_wrap0);
+    ppu_register_function(kAddrEnemyBladeWrap1,    hook_enemy_blade_wrap1);
+    ppu_register_function(kAddrEnemyBladeWrap2,    hook_enemy_blade_wrap2);
+    ppu_register_function(kAddrEnemyBladeWrap3,    hook_enemy_blade_wrap3);
+    ppu_register_function(kAddrEnemyBladeWrap4,    hook_enemy_blade_wrap4);
     ppu_register_function(kAddrEnemyBladeUpdate2,  hook_enemy_blade_update2);
     ppu_register_function(kAddrCamFollowUpdate1,   hook_cam_follow_update1);
     ppu_register_function(kAddrCamFollowUpdate2,   hook_cam_follow_update2);
+    ppu_register_function(kAddrCamFollowUpdate3,   hook_cam_follow_update3);
+    ppu_register_function(kAddrCamCtrlUpdate,      hook_cam_ctrl_update);
     ppu_register_function(kAddrMoveCtrlKickMove,   hook_kick_move_trace);
     ppu_register_function(kAddrBodyColEntry,       hook_body_col_trace);
 }
@@ -892,8 +1201,16 @@ void fps_set_60fps(bool enabled)
     if (g_fps_online_locked.load(std::memory_order_acquire)) {
         enabled = false;
     }
-    g_60fps_active.store(enabled, std::memory_order_release);
-    sync_runtime_patches_for_fps(enabled);
+    const bool prev = g_60fps_active.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled) {
+        const float snap_dt = enabled ? (1.0f / 60.0f) : (1.0f / 30.0f);
+        {
+            std::lock_guard<std::mutex> lk(g_dt_est_mtx);
+            g_dt_estimator.snap(snap_dt);
+        }
+        g_live_frame_dt.store(snap_dt, std::memory_order_release);
+    }
+    sync_runtime_patches_for_fps(fps_is_compensating_30fps(), get_live_frame_dt());
     if (!enabled) {
         {
             std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
@@ -911,7 +1228,12 @@ void fps_set_online_locked(bool locked)
     g_fps_online_locked.store(locked, std::memory_order_release);
     if (locked) {
         g_60fps_active.store(false, std::memory_order_release);
-        sync_runtime_patches_for_fps(false);
+        {
+            std::lock_guard<std::mutex> lk(g_dt_est_mtx);
+            g_dt_estimator.snap(1.0f / 30.0f);
+        }
+        g_live_frame_dt.store(1.0f / 30.0f, std::memory_order_release);
+        sync_runtime_patches_for_fps(false, 1.0f / 30.0f);
         {
             std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
             g_damage_delay_tracker.reset();

@@ -521,16 +521,16 @@ jobs:
 
           HOW TO PLAY (Windows 10 / 11, x64):
             1. Extract this entire zip folder somewhere writable (e.g. C:\Games\OveredV).
-            2. Double-click OveredV.exe.
-            3. Follow the on-screen Setup Wizard to point at your own PS3 copy of
-               Armored Core V (BLUS30516) + PS3 firmware.
+            2. Double-click OveredV.exe to open the Overed Hub.
+            3. Click Armored Core V to open inline Setup, point at your own PS3 copy of
+               Armored Core V (BLUS30516) + PS3 firmware, and click BUILD GAME.
                (Update 01.03 and portable build tools download automatically on first run —
                no Python or C++ compiler install needed.)
-            4. Click "LAUNCH OVEREDV". Every launch after that opens the game directly.
+            4. Once built, sign in to OVERED or launch Independent directly from the Hub.
 
           TIPS:
-            - Press ESC (or click both sticks L3+R3 on controller / F1) in-game to change resolution (720p-4K), AA, upscaling, and controls.
-            - To re-open the Setup Wizard later, run: OveredV.exe --setup
+            - Press ESC (or hold Start+Select on controller / F1) in-game to change resolution (720p-4K), AA, upscaling, and controls.
+            - To re-open Setup later, use SETUP / GAME FILES in the Hub or run: OveredV.exe --setup
             - For portable saves/data beside the exe, create an empty "portable.txt" here.
             - Game log (if needed for troubleshooting): %LOCALAPPDATA%\OveredV\overedv.log
           '@ | Set-Content -Path "$stage\README.txt" -Encoding utf8

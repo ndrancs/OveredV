@@ -1,0 +1,145 @@
+diff --git a/runtime/ppu/game_host.c b/runtime/ppu/game_host.c
+index 486a1af8..6b43b6a3 100644
+--- a/runtime/ppu/game_host.c
++++ b/runtime/ppu/game_host.c
+@@ -196,6 +196,23 @@ void ps3_sjlj_thread_reset(void)
+ extern const void* g_extra_symtab;   /* ppu_loader.cpp */
+ extern uint64_t    g_extra_symtab_count;
+ 
++int ps3_game_module_present(void)
++{
++    char path[PS3_GH_PATH_MAX * 2];
++    const char* env = getenv("PS3_GAME_MODULE");
++    if (env && *env) {
++        snprintf(path, sizeof path, "%s", env);
++    } else {
++        char dir[PS3_GH_PATH_MAX];
++        if (!gh_exe_dir(dir, sizeof dir)) return 0;
++        snprintf(path, sizeof path, "%s%s", dir, PS3_GAME_MODULE_NAME);
++    }
++    FILE* f = fopen(path, "rb");
++    if (!f) return 0;
++    fclose(f);
++    return 1;
++}
++
+ int ps3_game_load(void)
+ {
+     char path[PS3_GH_PATH_MAX * 2];
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index b0c4bbc7..85ee178d 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -95,6 +95,17 @@ int      ps3_title_launch(int*, char***) { return PS3_LAUNCH_BOOT; }
+  * game (setup, say) live there. Weak default is a no-op. */
+ void     ps3_title_window_only_init(void) __attribute__((weak));
+ void     ps3_title_window_only_init(void) {}
++/* Optional hook: deferred Hub / Inline Setup before ps3_game_load() & ppu_load_elf().
++ * Invoked with vm_base reserved and vblank_ticker running whenever OVEREDV_SETUP_ONLY=1
++ * or the ELF / split game module is not yet present on disk.
++ * Return:  0 = not implemented (default weak no-op; continue normal error path)
++ *         >0 = game files ready & launch requested (elf_out filled, env populated)
++ *         <0 = exit (-1 = clean quit code 0, <-1 = fatal error code 1). */
++int      ps3_title_hub_setup_boot(char* elf_out, size_t elf_cap) __attribute__((weak));
++int      ps3_title_hub_setup_boot(char*, size_t) { return 0; }
++#ifdef PS3_GAME_SPLIT
++int      ps3_game_module_present(void);
++#endif
+ }
+ 
+ #include <string.h>
+@@ -447,6 +458,7 @@ extern "C" uint32_t cellGcmResolveIO(uint32_t offset);
+ 
+ static int s_rsx_live = 0;   /* live engine selected AND up */
+ static int s_window_only = 0;   /* PS3_LAUNCH_WINDOW: the present thread alone, no guest */
++static int s_vblank_started = 0; /* guard against starting a second vblank_ticker after hub setup */
+ 
+ /* Resolve (location, offset) to host memory for the engine. location 0 is RSX
+  * local VRAM, 1 is main/IO memory; the engine promises its callers the whole
+@@ -2413,11 +2425,19 @@ int main(int argc, char** argv)
+         if (eq) *flag = eq + 1;
+         else if (i + 1 < argc) *flag = argv[++i];
+     }
+-    if (!elf && !s_window_only) {
++    int did_np_psnr_setup = 0;
++    const char* setup_only_env = getenv("OVEREDV_SETUP_ONLY");
++    const int setup_only_flag = (setup_only_env && *setup_only_env && *setup_only_env != '0');
++    const int allow_deferred_hub = (!s_window_only && !getenv("PS3_NO_USER_INPUT"))
++                                   || setup_only_flag;
++    if (!elf && !s_window_only && !allow_deferred_hub) {
+         printf("usage: %s <PPU ELF> [--username NAME] [--psnr host[:port]]\n", argv[0]);
+         return 2;
+     }
+-    if (!s_window_only) np_psnr_setup(username, psnr);
++    if (!s_window_only && elf && !setup_only_flag) {
++        np_psnr_setup(username, psnr);
++        did_np_psnr_setup = 1;
++    }
+ 
+ #ifdef _WIN32
+ #pragma comment(lib, "winmm.lib")
+@@ -2500,10 +2520,52 @@ int main(int argc, char** argv)
+          * present thread, which ends the process when the window closes. The
+          * guest space stays reserved, as that thread finds it before a boot. */
+         ps3_title_window_only_init();
++        s_vblank_started = 1;
+         CreateThread(NULL, 4u * 1024 * 1024, vblank_ticker, NULL, 0, NULL);
+         start_test_stops();
+         for (;;) Sleep(INFINITE);
+     }
++
++    /* Deferred Overed Hub / Inline Setup boot: allows opening the full D3D12 Hub
++     * with ZERO game files / ZERO lifted game module built, then continuing straight
++     * into ps3_game_load() + ppu_load_elf() in the same process once setup completes. */
++    char hub_elf_buf[1024];
++    hub_elf_buf[0] = '\0';
++    {
++        auto file_readable = [](const char* p) -> int {
++            if (!p || !*p) return 0;
++            FILE* f = fopen(p, "rb");
++            if (!f) return 0;
++            fclose(f);
++            return 1;
++        };
++        int need_hub = setup_only_flag || !file_readable(elf);
++#ifdef PS3_GAME_SPLIT
++        if (!need_hub && !ps3_game_module_present()) need_hub = 1;
++#endif
++        if (need_hub && allow_deferred_hub) {
++#ifndef _WIN32
++            posix_env_freeze();
++#endif
++            if (!s_vblank_started) {
++                s_vblank_started = 1;
++                CreateThread(NULL, 4u * 1024 * 1024, vblank_ticker, NULL, 0, NULL);
++            }
++            const int hrc = ps3_title_hub_setup_boot(hub_elf_buf, sizeof(hub_elf_buf));
++            if (hrc < 0) return (hrc == -1) ? 0 : 1;
++            if (hrc > 0 && hub_elf_buf[0]) {
++                elf = hub_elf_buf;
++            }
++        }
++    }
++    if (!elf) {
++        printf("usage: %s <PPU ELF> [--username NAME] [--psnr host[:port]]\n", argv[0]);
++        return 2;
++    }
++    if (!did_np_psnr_setup) {
++        np_psnr_setup(username, psnr);
++        did_np_psnr_setup = 1;
++    }
+ #ifdef PS3_GAME_SPLIT
+     /* The lifted code is a DLL (ps3emu/game_module.h): load it before anything
+      * reads the function table, once vm_base is set. */
+@@ -2601,7 +2663,10 @@ int main(int argc, char** argv)
+     /* CreateThread is a pthread wrapper off Windows (win32_compat.h), so the
+      * frame clock now runs everywhere. Without it a POSIX host never ticks
+      * vblank or drains the FIFO, and the guest waits on fences forever. */
+-    CreateThread(NULL, 4u * 1024 * 1024, vblank_ticker, NULL, 0, NULL);
++    if (!s_vblank_started) {
++        s_vblank_started = 1;
++        CreateThread(NULL, 4u * 1024 * 1024, vblank_ticker, NULL, 0, NULL);
++    }
+     if (vblank_thread_on()) CreateThread(NULL, 1u * 1024 * 1024, vblank_clock, NULL, 0, NULL);
+     if (getenv("PS3_GUEST_PROF"))
+         CreateThread(NULL, 0, guest_prof_thread, NULL, 0, NULL);

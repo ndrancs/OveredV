@@ -468,6 +468,11 @@ struct InputHostOps {
     void     (*ui_menu_lbutton_up)(void) = nullptr;
     bool     (*ui_menu_rclick)(void) = nullptr;
     bool     (*ui_menu_wheel)(int notches) = nullptr;
+    bool     (*ui_menu_wheel_ex)(int notches, unsigned mods) = nullptr;
+    uint8_t  (*ui_decoration_mode)(void) = nullptr;
+    void     (*ui_decoration_drag)(uint8_t kind, float dx, float dy, unsigned mods) = nullptr;
+    bool     (*ui_decoration_nudge)(uint8_t action, unsigned mods) = nullptr;
+    unsigned (*query_mod_keys)(void) = nullptr;
     unsigned (*ui_menu_poll_pad)(void) = nullptr;
     void     (*ui_menu_reset_pulses)(void) = nullptr;
     bool     (*query_window_size)(void* hwnd, unsigned* out_w, unsigned* out_h) = nullptr;
@@ -507,8 +512,10 @@ public:
 private:
     void set_capture(void* hwnd, bool on);
     void clear_mouse_state(void* hwnd = nullptr);
-    void start_orbit_drag(void* hwnd, unsigned btn, int x, int y);
+    void start_orbit_drag(void* hwnd, unsigned btn, int x, int y,
+                          int stick = 1, uint8_t decor_kind = 0);
     void clear_orbit_drag(void* hwnd = nullptr, bool release_os = true);
+    unsigned current_mod_keys() const;
     void apply_chase_delta(int dx, int dy);
     bool is_3d_gameplay_active(CameraSightSample* out_cam = nullptr) const;
     void poll_orbit_drag(float dt);
@@ -528,15 +535,21 @@ private:
     bool            stick_active_               = false;
     unsigned        mouse_mask_                 = 0;
 
-    /* Non-combat (Workshop / Garage / View Mode) continuous click-drag camera orbit state */
+    /* Non-combat (Workshop / Garage / View Mode / Decoration Canvas) click-drag state */
     bool            orbit_drag_active_          = false;
     bool            orbit_drag_captured_        = false;
-    unsigned        orbit_drag_btn_             = 0; /* 1=LMB, 2=MMB */
+    unsigned        orbit_drag_btn_             = 0; /* 1=LMB, 2=MMB, 3=RMB */
+    int             orbit_drag_stick_           = 1; /* 0=L-Stick, 1=R-Stick, -1=Emblem direct */
+    uint8_t         orbit_drag_decor_kind_      = 0; /* DecorDragKind when stick == -1 */
+    bool            orbit_drag_moved_           = false;
     int             orbit_anchor_x_             = 0;
     int             orbit_anchor_y_             = 0;
+    int             orbit_prev_x_               = 0;
+    int             orbit_prev_y_               = 0;
     int             orbit_cur_x_                = 0;
     int             orbit_cur_y_                = 0;
     bool            orbit_stick_active_         = false;
+    int             orbit_stick_idx_            = 1;
     uint64_t        orbit_last_poll_us_         = 0;
 
     /* Chase Reticle turn-target offset (virtual 1280x720 px relative to anchor) */
@@ -664,8 +677,40 @@ int             input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp
 void            input_note_window_thread();
 bool            input_set_clipboard_text(const char* text);
 std::string     input_get_clipboard_text();
-/* Modifier state helpers for keyboard shortcuts (Ctrl+V / Ctrl+C / Shift+Insert). */
+/* Modifier state helpers for keyboard shortcuts (Ctrl+V / Ctrl+C / Shift+Insert / Decoration canvas). */
 bool            input_ctrl_held();
 bool            input_shift_held();
+bool            input_alt_held();
+
+/* Returns true when cellPad keyboard polling should suppress a Win32 VK because the
+ * active decoration canvas (dmode: 1=EmblemEdit, 3=DecalPaste, 4=DecalPreview) consumes
+ * that key for direct incremental stepping or modifier+wheel/drag gestures. */
+inline bool should_suppress_pad_key_for_decor(uint8_t dmode, int vk)
+{
+    if (dmode == 0u) return false;
+    const bool is_mod = (vk == 0x10 || vk == 0xA0 || vk == 0xA1 || /* Shift */
+                         vk == 0x11 || vk == 0xA2 || vk == 0xA3 || /* Ctrl  */
+                         vk == 0x12 || vk == 0xA4 || vk == 0xA5);  /* Alt   */
+    if (dmode == 1u /* EmblemEdit */) {
+        return is_mod;
+    }
+    if (dmode == 3u /* DecalPaste */ || dmode == 4u /* DecalPreview */) {
+        if (is_mod) return true;
+        switch (vk) {
+        case 0x25: /* VK_LEFT */
+        case 0x26: /* VK_UP */
+        case 0x27: /* VK_RIGHT */
+        case 0x28: /* VK_DOWN */
+        case 'Q':
+        case 'E':
+        case 'R':
+        case 'F':
+            return true;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
 
 } // namespace acv

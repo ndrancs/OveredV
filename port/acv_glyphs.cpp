@@ -294,14 +294,16 @@ inline float sd_shoulder_shape(float px, float py, float cx, float cy, float hx,
 }
 
 struct AtlasCanvas {
-    uint8_t* px = nullptr; /* kGlyphAtlasW * kGlyphAtlasH * 4 straight RGBA8 */
+    uint8_t* px = nullptr; /* width * height * 4 straight RGBA8 */
+    int      width  = static_cast<int>(kGlyphAtlasW);
+    int      height = static_cast<int>(kGlyphAtlasH);
 
     void blend_pixel(int x, int y, const RGBA& src, float cov = 1.0f)
     {
-        if (x < 0 || y < 0 || x >= static_cast<int>(kGlyphAtlasW) || y >= static_cast<int>(kGlyphAtlasH)) return;
+        if (x < 0 || y < 0 || x >= width || y >= height) return;
         const float sa = std::clamp(src.a * cov, 0.0f, 1.0f);
         if (sa <= 1e-4f) return;
-        uint8_t* p = px + (static_cast<size_t>(y) * kGlyphAtlasW + static_cast<size_t>(x)) * 4u;
+        uint8_t* p = px + (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
         const float da = p[3] / 255.0f;
         const float out_a = sa + da * (1.0f - sa);
         if (out_a <= 1e-5f) {
@@ -1153,7 +1155,7 @@ void glyph_rasterize_atlas_rgba8(
     if (!out_rgba8) return;
     std::memset(out_rgba8, 0, static_cast<size_t>(kGlyphAtlasW) * kGlyphAtlasH * 4u);
 
-    AtlasCanvas cv{ out_rgba8 };
+    AtlasCanvas cv{ out_rgba8, static_cast<int>(kGlyphAtlasW), static_cast<int>(kGlyphAtlasH) };
     const char* eff_keys = (pad_keys && pad_keys[0]) ? pad_keys : default_pad_keys_fallback();
     const char* eff_map  = (pad_map  && pad_map[0])  ? pad_map  : "";
 
@@ -1244,6 +1246,19 @@ void glyph_rasterize_atlas_rgba8(
         default: break;
         }
     }
+}
+
+void glyph_rasterize_mouse_icon_rgba8(
+    int highlight,
+    uint32_t w,
+    uint32_t h,
+    uint8_t* out_rgba8)
+{
+    if (!out_rgba8 || w < 16u || h < 16u) return;
+    std::memset(out_rgba8, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    AtlasCanvas cv{ out_rgba8, static_cast<int>(w), static_cast<int>(h) };
+    const RectI clip{ 2, 2, static_cast<int>(w) - 2, static_cast<int>(h) - 2 };
+    draw_mouse_icon(cv, clip, highlight);
 }
 
 #ifndef ACV_GLYPHS_UNIT_TEST
@@ -1470,6 +1485,12 @@ void glyphs_tick(bool keys_out)
     g_glyphs.tracker.set_keys_out(keys_out);
 }
 
+GlyphScheme glyphs_active_scheme()
+{
+    std::lock_guard<std::mutex> lk(g_glyphs.mtx);
+    return g_glyphs.tracker.active_scheme();
+}
+
 #else /* ACV_GLYPHS_UNIT_TEST */
 
 void glyphs_install_hooks() {}
@@ -1479,6 +1500,7 @@ void glyphs_set_bindings(const char*, const char*, bool) {}
 void glyphs_notify_kbm_activity() {}
 void glyphs_notify_gamepad_activity(GlyphScheme) {}
 void glyphs_tick(bool) {}
+GlyphScheme glyphs_active_scheme() { return GlyphScheme::Kbm; }
 
 #endif /* ACV_GLYPHS_UNIT_TEST */
 

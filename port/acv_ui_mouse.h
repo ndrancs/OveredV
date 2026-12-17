@@ -54,6 +54,8 @@ struct UiWidgetHit {
     bool         is_lr_stepper  = false; /* Options/Settings row with < value/bar > arrows */
     float        lr_left_x      = 0.0f;
     float        lr_right_x     = 0.0f;
+    unsigned     synthetic_pad_bit   = 0u; /* non-zero: virtual action hit rect (e.g. L1/R1 tab header) */
+    int8_t       synthetic_tab_index = -1; /* >=0: clickable tab index (e.g. AC Data USER 01..ALL) */
 };
 
 /* Minimal rect passed into detect_lr_stepper_arrows() for pure unit testing. */
@@ -265,6 +267,128 @@ inline constexpr UiSubRect kWelcomeGithubBtnRect = { 890.0f, 678.0f, 1144.0f, 70
 inline constexpr const char* kOveredvIssuesUrl =
     "https://github.com/shameless-vibecoder/OveredV/issues/new/choose";
 
+/* Active decoration canvas mode (Emblem Piece Edit / Preview, Decal Paste / Preview). */
+enum class DecorationEditMode : uint8_t {
+    None          = 0,
+    EmblemEdit    = 1,
+    EmblemPreview = 2,
+    DecalPaste    = 3,
+    DecalPreview  = 4,
+};
+
+enum class DecorDragKind : uint8_t {
+    None    = 0,
+    Move    = 1, /* Emblem pos_x/pos_y direct 1:1 canvas drag */
+    Rotate  = 2, /* Emblem angle_fixed4 drag */
+    ScaleXY = 3, /* Emblem scale_x/scale_y drag */
+};
+
+/* Keyboard modifier bitmask forwarded alongside mouse drag / wheel events. */
+inline constexpr unsigned kModShift = 1u << 0;
+inline constexpr unsigned kModCtrl  = 1u << 1;
+inline constexpr unsigned kModAlt   = 1u << 2;
+
+enum class DecorActionId : uint8_t {
+    None           = 0,
+    EmblemColor    = 1,
+    EmblemFlipH    = 2,
+    EmblemFlipV    = 3,
+    EmblemRot90    = 4,
+    EmblemResetPos = 5,
+    EmblemResetRot = 6,
+    EmblemConfirm  = 7,
+    DecalSizeDown    = 8,
+    DecalSizeUp      = 9,
+    DecalResetAspect = 10,
+    DecalResetPos    = 11,
+    DecalResetRot    = 12,
+    DecalConfirm     = 13,
+    DecalPanL        = 14,
+    DecalPanR        = 15,
+    DecalPanU        = 16,
+    DecalPanD        = 17,
+    DecalYawL        = 18,
+    DecalYawR        = 19,
+    DecalPitchU      = 20,
+    DecalPitchD      = 21,
+    DecalRollL       = 22,
+    DecalRollR       = 23,
+    DecalZoomIn      = 24,
+    DecalZoomOut     = 25,
+};
+
+struct DecorToolButton {
+    DecorActionId action = DecorActionId::None;
+    const char*   label  = "";
+    UiSubRect     rect{};
+    bool          active = false;
+    bool          primary = false;
+};
+
+struct EmblemPieceTransform {
+    int32_t  pos_x        = 0;   /* [-255..+255] */
+    int32_t  pos_y        = 0;   /* [-255..+255] */
+    int32_t  scale_x      = 32;  /* [1..127] (32 = 100%) */
+    int32_t  scale_y      = 32;  /* [1..127] (32 = 100%) */
+    int32_t  angle_fixed4 = 0;   /* [-2880..+2880] (1/16 deg units) */
+    int32_t  opacity      = 100; /* [0..100] */
+    uint32_t flip_flags   = 0u;  /* bit 0 = H-flip, bit 1 = V-flip */
+};
+
+struct DecorationOverlayState {
+    DecorationEditMode mode         = DecorationEditMode::None;
+    bool               modal_active = false;
+    EmblemPieceTransform emblem{};
+    int32_t            decal_size_x = 128;
+    int32_t            decal_size_y = 128;
+    DecorActionId      hovered_btn  = DecorActionId::None;
+};
+
+/* One active clickable slot in ACV's native ShortKeyGuide top bar (vt=0x01B1BB88).
+ * Covers both ACV's native slots (Workshop/Team/World/Button Guide/Save/etc.) and
+ * our injected native-font KB+M Back slot (where ACV renders "Back" natively and
+ * our overlay draws the square mouse-RMB icon inside icon_rect). */
+struct TopBarSlot {
+    UiSubRect rect{};            /* Full clickable rect (union of icon + label, 1280x720) */
+    UiSubRect icon_rect{};       /* Native icon cell rect (1280x720) */
+    unsigned  pad_bit    = 0u;   /* PS3 pad bitmask fired on left-click */
+    bool      is_back    = false;/* true for our injected KB+M [RMB] Back slot */
+    bool      hovered    = false;/* true when mouse pointer is over this slot */
+};
+
+/* Live snapshot of ACV's native ShortKeyGuide top header bar (vt=0x01B1BB88)
+ * populated strictly when ShortKeyGuide::Draw (0x00500C70) renders. */
+struct TopBarGuideState {
+    static constexpr int kMaxSlots = 5;
+    bool       visible      = false;
+    bool       modal_active = false;
+    int        slot_count   = 0;
+    TopBarSlot slots[kMaxSlots]{};
+};
+
+/* Pure geometry & transform helpers for decoration menus and top-bar ShortKeyGuide prompts. */
+bool     point_in_subrect(const UiSubRect& r, float vx, float vy);
+bool     compute_top_bar_back_rect(float leftmost_slot_x, float bar_top, float bar_bottom,
+                                   UiSubRect* out_rect);
+unsigned short_key_guide_icon_char_to_pad_bit(uint16_t ch);
+bool     short_key_guide_text_is_back_label(const uint16_t* utf16, size_t len);
+int      hit_test_top_bar_slots(const TopBarGuideState& tb, float vx, float vy);
+void apply_emblem_transform_deltas(EmblemPieceTransform* t,
+                                   int32_t d_pos_x, int32_t d_pos_y,
+                                   int32_t d_scale_x, int32_t d_scale_y,
+                                   int32_t d_angle_fixed4, int32_t d_opacity,
+                                   bool snap_angle_15deg = false);
+void apply_decal_size_deltas(int32_t* size_x, int32_t* size_y,
+                             int32_t dx, int32_t dy, bool lock_aspect);
+/* Post-multiply a 4x4 row-major rotation matrix (DecalPaste view+0xA0) by an exact
+ * integer-degree rotation around axis (0=X pitch, 1=Y yaw, 2=Z roll). */
+void apply_decal_rot_step(float mat4x4[16], int axis, float deg);
+int  build_decoration_toolbar(DecorationEditMode mode, uint32_t flip_flags,
+                              DecorToolButton* out_btns, int max_btns,
+                              UiSubRect* out_panel_rect = nullptr);
+DecorActionId hit_test_decoration_toolbar(DecorationEditMode mode, uint32_t flip_flags,
+                                          float vx, float vy);
+
 /* Runtime API (no-op stubs in unit-test builds). */
 void     ui_mouse_install_hooks();
 void     ui_mouse_set_enabled(bool enabled);
@@ -275,10 +399,16 @@ bool     ui_mouse_on_lclick(float wx, float wy);
 void     ui_mouse_on_lbutton_up();
 bool     ui_mouse_on_rclick();
 bool     ui_mouse_on_wheel(int notches);
+bool     ui_mouse_on_wheel_ex(int notches, unsigned mods);
+void     ui_mouse_on_decoration_drag(DecorDragKind kind, float win_dx, float win_dy, unsigned mods);
+bool     ui_mouse_on_decoration_nudge(DecorActionId action, unsigned mods);
 unsigned ui_mouse_poll_pad_bits();
 void     ui_mouse_reset_pulses();
 bool     ui_mouse_get_virtual_pos(float* out_vx, float* out_vy);
-UiHoverOverlay ui_mouse_get_hover_overlay();
-LockSightState ui_get_lock_sight_state();
+UiHoverOverlay         ui_mouse_get_hover_overlay();
+DecorationEditMode     ui_mouse_get_decoration_mode();
+DecorationOverlayState ui_mouse_get_decoration_overlay();
+TopBarGuideState       ui_mouse_get_top_bar_guide();
+LockSightState         ui_get_lock_sight_state();
 
 } // namespace acv

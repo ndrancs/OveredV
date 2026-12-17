@@ -1,0 +1,229 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -10273,8 +10273,19 @@
+     if (out_h) *out_h = 0;
+     if (out_mrt) out_mrt[0] = out_mrt[1] = out_mrt[2] = 0;
+     if (!st) return 0;
+-    /* SET_SURFACE_COLOR_TARGET: 1 = A, 2 = B, 0x13 = MRT1 (A+B),
+-     * 0x17 = MRT2 (A+B+C), 0x1F = MRT3 (A+B+C+D). */
++    /* SET_SURFACE_COLOR_TARGET: 0 = NONE (depth-only), 1 = A, 2 = B,
++     * 0x13 = MRT1 (A+B), 0x17 = MRT2 (A+B+C), 0x1F = MRT3 (A+B+C+D).
++     * Populate clip dimensions BEFORE returning 0 on depth-only passes so
++     * zeta_get() receives the actual depth surface size (e.g. 1024x1024 or
++     * 2048x2048 shadow/decal depth passes) even when color_offset[0] aliases
++     * a display buffer or is 0. */
++    u32 w = st->surface_clip_w, h = st->surface_clip_h;
++    if (w < 16 || w > 2048 || h < 16 || h > 2048) { w = 0; h = 0; }
++    if (st->color_target == 0) {
++        if (out_w) *out_w = w;
++        if (out_h) *out_h = h;
++        return 0;
++    }
+     int sel = (st->color_target == 2) ? 1 : 0;
+     u32 raw = st->surface_color_offset[sel];
+     if (out_mrt) {
+@@ -10311,10 +10322,6 @@
+       if (_bs && st->color_target < 0x13 &&
+           st->surface_clip_w == s_d3d.width && st->surface_clip_h == s_d3d.height)
+           return 0; }
+-    /* Surface clip dims when sane; else the window size. Any size works --
+-     * passes draw normalized full-surface quads -- this only picks resolution. */
+-    u32 w = st->surface_clip_w, h = st->surface_clip_h;
+-    if (w < 16 || w > 2048 || h < 16 || h > 2048) { w = 0; h = 0; }
+     if (out_w) *out_w = w;
+     if (out_h) *out_h = h;
+     return raw;
+@@ -15032,7 +15039,13 @@
+      * instead of the previous frame's stale 1280x720 RT. */
+     u32 _lw_off[MAX_OFF_RTS];
+     int _lw_slot[MAX_OFF_RTS];
++    u32 _lw_seq[MAX_OFF_RTS];
+     int _lw_n = 0;
++    u32 _lzw_off[MAX_ZETA];
++    int _lzw_slot[MAX_ZETA];
++    u32 _lzw_seq[MAX_ZETA];
++    int _lzw_n = 0;
++    u32 _lw_tick = 0;
+ #define LW_RECORD_SLOT(slot_idx) do {                                   \
+     int _ls = (slot_idx);                                               \
+     if (_ls >= 0 && _ls < MAX_OFF_RTS && s_d3d.off_rt[_ls].res) {       \
+@@ -15041,10 +15054,24 @@
+         for (; _k < _lw_n && _lw_off[_k] != _lo; _k++) {}               \
+         if (_k < MAX_OFF_RTS) {                                         \
+             _lw_off[_k] = _lo; _lw_slot[_k] = _ls;                      \
++            _lw_seq[_k] = ++_lw_tick;                                   \
+             if (_k == _lw_n) _lw_n++;                                   \
+         }                                                               \
+     }                                                                   \
+ } while (0)
++#define LW_RECORD_ZETA(z_idx) do {                                      \
++    int _lz = (z_idx);                                                  \
++    if (_lz >= 0 && _lz < MAX_ZETA && s_zeta[_lz].res) {                \
++        u32 _lo = s_zeta[_lz].off;                                      \
++        int _k = 0;                                                     \
++        for (; _k < _lzw_n && _lzw_off[_k] != _lo; _k++) {}             \
++        if (_k < MAX_ZETA) {                                            \
++            _lzw_off[_k] = _lo; _lzw_slot[_k] = _lz;                    \
++            _lzw_seq[_k] = ++_lw_tick;                                  \
++            if (_k == _lzw_n) _lzw_n++;                                 \
++        }                                                               \
++    }                                                                   \
++} while (0)
+     static int s_srv_win_cache_en = -1;
+     PS3_KNOB(s_srv_win_cache_en, ps3_env_int("RSX_SRV_WIN_CACHE", 1));
+     const int use_srv_cache = s_srv_win_cache_en &&
+@@ -15055,6 +15082,9 @@
+         D3D12DrawRecord* dr = &s_rf_draws[_d];
+         if (!dr->is_vp) continue;
+         if (dr->is_clear) {
++            if (dr->is_clear == 1 && (dr->clr_flags & 1u)) {
++                LW_RECORD_ZETA(dr->z_slot);
++            }
+             if ((dr->is_clear == 1 && dr->ctgt && (dr->clr_flags & 0xF0u)) || dr->is_clear == 2) {
+                 LW_RECORD_SLOT(dr->rt_slot);
+                 for (int _m = 0; _m < 3; _m++) LW_RECORD_SLOT(dr->rt_mrt_slot[_m]);
+@@ -15199,8 +15229,46 @@
+                                     (dr->tex[_u].fmt & 0x9F) == 0x9E)) {
+                 static int en = -1;
+                 PS3_KNOB(en, ps3_env_int("RSX_DEPTH_AS_COLOR", 1));
+-                int zs = en && off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].fmt) < 0
+-                       ? zeta_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h) : -1;
++                int zs = en ? zeta_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h) : -1;
++                if (zs >= 0) {
++                    /* Disambiguate shared scratch VRAM offsets reused for both colour RTs
++                     * (e.g. 160x90/320x320 bloom/emblem RTs) and depth buffers (e.g. 1024x1024
++                     * decal projection depth at 0x015F1000). Never let a mismatched-size colour
++                     * RT shadow an exact-size depth buffer, and break same-size ties by FIFO
++                     * submission order in the current frame. */
++                    u32 z_seq = 0, r_seq = 0;
++                    int lw_zs = -1;
++                    for (int _k = 0; _k < _lzw_n; _k++) {
++                        if (_lzw_off[_k] == dr->tex[_u].raw) {
++                            z_seq = _lzw_seq[_k];
++                            lw_zs = _lzw_slot[_k];
++                            break;
++                        }
++                    }
++                    for (int _k = 0; _k < _lw_n; _k++) {
++                        if (_lw_off[_k] == dr->tex[_u].raw) {
++                            r_seq = _lw_seq[_k];
++                            break;
++                        }
++                    }
++                    if (lw_zs >= 0 && s_zeta[lw_zs].res &&
++                        s_zeta[lw_zs].w == dr->tex[_u].w && s_zeta[lw_zs].h == dr->tex[_u].h) {
++                        zs = lw_zs;
++                    }
++                    const int ort = off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w,
++                                                        dr->tex[_u].h, dr->tex[_u].fmt);
++                    if (ort >= 0) {
++                        const int z_exact = (s_zeta[zs].w == dr->tex[_u].w &&
++                                             s_zeta[zs].h == dr->tex[_u].h);
++                        const int r_exact = (s_d3d.off_rt[ort].w == dr->tex[_u].w &&
++                                             s_d3d.off_rt[ort].h == dr->tex[_u].h);
++                        if (r_exact && !z_exact) {
++                            zs = -1;
++                        } else if (!(z_exact && !r_exact) && !(z_seq > r_seq)) {
++                            zs = -1;
++                        }
++                    }
++                }
+                 if (zs >= 0) {
+                     dr->tex_z[_u] = zs;
+                     dr->d2c_mask |= 1u << _u;
+@@ -15422,10 +15490,14 @@
+             LW_RECORD_SLOT(dr->rt_slot);
+             for (int _m = 0; _m < 3; _m++) LW_RECORD_SLOT(dr->rt_mrt_slot[_m]);
+         }
++        if (dr->z_slot >= 0 && (dr->depth & 3u) == 3u) {
++            LW_RECORD_ZETA(dr->z_slot);
++        }
+         if (perf_on()) { const double _pt = perf_now() - _ps0; s_perf_pso += _pt;
+                          if (s_perf_pso_miss != _pm0) s_perf_pmiss += _pt; }
+     }
+ #undef LW_RECORD_SLOT
++#undef LW_RECORD_ZETA
+     s_psj_defer = 0;
+     psj_finish();
+     drawprint_batch();
+@@ -15985,6 +16057,7 @@
+                     D3D12_CLEAR_FLAGS zf = (D3D12_CLEAR_FLAGS)(
+                         ((dr->clr_flags & 1u) ? D3D12_CLEAR_FLAG_DEPTH : 0) |
+                         ((dr->clr_flags & 2u) ? D3D12_CLEAR_FLAG_STENCIL : 0));
++                    zeta_transition(cur_z, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                     s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(s_d3d.cmd_list, zeta_dsv(cur_z),
+                         zf, dr->clr_z, (UINT8)dr->clr_s, 0, NULL);
+                     if (dr->clr_flags & 1u)
+@@ -17397,24 +17470,30 @@
+           if (e && sscanf(e, "%f,%f,%f", &_co[0], &_co[1], &_co[2]) == 3) _con = 1; }
+       if (_con) { cc[0] = _co[0]; cc[1] = _co[1]; cc[2] = _co[2]; } }
+ 
++    const rsx_state* st = s_d3d.current_rsx_state;
++    const int depth_only = (st && st->color_target == 0);
+     u32 rt_w = 0, rt_h = 0, mrt[3] = {0, 0, 0};
+     u32 rt = current_rt_off(&rt_w, &rt_h, mrt);
+ 
+-    /* An OFFSCREEN clear is just an ordered op in the current frame's pass
+-     * chain (demosaic clears each effect pass's surface) -- record it, don't
+-     * touch the frame boundary. */
+-    if (rt != 0) {
+-        if (draw_room()) {
++    /* An OFFSCREEN or DEPTH-ONLY (color_target == 0) clear is an ordered op in
++     * the current frame's pass chain -- record it with its exact clip dims and
++     * surface format so zeta_get() clears the matching depth surface (e.g.
++     * 1024x1024 decal depth buffer, not the 1024x720 scene depth at the same
++     * zeta offset), and never touch the display frame boundary. */
++    if (rt != 0 || depth_only) {
++        const u32 eff_flags = depth_only ? (flags & 3u) : flags;
++        if (eff_flags && draw_room()) {
+             D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count++];
+             memset(dr, 0, sizeof(*dr));
+             dr->is_vp = 1; dr->is_clear = 1; dr->tex_slot = -1;
+-            dr->rt_off = rt; memcpy(dr->rt_mrt, mrt, sizeof(mrt));
++            dr->rt_off = depth_only ? 0u : rt;
++            if (!depth_only) memcpy(dr->rt_mrt, mrt, sizeof(mrt));
+             dr->rt_w = rt_w; dr->rt_h = rt_h;
+-            dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
++            dr->rt_fmt = st ? st->surface_format : 0;
+             rt_pitch_record(dr);
+             memcpy(dr->cc, cc, sizeof(cc));
+-            dr->clr_flags = flags;
+-            dr->clr_z = clear_depth_value(s_d3d.current_rsx_state, depth);
++            dr->clr_flags = eff_flags;
++            dr->clr_z = clear_depth_value(st, depth);
+             dr->clr_s = stencil;
+             present_stats_record(dr);
+         }
+@@ -17425,14 +17504,21 @@
+      * being cleared (bits 4-7); depth/stencil-only clears keep the prior color. */
+     d3d12_clear_display((flags & 0xF0u) ? cc : s_d3d.clear_color);
+     /* The display path above may close the frame; a Z/S clear belongs to
+-     * whatever frame follows it, so it is recorded after. */
++     * whatever frame follows it, so it is recorded after. Preserve surface
++     * clip dims & format so zeta_get() targets the right depth surface. */
+     if ((flags & 3u) && draw_room()) {
+         D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count++];
+         memset(dr, 0, sizeof(*dr));
+         dr->is_vp = 1; dr->is_clear = 1; dr->tex_slot = -1;
++        if (st && st->surface_clip_w >= 16 && st->surface_clip_w <= 2048 &&
++            st->surface_clip_h >= 16 && st->surface_clip_h <= 2048) {
++            dr->rt_w = st->surface_clip_w;
++            dr->rt_h = st->surface_clip_h;
++        }
++        dr->rt_fmt = st ? st->surface_format : 0;
+         rt_pitch_record(dr);
+         dr->clr_flags = flags & 3u;
+-        dr->clr_z = clear_depth_value(s_d3d.current_rsx_state, depth);
++        dr->clr_z = clear_depth_value(st, depth);
+         dr->clr_s = stencil;
+         present_stats_record(dr);
+     }
+@@ -17763,7 +17849,7 @@
+      * until its composite draw arrives, or the screen strobes intermediates. */
+     int have_display_draws = display_cont_active();
+     for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++)
+-        if (!s_d3d.draws[i].is_clear && s_d3d.draws[i].rt_off == 0) {
++        if (!s_d3d.draws[i].is_clear && s_d3d.draws[i].rt_off == 0 && s_d3d.draws[i].ctgt != 0) {
+             have_display_draws = 1;
+             break;
+         }

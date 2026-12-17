@@ -87,6 +87,13 @@ int main()
         ACT_OPEN_RPCN_AUTH,
         ACT_MODAL_WORLD_FORCE_UPLOAD_OPEN, ACT_MODAL_WORLD_FORCE_UPLOAD_RUN,
         ACT_SAVE_FORCE_UPLOAD_WORLD,
+        ACT_PLAY_FREE_BATTLE, ACT_OPEN_BACKUPS_MODAL, ACT_RESTORE_BACKUP_ITEM,
+        ACT_BACKUPS_SCROLL, ACT_TOGGLE_PAD_SWAP_UNLOCK,
+        ACT_SETUP_BROWSE_DISC, ACT_SETUP_BROWSE_ISO, ACT_SETUP_BROWSE_UPDATE,
+        ACT_SETUP_BROWSE_RPCS3, ACT_SETUP_CYCLE_RPCS3_USER, ACT_SETUP_IMPORT_RPCS3_NOW,
+        ACT_SETUP_BROWSE_FW, ACT_SETUP_RESCAN, ACT_SETUP_START_BUILD,
+        ACT_SETUP_CANCEL_BUILD, ACT_SETUP_LOG_SCROLL, ACT_SETUP_COPY_LOG,
+        ACT_SETUP_OPEN_LOG, ACT_SETUP_GOTO_OVERED, ACT_SETUP_GOTO_INDEP,
     };
     for (int a : other_actions) {
         check_tip(a, 0, false);
@@ -95,7 +102,7 @@ int main()
     check_tip(ACT_MODAL_WORLD_FORCE_UPLOAD_RUN, 0, false, "DANGER");
     check_tip(ACT_SAVE_FORCE_UPLOAD_WORLD, 0, false, "DANGER");
     check_tip(ACT_HUB_SELECT_GAME, 0, false, "PLAY");
-    for (int ps = 0; ps <= 5; ++ps) {
+    for (int ps = 0; ps <= 6; ++ps) {
         check_tip(ACT_PREBOOT_SCREEN, ps, false, "NAV");
     }
     for (int st = 0; st < 5; ++st) {

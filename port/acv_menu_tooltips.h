@@ -191,6 +191,26 @@ enum MenuActionId : int {
     ACT_MODAL_WORLD_FORCE_UPLOAD_OPEN,
     ACT_MODAL_WORLD_FORCE_UPLOAD_RUN,
     ACT_SAVE_FORCE_UPLOAD_WORLD,
+    ACT_PLAY_FREE_BATTLE,
+    ACT_OPEN_BACKUPS_MODAL,
+    ACT_RESTORE_BACKUP_ITEM,
+    ACT_BACKUPS_SCROLL,
+    ACT_TOGGLE_PAD_SWAP_UNLOCK,
+    ACT_SETUP_BROWSE_DISC,
+    ACT_SETUP_BROWSE_ISO,
+    ACT_SETUP_BROWSE_UPDATE,
+    ACT_SETUP_BROWSE_RPCS3,
+    ACT_SETUP_CYCLE_RPCS3_USER,
+    ACT_SETUP_IMPORT_RPCS3_NOW,
+    ACT_SETUP_BROWSE_FW,
+    ACT_SETUP_RESCAN,
+    ACT_SETUP_START_BUILD,
+    ACT_SETUP_CANCEL_BUILD,
+    ACT_SETUP_LOG_SCROLL,
+    ACT_SETUP_COPY_LOG,
+    ACT_SETUP_OPEN_LOG,
+    ACT_SETUP_GOTO_OVERED,
+    ACT_SETUP_GOTO_INDEP,
 };
 
 struct MenuTooltip {
@@ -605,15 +625,88 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Supports RPCS3 crossplay, World Mode, and unlimited local save profiles.", false, false };
     case ACT_PREBOOT_SCREEN:
         if (param == 0) return { "NAV", "BACK TO GAMES", "Return to the main Overed game hub screen.", "", false, false };
-        if (param == 1) return { "NAV", "PLAY MODES", "Choose OveredV Online/World Mode or Independent local saves.", "", false, false };
+        if (param == 1) return { "NAV", "PLAY MODES", "Choose World Mode, Free Battle, or Independent local saves.", "", false, false };
         if (param == 2) return { "NAV", "OPTIONS", "Configure Display, Controls, Aim/Reticle, Saves, Setup & System settings.", "", false, false };
-        if (param == 3) return { "NAV", "NEWS & PATCH NOTES", "View live OveredLink server notices, boss rotation info, and OveredV patch notes.", "", false, false };
-        if (param == 4) return { "NAV", "FRIENDS & ONLINE HUB", "View your OveredLink friends list, incoming friend requests, and server status.", "", false, false };
+        if (param == 3) return { "NAV", "NEWS & PATCH NOTES", "View live OveredLink server notices, 5 weekend bosses, and patch notes.", "", false, false };
+        if (param == 4) return { "NAV", "FRIENDS & ONLINE HUB", "View your Overed account friends list, invites, and live server status.", "", false, false };
+        if (param == 6) return { "NAV", "SETUP & GAME FILES", "Install disc/ISO, update 01.03, RPCS3 saves, PS3 firmware, or rebuild.", "", false, false };
         return { "NAV", "MANAGE SAVES", "Create, clone, backup (.zip), import RPCS3 saves, or share AC & Emblem codes.", "", false, false };
     case ACT_PLAY_OVERED:
-        return { "PLAY", "PLAY OVEREDV (ONLINE)",
-                 "Launch Armored Core V signed into OveredLink (World Mode + RPCS3 crossplay).",
-                 "Uses your isolated [WORLD] slot; local Independent saves are never modified.", false, false };
+        return { "PLAY", "PLAY WORLD MODE",
+                 "Launch Armored Core V into World Mode (Conquest, Teams, Mercs, 5 Bosses).",
+                 "Uses your isolated [WORLD] slot; Independent local saves are untouched.", false, false };
+    case ACT_PLAY_FREE_BATTLE:
+        return { "PLAY", "PLAY FREE BATTLE",
+                 "Launch with your Overed account for Friends & RPCS3 crossplay (World OFF).",
+                 "Uses a local Independent save slot without syncing to World Mode.", false, false };
+    case ACT_OPEN_BACKUPS_MODAL:
+        return { "ACTION", "BACKUPS & RESTORE",
+                 "Restore .zip backups, pre-session World snapshots, trash, or pre-reset saves.",
+                 "Always restores into a new Independent profile; never overwrites in place.", false, false };
+    case ACT_RESTORE_BACKUP_ITEM:
+        return { "ACTION", "RESTORE BACKUP",
+                 "Restores this snapshot or archive as a brand-new Independent save profile.",
+                 "Your existing World and Independent save slots remain untouched.", false, false };
+    case ACT_BACKUPS_SCROLL:
+        return { "ACTION", "SCROLL BACKUPS",
+                 "Page through available local save backups and snapshots.", "", false, false };
+    case ACT_TOGGLE_PAD_SWAP_UNLOCK:
+        return { "ACCESSIBILITY", "ENABLE HARDWARE PAD SWAP",
+                 "Opt-in raw physical-to-PS3 button swap (OFF by default).",
+                 "For normal controller combat layouts, use ACV's in-game Options -> Key Assign.", false, true };
+    case ACT_SETUP_BROWSE_DISC:
+        return { "SETUP", "BROWSE GAME DISC FOLDER",
+                 "Select your BLUS30516 Armored Core V folder containing PS3_GAME/.",
+                 "Extensible layout ready for future disc regions.", false, false };
+    case ACT_SETUP_BROWSE_ISO:
+        return { "SETUP", "BROWSE DECRYPTED ISO",
+                 "Select a decrypted Armored Core V (.dec.iso / .iso) disc image.",
+                 "OveredV extracts PS3_GAME/ automatically into your data directory.", false, false };
+    case ACT_SETUP_BROWSE_UPDATE:
+        return { "SETUP", "BROWSE UPDATE 01.03",
+                 "Select local BLUS30516 v01.03 .pkg, EBOOT.BIN, or decrypted EBOOT.elf.",
+                 "Leave untouched to download and verify official v01.03 automatically.", false, false };
+    case ACT_SETUP_BROWSE_RPCS3:
+        return { "SETUP", "BROWSE RPCS3",
+                 "Locate your RPCS3 executable or config directory for decryption & saves.",
+                 "Optional if EBOOT.elf and firmware PRXs are already decrypted.", false, false };
+    case ACT_SETUP_CYCLE_RPCS3_USER:
+        return { "SETUP", "SELECT RPCS3 USER ID",
+                 "Switch between detected RPCS3 dev_hdd0/home/<user> accounts.",
+                 "Choose which RPCS3 user's ACV save to import.", false, true };
+    case ACT_SETUP_IMPORT_RPCS3_NOW:
+        return { "SETUP", "IMPORT RPCS3 SAVE NOW",
+                 "Imports the selected RPCS3 save (GPROG + emblems) as a new named profile.",
+                 "Never overwrites existing saves or silently skips when default exists.", false, false };
+    case ACT_SETUP_BROWSE_FW:
+        return { "SETUP", "BROWSE PS3 FIRMWARE",
+                 "Select RPCS3 dev_flash/ or folder with libsre.sprx & libspurs_jq.sprx.",
+                 "Install official PS3 firmware in RPCS3 first if not auto-detected.", false, false };
+    case ACT_SETUP_RESCAN:
+        return { "SETUP", "RE-SCAN FILES",
+                 "Re-scan disc, Update 01.03, RPCS3, firmware, and compiler readiness.", "", false, false };
+    case ACT_SETUP_START_BUILD:
+        return { "SETUP", "BUILD GAME FILES",
+                 "Lift & compile your local BLUS30516 v01.03 files into overedv_game.",
+                 "Runs locally once; takes a few minutes depending on CPU cores.", false, false };
+    case ACT_SETUP_CANCEL_BUILD:
+        return { "SETUP", "CANCEL BUILD",
+                 "Click twice to stop the running build and clean temporary extract dirs.", "", true, false };
+    case ACT_SETUP_LOG_SCROLL:
+        return { "SETUP", "SCROLL BUILD LOG",
+                 "Scroll up or down through the live recompiler output log.", "", false, false };
+    case ACT_SETUP_COPY_LOG:
+        return { "SETUP", "COPY BUILD LOG",
+                 "Copy the setup error and recent build log to the system clipboard.", "", false, false };
+    case ACT_SETUP_OPEN_LOG:
+        return { "SETUP", "OPEN BUILD.LOG",
+                 "Open the full setup/build.log file in your desktop text viewer.", "", false, false };
+    case ACT_SETUP_GOTO_OVERED:
+        return { "PLAY", "LOG INTO OVEREDV",
+                 "Continue to Play Modes and sign into your Overed account for World Mode.", "", false, false };
+    case ACT_SETUP_GOTO_INDEP:
+        return { "PLAY", "LAUNCH INDEPENDENT",
+                 "Continue to Independent Mode (multiple local saves, no login required).", "", false, false };
     case ACT_PLAY_INDEP_SAVE:
         return { "PLAY", "PLAY THIS SAVE",
                  "Launch Armored Core V immediately with this save (no account login required).",

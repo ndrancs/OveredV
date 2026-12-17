@@ -461,6 +461,7 @@ bool profile_reset_default(LauncherConfig& cfg, bool backup_first = true,
 
 struct Rpcs3SaveCandidate {
     std::string savedata_root; // directory containing BLUS30516GAMEDAT0C8/
+    std::string user_id;       // e.g. "00000001", "00000002"
     std::string pilot_name;
     uint32_t    money_au = 0;
     float       playtime_sec = 0.0f;
@@ -468,8 +469,38 @@ struct Rpcs3SaveCandidate {
 };
 
 // Discover existing ACV (BLUS30516GAMEDAT0C8) saves in RPCS3 installations
-// (RPCS3_DIR, acv_paths.env, standard Linux/Flatpak/EmuDeck/Windows paths).
-std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg);
+// (RPCS3_DIR, acv_paths.env, standard Linux/Flatpak/EmuDeck/Windows paths, plus optional hint).
+std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
+                                                     const std::string& extra_rpcs3_dir = "");
+
+enum class RestoreBackupKind : uint8_t {
+    ZipArchive       = 0, // backups/*.zip
+    WorldAutoBackup  = 1, // <profile>/world_backups/GPROG_<ts>.DAT (+ companion PAINT/DESDOC)
+    PreForceUpload   = 2, // <profile>/world_backups/pre_force_upload_* or backups/pre_force_upload_*
+    TrashedProfile   = 3, // profiles/.trash/<id>_<ts>/
+    DefaultPreReset  = 4, // backups/default_pre_reset_<ts>/
+};
+
+struct RestoreBackupEntry {
+    RestoreBackupKind kind = RestoreBackupKind::ZipArchive;
+    std::string       label;        /* concise display title */
+    std::string       detail;       /* source slot / timestamp / size */
+    std::string       path;         /* full path to .zip, GPROG_*.DAT, or backup directory */
+    std::string       source_slot;  /* originating profile id if applicable */
+    std::time_t       mtime = 0;
+};
+
+// Enumerate all recoverable local backups (ZIPs, world_backups, pre_force_upload, .trash, default_pre_reset)
+// sorted newest-first for the unified Backups & Restore modal.
+std::vector<RestoreBackupEntry> enumerate_restore_backups(const LauncherConfig& cfg);
+
+// Restore a directory-based or world_backups GPROG snapshot into a brand-new named Independent
+// profile (never overwriting any existing profile or World slot in place).
+// ZIP archives are restored via the existing save_backup_import_zip() path.
+bool restore_backup_as_new_profile(LauncherConfig& cfg,
+                                   const RestoreBackupEntry& entry,
+                                   std::string* created_id_out = nullptr,
+                                   std::string* err = nullptr);
 
 // Import an RPCS3 save (both BLUS30516GAMEDAT0C8 and sibling BLUS30516PAINT014 if present)
 // into a fresh isolated profile (never overwrites existing profiles).

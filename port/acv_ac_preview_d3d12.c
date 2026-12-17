@@ -474,7 +474,12 @@ static int prev_create_rtts(AcvAcPreviewD3D12* p)
         D3D12_CLEAR_VALUE cv;
         memset(&cv, 0, sizeof cv);
         cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        cv.Color[0] = 0.03f; cv.Color[1] = 0.042f; cv.Color[2] = 0.058f; cv.Color[3] = 1.0f;
+        if (i == 0) {
+            /* Headshot renders on transparent alpha so it composites cleanly in front of the centered Hub logo. */
+            cv.Color[0] = 0.0f; cv.Color[1] = 0.0f; cv.Color[2] = 0.0f; cv.Color[3] = 0.0f;
+        } else {
+            cv.Color[0] = 0.03f; cv.Color[1] = 0.042f; cv.Color[2] = 0.058f; cv.Color[3] = 1.0f;
+        }
 
         if (FAILED(p->dev->lpVtbl->CreateCommittedResource(p->dev, &hp, D3D12_HEAP_FLAG_NONE, &cd,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, &IID_ID3D12Resource, (void**)rtts[i]))) {
@@ -1177,8 +1182,9 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     rtv.ptr += (SIZE_T)view_idx * p->rtv_inc;
     dsv.ptr += (SIZE_T)view_idx * p->dsv_inc;
 
-    const float clr[4] = { 0.03f, 0.042f, 0.058f, 1.0f };
-    p->cl->lpVtbl->ClearRenderTargetView(p->cl, rtv, clr, 0, NULL);
+    const float clr_head[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const float clr_full[4] = { 0.03f, 0.042f, 0.058f, 1.0f };
+    p->cl->lpVtbl->ClearRenderTargetView(p->cl, rtv, (view_idx == 0) ? clr_head : clr_full, 0, NULL);
     p->cl->lpVtbl->ClearDepthStencilView(p->cl, dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
     p->cl->lpVtbl->OMSetRenderTargets(p->cl, 1, &rtv, FALSE, &dsv);
 
@@ -1187,8 +1193,8 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     p->cl->lpVtbl->RSSetViewports(p->cl, 1, &vp);
     p->cl->lpVtbl->RSSetScissorRects(p->cl, 1, &sc);
 
-    /* 1. Hangar backdrop */
-    {
+    /* 1. Hangar backdrop (full-body view only; headshot keeps transparent alpha to composite in front of the Hub logo) */
+    if (view_idx != 0) {
         AcvAcBgCB bg;
         bg.params[0] = (float)view_idx;
         bg.params[1] = time_sec;
@@ -1214,20 +1220,20 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     float pivot_x = 0.0f, pivot_z = 0.0f;
 
     if (view_idx == 0) {
-        /* Close-up Head + Core Collar + Shoulders Hero Bust (Game Hub Card 1) */
+        /* Centered Close-up Head + Core Collar + Shoulders Hero Bust (composites in front of centered Hub logo) */
         const float bw = p->bust_bb_max[0] - p->bust_bb_min[0];
         const float bh = p->bust_bb_max[1] - p->bust_bb_min[1];
-        const float span = fmaxf(fmaxf(bw * 1.32f, bh * 1.18f), p->head_radius * 4.4f);
+        const float span = fmaxf(fmaxf(bw * 1.24f, bh * 1.12f), p->head_radius * 4.2f);
         target[0] = p->head_center[0];
-        target[1] = p->head_center[1] + 0.25f; /* frames head + chest cleanly below top card title */
+        target[1] = p->head_center[1] - 0.12f; /* centers head & upper torso squarely in front of the logo */
         target[2] = p->head_center[2] - 0.15f;
         pivot_x = target[0];
         pivot_z = p->head_center[2];
         fov_deg = 28.0f; /* crisp telephoto portrait lens */
-        const float dist = fmaxf(span / (2.0f * tanf((fov_deg * 0.5f) * 0.01745329f)) * 1.24f, 8.8f);
+        const float dist = fmaxf(span / (2.0f * tanf((fov_deg * 0.5f) * 0.01745329f)) * 1.18f, 8.2f);
         yaw = -0.06f + 0.09f * sinf(time_sec * 0.35f);
         eye[0] = target[0];
-        eye[1] = target[1] + 0.22f; /* heroic eye-level framing showing full shoulder armor & chest */
+        eye[1] = target[1] + 0.14f; /* heroic eye-level framing centered vertically */
         eye[2] = target[2] - dist;  /* -Z looks straight into the AC's face & glowing visor */
     } else {
         /* Full-body Garage Workshop Hero Shot (Play Select) */

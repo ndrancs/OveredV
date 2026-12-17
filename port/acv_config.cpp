@@ -2772,7 +2772,8 @@ bool profile_reset_default(LauncherConfig& cfg, bool backup_first,
     return true;
 }
 
-std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg)
+std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
+                                                     const std::string& extra_rpcs3_dir)
 {
     std::vector<fs::path> rpcs3_roots;
     auto push_root = [&](const fs::path& p) {
@@ -2786,6 +2787,12 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg)
         rpcs3_roots.push_back(key);
     };
 
+    if (!extra_rpcs3_dir.empty()) {
+        fs::path hint = u8_to_path(extra_rpcs3_dir);
+        std::error_code hec;
+        if (fs::is_regular_file(hint, hec)) hint = hint.parent_path();
+        push_root(hint);
+    }
     if (const char* env_r = std::getenv("RPCS3_DIR"); env_r && env_r[0]) {
         push_root(u8_to_path(env_r));
     }
@@ -2839,11 +2846,18 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg)
 
             Rpcs3SaveCandidate cand;
             cand.savedata_root = path_to_u8(sv_root);
+            cand.user_id = path_to_u8(it->path().filename());
             read_gprog_pilot_info(cand.savedata_root, cand.pilot_name, cand.money_au, cand.playtime_sec);
             cand.has_paint = fs::is_directory(sv_root / "BLUS30516PAINT014", ec);
             out.push_back(std::move(cand));
         }
     }
+    std::sort(out.begin(), out.end(), [](const Rpcs3SaveCandidate& a, const Rpcs3SaveCandidate& b) {
+        const bool a01 = (a.user_id == "00000001");
+        const bool b01 = (b.user_id == "00000001");
+        if (a01 != b01) return a01;
+        return a.user_id < b.user_id;
+    });
     return out;
 }
 
@@ -2921,9 +2935,273 @@ bool import_rpcs3_save_profile(LauncherConfig& cfg,
         if (err) *err = "Failed copying RPCS3 save files into new profile";
         return false;
     }
+    /* Copy optional companion schematic/emblem dirs (BLUS30516DESDOC*, BLUS30516PAINT014*) */
+    for (fs::directory_iterator it(src_root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code de;
+        if (!it->is_directory(de) || it->is_symlink(de)) continue;
+        const std::string nm = path_to_u8(it->path().filename());
+        if (nm == "BLUS30516GAMEDAT0C8" || nm == "BLUS30516PAINT014") continue;
+        if (nm.rfind("BLUS30516DESDOC", 0) == 0 || nm.rfind("BLUS30516PAINT014", 0) == 0) {
+            copy_slot_dir(nm.c_str());
+        }
+    }
     profiles_refresh(cfg);
     cfg.active_profile = target_name;
     if (created_id_out) *created_id_out = target_name;
+    return true;
+}
+
+static std::time_t fs_file_mtime_sec(const fs::path& p)
+{
+    std::error_code ec;
+    const auto ftime = fs::last_write_time(p, ec);
+    if (ec) return 0;
+    const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+    return std::chrono::system_clock::to_time_t(sctp);
+}
+
+static std::string format_mtime_short(std::time_t t)
+{
+    if (t <= 0) return "";
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &t);
+#else
+    localtime_r(&t, &tm_buf);
+#endif
+    char out[32];
+    std::snprintf(out, sizeof(out), "%04d-%02d-%02d %02d:%02d",
+                  tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                  tm_buf.tm_hour, tm_buf.tm_min);
+    return out;
+}
+
+std::vector<RestoreBackupEntry> enumerate_restore_backups(const LauncherConfig& cfg)
+{
+    std::vector<RestoreBackupEntry> out;
+    std::error_code ec;
+    const auto paths = resolve_active_paths(cfg);
+
+    /* 1. Exported .zip archives in <data_dir>/backups/ */
+    if (!paths.data_dir.empty()) {
+        const fs::path zdir = u8_to_path(paths.data_dir) / "backups";
+        if (fs::is_directory(zdir, ec)) {
+            for (fs::directory_iterator it(zdir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+                std::error_code fe;
+                if (it->is_symlink(fe) || !it->is_regular_file(fe)) continue;
+                const std::string ext = to_lower_ascii(path_to_u8(it->path().extension()));
+                if (ext != ".zip") continue;
+                RestoreBackupEntry e;
+                e.kind = RestoreBackupKind::ZipArchive;
+                e.path = path_to_u8(it->path());
+                e.label = "[ZIP] " + path_to_u8(it->path().filename());
+                e.mtime = fs_file_mtime_sec(it->path());
+                e.detail = "Backup archive  |  " + format_mtime_short(e.mtime);
+                out.push_back(std::move(e));
+            }
+        }
+    }
+
+    /* 2. Per-profile world_backups/GPROG_*.DAT snapshots across default + all profiles */
+    auto scan_world_backups = [&](const fs::path& prof_dir, const std::string& slot_id) {
+        std::error_code wec;
+        const fs::path wb = prof_dir / "world_backups";
+        if (!fs::is_directory(wb, wec)) return;
+        for (fs::directory_iterator it(wb, wec); !wec && it != fs::directory_iterator(); it.increment(wec)) {
+            std::error_code fe;
+            if (it->is_symlink(fe)) continue;
+            const std::string nm = path_to_u8(it->path().filename());
+            if (it->is_directory(fe) && nm.rfind("pre_force_upload_", 0) == 0) {
+                RestoreBackupEntry e;
+                e.kind = RestoreBackupKind::PreForceUpload;
+                e.path = path_to_u8(it->path());
+                e.source_slot = slot_id;
+                e.mtime = fs_file_mtime_sec(it->path());
+                e.label = "[PRE-UPLOAD] " + slot_id + "  (" + nm.substr(17) + ")";
+                e.detail = "World pre-Force-Upload backup  |  " + format_mtime_short(e.mtime);
+                out.push_back(std::move(e));
+                continue;
+            }
+            if (!it->is_regular_file(fe)) continue;
+            if (nm.rfind("GPROG_", 0) != 0 || nm.size() < 11 || nm.substr(nm.size() - 4) != ".DAT") continue;
+            RestoreBackupEntry e;
+            e.kind = RestoreBackupKind::WorldAutoBackup;
+            e.path = path_to_u8(it->path());
+            e.source_slot = slot_id;
+            e.mtime = fs_file_mtime_sec(it->path());
+            e.label = "[WORLD SNAP] " + slot_id + "  (" + nm.substr(6, nm.size() - 10) + ")";
+            e.detail = "Pre-session World snapshot  |  " + format_mtime_short(e.mtime);
+            out.push_back(std::move(e));
+        }
+    };
+    if (!cfg.default_savedata_dir.empty()) {
+        scan_world_backups(u8_to_path(cfg.default_savedata_dir), "default");
+    }
+    if (!cfg.profiles_root.empty()) {
+        const fs::path proot = u8_to_path(cfg.profiles_root);
+        if (fs::is_directory(proot, ec)) {
+            for (fs::directory_iterator it(proot, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+                std::error_code de;
+                if (it->is_symlink(de) || !it->is_directory(de)) continue;
+                const std::string nm = path_to_u8(it->path().filename());
+                if (nm == ".trash") {
+                    /* 3. Recoverable deleted profiles in profiles/.trash/ */
+                    std::error_code tec;
+                    for (fs::directory_iterator tit(it->path(), tec); !tec && tit != fs::directory_iterator(); tit.increment(tec)) {
+                        std::error_code tde;
+                        if (tit->is_symlink(tde) || !tit->is_directory(tde)) continue;
+                        RestoreBackupEntry e;
+                        e.kind = RestoreBackupKind::TrashedProfile;
+                        e.path = path_to_u8(tit->path());
+                        e.source_slot = path_to_u8(tit->path().filename());
+                        e.mtime = fs_file_mtime_sec(tit->path());
+                        e.label = "[TRASH] " + e.source_slot;
+                        e.detail = "Deleted profile recovery  |  " + format_mtime_short(e.mtime);
+                        out.push_back(std::move(e));
+                    }
+                    continue;
+                }
+                scan_world_backups(it->path(), nm);
+            }
+        }
+    }
+
+    /* 4. Directory backups in <gamedata>/backups/ (default_pre_reset_*, pre_force_upload_*) */
+    if (!cfg.gamedata_root.empty()) {
+        const fs::path gd_bak = u8_to_path(cfg.gamedata_root) / "backups";
+        if (fs::is_directory(gd_bak, ec)) {
+            for (fs::directory_iterator it(gd_bak, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+                std::error_code de;
+                if (it->is_symlink(de) || !it->is_directory(de)) continue;
+                const std::string nm = path_to_u8(it->path().filename());
+                RestoreBackupEntry e;
+                if (nm.rfind("default_pre_reset_", 0) == 0) {
+                    e.kind = RestoreBackupKind::DefaultPreReset;
+                    e.label = "[PRE-RESET] " + nm;
+                    e.detail = "Default save pre-reset backup  |  ";
+                } else if (nm.rfind("pre_force_upload_", 0) == 0) {
+                    e.kind = RestoreBackupKind::PreForceUpload;
+                    e.label = "[PRE-UPLOAD] " + nm;
+                    e.detail = "World pre-Force-Upload backup  |  ";
+                } else {
+                    continue;
+                }
+                e.path = path_to_u8(it->path());
+                e.source_slot = nm;
+                e.mtime = fs_file_mtime_sec(it->path());
+                e.detail += format_mtime_short(e.mtime);
+                out.push_back(std::move(e));
+            }
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const RestoreBackupEntry& a, const RestoreBackupEntry& b) {
+        if (a.mtime != b.mtime) return a.mtime > b.mtime;
+        return a.label < b.label;
+    });
+    return out;
+}
+
+bool restore_backup_as_new_profile(LauncherConfig& cfg,
+                                   const RestoreBackupEntry& entry,
+                                   std::string* created_id_out,
+                                   std::string* err)
+{
+    if (created_id_out) created_id_out->clear();
+    if (entry.path.empty()) {
+        if (err) *err = "Backup entry path is empty";
+        return false;
+    }
+    const fs::path src = u8_to_path(entry.path);
+    std::error_code ec;
+
+    if (entry.kind == RestoreBackupKind::WorldAutoBackup) {
+        if (!fs::is_regular_file(src, ec) || fs::is_symlink(src, ec)) {
+            if (err) *err = "World snapshot GPROG file not found";
+            return false;
+        }
+        const std::string base = entry.source_slot.empty() ? "world_restore" : entry.source_slot;
+        const std::string dst_name = make_unique_profile_name(cfg, base, "_restored");
+        const fs::path dst_dir = u8_to_path(cfg.profiles_root) / u8_to_path(dst_name);
+        const fs::path dst_game = dst_dir / "BLUS30516GAMEDAT0C8";
+        fs::create_directories(dst_game, ec);
+        if (ec) {
+            if (err) *err = "Failed to create restored profile directory";
+            return false;
+        }
+        fs::copy_file(src, dst_game / "GPROG.DAT", fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            fs::remove_all(dst_dir, ec);
+            if (err) *err = "Failed copying GPROG snapshot";
+            return false;
+        }
+        /* Restore companion PAINT_<stamp>.DAT and DESDOC_<stamp>.DAT if present! */
+        const std::string fn = path_to_u8(src.filename());
+        if (fn.rfind("GPROG_", 0) == 0) {
+            const std::string suffix = fn.substr(6);
+            const fs::path paint_bak = src.parent_path() / ("PAINT_" + suffix);
+            if (fs::is_regular_file(paint_bak, ec) && !fs::is_symlink(paint_bak, ec)) {
+                fs::create_directories(dst_dir / "BLUS30516PAINT014", ec);
+                fs::copy_file(paint_bak, dst_dir / "BLUS30516PAINT014" / "PAINT.DAT",
+                              fs::copy_options::overwrite_existing, ec);
+            }
+            const fs::path desdoc_bak = src.parent_path() / ("DESDOC_" + suffix);
+            if (fs::is_regular_file(desdoc_bak, ec) && !fs::is_symlink(desdoc_bak, ec)) {
+                fs::create_directories(dst_dir / "BLUS30516DESDOC", ec);
+                fs::copy_file(desdoc_bak, dst_dir / "BLUS30516DESDOC" / "DESDOC.DAT",
+                              fs::copy_options::overwrite_existing, ec);
+            }
+        }
+        profiles_refresh(cfg);
+        cfg.active_profile = dst_name;
+        if (created_id_out) *created_id_out = dst_name;
+        return true;
+    }
+
+    /* Directory-based backups (.trash, default_pre_reset, pre_force_upload) */
+    if (!fs::is_directory(src, ec) || fs::is_symlink(src, ec)) {
+        if (err) *err = "Backup directory not found";
+        return false;
+    }
+    const std::string base = entry.source_slot.empty() ? "backup" : entry.source_slot;
+    const std::string dst_name = make_unique_profile_name(cfg, base, "_restored");
+    const fs::path dst_dir = u8_to_path(cfg.profiles_root) / u8_to_path(dst_name);
+    fs::create_directories(dst_dir, ec);
+    if (ec) {
+        if (err) *err = "Failed to create destination profile directory";
+        return false;
+    }
+    bool copied_any = false;
+    for (fs::recursive_directory_iterator it(src, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code ie;
+        const std::string nm = to_lower_ascii(path_to_u8(it->path().filename()));
+        /* Skip world markers & nested world_backups so restored profile is a clean Independent save. */
+        if (nm == "world_backups" || nm == "world_synced.marker" ||
+            nm == ".overed_world_synced" || nm == ".world_synced") {
+            if (it->is_directory(ie)) it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_symlink(ie)) continue;
+        const fs::path rel = fs::relative(it->path(), src, ie);
+        if (ie || rel.empty()) continue;
+        const fs::path out_p = dst_dir / rel;
+        if (it->is_directory(ie)) {
+            fs::create_directories(out_p, ie);
+        } else if (it->is_regular_file(ie)) {
+            fs::create_directories(out_p.parent_path(), ie);
+            fs::copy_file(it->path(), out_p, fs::copy_options::overwrite_existing, ie);
+            if (!ie) copied_any = true;
+        }
+    }
+    if (!copied_any) {
+        fs::remove_all(dst_dir, ec);
+        if (err) *err = "Backup directory contained no restorable save files";
+        return false;
+    }
+    profiles_refresh(cfg);
+    cfg.active_profile = dst_name;
+    if (created_id_out) *created_id_out = dst_name;
     return true;
 }
 

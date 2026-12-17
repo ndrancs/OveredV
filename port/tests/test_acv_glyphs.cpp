@@ -218,6 +218,23 @@ int main()
     tr.set_mode(GlyphMode::Auto);
     assert(tr.active_scheme() == GlyphScheme::PlayStation);
 
+    /* 5. Standalone SDF Mouse-RMB icon sprite for top-bar Back prompt (160x92 wide badge). */
+    std::vector<uint8_t> rmb_icon(160u * 92u * 4u, 0u);
+    glyph_rasterize_mouse_icon_rgba8(2, 160u, 92u, rmb_icon.data());
+    size_t opaque_px = 0, orange_px = 0;
+    for (size_t i = 0; i < 160u * 92u; ++i) {
+        const uint8_t r = rmb_icon[i * 4 + 0];
+        const uint8_t g = rmb_icon[i * 4 + 1];
+        const uint8_t b = rmb_icon[i * 4 + 2];
+        const uint8_t a = rmb_icon[i * 4 + 3];
+        if (a > 200u) {
+            opaque_px++;
+            if (r > 200u && g > 90u && b < 110u) orange_px++;
+        }
+    }
+    assert(opaque_px > 2500u && orange_px > 200u);
+    assert(rmb_icon[3] == 0u); /* corner stays transparent */
+
     std::printf("[test_acv_glyphs] ALL PASSED (ps=0x%016llX kbm=0x%016llX x360=0x%016llX deck=0x%016llX ijkl=0x%016llX)\n",
                 static_cast<unsigned long long>(ps_h),
                 static_cast<unsigned long long>(kbm_h),
