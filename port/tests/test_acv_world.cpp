@@ -301,6 +301,69 @@ static void test_save_backup()
     fs::remove_all(base, ec);
 }
 
+static void test_save_backup_companions_and_dedup()
+{
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() / "acv_world_backup_comp_test";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const auto gdir = base / "BLUS30516GAMEDAT0C8";
+    const auto pdir = base / "BLUS30516PAINT014";
+    const auto ddir = base / "BLUS30516DESDOC";
+    fs::create_directories(gdir, ec);
+    fs::create_directories(pdir, ec);
+    fs::create_directories(ddir, ec);
+
+    auto write_bin = [](const fs::path& p, const std::string& s) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f << s;
+    };
+    auto read_bin = [](const fs::path& p) -> std::string {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    auto companion_for = [](const std::string& gprog_bak, const char* prefix) -> fs::path {
+        fs::path p(gprog_bak);
+        const std::string fn = p.filename().string();
+        assert(fn.size() == 30u && fn.rfind("GPROG_", 0) == 0);
+        return p.parent_path() / (std::string(prefix) + fn.substr(6));
+    };
+
+    write_bin(gdir / "GPROG.DAT", "GPROG_V1");
+    write_bin(pdir / "PAINT.DAT", "EMBLEM_V1");
+    write_bin(ddir / "DESDOC.DAT", "SCHEMATIC_V1");
+
+    std::string bak1;
+    assert(acv::backup_world_savedata(base.string(), &bak1, 5));
+    assert(!bak1.empty() && fs::is_regular_file(bak1));
+    assert(read_bin(companion_for(bak1, "PAINT_")) == "EMBLEM_V1");
+    assert(read_bin(companion_for(bak1, "DESDOC_")) == "SCHEMATIC_V1");
+
+    /* Nothing changed -> deduplicates to bak1 */
+    std::string bak_dup;
+    assert(acv::backup_world_savedata(base.string(), &bak_dup, 5));
+    assert(bak_dup == bak1);
+
+    /* Emblem-only edit (GPROG.DAT identical!) -> MUST create new paired backup */
+    write_bin(pdir / "PAINT.DAT", "EMBLEM_V2");
+    std::string bak2;
+    assert(acv::backup_world_savedata(base.string(), &bak2, 5));
+    assert(!bak2.empty() && bak2 != bak1);
+    assert(read_bin(bak2) == "GPROG_V1");
+    assert(read_bin(companion_for(bak2, "PAINT_")) == "EMBLEM_V2");
+    assert(read_bin(companion_for(bak2, "DESDOC_")) == "SCHEMATIC_V1");
+
+    /* Schematic-only edit (GPROG.DAT & PAINT.DAT identical!) -> MUST create new paired backup */
+    write_bin(ddir / "DESDOC.DAT", "SCHEMATIC_V2");
+    std::string bak3;
+    assert(acv::backup_world_savedata(base.string(), &bak3, 5));
+    assert(!bak3.empty() && bak3 != bak2);
+    assert(read_bin(companion_for(bak3, "PAINT_")) == "EMBLEM_V2");
+    assert(read_bin(companion_for(bak3, "DESDOC_")) == "SCHEMATIC_V2");
+
+    fs::remove_all(base, ec);
+}
+
 static void test_restore_clobbered_settings_preserve_voice()
 {
     uint8_t saved_ctrl[0x44], cur_ctrl[0x44];
@@ -361,6 +424,7 @@ int main()
     test_validate_pem();
     test_env_loading();
     test_save_backup();
+    test_save_backup_companions_and_dedup();
     test_restore_clobbered_settings_preserve_voice();
     std::printf("[test_acv_world] all tests passed\n");
     return 0;

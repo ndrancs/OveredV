@@ -656,22 +656,65 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
         return list;
     };
 
+    /* Read optional sibling PAINT014 / DESDOC companion saves up front (unhyphenated
+     * BLUS30516PAINT014 / BLUS30516DESDOC — matching ACV & acv_config.cpp) so emblem-only
+     * or schematic-only edits still trigger a paired backup even when GPROG.DAT is unchanged. */
+    std::string paint_bytes, desdoc_bytes;
+    {
+        auto read_companion = [&](const fs::path& subfile, std::string& out) {
+            std::error_code st_ec;
+            const auto st = fs::symlink_status(subfile, st_ec);
+            if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return;
+            std::ifstream cin(subfile, std::ios::in | std::ios::binary);
+            if (!cin) return;
+            std::string cbytes;
+            char cbuf[8192];
+            while (cin.read(cbuf, sizeof(cbuf)) || cin.gcount() > 0) {
+                const auto got = static_cast<size_t>(cin.gcount());
+                if (cbytes.size() + got > kMaxSaveBytes) { cbytes.clear(); break; }
+                cbytes.append(cbuf, got);
+                if (!cin) break;
+            }
+            if (!cbytes.empty()) out = std::move(cbytes);
+        };
+        std::error_code it_ec;
+        for (const auto& entry : fs::directory_iterator(root, it_ec)) {
+            if (it_ec) break;
+            const std::string dn = path_to_u8_world(entry.path().filename());
+            if (paint_bytes.empty() && dn.rfind("BLUS30516PAINT014", 0) == 0) {
+                read_companion(entry.path() / "PAINT.DAT", paint_bytes);
+            } else if (desdoc_bytes.empty() && dn.rfind("BLUS30516DESDOC", 0) == 0) {
+                read_companion(entry.path() / "DESDOC.DAT", desdoc_bytes);
+            }
+        }
+    }
+
+    auto file_bytes_equal = [&](const fs::path& p, const std::string& expected) -> bool {
+        if (expected.empty()) return true;
+        std::error_code sz_ec;
+        if (fs::file_size(p, sz_ec) != expected.size() || sz_ec) return false;
+        std::ifstream prev(p, std::ios::in | std::ios::binary);
+        if (!prev) return false;
+        std::string prev_bytes(expected.size(), '\0');
+        prev.read(prev_bytes.data(), static_cast<std::streamsize>(prev_bytes.size()));
+        return prev && static_cast<size_t>(prev.gcount()) == prev_bytes.size() &&
+               prev_bytes == expected;
+    };
+
     auto existing = collect_backups();
     if (!existing.empty()) {
         const fs::path& latest = existing.back();
-        std::error_code sz_ec;
-        if (fs::file_size(latest, sz_ec) == payload.size() && !sz_ec) {
-            std::ifstream prev(latest, std::ios::in | std::ios::binary);
-            if (prev) {
-                std::string prev_bytes(payload.size(), '\0');
-                prev.read(prev_bytes.data(), static_cast<std::streamsize>(prev_bytes.size()));
-                if (prev && static_cast<size_t>(prev.gcount()) == prev_bytes.size() &&
-                    prev_bytes == payload) {
-                    write_world_synced_marker(root);
-                    if (backup_path_out) *backup_path_out = path_to_u8_world(latest);
-                    return WorldBackupStatus::BackedUp;
-                }
-            }
+        const std::string latest_stem = path_to_u8_world(latest.filename());
+        const std::string latest_sfx =
+            (latest_stem.size() == 30u && latest_stem.rfind("GPROG_", 0) == 0)
+                ? latest_stem.substr(6) : std::string();
+        if (file_bytes_equal(latest, payload) &&
+            !latest_sfx.empty() &&
+            file_bytes_equal(backup_dir / ("PAINT_" + latest_sfx), paint_bytes) &&
+            file_bytes_equal(backup_dir / ("DESDOC_" + latest_sfx), desdoc_bytes)) {
+            write_world_synced_marker(root);
+            if (backup_path_out) *backup_path_out = path_to_u8_world(latest);
+            return WorldBackupStatus::BackedUp;
         }
     }
 
@@ -722,44 +765,18 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
         return WorldBackupStatus::Error;
     }
 
-    /* Best-effort companion atomic snapshot of sibling PAINT014 / DESDOC files
+    /* Paired companion atomic snapshot of sibling PAINT014 / DESDOC files
      * alongside GPROG_<stamp>_<seq>.DAT so emblems & AC designs stay paired. */
     {
         const std::string stem = path_to_u8_world(dst.filename());
         const std::string suffix = (stem.size() == 30u && stem.rfind("GPROG_", 0) == 0)
             ? stem.substr(6) : std::string();
         if (!suffix.empty()) {
-            std::error_code it_ec;
-            for (const auto& entry : fs::directory_iterator(root, it_ec)) {
-                if (it_ec) break;
-                const std::string dn = path_to_u8_world(entry.path().filename());
-                const char* prefix = nullptr;
-                fs::path subfile;
-                if (dn.rfind("BLUS30516-PAINT014", 0) == 0) {
-                    prefix = "PAINT_";
-                    subfile = entry.path() / "PAINT.DAT";
-                } else if (dn.rfind("BLUS30516-DESDOC", 0) == 0) {
-                    prefix = "DESDOC_";
-                    subfile = entry.path() / "DESDOC.DAT";
-                }
-                if (!prefix) continue;
-                std::error_code st_ec;
-                const auto st = fs::symlink_status(subfile, st_ec);
-                if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
-                std::ifstream cin(subfile, std::ios::in | std::ios::binary);
-                if (!cin) continue;
-                std::string cbytes;
-                char cbuf[8192];
-                while (cin.read(cbuf, sizeof(cbuf)) || cin.gcount() > 0) {
-                    const auto got = static_cast<size_t>(cin.gcount());
-                    if (cbytes.size() + got > kMaxSaveBytes) { cbytes.clear(); break; }
-                    cbytes.append(cbuf, got);
-                    if (!cin) break;
-                }
-                if (!cbytes.empty()) {
-                    const fs::path cdst = backup_dir / (std::string(prefix) + suffix);
-                    (void)write_backup_atomic_nofollow(cdst, backup_dir, cbytes);
-                }
+            if (!paint_bytes.empty()) {
+                (void)write_backup_atomic_nofollow(backup_dir / ("PAINT_" + suffix), backup_dir, paint_bytes);
+            }
+            if (!desdoc_bytes.empty()) {
+                (void)write_backup_atomic_nofollow(backup_dir / ("DESDOC_" + suffix), backup_dir, desdoc_bytes);
             }
         }
     }

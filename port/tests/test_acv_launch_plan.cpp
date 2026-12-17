@@ -117,6 +117,46 @@ void test_free_battle_and_independent_never_pick_world_slot()
     std::printf("  [PASS] test_free_battle_and_independent_never_pick_world_slot\n");
 }
 
+void test_all_world_synced_synthesizes_fresh_independent_slot()
+{
+    auto cfg = make_base_cfg();
+    /* Mark every existing profile (including "default") as world_synced. */
+    cfg.profiles.resize(2);
+    cfg.profiles[0].world_synced = true;
+    cfg.profiles[0].world_account = "Gilgamesh";
+    cfg.profiles[1].world_synced = true;
+    cfg.active_profile = "default";
+
+    const auto fb = acv::resolve_launch_plan(
+        acv::LaunchIntent::FreeBattleOvered, cfg, 0, "default", true, true, true);
+    assert(fb.ready);
+    assert(!fb.world_mode);
+    assert(fb.profile_id == "independent");
+    assert(fb.will_create_slot);
+
+    const auto indep = acv::resolve_launch_plan(
+        acv::LaunchIntent::Independent, cfg, 1, "default", false, false, false);
+    assert(indep.ready);
+    assert(!indep.world_mode);
+    assert(indep.profile_id == "independent");
+    assert(indep.will_create_slot);
+
+    /* If "independent" is also taken by a world_synced slot, pick "independent_2". */
+    acv::SaveProfileInfo p_ind_world;
+    p_ind_world.id = "independent";
+    p_ind_world.display_name = "Independent";
+    p_ind_world.has_save = true;
+    p_ind_world.world_synced = true;
+    cfg.profiles.push_back(p_ind_world);
+
+    const auto indep2 = acv::resolve_launch_plan(
+        acv::LaunchIntent::Independent, cfg, 1, "", false, false, false);
+    assert(indep2.ready);
+    assert(indep2.profile_id == "independent_2");
+    assert(indep2.will_create_slot);
+    std::printf("  [PASS] test_all_world_synced_synthesizes_fresh_independent_slot\n");
+}
+
 } // namespace
 
 int main()
@@ -125,6 +165,7 @@ int main()
     test_filter_hides_world_profiles();
     test_world_mode_plan_resolution();
     test_free_battle_and_independent_never_pick_world_slot();
+    test_all_world_synced_synthesizes_fresh_independent_slot();
     std::printf("ALL ACV LAUNCH PLAN TESTS PASSED!\n");
     return 0;
 }

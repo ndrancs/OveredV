@@ -1350,7 +1350,12 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
             return 0;
         }
         if (raw.header.dwType != RIM_TYPEMOUSE) return 0;
-        if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) return 0;
+        if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) {
+            /* RDP, VMs, tablets, and some virtual pointers emit absolute HID events;
+             * release the raw-input lock so WM_MOUSEMOVE handles camera deltas cleanly. */
+            g_win32_raw_mouse_active.store(false, std::memory_order_release);
+            return 0;
+        }
         const int dx = std::clamp(static_cast<int>(raw.data.mouse.lLastX), -2000, 2000);
         const int dy = std::clamp(static_cast<int>(raw.data.mouse.lLastY), -2000, 2000);
         if (dx != 0 || dy != 0) {

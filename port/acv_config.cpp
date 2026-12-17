@@ -1110,7 +1110,8 @@ bool prepare_world_slot_for_force_upload(LauncherConfig& cfg, const std::string&
         target_root = u8_to_path(cfg.profiles[static_cast<size_t>(existing)].path);
         const bool same_slot = (target_id == src_profile_id);
 
-        // Always back up the existing World slot before replacing/modifying it.
+        // Always back up the existing World slot before replacing/modifying it — even if
+        // GPROG.DAT is missing or damaged so sibling PAINT.DAT / DESDOC.DAT are never lost.
         const std::time_t now_t = std::time(nullptr);
         char ts[32];
         std::snprintf(ts, sizeof(ts), "%lld", static_cast<long long>(now_t));
@@ -1118,6 +1119,32 @@ bool prepare_world_slot_for_force_upload(LauncherConfig& cfg, const std::string&
         fs::path existing_gprog;
         if (find_gprog_file_in_profile(target_root, existing_gprog)) {
             if (!backup_profile_save_files(target_root, backup_dir, err)) return false;
+        } else {
+            // Preserve any non-backup files (e.g. PAINT.DAT / DESDOC.DAT) when GPROG is missing.
+            std::error_code b_ec;
+            bool copied_any = false;
+            for (fs::recursive_directory_iterator it(target_root, b_ec), end; !b_ec && it != end; it.increment(b_ec)) {
+                std::error_code ie;
+                const std::string nm = to_lower_ascii(path_to_u8(it->path().filename()));
+                if (nm == "world_backups" || nm == "world_synced.marker") {
+                    if (it->is_directory(ie)) it.disable_recursion_pending();
+                    continue;
+                }
+                const auto st = it->symlink_status(ie);
+                if (ie || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+                const fs::path rel = fs::relative(it->path(), target_root, ie);
+                if (ie || rel.empty()) continue;
+                const fs::path dst = backup_dir / rel;
+                fs::create_directories(dst.parent_path(), ie);
+                if (ie) { if (err) *err = "Failed backing up existing World slot"; return false; }
+                fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ie);
+                if (ie) { if (err) *err = "Failed backing up existing World slot"; return false; }
+                copied_any = true;
+            }
+            if (b_ec && !copied_any) {
+                if (err) *err = "Failed scanning existing World slot before backup";
+                return false;
+            }
         }
 
         if (!same_slot) {
@@ -1131,24 +1158,28 @@ bool prepare_world_slot_for_force_upload(LauncherConfig& cfg, const std::string&
                 std::error_code rec;
                 fs::remove_all(entry.path(), rec);
             }
-            for (const auto& entry : fs::recursive_directory_iterator(
-                     src_root, fs::directory_options::skip_permission_denied, ec)) {
-                if (ec) break;
+            std::error_code rec_ec;
+            for (fs::recursive_directory_iterator it(src_root, fs::directory_options::skip_permission_denied, rec_ec), end;
+                 !rec_ec && it != end; it.increment(rec_ec)) {
                 std::error_code sec;
-                const auto st = entry.symlink_status(sec);
+                const auto st = it->symlink_status(sec);
                 if (sec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
-                const fs::path rel = fs::relative(entry.path(), src_root, sec);
+                const fs::path rel = fs::relative(it->path(), src_root, sec);
                 if (sec || rel.empty()) continue;
                 const std::string first_comp = to_lower_ascii(path_to_u8(rel.begin()->filename()));
-                const std::string fn = to_lower_ascii(path_to_u8(entry.path().filename()));
+                const std::string fn = to_lower_ascii(path_to_u8(it->path().filename()));
                 if (first_comp == "world_backups" || fn == "world_synced.marker") continue;
                 const fs::path dst = target_root / rel;
                 fs::create_directories(dst.parent_path(), sec);
-                fs::copy_file(entry.path(), dst, fs::copy_options::overwrite_existing, sec);
+                fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, sec);
                 if (sec) {
                     if (err) *err = "Failed copying local save into World slot";
                     return false;
                 }
+            }
+            if (rec_ec) {
+                if (err) *err = "Failed reading source save directory during Force Upload prep";
+                return false;
             }
         }
         if (!write_profile_world_marker(path_to_u8(target_root), acct, host)) {
@@ -1945,7 +1976,8 @@ bool is_competitive_online(const LauncherConfig& cfg)
 
 bool effective_60fps(const LauncherConfig& cfg)
 {
-    if (is_competitive_online(cfg)) return false;
+    /* 60+ FPS uses dynamic-dt physics parity and remains available online;
+     * is_competitive_online() gates DevTools, FOV, and visual clarity only. */
     return cfg.fps_60;
 }
 
@@ -3140,17 +3172,20 @@ bool restore_backup_as_new_profile(LauncherConfig& cfg,
         const std::string fn = path_to_u8(src.filename());
         if (fn.rfind("GPROG_", 0) == 0) {
             const std::string suffix = fn.substr(6);
-            const fs::path paint_bak = src.parent_path() / ("PAINT_" + suffix);
-            if (fs::is_regular_file(paint_bak, ec) && !fs::is_symlink(paint_bak, ec)) {
-                fs::create_directories(dst_dir / "BLUS30516PAINT014", ec);
-                fs::copy_file(paint_bak, dst_dir / "BLUS30516PAINT014" / "PAINT.DAT",
-                              fs::copy_options::overwrite_existing, ec);
-            }
-            const fs::path desdoc_bak = src.parent_path() / ("DESDOC_" + suffix);
-            if (fs::is_regular_file(desdoc_bak, ec) && !fs::is_symlink(desdoc_bak, ec)) {
-                fs::create_directories(dst_dir / "BLUS30516DESDOC", ec);
-                fs::copy_file(desdoc_bak, dst_dir / "BLUS30516DESDOC" / "DESDOC.DAT",
-                              fs::copy_options::overwrite_existing, ec);
+            auto copy_companion = [&](const fs::path& bak, const char* subdir, const char* file) -> bool {
+                std::error_code cec;
+                if (!fs::is_regular_file(bak, cec) || cec || fs::is_symlink(bak, cec) || cec) return true;
+                fs::create_directories(dst_dir / subdir, cec);
+                if (cec) return false;
+                fs::copy_file(bak, dst_dir / subdir / file, fs::copy_options::overwrite_existing, cec);
+                return !cec;
+            };
+            if (!copy_companion(src.parent_path() / ("PAINT_" + suffix), "BLUS30516PAINT014", "PAINT.DAT") ||
+                !copy_companion(src.parent_path() / ("DESDOC_" + suffix), "BLUS30516DESDOC", "DESDOC.DAT")) {
+                std::error_code rm_ec;
+                fs::remove_all(dst_dir, rm_ec);
+                if (err) *err = "Failed copying companion emblem/schematic snapshot";
+                return false;
             }
         }
         profiles_refresh(cfg);
@@ -3173,6 +3208,7 @@ bool restore_backup_as_new_profile(LauncherConfig& cfg,
         return false;
     }
     bool copied_any = false;
+    bool copy_failed = false;
     for (fs::recursive_directory_iterator it(src, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code ie;
         const std::string nm = to_lower_ascii(path_to_u8(it->path().filename()));
@@ -3184,19 +3220,26 @@ bool restore_backup_as_new_profile(LauncherConfig& cfg,
         }
         if (it->is_symlink(ie)) continue;
         const fs::path rel = fs::relative(it->path(), src, ie);
-        if (ie || rel.empty()) continue;
+        if (ie || rel.empty()) { copy_failed = true; break; }
         const fs::path out_p = dst_dir / rel;
         if (it->is_directory(ie)) {
             fs::create_directories(out_p, ie);
+            if (ie) { copy_failed = true; break; }
         } else if (it->is_regular_file(ie)) {
             fs::create_directories(out_p.parent_path(), ie);
+            if (ie) { copy_failed = true; break; }
             fs::copy_file(it->path(), out_p, fs::copy_options::overwrite_existing, ie);
-            if (!ie) copied_any = true;
+            if (ie) { copy_failed = true; break; }
+            copied_any = true;
         }
     }
-    if (!copied_any) {
-        fs::remove_all(dst_dir, ec);
-        if (err) *err = "Backup directory contained no restorable save files";
+    if (ec || copy_failed || !copied_any) {
+        std::error_code rm_ec;
+        fs::remove_all(dst_dir, rm_ec);
+        if (err) {
+            *err = (ec || copy_failed) ? "Failed copying one or more files from backup directory"
+                                       : "Backup directory contained no restorable save files";
+        }
         return false;
     }
     profiles_refresh(cfg);

@@ -563,24 +563,25 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
-        /* Future competitive ruleset gate still enforces all 4 locks cleanly when armed. */
+        /* Future competitive ruleset gate enforces FOV/Scan/Reticle locks cleanly when armed,
+         * while keeping 60 FPS (with dynamic-dt physics parity) unlocked online. */
         cfg.competitive_rules_locked = true;
         assert(acv::is_competitive_online(cfg));
-        assert(!acv::effective_60fps(cfg));
+        assert(acv::effective_60fps(cfg));
         assert(acv::effective_fov_offset(cfg) == 0);
         assert(acv::effective_scan_tint(cfg) == 0);
         assert(acv::effective_reticle_opacity(cfg) == 0);
         acv::config_apply_env(cfg);
-        assert(g_set_env["ACV_60FPS"] == "0");
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
 
         cfg.active_server_idx = 0;
         cfg.online_without_psnr = true;
         assert(acv::is_competitive_online(cfg));
-        assert(!acv::effective_60fps(cfg));
+        assert(acv::effective_60fps(cfg));
         acv::config_apply_env(cfg);
-        assert(g_set_env["ACV_60FPS"] == "0");
-        assert(g_set_env["ACV_SP_60FPS"] == "0");
+        assert(g_set_env["ACV_60FPS"] == "1");
+        assert(g_set_env["ACV_SP_60FPS"] == "1");
 
         /* ReticleStyle::Off forces opacity 0; new reticle_style & overlay_pad_shortcut round-trip cleanly. */
         cfg.competitive_rules_locked = false;
@@ -1217,14 +1218,15 @@ static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
     assert(summary.find("WorldMode=ON") != std::string::npos);
     assert(summary.find("SaveSlot=INDEP") != std::string::npos);
 
-    /* Arming competitive_rules_locked enforces vanilla FOV, 30 FPS, and ScanTint in summary. */
+    /* Arming competitive_rules_locked enforces vanilla FOV and ScanTint in summary,
+     * while keeping 60 FPS (with dynamic-dt physics parity) unlocked online. */
     {
         acv::LauncherConfig comp_cfg = reloaded;
         comp_cfg.competitive_rules_locked = true;
         const std::string comp_sum = acv::build_bug_report_summary(
             comp_cfg, "v0.2.6-beta", "Linux x86_64 (Desktop)");
         assert(comp_sum.find("FOV=+0deg") != std::string::npos);
-        assert(comp_sum.find("FPS=30") != std::string::npos);
+        assert(comp_sum.find("FPS=60") != std::string::npos);
         assert(comp_sum.find("ScanTint=Vanilla") != std::string::npos);
     }
 
@@ -2138,6 +2140,31 @@ static void test_world_force_upload_and_gprog_online_summary(const fs::path& tmp
     /* Populated World slot now allows clean launch */
     const auto g2 = acv::evaluate_world_save_launch_guard(cfg, /*server_record_known_found=*/false);
     assert(g2.kind == acv::WorldSaveGuardKind::Allow);
+
+    /* OH-09: If the existing World slot is missing GPROG.DAT (damaged) but still holds
+     * companion PAINT.DAT emblems, force upload MUST still back up PAINT.DAT before wiping. */
+    {
+        const fs::path world_dir = fs::path(cfg.profiles_root) / "world_Gilgamesh";
+        fs::remove(w_gprog);
+        fs::create_directories(world_dir / "BLUS30516PAINT014");
+        {
+            std::ofstream pf(world_dir / "BLUS30516PAINT014" / "PAINT.DAT", std::ios::binary | std::ios::trunc);
+            pf << "PRECIOUS_EMBLEM_DATA";
+        }
+        assert(acv::prepare_world_slot_for_force_upload(cfg, "default", &out_id, &err));
+        bool found_backed_up_paint = false;
+        const fs::path bdir = world_dir / "world_backups";
+        if (fs::is_directory(bdir)) {
+            for (const auto& ent : fs::recursive_directory_iterator(bdir)) {
+                if (ent.is_regular_file() && ent.path().filename() == "PAINT.DAT") {
+                    std::ifstream pf(ent.path(), std::ios::binary);
+                    std::string got((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+                    if (got == "PRECIOUS_EMBLEM_DATA") found_backed_up_paint = true;
+                }
+            }
+        }
+        assert(found_backed_up_paint);
+    }
     std::printf("  [PASS] test_world_force_upload_and_gprog_online_summary\n");
 }
 

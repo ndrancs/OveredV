@@ -1,0 +1,128 @@
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+index 50135f5e..84f87992 100644
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -216,13 +216,18 @@ static char              s_last_err[256] = "";
+ static uint32_t          s_worlds[8] = { 65537 };
+ static int               s_world_count = 1;
+ static uint32_t          s_world_id = 65537;
+-static int               s_room_has_pwd = 0;
+-static uint8_t           s_room_pwd[8] = {0};
+-static uint64_t          s_room_pwd_mask = 0;
+-static int               s_has_room_opts = 0;
+-static np_room_opts      s_room_opts;
+-static int               s_has_search_opts = 0;
+-static np_search_opts    s_search_opts;
++#if defined(_MSC_VER)
++#  define RPCN_TLS __declspec(thread)
++#else
++#  define RPCN_TLS __thread
++#endif
++static RPCN_TLS int               s_room_has_pwd = 0;
++static RPCN_TLS uint8_t           s_room_pwd[8] = {0};
++static RPCN_TLS uint64_t          s_room_pwd_mask = 0;
++static RPCN_TLS int               s_has_room_opts = 0;
++static RPCN_TLS np_room_opts      s_room_opts;
++static RPCN_TLS int               s_has_search_opts = 0;
++static RPCN_TLS np_search_opts    s_search_opts;
+ static uint32_t          s_next_req = 1;
+ 
+ static uint16_t          s_owner_member_id = 0;
+@@ -2205,6 +2210,10 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
+         sig_t sigs[RPCN_ROOM_MEMBER_MAX];
+         int nsig = 0;
+ 
++        uint8_t opt_sig_type = 0, opt_sig_flag = 0;
++        uint16_t opt_sig_hub = 0;
++        int has_opt_sig = 0;
++
+         uint32_t f = 0, wt = 0;
+         while (pb_r_next(&r, &f, &wt)) {
+             if (f == 1 && wt == PB_WT_LEN) {
+@@ -2212,7 +2221,10 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
+                 if (pb_r_bytes(&r, &bp, &bl)) parse_pb_room_internal(bp, bl, &ri);
+             } else if (pend->psnr_type == PSNR_CREATE_ROOM && f == 2 && wt == PB_WT_LEN) {
+                 const uint8_t* bp = NULL; size_t bl = 0;
+-                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_opt_param(bp, bl, &ri.sig_type, &ri.sig_flag, &ri.sig_hub_member_id);
++                if (pb_r_bytes(&r, &bp, &bl) &&
++                    parse_pb_opt_param(bp, bl, &opt_sig_type, &opt_sig_flag, &opt_sig_hub)) {
++                    has_opt_sig = 1;
++                }
+             } else if (pend->psnr_type == PSNR_JOIN_ROOM && f == 2 && wt == PB_WT_LEN) {
+                 /* Matching2SignalingInfo { 1: uint16 member_id, 2: SignalingAddr addr } */
+                 const uint8_t* bp = NULL; size_t bl = 0;
+@@ -2231,9 +2243,17 @@ static void translate_reply(const r_pending* pend, const rpcn_msg* rep, psnr_msg
+                 }
+             } else if (pend->psnr_type == PSNR_JOIN_ROOM && f == 3 && wt == PB_WT_LEN) {
+                 const uint8_t* bp = NULL; size_t bl = 0;
+-                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_opt_param(bp, bl, &ri.sig_type, &ri.sig_flag, &ri.sig_hub_member_id);
++                if (pb_r_bytes(&r, &bp, &bl) &&
++                    parse_pb_opt_param(bp, bl, &opt_sig_type, &opt_sig_flag, &opt_sig_hub)) {
++                    has_opt_sig = 1;
++                }
+             } else pb_r_skip(&r, wt);
+         }
++        if (has_opt_sig) {
++            ri.sig_type = opt_sig_type;
++            ri.sig_flag = opt_sig_flag;
++            ri.sig_hub_member_id = opt_sig_hub;
++        }
+ 
+         char self_npid[17] = {0};
+         RLOCK();
+@@ -2530,14 +2550,16 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
+         uint32_t plen = rpcn_get32(d + 8);
+         if (plen > l - 12u || !push_fn) return;
+         parsed_room_internal ri; memset(&ri, 0, sizeof(ri));
++        int has_room = 0;
+         pb_r r; pb_r_init(&r, d + 12, plen);
+         uint32_t f = 0, wt = 0;
+         while (pb_r_next(&r, &f, &wt)) {
+             if (f == 1 && wt == PB_WT_LEN) {
+                 const uint8_t* bp = NULL; size_t bl = 0;
+-                if (pb_r_bytes(&r, &bp, &bl)) parse_pb_room_internal(bp, bl, &ri);
++                if (pb_r_bytes(&r, &bp, &bl) && parse_pb_room_internal(bp, bl, &ri)) has_room = 1;
+             } else pb_r_skip(&r, wt);
+         }
++        if (r.err || !has_room) return;
+         if (ri.group_count > 0) {
+             RLOCK();
+             r_room* rm = room_find_locked(rid);
+@@ -2580,7 +2602,7 @@ static void handle_notification(const rpcn_msg* ntf, np_rpcn_push_fn push_fn,
+                 uint32_t v = 0; pb_r_uint_msg(&r, &v); prev_team_id = (uint8_t)v;
+             } else pb_r_skip(&r, wt);
+         }
+-        if (!has_member || mp.member_id == 0) return;
++        if (r.err || !has_member || mp.member_id == 0) return;
+         RLOCK();
+         for (int i = 0; i < s_peer_count; i++) {
+             if (s_peers[i].room_id == rid && s_peers[i].member_id == mp.member_id) {
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index e201f785..858db8bc 100644
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -482,11 +482,13 @@ static int parse_joined(m2_room* r, const psnr_msg* m)
+     r->max = p[12];
+     r->flags = psnr_get32(p + 13);
+     p += 17;
++    if ((size_t)(end - p) < 2) return -1;
+     u16 l = psnr_get16(p); p += 2;
+-    if (p + l > end) return -1;
++    if (l > (size_t)(end - p)) return -1;
+     attrs_unpack(&r->ext, p, l); p += l;
++    if ((size_t)(end - p) < 2) return -1;
+     l = psnr_get16(p); p += 2;
+-    if (p + l > end) return -1;
++    if (l > (size_t)(end - p)) return -1;
+     attrs_unpack(&r->in_attrs, p, l); p += l;
+     if (p >= end) return -1;
+     int n = *p++, owner;
+@@ -1158,7 +1160,7 @@ static void on_push(const psnr_msg* m)
+             u32 n, arr = rb_member_bin_attrs_internal(&img, &mm->data, now_usec(), &n);
+             if (n) {
+                 u32 pp = rb_alloc(&img, n * 4, 4);
+-                for (u32 i = 0; i < n; i++) rb_ptr(&img, pp + i * 4, arr + i * 20);
++                for (u32 i = 0; i < n; i++) rb_ptr(&img, pp + i * 4, arr + i * 24);
+                 rb_ptr(&img, o + 16, pp);
+             }
+             rb_32(&img, o + 20, n);

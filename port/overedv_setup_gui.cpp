@@ -1176,22 +1176,37 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
     if (!is_name_surrogate_reparse(backup) && fs::is_directory(backup, ec) &&
         !fs::exists(backup / L"update.applied", ec))
     {
+        bool heal_ok = true;
         std::error_code rec_ec;
         for (fs::recursive_directory_iterator it(backup, rec_ec), end; !rec_ec && it != end; it.increment(rec_ec)) {
-            if (it->is_regular_file(rec_ec)) {
+            std::error_code item_ec;
+            if (it->is_regular_file(item_ec) && !item_ec) {
                 const fs::path rel = it->path().lexically_relative(backup);
                 const fs::path dst = exe_dir / rel;
-                fs::create_directories(dst.parent_path(), rec_ec);
-                fs::remove(dst, rec_ec);
-                fs::rename(it->path(), dst, rec_ec);
+                fs::create_directories(dst.parent_path(), item_ec);
+                item_ec.clear();
+                if (fs::exists(dst, item_ec)) {
+                    item_ec.clear();
+                    fs::remove(dst, item_ec);
+                }
+                item_ec.clear();
+                fs::rename(it->path(), dst, item_ec);
+                if (item_ec) heal_ok = false;
             }
         }
-        if (!is_name_surrogate_reparse(old_exe) && fs::is_regular_file(old_exe, rec_ec) &&
-            !fs::exists(exe_dir / L"OveredV.exe", rec_ec))
+        if (rec_ec) heal_ok = false;
+        std::error_code exe_ec;
+        if (!is_name_surrogate_reparse(old_exe) && fs::is_regular_file(old_exe, exe_ec) &&
+            !fs::exists(exe_dir / L"OveredV.exe", exe_ec))
         {
-            fs::rename(old_exe, exe_dir / L"OveredV.exe", rec_ec);
+            exe_ec.clear();
+            fs::rename(old_exe, exe_dir / L"OveredV.exe", exe_ec);
+            if (exe_ec) heal_ok = false;
         }
-        fs::remove_all(backup, rec_ec);
+        if (heal_ok) {
+            std::error_code rm_ec;
+            fs::remove_all(backup, rm_ec);
+        }
     }
     cleanup_committed_backup();
     if (!is_name_surrogate_reparse(old_exe) &&
@@ -1316,13 +1331,17 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
         };
         auto ps_single_quote = [](const std::wstring &s) -> std::wstring
         {
+            // PowerShell 5.1 treats ASCII ' (U+0027) AND Unicode curly single quotes
+            // (U+2018..U+201B) as single-quote string delimiters — double all five.
             std::wstring out = L"'";
             for (wchar_t c : s)
             {
-                if (c == L'\'')
-                    out += L"''";
-                else
+                if (c == L'\'' || c == 0x2018 || c == 0x2019 || c == 0x201A || c == 0x201B) {
                     out.push_back(c);
+                    out.push_back(c);
+                } else {
+                    out.push_back(c);
+                }
             }
             out.push_back(L'\'');
             return out;

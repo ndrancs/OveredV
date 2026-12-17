@@ -1215,19 +1215,24 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
             ui->tex[ti].state_is_srv = 1;
         }
         const uint64_t next_seq = ui->fence_seq + 1;
-        if (SUCCEEDED(ui->queue->lpVtbl->Signal(ui->queue, ui->fence, next_seq))) {
+        const int sig_ok = SUCCEEDED(ui->queue->lpVtbl->Signal(ui->queue, ui->fence, next_seq));
+        if (sig_ok) {
             ui->fence_seq = next_seq;
             ui->slot_fence[slot] = next_seq;
         } else {
             ui->slot_fence[slot] = UINT64_MAX;
         }
         if (shot_rb) {
-            if (acv_ui_wait_fence(ui, next_seq, 5000)) {
+            int shot_ok = 0;
+            int rb_safe_to_release = 0;
+            if (sig_ok && acv_ui_wait_fence(ui, next_seq, 5000)) {
+                rb_safe_to_release = 1;
                 void* mapped = NULL;
                 D3D12_RANGE rr = { 0, (SIZE_T)shot_pitch * (SIZE_T)win_h };
                 if (SUCCEEDED(shot_rb->lpVtbl->Map(shot_rb, 0, &rr, &mapped)) && mapped) {
-                    FILE* fp = fopen(shot_path, "wb");
-                    if (fp) {
+                    uint8_t* row = (uint8_t*)calloc(1, ((win_w * 3u) + 3u) & ~3u);
+                    FILE* fp = row ? fopen(shot_path, "wb") : NULL;
+                    if (fp && row) {
                         const uint32_t row_b = ((win_w * 3u) + 3u) & ~3u;
                         const uint32_t img_sz = row_b * win_h;
                         const uint32_t file_sz = 54u + img_sz;
@@ -1241,7 +1246,6 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
                         hdr_bmp[26] = 1; hdr_bmp[28] = 24;
                         memcpy(hdr_bmp + 34, &img_sz, 4);
                         fwrite(hdr_bmp, 1, 54, fp);
-                        uint8_t* row = (uint8_t*)calloc(1, row_b);
                         const int is_bgra = (shot_fmt == DXGI_FORMAT_B8G8R8A8_UNORM);
                         for (int y = (int)win_h - 1; y >= 0; --y) {
                             const uint8_t* src = (const uint8_t*)mapped + (size_t)y * shot_pitch;
@@ -1253,17 +1257,24 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
                             }
                             fwrite(row, 1, row_b, fp);
                         }
-                        free(row);
                         fclose(fp);
+                        shot_ok = 1;
                         fprintf(stderr, "[acv-ui] wrote overlay shot: %s (%ux%u)\n", shot_path, win_w, win_h);
                         fflush(stderr);
+                    } else if (fp) {
+                        fclose(fp);
                     }
+                    free(row);
                     D3D12_RANGE wr = { 0, 0 };
                     shot_rb->lpVtbl->Unmap(shot_rb, 0, &wr);
                 }
+            } else if (ui->dev && ui->dev->lpVtbl->GetDeviceRemovedReason(ui->dev) != S_OK) {
+                rb_safe_to_release = 1;
             }
-            shot_rb->lpVtbl->Release(shot_rb);
-            if (!is_trigger_shot) s_shot_done = 1;
+            if (rb_safe_to_release) {
+                shot_rb->lpVtbl->Release(shot_rb);
+            }
+            if (shot_ok && !is_trigger_shot) s_shot_done = 1;
         }
     } else if (shot_rb) {
         shot_rb->lpVtbl->Release(shot_rb);

@@ -59,6 +59,18 @@ inline const SaveProfileInfo* find_profile_by_id(const LauncherConfig& cfg, cons
     return nullptr;
 }
 
+inline std::string pick_fresh_independent_slot_id(const LauncherConfig& cfg)
+{
+    const SaveProfileInfo* def = find_profile_by_id(cfg, "default");
+    if (!def || !def->world_synced) return "default";
+    if (!find_profile_by_id(cfg, "independent")) return "independent";
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand = "independent_" + std::to_string(n);
+        if (!find_profile_by_id(cfg, cand)) return cand;
+    }
+    return "independent_new";
+}
+
 /* Single authoritative launch resolver across PlaySelect, Start, and Skip-Boot. */
 inline LaunchPlan resolve_launch_plan(LaunchIntent intent,
                                       const LauncherConfig& cfg,
@@ -136,14 +148,17 @@ inline LaunchPlan resolve_launch_plan(LaunchIntent intent,
         if (!chosen || chosen->world_synced) {
             if (!indep_idxs.empty()) {
                 chosen = &cfg.profiles[static_cast<size_t>(indep_idxs.front())];
+            } else {
+                chosen = nullptr;
             }
         }
-        if (chosen) {
+        if (chosen && !chosen->world_synced) {
             plan.profile_id = chosen->id;
             plan.profile_label = chosen->display_name;
         } else {
-            plan.profile_id = "default";
-            plan.profile_label = "default";
+            plan.profile_id = pick_fresh_independent_slot_id(cfg);
+            plan.profile_label = plan.profile_id;
+            plan.will_create_slot = true;
         }
         plan.ready = true;
         plan.summary_pill = "FREE BATTLE  -  " + plan.account + "  -  slot " + plan.profile_id + "  -  Overed Crossplay";
@@ -167,14 +182,16 @@ inline LaunchPlan resolve_launch_plan(LaunchIntent intent,
     if (!chosen || chosen->world_synced) {
         if (!indep_idxs.empty()) {
             chosen = &cfg.profiles[static_cast<size_t>(indep_idxs.front())];
+        } else {
+            chosen = nullptr;
         }
     }
-    if (chosen) {
+    if (chosen && !chosen->world_synced) {
         plan.profile_id = chosen->id;
         plan.profile_label = chosen->display_name;
     } else {
-        plan.profile_id = "default";
-        plan.profile_label = "default";
+        plan.profile_id = pick_fresh_independent_slot_id(cfg);
+        plan.profile_label = plan.profile_id;
         plan.will_create_slot = true;
     }
     plan.ready = true;

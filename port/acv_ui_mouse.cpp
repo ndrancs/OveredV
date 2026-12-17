@@ -1917,6 +1917,21 @@ struct UiMouseState {
     };
     LuaListNav nav{};
 
+    /* Tracks an unchecked GridCtrlEx pre-step whose synthetic D-Pad tick has not yet
+     * landed in Lua's OnBtnAccel handler. Restores orig_col/orig_row if hover nav
+     * cancels, wheel scrolls, or LMB targets the pre-stepped row before sync lands. */
+    struct PrestepGuard {
+        bool         active   = false;
+        uint32_t     dlg_va   = 0u;
+        uint32_t     obj_va   = 0u;
+        ListCtrlKind kind     = ListCtrlKind::None;
+        int32_t      orig_col = 0;
+        int32_t      orig_row = 0;
+        int32_t      pre_col  = 0;
+        int32_t      pre_row  = 0;
+    };
+    PrestepGuard prestep{};
+
     /* Closed-loop L1/R1 tab stepper for Assembly Data (Ac45DesignDialog, vt=0x01B1AA98)
      * USER 01..USER 04 / TRADE / ALL tabs. */
     struct Ac45TabNav {
@@ -2958,6 +2973,25 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
             int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
             read_live_list_pos(clicked_obj_va, clicked_list_kind,
                                &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
+            /* If an earlier unchecked GridCtrlEx pre-step never received its D-Pad tick,
+             * C++ cur_r holds pre_r while Lua CurSelPartsIndex still holds orig_r. Restore
+             * orig_r before checking cur_r == clicked_row so LMB never confirms the wrong item! */
+            {
+                UiMouseState::PrestepGuard ps{};
+                {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    ps = g_ui_mouse.prestep;
+                }
+                if (ps.active && ps.obj_va == clicked_obj_va &&
+                    cur_c == ps.pre_col && cur_r == ps.pre_row) {
+                    call_guest_list_set_cur_unchecked(ctx, ps.dlg_va, ps.obj_va, ps.kind,
+                                                      ps.orig_col, ps.orig_row);
+                    cur_c = ps.orig_col;
+                    cur_r = ps.orig_row;
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
+                }
+            }
             int32_t anchor_c = disp_c;
             int32_t anchor_r = disp_r;
             has_active_view_lock(clicked_obj_va, &anchor_c, &anchor_r);
@@ -2976,6 +3010,8 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
             } else {
                 int pre_c = cur_c, pre_r = cur_r;
                 if (!list_allows_direct_set_cur(clicked_dlg_va, clicked_obj_va)) {
+                    const int32_t orig_c = cur_c;
+                    const int32_t orig_r = cur_r;
                     if (compute_list_prestep_pos(cur_c, cur_r, clicked_col, clicked_row,
                                                  tot_c, target.circular_x, tot_r, target.circular_y,
                                                  &pre_c, &pre_r) &&
@@ -2983,6 +3019,9 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                                                           clicked_list_kind, pre_c, pre_r)) {
                         cur_c = pre_c;
                         cur_r = pre_r;
+                        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                        g_ui_mouse.prestep = { true, clicked_dlg_va, clicked_obj_va, clicked_list_kind,
+                                               orig_c, orig_r, pre_c, pre_r };
                     }
                     {
                         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
@@ -3065,16 +3104,34 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
                 read_live_list_pos(target.obj_va, target.list_kind,
                                    &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
+                /* If a prior unchecked hover pre-step hasn't landed its D-Pad tick yet,
+                 * treat orig_c/orig_r as the true Lua-synced cursor so hovering onto pre_r
+                 * or back onto orig_r never strands C++ out of sync with Lua! */
+                int32_t synced_c = cur_c;
+                int32_t synced_r = cur_r;
+                bool had_unsynced_prestep = false;
+                UiMouseState::PrestepGuard ps_hover{};
+                {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    ps_hover = g_ui_mouse.prestep;
+                }
+                if (ps_hover.active && ps_hover.obj_va == target.obj_va &&
+                    cur_c == ps_hover.pre_col && cur_r == ps_hover.pre_row) {
+                    synced_c = ps_hover.orig_col;
+                    synced_r = ps_hover.orig_row;
+                    had_unsynced_prestep = true;
+                }
                 int32_t anchor_c = disp_c;
                 int32_t anchor_r = disp_r;
                 has_active_view_lock(target.obj_va, &anchor_c, &anchor_r);
 
-                if (cur_c != target.cell_col || cur_r != target.cell_row) {
+                if (synced_c != target.cell_col || synced_r != target.cell_row) {
                     if (!target.list_scrolling &&
                         call_guest_list_set_cur(ctx, target_dlg, target.obj_va,
                                                 target.list_kind, target.cell_col, target.cell_row)) {
                         {
                             std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                            g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
                             set_view_lock_locked(target_dlg, target.obj_va, target.list_kind,
                                                  anchor_c, anchor_r,
                                                  target.cell_col, target.cell_row,
@@ -3086,14 +3143,25 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                                (!list_allows_direct_set_cur(target_dlg, target.obj_va) ||
                                 should_hover_select_list_cell(target.shifts_view, target.list_scrolling))) {
                         if (!list_allows_direct_set_cur(target_dlg, target.obj_va)) {
-                            int pre_c = cur_c, pre_r = cur_r;
-                            if (compute_list_prestep_pos(cur_c, cur_r, target.cell_col, target.cell_row,
+                            int pre_c = synced_c, pre_r = synced_r;
+                            if (compute_list_prestep_pos(synced_c, synced_r, target.cell_col, target.cell_row,
                                                          tot_c, target.circular_x, tot_r, target.circular_y,
                                                          &pre_c, &pre_r) &&
                                 call_guest_list_set_cur_unchecked(ctx, target_dlg, target.obj_va,
                                                                   target.list_kind, pre_c, pre_r)) {
                                 cur_c = pre_c;
                                 cur_r = pre_r;
+                                std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                                g_ui_mouse.prestep = { true, target_dlg, target.obj_va, target.list_kind,
+                                                       synced_c, synced_r, pre_c, pre_r };
+                            } else if (had_unsynced_prestep) {
+                                /* Target is 1 step away from synced_r: restore synced_r so 1 D-Pad step lands on target. */
+                                call_guest_list_set_cur_unchecked(ctx, target_dlg, target.obj_va,
+                                                                  target.list_kind, synced_c, synced_r);
+                                cur_c = synced_c;
+                                cur_r = synced_r;
+                                std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                                g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
                             }
                             {
                                 std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
@@ -3228,6 +3296,29 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 }
                 wheel_consumed   = true;
                 cancel_hover_nav = true;
+            }
+        }
+    }
+
+    /* If hover nav is being cancelled (leaving list, hovering another widget, wheel scroll,
+     * or RMB back) while an unchecked GridCtrlEx pre-step never received its D-Pad tick,
+     * restore C++ cursor to orig_col/orig_row so C++ and Lua CurSelPartsIndex stay in sync. */
+    if ((cancel_hover_nav || did_rclick || wheel_consumed) && !start_nav) {
+        UiMouseState::PrestepGuard ps_restore{};
+        {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            if (g_ui_mouse.prestep.active &&
+                !(g_ui_mouse.nav.active && g_ui_mouse.nav.then_cross)) {
+                ps_restore = g_ui_mouse.prestep;
+                g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
+            }
+        }
+        if (ps_restore.active && valid_guest_ptr(ps_restore.obj_va)) {
+            int32_t lc = 0, lr = 0, tc = 1, tr = 1, dc = 0, dr = 0;
+            read_live_list_pos(ps_restore.obj_va, ps_restore.kind, &lc, &lr, &tc, &tr, &dc, &dr);
+            if (lc == ps_restore.pre_col && lr == ps_restore.pre_row) {
+                call_guest_list_set_cur_unchecked(ctx, ps_restore.dlg_va, ps_restore.obj_va,
+                                                  ps_restore.kind, ps_restore.orig_col, ps_restore.orig_row);
             }
         }
     }
@@ -3369,6 +3460,9 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                     const uint32_t c_dlg  = g_ui_mouse.nav.focus_dlg_va;
                     const uint32_t c_obj  = g_ui_mouse.nav.obj_va;
                     g_ui_mouse.nav = UiMouseState::LuaListNav{};
+                    if (g_ui_mouse.prestep.active && g_ui_mouse.prestep.obj_va == c_obj) {
+                        g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
+                    }
                     if (fire_cross) {
                         const uint32_t c_dlg_vt = valid_guest_ptr(c_dlg) ? vm_read32(c_dlg) : 0u;
                         g_ui_mouse.confirm_active = true;

@@ -562,17 +562,25 @@ void sync_runtime_patches_for_fps(bool compensate_active, float live_dt)
 {
     if (!vm_base) return;
     std::lock_guard<std::mutex> lk(g_patch_mtx);
+    /* Revalidate live 60-FPS / native-mode state INSIDE g_patch_mtx so a
+     * flip thread that snapshotted en60=true before a menu mode transition or
+     * live 30 FPS toggle can never overwrite restored 30 FPS literals. */
+    const bool effective_comp = compensate_active &&
+                                g_60fps_active.load(std::memory_order_acquire) &&
+                                (g_last_native_mode.load(std::memory_order_acquire) == 2);
     static bool  s_last_comp = false;
     static float s_last_dt   = 0.0f;
     static bool  s_have_sync = false;
     const float  eff_dt      = std::clamp(std::isfinite(live_dt) && live_dt > 0.0f ? live_dt : (1.0f / 30.0f),
                                           FpsDtEstimator::kMinDt, 1.0f / 30.0f);
-    if (s_have_sync && s_last_comp == compensate_active &&
-        (!compensate_active || std::fabs(eff_dt - s_last_dt) < 0.0005f)) {
+    const bool crossed_30 = s_have_sync &&
+                            ((eff_dt >= kDt30Threshold) != (s_last_dt >= kDt30Threshold));
+    if (s_have_sync && s_last_comp == effective_comp && !crossed_30 &&
+        (!effective_comp || std::fabs(eff_dt - s_last_dt) < 0.0005f)) {
         return;
     }
     s_have_sync = true;
-    s_last_comp = compensate_active;
+    s_last_comp = effective_comp;
     s_last_dt   = eff_dt;
     for (auto& lp : g_literal_patches) {
         const uint32_t cur = vm_read32(lp.ea);
@@ -583,7 +591,7 @@ void sync_runtime_patches_for_fps(bool compensate_active, float live_dt)
         } else if (cur != lp.last_bits && cur != lp.bits_30) {
             continue;
         }
-        const uint32_t want = compute_literal_patch_bits(lp, compensate_active, eff_dt);
+        const uint32_t want = compute_literal_patch_bits(lp, effective_comp, eff_dt);
         if (cur != want) {
             vm_write32(lp.ea, want);
             lp.last_bits = want;
@@ -591,7 +599,7 @@ void sync_runtime_patches_for_fps(bool compensate_active, float live_dt)
                 float wf = 0.0f;
                 std::memcpy(&wf, &want, sizeof(wf));
                 std::fprintf(stderr, "[acv-fps] patch %-18s @0x%08X: 0x%08X -> 0x%08X (%.6f, comp=%d dt=%.4f)\n",
-                             lp.name, lp.ea, cur, want, wf, compensate_active ? 1 : 0, eff_dt);
+                             lp.name, lp.ea, cur, want, wf, effective_comp ? 1 : 0, eff_dt);
             }
         }
     }
@@ -652,6 +660,9 @@ void handle_set_flip_mode(ppu_context* ctx, FpsControllerTracker& tracker, const
     const int32_t  eff    = tracker.on_set_flip_mode(obj_va, req, en60);
 
     g_last_native_mode.store(req, std::memory_order_release);
+    if (req != 2) {
+        sync_runtime_patches_for_fps(false, 1.0f / 30.0f);
+    }
 
     if (fps_trace_enabled()) {
         std::printf("[ACV-FPS] %s::SetFlipMode(obj=0x%08X) req=%d -> eff=%d (fps60=%d)\n",
@@ -676,8 +687,7 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
     g_live_frame_dt.store(live_dt, std::memory_order_release);
     if (valid_guest_ptr(obj_va)) {
         cur_iv = vm_read32(obj_va + interval_off);
-        const bool en60 = !g_fps_online_locked.load(std::memory_order_acquire) &&
-                          g_60fps_active.load(std::memory_order_acquire);
+        const bool en60 = g_60fps_active.load(std::memory_order_acquire);
         g_flip_gen.fetch_add(1ull, std::memory_order_relaxed);
         const uint32_t want_iv = tracker.on_flip(obj_va, cur_iv, en60, &native_mode);
         g_last_native_mode.store(native_mode, std::memory_order_release);
@@ -853,8 +863,13 @@ void hook_ow_param_rate_getter(ppu_context* ctx)
 void hook_ac_behavior_timer_set(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t arg_va  = static_cast<uint32_t>(ctx->gpr[4]);
+    /* func_00B7C194 writes +0xDC4 = 3 ONLY when *r4 != 0 (otherwise returns early).
+     * Capture *r4 before the call so a zero-input early return never re-extends an
+     * existing countdown that happened to tick down to 3. */
+    const uint32_t in_val = (vm_base && valid_guest_ptr(arg_va)) ? vm_read32(arg_va) : 0u;
     func_00B7C194(ctx);
-    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) &&
+    if (in_val != 0u && fps_is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) &&
         vm_read32(this_va + 0xDC4u) == 3u) {
         vm_write32(this_va + 0xDC4u, fps_scale_frame_count(3u, get_live_frame_dt(), true));
     }
@@ -1198,9 +1213,6 @@ FpsTelemetry fps_get_telemetry()
 
 void fps_set_60fps(bool enabled)
 {
-    if (g_fps_online_locked.load(std::memory_order_acquire)) {
-        enabled = false;
-    }
     const bool prev = g_60fps_active.exchange(enabled, std::memory_order_acq_rel);
     if (prev != enabled) {
         const float snap_dt = enabled ? (1.0f / 60.0f) : (1.0f / 30.0f);
@@ -1225,24 +1237,9 @@ void fps_set_60fps(bool enabled)
 
 void fps_set_online_locked(bool locked)
 {
+    /* Tracks competitive online session state for DevTools gating without
+     * clamping 60+ FPS (dynamic-dt physics parity keeps online framerate fair). */
     g_fps_online_locked.store(locked, std::memory_order_release);
-    if (locked) {
-        g_60fps_active.store(false, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(g_dt_est_mtx);
-            g_dt_estimator.snap(1.0f / 30.0f);
-        }
-        g_live_frame_dt.store(1.0f / 30.0f, std::memory_order_release);
-        sync_runtime_patches_for_fps(false, 1.0f / 30.0f);
-        {
-            std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
-            g_damage_delay_tracker.reset();
-        }
-        {
-            std::lock_guard<std::mutex> lk(g_ow_charge_mtx);
-            g_ow_charge_tracker.reset();
-        }
-    }
 }
 
 bool fps_is_online_locked()
@@ -1252,7 +1249,6 @@ bool fps_is_online_locked()
 
 bool fps_is_60fps_active()
 {
-    if (g_fps_online_locked.load(std::memory_order_acquire)) return false;
     return g_60fps_active.load(std::memory_order_acquire);
 }
 

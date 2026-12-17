@@ -1137,6 +1137,19 @@ static void test_np_matching2_conquest_wire_fields(void)
     s_mock_has_room_opts = 0;
     assert(sceNpMatching2JoinRoom(ctx, jreq, 0u, tid_ea) == CELL_OK);
     assert(s_mock_has_room_opts == 1 && s_mock_room_opts.team_id == 3u && s_mock_room_opts.has_join_group_label == 1);
+    /* Deliver a truncated PSNR_ROOM_JOINED reply (OV-16a): must fail cleanly without OOB reads or leaking op. */
+    {
+        u8 bad_rj[24];
+        memset(bad_rj, 0, sizeof(bad_rj));
+        u8* bw = bad_rj;
+        bw = psnr_put64(bw, 888ull);
+        bw = psnr_put16(bw, 1u); bw = psnr_put16(bw, 1u);
+        *bw++ = 10u; bw = psnr_put32(bw, 0u);
+        bw = psnr_put16(bw, 0xFFFFu); /* claims 65535 bytes of ext attrs past end */
+        s_cb_opd = 0;
+        deliver_reply(PSNR_ROOM_JOINED, bad_rj, (u32)(bw - bad_rj));
+        assert(s_cb_opd == 0x01C05555u && (s32)s_cb_args[4] < 0);
+    }
 
     /* 3. SearchRoom forwards range/flags/intFilter/binFilter/attrId AND RPCN page 2 isn't double-skipped */
     s_mock_rpcn_ticket_mode = 1;
@@ -1193,8 +1206,9 @@ static void test_np_matching2_conquest_wire_fields(void)
     assert(sceNpMatching2GetEventData(ctx, (u32)s_cb_args[3], out_ea, 4096u) > 0);
     assert(vm_read32(out_ea + 0) == 21u && vm_read32(out_ea + 4) == 25u && vm_read32(out_ea + 8) == 1u);
 
-    /* 4. PSNR_MEMBER_DATA push delivers ROOM_EV_UpdatedRoomMemberDataInternal (0x1107) */
-    u8 mp[64];
+    /* 4. PSNR_MEMBER_DATA push delivers ROOM_EV_UpdatedRoomMemberDataInternal (0x1107)
+     * with >= 2 binary attributes using exact 24-byte SceNpMatching2RoomMemberBinAttrInternal stride! */
+    u8 mp[96];
     w = mp;
     w = psnr_put64(w, 888ull);
     w = psnr_put16(w, 1u); /* member_id */
@@ -1203,9 +1217,10 @@ static void test_np_matching2_conquest_wire_fields(void)
     *w++ = 2u;             /* new group_id */
     w = psnr_put32(w, 0x00000020u);
     w = psnr_put32(w, 0x00000010u);
-    /* bin attr 0x59 = "AB" (7B) */
-    w = psnr_put16(w, 7u);
+    /* bin attr 0x59 = "AB" (7B) + bin attr 0x5A = "XYZ" (8B) = 15B */
+    w = psnr_put16(w, 15u);
     w = psnr_put16(w, 0x59u); *w++ = 1u; w = psnr_put16(w, 2u); memcpy(w, "AB", 2); w += 2;
+    w = psnr_put16(w, 0x5Au); *w++ = 1u; w = psnr_put16(w, 3u); memcpy(w, "XYZ", 3); w += 3;
     s_cb_opd = 0;
     psnr_msg pmsg = { PSNR_MEMBER_DATA, 0u, mp, (u32)(w - mp) };
     s_mock_push_fn(&pmsg);
@@ -1213,9 +1228,18 @@ static void test_np_matching2_conquest_wire_fields(void)
     assert(sceNpMatching2GetEventData(ctx, (u32)s_cb_args[3], out_ea, 4096u) > 0);
     u32 new_m = vm_read32(out_ea + 0);
     u32 new_tid_ptr = vm_read32(out_ea + 12);
+    u32 bin_ptr_tbl = vm_read32(out_ea + 16);
     assert(new_m != 0u && vm_read8(new_m + 58) == 4u);
     assert(new_tid_ptr != 0u && vm_read8(new_tid_ptr) == 4u);
-    assert(vm_read32(out_ea + 20) == 1u); /* 1 updated bin attr */
+    assert(vm_read32(out_ea + 20) == 2u); /* 2 updated bin attrs */
+    assert(bin_ptr_tbl != 0u);
+    u32 b0 = vm_read32(bin_ptr_tbl + 0);
+    u32 b1 = vm_read32(bin_ptr_tbl + 4);
+    assert(b0 != 0u && b1 == b0 + 24u); /* 24-byte SceNpMatching2RoomMemberBinAttrInternal stride */
+    assert(vm_read16(b0 + 8) == 0x59u && vm_read32(b0 + 16) == 2u);
+    assert(memcmp(vm_base + vm_read32(b0 + 12), "AB", 2) == 0);
+    assert(vm_read16(b1 + 8) == 0x5Au && vm_read32(b1 + 16) == 3u);
+    assert(memcmp(vm_base + vm_read32(b1 + 12), "XYZ", 3) == 0);
 
     assert(sceNpMatching2Term2() == CELL_OK);
     assert(sceNpTerm() == CELL_OK);

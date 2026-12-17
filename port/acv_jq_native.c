@@ -227,38 +227,61 @@ static uint8_t         s_holding[JQN_MAX_THREADS];
  * and every wait has a bounded timeout as a safety net. */
 #define JQN_ALLOC_BUCKETS 8u
 static jqn_mutex_t     s_wmu = JQN_MUTEX_INIT;
+#ifdef _WIN32
 static jqn_cond_t      s_wcv = JQN_COND_INIT;
-static jqn_mutex_t     s_amu[JQN_ALLOC_BUCKETS] = {
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
-};
 static jqn_cond_t      s_acv[JQN_ALLOC_BUCKETS] = {
     JQN_COND_INIT, JQN_COND_INIT,
     JQN_COND_INIT, JQN_COND_INIT,
     JQN_COND_INIT, JQN_COND_INIT,
     JQN_COND_INIT, JQN_COND_INIT,
 };
-#ifndef _WIN32
+#else
+/* Initialized exactly once in jqn_init_conds() before worker start (avoids POSIX
+ * double-init UB from calling pthread_cond_init on PTHREAD_COND_INITIALIZER). */
+static jqn_cond_t      s_wcv;
+static jqn_cond_t      s_acv[JQN_ALLOC_BUCKETS];
 static int             s_cond_mono;
+static int             s_conds_inited;
 #endif
+static jqn_mutex_t     s_amu[JQN_ALLOC_BUCKETS] = {
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
+    JQN_MUTEX_INIT, JQN_MUTEX_INIT,
+};
 static int             s_wwaiters;
 static int             s_awaiters[JQN_ALLOC_BUCKETS];
 static void jqn_init_conds(void)
 {
 #ifndef _WIN32
+    if (s_conds_inited) return;
+    int mono_ok = 0;
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) == 0) {
         if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
             pthread_cond_init(&s_wcv, &attr) == 0) {
-            int ok = 1;
-            for (unsigned i = 0; i < JQN_ALLOC_BUCKETS; i++)
-                if (pthread_cond_init(&s_acv[i], &attr) != 0) ok = 0;
-            if (ok) s_cond_mono = 1;
+            unsigned built = 0;
+            for (; built < JQN_ALLOC_BUCKETS; built++) {
+                if (pthread_cond_init(&s_acv[built], &attr) != 0) break;
+            }
+            if (built == JQN_ALLOC_BUCKETS) {
+                mono_ok = 1;
+            } else {
+                for (unsigned j = 0; j < built; j++) pthread_cond_destroy(&s_acv[j]);
+                pthread_cond_destroy(&s_wcv);
+            }
         }
         pthread_condattr_destroy(&attr);
     }
+    if (mono_ok) {
+        s_cond_mono = 1;
+    } else {
+        s_cond_mono = 0;
+        pthread_cond_init(&s_wcv, NULL);
+        for (unsigned i = 0; i < JQN_ALLOC_BUCKETS; i++)
+            pthread_cond_init(&s_acv[i], NULL);
+    }
+    s_conds_inited = 1;
 #endif
 }
 /* Wait policy for feeder and alloc-gate waits:

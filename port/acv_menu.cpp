@@ -409,6 +409,7 @@ struct MenuState {
     bool                hub_boot_completed = false;
     bool                game_files_ready = true;
     bool                game_files_probed = false;
+    bool                setup_build_started_in_session = false;
     bool                setup_rebuilt_module = false;
     std::string         resolved_eboot_path;
     std::unique_ptr<acv::setup::SetupApp> setup_app;
@@ -646,9 +647,22 @@ void parse_paths_env_file(const std::filesystem::path& env_path,
         if (eq == std::string::npos || eq == p) continue;
         std::string key = line.substr(p, eq - p);
         std::string val = line.substr(eq + 1);
-        if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
-                                (val.front() == '\'' && val.back() == '\''))) {
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
             val = val.substr(1, val.size() - 2);
+        } else if (val.size() >= 2 && val.front() == '\'' && val.back() == '\'') {
+            val = val.substr(1, val.size() - 2);
+            /* Unescape POSIX shell single-quote apostrophe sequences ('"'"' and '\''). */
+            auto replace_all = [&](const char* from, const char* to) {
+                const size_t flen = std::strlen(from);
+                const size_t tlen = std::strlen(to);
+                size_t pos = 0;
+                while ((pos = val.find(from, pos)) != std::string::npos) {
+                    val.replace(pos, flen, to, tlen);
+                    pos += tlen;
+                }
+            };
+            replace_all("'\"'\"'", "'");
+            replace_all("'\\''", "'");
         }
         if (!val.empty()) kv[key] = val;
     }
@@ -770,6 +784,17 @@ void apply_resolved_game_env(const ResolvedGameFiles& r)
         const char* cur = std::getenv(k);
         if (!cur || !*cur) ps3_setenv(k, v);
     };
+    if (!r.gamedata_dir.empty()) {
+        std::map<std::string, std::string> env_kv;
+        parse_paths_env_file(acv::setup::u8_path(r.gamedata_dir) / "acv_paths.env", env_kv);
+        const char* cur_rif = std::getenv("PS3_RIF_KEY");
+        if ((!cur_rif || !*cur_rif)) {
+            auto it_rif = env_kv.find("PS3_RIF_KEY");
+            if (it_rif != env_kv.end() && it_rif->second.size() == 32u) {
+                ps3_setenv("PS3_RIF_KEY", it_rif->second.c_str());
+            }
+        }
+    }
     set_default_env("PS3_TITLE", "OveredV - Armored Core V");
     set_default_env("SPU_INTERP_UNLIFTED", "1");
     set_default_env("YDKJ_NO_REENTRY_ISO", "1");
@@ -860,8 +885,8 @@ void ensure_setup_app_initialized_locked()
             if (fs::is_directory(prp, ec)) app.ps3recomp_dir = acv::setup::path_u8(prp);
         }
         acv::setup::cleanup_aborted_iso_extracts(app.data_dir);
+        refresh_setup_rpcs3_saves_locked();
     }
-    refresh_setup_rpcs3_saves_locked();
     if (!g_menu.setup_app->worker_running.load()) {
         bool need_scan = false;
         {
@@ -878,6 +903,7 @@ void ensure_setup_app_initialized_locked()
 void open_inline_setup_locked()
 {
     ensure_setup_app_initialized_locked();
+    refresh_setup_rpcs3_saves_locked();
     if (g_menu.preboot_screen == PrebootScreen::GameHub || g_menu.preboot_screen == PrebootScreen::PlaySelect) {
         g_menu.preboot_prev_screen = g_menu.preboot_screen;
     }
@@ -2879,6 +2905,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     }
     case ACT_SETUP_RESCAN:
         ensure_setup_app_initialized_locked();
+        refresh_setup_rpcs3_saves_locked();
         if (g_menu.setup_app && !g_menu.setup_app->worker_running.load()) {
             {
                 std::lock_guard<std::mutex> slk(g_menu.setup_app->mtx);
@@ -2902,6 +2929,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             }
             g_menu.setup_log_scroll = 0;
             g_menu.setup_cancel_until_ms = 0;
+            g_menu.setup_build_started_in_session = true;
             g_menu.setup_app->start_build();
             set_status_locked("Building local Armored Core V game files...");
         }
@@ -3404,15 +3432,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         g_menu.cfg.fps_60 = !g_menu.cfg.fps_60;
         apply_live_settings_locked();
         save_config_locked();
-        if (acv::is_competitive_online(g_menu.cfg)) {
-            set_status_locked(g_menu.cfg.fps_60
-                ? "Offline Frame Rate saved (60 FPS) - hard-locked to 30 FPS Online for parity"
-                : "Frame Rate: 30 FPS (Native PS3 cadence)");
-        } else {
-            set_status_locked(g_menu.cfg.fps_60
-                ? "Frame Rate: 60 FPS (applied live)"
-                : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
-        }
+        set_status_locked(g_menu.cfg.fps_60
+            ? "Frame Rate: 60 FPS (physics-adjusted, applied live)"
+            : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
         break;
     case ACT_TOGGLE_BORDERLESS:
         acv::config_set_window_mode(g_menu.cfg, rsx_d3d12_borderless() == 0 ? 1 : 0);
@@ -5838,7 +5860,6 @@ float aniso_gauge_frac(int aniso)
 
 const char* fps_mode_label(const acv::LauncherConfig& cfg)
 {
-    if (acv::is_competitive_online(cfg)) return "30 FPS (Online Lock)";
     return acv::effective_60fps(cfg) ? "60 FPS" : "30 FPS (Native)";
 }
 
@@ -7448,9 +7469,14 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
         err_detail = g_menu.setup_app->error_detail;
         log_snap.assign(g_menu.setup_app->logs.begin(), g_menu.setup_app->logs.end());
     }
-    if (vm == acv::setup::ViewMode::Done && !g_menu.game_files_ready) {
+    if (vm == acv::setup::ViewMode::Done &&
+        (!g_menu.game_files_ready || g_menu.setup_build_started_in_session)) {
+        const bool built_in_session = g_menu.setup_build_started_in_session;
+        g_menu.setup_build_started_in_session = false;
         probe_game_files_locked();
-        if (!g_menu.hub_deferred_mode) g_menu.setup_rebuilt_module = true;
+        if (built_in_session && !g_menu.hub_deferred_mode) {
+            g_menu.setup_rebuilt_module = true;
+        }
     }
     const bool built_ready = g_menu.game_files_ready || sc.already_built || vm == acv::setup::ViewMode::Done;
 
@@ -10864,8 +10890,12 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
     rsx_d3d12_overlay_repaint(0);
 
     if (quit) {
+        std::printf("[ACV-Menu] Quit selected in deferred Hub -- exiting\n");
+        std::fflush(stdout);
+        std::fflush(stderr);
+        rsx_d3d12_set_overlay(nullptr);
         acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
-        return -1;
+        std::_Exit(0);
     }
     if (elf_out && elf_cap > 0) {
         std::snprintf(elf_out, elf_cap, "%s", gf.eboot.c_str());
@@ -10975,16 +11005,34 @@ extern "C" void acv_launcher_prework(void)
             }
         }
         if (!acv::should_skip_boot_menu(g_menu.cfg)) return false;
-        // Never silently bypass World Mode 1-save-per-account guards when skipping the launcher.
-        const auto guard = acv::evaluate_world_save_launch_guard(g_menu.cfg);
-        if (guard.kind != acv::WorldSaveGuardKind::Allow) {
-            if (!(one_shot_world_ok && guard.kind == acv::WorldSaveGuardKind::NewMachineServerOverwrite)) {
+        // Route Skip-Launcher through the authoritative resolve_launch_plan() state machine
+        // so Independent / Free Battle can never silently launch onto a [WORLD] save slot
+        // and World Mode never bypasses 1-save-per-account guards.
+        const auto ep = acv::active_server_endpoint(g_menu.cfg);
+        acv::LaunchIntent skip_intent = acv::LaunchIntent::Independent;
+        int skip_indep_choice = 0;
+        if (ep.mode == acv::NetMode::Overed) {
+            skip_intent = g_menu.cfg.world_mode ? acv::LaunchIntent::WorldMode
+                                                : acv::LaunchIntent::FreeBattleOvered;
+        } else if (ep.mode == acv::NetMode::Offline) {
+            skip_indep_choice = 1;
+        } else if (ep.mode == acv::NetMode::Custom) {
+            skip_indep_choice = 2;
+        }
+        const auto plan = acv::resolve_launch_plan(
+            skip_intent, g_menu.cfg, skip_indep_choice, g_menu.cfg.active_profile,
+            false, false, false);
+        if (!plan.ready || plan.needs_auth) {
+            return false;
+        }
+        if (plan.needs_world_guard) {
+            if (!(one_shot_world_ok && plan.world_guard.kind == acv::WorldSaveGuardKind::NewMachineServerOverwrite)) {
                 return false;
             }
         }
-        // S6: Even when the guard allows launch, never silently bind the un-isolated "default"
-        // profile to World Mode when skipping the launcher — isolate into a dedicated World slot first.
-        if (g_menu.cfg.world_mode) {
+        if (plan.world_mode) {
+            // S6: Never silently bind the un-isolated "default" profile to World Mode when
+            // skipping the launcher — isolate into a dedicated World slot first.
             const std::string acct = acv::active_world_account(g_menu.cfg);
             const std::string host = acv::active_world_host(g_menu.cfg);
             if (!acct.empty() && !host.empty()) {
@@ -11001,6 +11049,19 @@ extern "C" void acv_launcher_prework(void)
                     }
                     acv::config_save(g_menu.cfg);
                 }
+            }
+        } else {
+            // Non-World launch (Free Battle / Independent): refuse to boot onto a [WORLD] slot.
+            if (plan.will_create_slot || plan.profile_id.empty()) {
+                return false;
+            }
+            const auto* target_prof = acv::find_profile_by_id(g_menu.cfg, plan.profile_id);
+            if (!target_prof || target_prof->world_synced) {
+                return false;
+            }
+            if (g_menu.cfg.active_profile != plan.profile_id) {
+                g_menu.cfg.active_profile = plan.profile_id;
+                acv::config_save(g_menu.cfg);
             }
         }
         return true;
