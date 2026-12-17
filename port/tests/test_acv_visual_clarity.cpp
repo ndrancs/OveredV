@@ -161,6 +161,69 @@ void test_boost_distortion_rules()
     assert(!acv::visual_clarity_apply_draw(cfg, ctx, ufpk, 1));
     assert(approx(ufpk[0], 1.0f) && approx(ufpk[3], 4.0f));
 
+    /* Getting-hit LineNoisePS damage distortion pass (0x05006a89be8e200f). */
+    {
+        acv::ClarityDrawContext lctx;
+        lctx.fp_hash64 = 0x05006a89be8e200full;
+        lctx.rt_w = 1280;
+        lctx.rt_h = 720;
+        lctx.blend = 0;
+
+        float lfpk[8 * 4] = {};
+        static constexpr int kShiftSlots[] = { 0, 1, 2, 4 };
+        for (int s : kShiftSlots) {
+            lfpk[s * 4 + 0] = 0.003125f;
+            lfpk[s * 4 + 2] = -0.00390625f;
+            lfpk[s * 4 + 3] = 0.14f;
+        }
+        lfpk[5 * 4 + 0] = 1.0f;
+        lfpk[6 * 4 + 0] = -0.5f;
+        lfpk[7 * 4 + 0] = 0.5f;
+
+        acv::ClaritySettings lcfg{ acv::ScanTintMode::Vanilla, acv::ScreenDistortionMode::Vanilla };
+        assert(!acv::visual_clarity_apply_draw(lcfg, lctx, lfpk, 8));
+        assert(approx(lfpk[0 * 4 + 0], 0.003125f));
+        assert(approx(lfpk[7 * 4 + 0], 0.5f));
+
+        lcfg.distortion = acv::ScreenDistortionMode::Reduced;
+        assert(acv::visual_clarity_apply_draw(lcfg, lctx, lfpk, 8));
+        assert(approx(lfpk[0 * 4 + 0], 0.35f * 0.003125f));
+        assert(approx(lfpk[2 * 4 + 3], 0.35f * 0.14f));
+        assert(approx(lfpk[4 * 4 + 2], 0.35f * -0.00390625f));
+        assert(approx(lfpk[5 * 4 + 0], 1.0f));   /* literal preserved */
+        assert(approx(lfpk[6 * 4 + 0], -0.5f));  /* literal preserved */
+        assert(approx(lfpk[7 * 4 + 0], 0.35f * 0.5f));
+
+        lcfg.distortion = acv::ScreenDistortionMode::Off;
+        assert(acv::visual_clarity_apply_draw(lcfg, lctx, lfpk, 8));
+        assert(approx(lfpk[0 * 4 + 0], 0.0f));
+        assert(approx(lfpk[2 * 4 + 3], 0.0f));
+        assert(approx(lfpk[4 * 4 + 2], 0.0f));
+        assert(approx(lfpk[5 * 4 + 0], 1.0f));
+        assert(approx(lfpk[6 * 4 + 0], -0.5f));
+        assert(approx(lfpk[7 * 4 + 0], 0.0f));
+
+        /* MakeLineNoisePS 64x72 line-tear pass (0xa46bf09fbdc2f91a). */
+        acv::ClarityDrawContext mctx;
+        mctx.fp_hash64 = 0xa46bf09fbdc2f91aull;
+        mctx.rt_w = 64;
+        mctx.rt_h = 72;
+        mctx.blend = 0;
+        mctx.draw_slot = 0;
+        lcfg.distortion = acv::ScreenDistortionMode::Vanilla;
+        assert(!acv::visual_clarity_should_clip_damage_line(lcfg, mctx));
+        lcfg.distortion = acv::ScreenDistortionMode::Off;
+        assert(acv::visual_clarity_should_clip_damage_line(lcfg, mctx));
+        lcfg.distortion = acv::ScreenDistortionMode::Reduced;
+        assert(!acv::visual_clarity_should_clip_damage_line(lcfg, mctx)); /* slot 0 kept */
+        mctx.draw_slot = 1;
+        assert(acv::visual_clarity_should_clip_damage_line(lcfg, mctx));  /* slot 1 clipped */
+        mctx.draw_slot = 2;
+        assert(acv::visual_clarity_should_clip_damage_line(lcfg, mctx));  /* slot 2 clipped */
+        mctx.draw_slot = 3;
+        assert(!acv::visual_clarity_should_clip_damage_line(lcfg, mctx)); /* slot 3 kept */
+    }
+
     std::printf("  [PASS] test_boost_distortion_rules\n");
 }
 

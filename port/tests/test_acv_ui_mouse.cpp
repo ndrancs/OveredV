@@ -763,6 +763,70 @@ void test_short_key_guide_slots_and_mapping()
     std::printf("  [PASS] test_short_key_guide_slots_and_mapping\n");
 }
 
+void test_shop_prestep_and_team_chat_pad_bits()
+{
+    int pc = -1, pr = -1;
+
+    /* Already at target or 1 step away -> returns false (no pre-jump needed). */
+    assert(!acv::compute_list_prestep_pos(0, 3, 0, 3, 1, false, 10, false, &pc, &pr));
+    assert(!acv::compute_list_prestep_pos(0, 3, 0, 4, 1, false, 10, false, &pc, &pr));
+    assert(!acv::compute_list_prestep_pos(0, 3, 0, 2, 1, false, 10, false, &pc, &pr));
+    assert(!acv::compute_list_prestep_pos(0, 0, 0, 9, 1, false, 10, true,  &pc, &pr)); /* circular 1 step up */
+
+    /* Clamped vertical multi-row jump (Shop PartsList: 0 -> 5 lands at pre=4 -> 1 Down step). */
+    assert(acv::compute_list_prestep_pos(0, 0, 0, 5, 1, false, 10, false, &pc, &pr));
+    assert(pc == 0 && pr == 4);
+    assert(acv::choose_list_step_pad_bit(pc, pr, 0, 5, 1, false, 10, false) == 0x0040u); /* Down */
+
+    /* Clamped vertical jump upward (7 -> 2 lands at pre=3 -> 1 Up step). */
+    assert(acv::compute_list_prestep_pos(0, 7, 0, 2, 1, false, 10, false, &pc, &pr));
+    assert(pc == 0 && pr == 3);
+    assert(acv::choose_list_step_pad_bit(pc, pr, 0, 2, 1, false, 10, false) == 0x0010u); /* Up */
+
+    /* Circular vertical shortest-path wrap (0 -> 8 in 10 items: Up 2 steps -> pre=9 -> 1 Up step). */
+    assert(acv::compute_list_prestep_pos(0, 0, 0, 8, 1, false, 10, true, &pc, &pr));
+    assert(pc == 0 && pr == 9);
+    assert(acv::choose_list_step_pad_bit(pc, pr, 0, 8, 1, false, 10, true) == 0x0010u); /* Up */
+
+    /* Circular vertical forward wrap (9 -> 2 in 10 items: Down 3 steps -> pre=1 -> 1 Down step). */
+    assert(acv::compute_list_prestep_pos(0, 9, 0, 2, 1, false, 10, true, &pc, &pr));
+    assert(pc == 0 && pr == 1);
+    assert(acv::choose_list_step_pad_bit(pc, pr, 0, 2, 1, false, 10, true) == 0x0040u); /* Down */
+
+    /* 2D grid diagonal jump ((0,0) -> (3,4) -> pre=(3,3) -> 1 Down step). */
+    assert(acv::compute_list_prestep_pos(0, 0, 3, 4, 5, false, 6, false, &pc, &pr));
+    assert(pc == 3 && pr == 3);
+    assert(acv::choose_list_step_pad_bit(pc, pr, 3, 4, 5, false, 6, false) == 0x0040u);
+
+    /* Horizontal-only jump ((0,2) -> (4,2) -> pre=(3,2) -> 1 Right step). */
+    assert(acv::compute_list_prestep_pos(0, 2, 4, 2, 6, false, 4, false, &pc, &pr));
+    assert(pc == 3 && pr == 2);
+    assert(acv::choose_list_step_pad_bit(pc, pr, 4, 2, 6, false, 4, false) == 0x0020u);
+
+    /* Invalid inputs fail cleanly. */
+    assert(!acv::compute_list_prestep_pos(0, 0, 0, 5, 1, false, 10, false, nullptr, &pr));
+    assert(!acv::compute_list_prestep_pos(-1, 0, 0, 5, 1, false, 10, false, &pc, &pr));
+    assert(!acv::compute_list_prestep_pos(0, 0, 0, 10, 1, false, 10, false, &pc, &pr));
+
+    /* Team Chat dialog (vt=0x01B1E248): Right = Transmit, Left = Close; standard dialogs: Cross/Circle. */
+    assert(acv::dialog_confirm_pad_bit(0x01B1E248u) == 0x0020u); /* D-Pad Right */
+    assert(acv::dialog_cancel_pad_bit(0x01B1E248u)  == 0x0080u); /* D-Pad Left */
+    assert(acv::dialog_confirm_pad_bit(0x01B1C8C0u) == 0x4000u); /* Cross */
+    assert(acv::dialog_cancel_pad_bit(0x01B1C8C0u)  == 0x2000u); /* Circle */
+    assert(acv::dialog_confirm_pad_bit(0u)          == 0x4000u);
+    assert(acv::dialog_cancel_pad_bit(0u)           == 0x2000u);
+
+    /* Shop customizable buy dialog (id=1251, rect 347..933, w=586): LR stepper regions. */
+    const float sl = 347.0f, rw = 586.0f;
+    const float lx = sl + rw * 0.56f;
+    const float rx = sl + rw * 0.94f;
+    assert(acv::choose_lr_stepper_pad_bit(lx, lx, rx)         == 0x0080u); /* Left arrow -> Left */
+    assert(acv::choose_lr_stepper_pad_bit(rx, lx, rx)         == 0x0020u); /* Right arrow -> Right */
+    assert(acv::choose_lr_stepper_pad_bit(sl + 40.0f, lx, rx) == 0x0020u); /* Label click -> cycles Right */
+
+    std::printf("  [PASS] test_shop_prestep_and_team_chat_pad_bits\n");
+}
+
 } // namespace
 
 int main()
@@ -779,6 +843,7 @@ int main()
     test_top_bar_back_prompt_rect();
     test_decoration_transforms_and_toolbar();
     test_short_key_guide_slots_and_mapping();
+    test_shop_prestep_and_team_chat_pad_bits();
     std::printf("ALL acv_ui_mouse TESTS PASSED\n");
     return 0;
 }

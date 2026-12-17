@@ -1,0 +1,358 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1110,6 +1110,10 @@
+                                   u32 dst_raw, u32 dx, u32 dy, u32 dst_pitch,
+                                   u32 w, u32 h, u32 ds_dx, u32 dt_dy,
+                                   int dst_local) = NULL;
++/* Notification fired when CPU-side NV3089/NV309E writes pixels into guest
++ * memory, so the GPU backend drops overlapping OffRTs and invalidates cached
++ * VP textures whose sparse checksum might miss a partial sub-rect edit. */
++void (*g_gcm_nv3089_cpu_wrote_hook)(u32 guest_addr, u32 nbytes) = NULL;
+ 
+ static void nv3089_blit(void)
+ {
+@@ -1207,6 +1211,11 @@
+                          srow + (u32)(su >> 20) * 4, 4);
+               }
+           } }
++        if (g_gcm_nv3089_cpu_wrote_hook && dst2 != 0xFFFFFFFFu) {
++            const u64 swz_bytes = (u64)out_w * (u64)out_h * 4ull;
++            if (swz_bytes > 0 && swz_bytes <= 0x10000000ull)
++                g_gcm_nv3089_cpu_wrote_hook(dst2, (u32)swz_bytes);
++        }
+         { static int _n = 0; static int cap = -1;
+           PS3_KNOB(cap, ps3_env_int("NV3089_DBG", 0));
+           if (cap && _n < cap) { _n++;
+@@ -1318,11 +1327,18 @@
+             else               vm_write8(d, vm_read8(s));
+         }
+     }
+-    if (bpp == 4) {
++    {
+         const u32 x0 = out_x > cx0 ? out_x : cx0, y0 = out_y > cy0 ? out_y : cy0;
+         const u32 x1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;
+         const u32 y1 = (out_y + out_h < cy1) ? out_y + out_h : cy1;
+-        nv3089_engine_wrote(dst_pitch, x0, y0, x1, y1);
++        if (bpp == 4)
++            nv3089_engine_wrote(dst_pitch, x0, y0, x1, y1);
++        if (g_gcm_nv3089_cpu_wrote_hook && x1 > x0 && y1 > y0 && dst != 0xFFFFFFFFu) {
++            const u64 start = (u64)dst + (u64)y0 * (u64)dst_pitch + (u64)x0 * (u64)bpp;
++            const u64 end   = (u64)dst + (u64)(y1 - 1u) * (u64)dst_pitch + (u64)x1 * (u64)bpp;
++            if (end > start && end <= 0x100000000ull)
++                g_gcm_nv3089_cpu_wrote_hook((u32)start, (u32)(end - start));
++        }
+     }
+     { static int _n = 0; static int cap = -1;
+       PS3_KNOB(cap, ps3_env_int("NV3089_DBG", 0));
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -426,6 +426,7 @@
+     u32 ov_mips;        /* override mip levels (1..12) */
+     int ov_trilinear;   /* 1 = sample override with trilinear filtering */
+     u64 ov_gen;         /* generation token last uploaded */
++    uint8_t cpu_dirty;  /* 1 = CPU NV3089/NV309E wrote into [off, +csum_bytes) */
+ } VPTexSlot;
+ /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
+  * frame but not for a scene: this title binds ~20 distinct textures per frame,
+@@ -687,7 +688,8 @@
+ static int  rsx_submit_has_zq(void);
+ static void rsx_submit_shutdown(void);
+ static void off_rt_publish(void);
+-static int  off_rt_is_known_raw(u32 raw);
++static int  off_rt_resolve_nv3089_local(u32* io_raw, u32* io_x, u32* io_y,
++                                        u32 pitch, u32 w, u32 h);
+ static void off_rt_defer_release_ex(ID3D12Resource* res, int was_srv);
+ static void off_rt_defer_release(ID3D12Resource* res);
+ static void grave_stamp_pending(u64 fence_val);
+@@ -8940,6 +8942,7 @@
+             { static int nocache = -1;            /* TEX_NOCACHE=1 (live): always re-upload */
+               PS3_KNOB(nocache, ps3_env_int("TEX_NOCACHE", 0));
+               if (nocache) { slot = i; break; } }
++            if (c->cpu_dirty) { slot = i; break; }
+             if (!c->ov_active && c->mips != want_mips) { slot = i; break; }
+             /* Held from an earlier frame: re-upload only if the guest bytes
+              * changed. Most of this scene's textures are static, and converting
+@@ -9240,6 +9243,7 @@
+                     tcj_order_add(slot);
+                     t->csum = csum_ov_before;
+                     t->fsum = fsum_ov_before;
++                    t->cpu_dirty = 0;
+                     return slot;
+                 }
+                 if (ov.release && ov.rgba8) ov.release(ov.release_ctx, ov.rgba8);
+@@ -9712,6 +9716,7 @@
+     tcj_order_add(slot);
+     t->csum = _csum_before;
+     t->fsum = _fsum_before;
++    t->cpu_dirty = 0;
+     #undef TEX_CSUM
+     return slot;
+ }
+@@ -11920,6 +11925,27 @@
+     }
+ }
+ 
++typedef struct { u32 addr, len; } CpuWroteRange;
++#define CPU_WROTE_MAX 64
++static SRWLOCK       s_cpu_wrote_lock = SRWLOCK_INIT;
++static CpuWroteRange s_cpu_wrote[CPU_WROTE_MAX];
++static int           s_cpu_wrote_n = 0;
++static int           s_cpu_wrote_overflow = 0;
++
++static void d3d12_note_nv3089_cpu_wrote(u32 guest_addr, u32 nbytes)
++{
++    if (!guest_addr || !nbytes) return;
++    AcquireSRWLockExclusive(&s_cpu_wrote_lock);
++    if (s_cpu_wrote_n < CPU_WROTE_MAX) {
++        s_cpu_wrote[s_cpu_wrote_n].addr = guest_addr;
++        s_cpu_wrote[s_cpu_wrote_n].len  = nbytes;
++        s_cpu_wrote_n++;
++    } else {
++        s_cpu_wrote_overflow = 1;
++    }
++    ReleaseSRWLockExclusive(&s_cpu_wrote_lock);
++}
++
+ /* Drop offscreen targets whose guest memory the title rewrote after our last
+  * write-back: it streamed a texture or copied an image there. A texture bound
+  * at that offset then reads the guest bytes, and a later draw into it starts
+@@ -11928,10 +11954,68 @@
+ static void off_rt_drop_rewritten(void)
+ {
+     extern uint8_t* vm_base;
++    extern u32 cellGcmResolveLocated(int local, u32 offset);
+     static int en = -1;
+     PS3_KNOB(en, ps3_env_int("RSX_RT_REWRITTEN", 1));
+-    if (!en || !vm_base) return;
+     int dropped = 0;
++    /* Always drain explicit CPU NV3089/NV309E write notifications so partial
++     * sub-rect CPU writes into large atlases (e.g. a 64x64 tile in a 512x512
++     * emblem sheet) cannot hide between sparse 1024-word tex_csum() samples. */
++    CpuWroteRange cw[CPU_WROTE_MAX];
++    int cw_n = 0, cw_ovf = 0;
++    AcquireSRWLockExclusive(&s_cpu_wrote_lock);
++    cw_n = s_cpu_wrote_n;
++    cw_ovf = s_cpu_wrote_overflow;
++    if (cw_n > 0) memcpy(cw, s_cpu_wrote, (size_t)cw_n * sizeof(CpuWroteRange));
++    s_cpu_wrote_n = 0;
++    s_cpu_wrote_overflow = 0;
++    ReleaseSRWLockExclusive(&s_cpu_wrote_lock);
++    if (cw_n > 0 || cw_ovf) {
++        for (int i = 0; i < MAX_OFF_RTS; i++) {
++            OffRT* r = &s_d3d.off_rt[i];
++            if (!r->res) continue;
++            int hit = cw_ovf;
++            if (!hit) {
++                u32 ra = r->gsum_ok ? r->gaddr
++                       : cellGcmResolveLocated(r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, r->off);
++                u64 rl = r->gsum_ok ? (u64)r->glen
++                       : (u64)(r->gpitch ? r->gpitch : r->w * rt_guest_bpp(r->gdxgi)) * (u64)r->h;
++                if (ra != 0xFFFFFFFFu && rl > 0) {
++                    const u64 re = (u64)ra + rl;
++                    for (int k = 0; k < cw_n; k++) {
++                        const u64 wa = (u64)cw[k].addr;
++                        const u64 we = wa + (u64)cw[k].len;
++                        if (ra < we && wa < re) { hit = 1; break; }
++                    }
++                }
++            }
++            if (!hit) continue;
++            off_rt_defer_release_ex(r->res,  1); r->res = NULL;
++            off_rt_defer_release_ex(r->up,   0); r->up = NULL;
++            off_rt_defer_release_ex(r->snap, 1); r->snap = NULL;
++            off_rt_defer_release_ex(r->down, 1); r->down = NULL;
++            r->gsum_ok = 0;
++            dropped = 1;
++        }
++        for (int i = 0; i < VP_TEX_SLOTS; i++) {
++            VPTexSlot* c = &s_d3d.vp_tex[i];
++            if (!c->res || c->cpu_dirty) continue;
++            if (cw_ovf) { c->cpu_dirty = 1; continue; }
++            const u32 cl = c->csum_bytes ? c->csum_bytes : c->face_bytes;
++            if (!cl) continue;
++            const u64 ca = (u64)c->off;
++            const u64 ce = ca + (u64)cl;
++            for (int k = 0; k < cw_n; k++) {
++                const u64 wa = (u64)cw[k].addr;
++                const u64 we = wa + (u64)cw[k].len;
++                if (ca < we && wa < ce) { c->cpu_dirty = 1; break; }
++            }
++        }
++    }
++    if (!en || !vm_base) {
++        if (dropped) { off_rt_bloom_rebuild(); off_rt_publish(); }
++        return;
++    }
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || !r->gsum_ok) continue;
+@@ -11947,7 +12031,7 @@
+         r->gsum_ok = 0;
+         dropped = 1;
+     }
+-    if (dropped) off_rt_bloom_rebuild();
++    if (dropped) { off_rt_bloom_rebuild(); off_rt_publish(); }
+ }
+ 
+ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
+@@ -14522,28 +14606,93 @@
+     ZqLabel zq_lbl_cur[ZQ_LBL_MAX];
+ } AsyncRenderJob;
+ 
++typedef struct {
++    u32 off, w, h, gpitch, gdma;
++} OffRtPub;
+ static SRWLOCK            s_offrt_pub_lock = SRWLOCK_INIT;
+-static u32                s_offrt_pub_offs[MAX_OFF_RTS];
++static OffRtPub           s_offrt_pub[MAX_OFF_RTS];
+ static int                s_offrt_pub_n;
+ static void off_rt_publish(void)
+ {
+-    u32 tmp[MAX_OFF_RTS];
++    OffRtPub tmp[MAX_OFF_RTS];
+     int n = 0;
+-    for (int i = 0; i < MAX_OFF_RTS; i++)
+-        if (s_d3d.off_rt[i].res) tmp[n++] = s_d3d.off_rt[i].off;
++    for (int i = 0; i < MAX_OFF_RTS; i++) {
++        const OffRT* r = &s_d3d.off_rt[i];
++        if (!r->res) continue;
++        tmp[n].off    = r->off;
++        tmp[n].w      = r->w;
++        tmp[n].h      = r->h;
++        tmp[n].gpitch = r->gpitch;
++        tmp[n].gdma   = r->gdma;
++        n++;
++    }
+     AcquireSRWLockExclusive(&s_offrt_pub_lock);
+-    memcpy(s_offrt_pub_offs, tmp, (size_t)n * sizeof(u32));
++    memcpy(s_offrt_pub, tmp, (size_t)n * sizeof(OffRtPub));
+     s_offrt_pub_n = n;
+     ReleaseSRWLockExclusive(&s_offrt_pub_lock);
+ }
+-static int off_rt_is_known_raw(u32 raw)
+-{
+-    int found = 0;
++/* Resolve a LOCAL NV3089 raw offset that may point inside a larger resident or
++ * queued OffRT (e.g. ACV's 64x64 emblem tiles blitted from 512x512 staging RT
++ * 0x15F1000+tile_off, or 1280x720 right-strip blits at +0x1000).
++ * Returns 1 on exact match, 2 on sub-offset match (updating io_raw/io_x/io_y),
++ * or 0 if no matching LOCAL OffRT/queued draw exists. */
++static int off_rt_resolve_nv3089_local(u32* io_raw, u32* io_x, u32* io_y,
++                                       u32 pitch, u32 w, u32 h)
++{
++    const u32 raw = *io_raw;
++    const u32 x = *io_x, y = *io_y;
++    int exact = 0;
++    u32 best_base = 0, best_ex = 0, best_ey = 0, best_delta = 0xFFFFFFFFu;
++    const int can_sub = (pitch >= 4u && (pitch & 3u) == 0u);
++
+     AcquireSRWLockShared(&s_offrt_pub_lock);
+-    for (int i = 0; i < s_offrt_pub_n; i++)
+-        if (s_offrt_pub_offs[i] == raw) { found = 1; break; }
++    for (int i = 0; i < s_offrt_pub_n; i++) {
++        const OffRtPub* p = &s_offrt_pub[i];
++        if (p->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) continue;
++        if (p->off == raw) { exact = 1; break; }
++        if (!can_sub || !p->off || p->off > raw) continue;
++        const u32 delta = raw - p->off;
++        if ((delta & 3u) != 0u || delta >= best_delta) continue;
++        const int pitch_ok = p->gpitch ? (p->gpitch == pitch) : (p->w * 4u == pitch);
++        if (!pitch_ok) continue;
++        const u32 ey = delta / pitch;
++        const u32 ex = (delta % pitch) / 4u;
++        if (x + ex + w <= p->w && y + ey + h <= p->h) {
++            best_base = p->off; best_ex = ex; best_ey = ey; best_delta = delta;
++        }
++    }
+     ReleaseSRWLockShared(&s_offrt_pub_lock);
+-    return found;
++    if (exact) return 1;
++
++    for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++) {
++        const D3D12DrawRecord* prev = &s_d3d.draws[i];
++        if (!prev->is_vp) continue;
++        const u32 po[4] = { prev->rt_off, prev->rt_mrt[0], prev->rt_mrt[1], prev->rt_mrt[2] };
++        for (int m = 0; m < 4; m++) {
++            if (!po[m] || prev->rt_dma[m] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) continue;
++            if (po[m] == raw) return 1;
++            if (!can_sub || po[m] > raw) continue;
++            const u32 delta = raw - po[m];
++            if ((delta & 3u) != 0u || delta >= best_delta) continue;
++            const u32 pp = prev->rt_pitch[m];
++            u32 pw = prev->rt_w;
++            if (pp >= pw * 4u && pp <= 4096u * 4u && (pp & 3u) == 0u) pw = pp / 4u;
++            const int pitch_ok = pp ? (pp == pitch) : (pw * 4u == pitch);
++            if (!pitch_ok) continue;
++            const u32 ey = delta / pitch;
++            const u32 ex = (delta % pitch) / 4u;
++            if (x + ex + w <= pw && y + ey + h <= prev->rt_h) {
++                best_base = po[m]; best_ex = ex; best_ey = ey; best_delta = delta;
++            }
++        }
++    }
++    if (best_delta != 0xFFFFFFFFu) {
++        *io_raw = best_base;
++        *io_x   = x + best_ex;
++        *io_y   = y + best_ey;
++        return 2;
++    }
++    return 0;
+ }
+ 
+ static SRWLOCK            s_sub_lk = SRWLOCK_INIT;
+@@ -15040,9 +15189,16 @@
+                     s_d3d.off_rt[ds].used = 1;
+                 } else {
+                     u32 dw = dr->rt_w;
++                    u32 dh = dr->rt_h;
+                     if (dr->rt_pitch[0] >= dw * 4u && dr->rt_pitch[0] <= 4096u * 4u)
+                         dw = dr->rt_pitch[0] / 4u;
+-                    ds = off_rt_get_dma(dr->rt_off, dw, dr->rt_h, dst_gfmt, dr->rt_dma[0]);
++                    /* A first partial tile blit from a square LOCAL staging atlas
++                     * (e.g. 64x64 from 512x512 0x15F1000 into 0x55EE000) should
++                     * allocate the full square atlas (seeded from guest RAM) rather
++                     * than a truncated dw x (dy+h) slice. */
++                    if (!want_host && sr->w == sr->h && dw == sr->w && dh < sr->h)
++                        dh = sr->h;
++                    ds = off_rt_get_dma(dr->rt_off, dw, dh, dst_gfmt, dr->rt_dma[0]);
+                 }
+                 if (ds >= 0) {
+                     s_d3d.off_rt[ds].gfmt   = dst_gfmt;
+@@ -17695,19 +17851,12 @@
+     extern int cellGcmOffsetIsDisplay(u32 offset);
+     if (!s_d3d.initialized || !src_raw || !dst_raw || !w || !h) return 0;
+     if (dst_local && (src_raw == dst_raw || cellGcmOffsetIsDisplay(dst_raw))) return 0;
+-    int src_is_rt = off_rt_is_known_raw(src_raw);
+-    if (!src_is_rt) {
+-        for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++) {
+-            const D3D12DrawRecord* prev = &s_d3d.draws[i];
+-            if (!prev->is_vp) continue;
+-            if (prev->rt_off == src_raw || prev->rt_mrt[0] == src_raw ||
+-                prev->rt_mrt[1] == src_raw || prev->rt_mrt[2] == src_raw) {
+-                src_is_rt = 1;
+-                break;
+-            }
+-        }
++    const int src_match = off_rt_resolve_nv3089_local(&src_raw, &sx, &sy, src_pitch, w, h);
++    if (!src_match) return 0;
++    if (dst_local) {
++        (void)off_rt_resolve_nv3089_local(&dst_raw, &dx, &dy, dst_pitch, w, h);
++        if (src_raw == dst_raw || cellGcmOffsetIsDisplay(dst_raw)) return 0;
+     }
+-    if (!src_is_rt) return 0;
+     if (ds_dx != 0x100000u || dt_dy != 0x100000u) {
+         static int _s = 0;
+         if (_s < 16 && ++_s)
+@@ -21094,6 +21243,12 @@
+     { extern void (*g_rsx_backend_label_hook)(u32); g_rsx_backend_label_hook = d3d12_backend_label_sync; }
+     { extern int (*g_gcm_nv3089_gpu_blit_hook)(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, int);
+       g_gcm_nv3089_gpu_blit_hook = d3d12_record_nv3089_blit; }
++    { extern void (*g_gcm_nv3089_cpu_wrote_hook)(u32, u32);
++      g_gcm_nv3089_cpu_wrote_hook = d3d12_note_nv3089_cpu_wrote; }
++    AcquireSRWLockExclusive(&s_cpu_wrote_lock);
++    s_cpu_wrote_n = 0;
++    s_cpu_wrote_overflow = 0;
++    ReleaseSRWLockExclusive(&s_cpu_wrote_lock);
+     zq_reset_state();
+     if (ps3_env_int("RSX_ZPASS", 1)) {
+         g_rsx_report_hook = zq_hook;

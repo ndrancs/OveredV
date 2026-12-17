@@ -28,6 +28,7 @@ struct ClarityDrawContext {
     uint64_t fp_hash64    = 0;
     uint64_t vp_hash64    = 0;
     uint32_t fp_addr      = 0;
+    uint32_t draw_slot    = 0;
     uint32_t rt_w         = 0;
     uint32_t rt_h         = 0;
     uint32_t vertex_count = 0;
@@ -41,6 +42,12 @@ struct ClarityDrawContext {
 bool visual_clarity_is_scan_mode_draw(const ClarityDrawContext& ctx,
                                       const float* fpk,
                                       int fpk_count);
+
+/* Pure helper for ACV's 64x72 F_X32 MakeLineNoisePS damage-tear line pass
+ * (fp_hash64 = 0xa46bf09fbdc2f91a). Returns true when this line draw should be
+ * clipped (Off clips all lines; Reduced keeps ~1/3; Vanilla keeps all). */
+bool visual_clarity_should_clip_damage_line(const ClaritySettings& cfg,
+                                            const ClarityDrawContext& ctx);
 
 /* Pure host constant transformation (unit-testable offline). Returns true if any
  * fp_k lane was modified. Unknown shaders are never touched. */

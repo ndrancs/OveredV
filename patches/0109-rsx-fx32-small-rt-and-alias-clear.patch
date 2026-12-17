@@ -1,0 +1,78 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -82,7 +82,10 @@
+     static int lo = -1;
+     if (lo < 0) lo = ps3_env_int("RSX_SCALE_MIN", 64);
+     const u32 pct = rsx_scale_pct();
+-    if (pct == 100 || (w > h ? w : h) <= (u32)lo) return n;
++    const u32 min_d = w < h ? w : h;
++    const u32 max_d = w > h ? w : h;
++    if (pct == 100 || max_d <= (u32)lo || (min_d <= (u32)lo && max_d <= (u32)lo * 2u))
++        return n;
+     u64 v = ((u64)n * pct + 50) / 100;
+     return (u32)(v < 1 ? 1 : v > 16384 ? 16384 : v);
+ }
+@@ -11052,7 +11055,9 @@
+         }
+     }
+     OffRT* r = &s_d3d.off_rt[slot];
+-    const u32 hw = rt_host_dim(w, h, w), hh = rt_host_dim(w, h, h);
++    const int no_scale = (want_fmt == DXGI_FORMAT_R32_FLOAT);
++    const u32 hw = no_scale ? w : rt_host_dim(w, h, w);
++    const u32 hh = no_scale ? h : rt_host_dim(w, h, h);
+     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+     D3D12_RESOURCE_DESC td = {0};
+     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+@@ -16192,7 +16197,51 @@
+                           s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(s_d3d.cmd_list, rh, mag, 0, NULL);
+                       } else
+                           s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(s_d3d.cmd_list, rh, dr->cc, 0, NULL); }
+-                    if (cur_rt >= 0) s_d3d.off_rt[cur_rt].color_write_gen = ++s_c2d_seq;
++                    if (cur_rt >= 0) {
++                        OffRT* base = &s_d3d.off_rt[cur_rt];
++                        base->color_write_gen = ++s_c2d_seq;
++                        /* PS3 titles clear F_X32 (R32_FLOAT) surfaces by binding the same
++                         * VRAM offset as A8R8G8B8 and issuing NV4097_CLEAR_SURFACE(0)
++                         * (RSX hardware cannot clear F_X32 directly via color-clear).
++                         * Propagate compatible clears to any format-aliased OffRT sharing
++                         * this exact (off, w, h, dma) so F_X32 targets (e.g. ACV's 64x72
++                         * LineNoise offset map at 0x033D0C00) do not accumulate stale
++                         * pixels across frames forever. */
++                        const int cc_zero = (dr->cc[0] == 0.0f && dr->cc[1] == 0.0f &&
++                                             dr->cc[2] == 0.0f && dr->cc[3] == 0.0f);
++                        const int base_host = (base->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++                        for (int _ai = 0; _ai < MAX_OFF_RTS; _ai++) {
++                            if (_ai == cur_rt || _ai == cur_m[0] || _ai == cur_m[1] || _ai == cur_m[2])
++                                continue;
++                            OffRT* a = &s_d3d.off_rt[_ai];
++                            if (!a->res || a->off != base->off || a->dxgi == base->dxgi) continue;
++                            if (a->w != base->w || a->h != base->h) continue;
++                            if (base->gdma && a->gdma &&
++                                ((a->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) != base_host))
++                                continue;
++                            float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++                            int ok = 0;
++                            if (cc_zero) {
++                                ok = 1;
++                            } else if (base->dxgi == DXGI_FORMAT_R8G8B8A8_UNORM &&
++                                       a->dxgi == DXGI_FORMAT_R32_FLOAT) {
++                                const u32 ca = (u32)(dr->cc[3] * 255.0f + 0.5f) & 0xFFu;
++                                const u32 cr = (u32)(dr->cc[0] * 255.0f + 0.5f) & 0xFFu;
++                                const u32 cg = (u32)(dr->cc[1] * 255.0f + 0.5f) & 0xFFu;
++                                const u32 cb = (u32)(dr->cc[2] * 255.0f + 0.5f) & 0xFFu;
++                                const u32 bits = (ca << 24) | (cr << 16) | (cg << 8) | cb;
++                                float f32 = 0.0f;
++                                memcpy(&f32, &bits, sizeof(f32));
++                                if (f32 == f32) { acc[0] = f32; ok = 1; }
++                            }
++                            if (!ok) continue;
++                            off_rt_transition(_ai, D3D12_RESOURCE_STATE_RENDER_TARGET);
++                            s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(
++                                s_d3d.cmd_list, off_rt_rtv(_ai), acc, 0, NULL);
++                            a->color_write_gen = ++s_c2d_seq;
++                            a->used = 1;
++                        }
++                    }
+                     for (int _m = 0; _m < 3; _m++)
+                         if (cur_m[_m] >= 0) {
+                             D3D12_CPU_DESCRIPTOR_HANDLE rhm = off_rt_rtv(cur_m[_m]);

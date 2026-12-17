@@ -512,6 +512,79 @@ unsigned choose_list_step_pad_bit(int cur_col, int cur_row,
     return 0u;
 }
 
+bool compute_list_prestep_pos(int cur_col, int cur_row,
+                              int target_col, int target_row,
+                              int total_cols, bool circular_x,
+                              int total_rows, bool circular_y,
+                              int* out_pre_col, int* out_pre_row)
+{
+    if (!out_pre_col || !out_pre_row || total_cols <= 0 || total_rows <= 0) return false;
+    if (cur_col < 0 || cur_col >= total_cols || target_col < 0 || target_col >= total_cols) return false;
+    if (cur_row < 0 || cur_row >= total_rows || target_row < 0 || target_row >= total_rows) return false;
+
+    auto axis_dist = [](int c, int t, int n, bool circ) -> int {
+        if (c == t) return 0;
+        if (circ && n > 1) {
+            const int fwd = ((t - c) % n + n) % n;
+            return std::min(fwd, n - fwd);
+        }
+        return std::abs(t - c);
+    };
+
+    const int dx = axis_dist(cur_col, target_col, total_cols, circular_x);
+    const int dy = axis_dist(cur_row, target_row, total_rows, circular_y);
+    if (dx + dy <= 1) return false;
+
+    int pre_c = target_col;
+    int pre_r = target_row;
+    if (cur_row != target_row) {
+        bool move_down = (target_row > cur_row);
+        if (circular_y && total_rows > 1) {
+            const int fwd = ((target_row - cur_row) % total_rows + total_rows) % total_rows;
+            move_down = (fwd <= total_rows - fwd);
+        }
+        if (circular_y && total_rows > 1) {
+            pre_r = ((target_row + (move_down ? -1 : 1)) % total_rows + total_rows) % total_rows;
+        } else {
+            pre_r = std::clamp(target_row + (move_down ? -1 : 1), 0, total_rows - 1);
+        }
+    } else {
+        bool move_right = (target_col > cur_col);
+        if (circular_x && total_cols > 1) {
+            const int fwd = ((target_col - cur_col) % total_cols + total_cols) % total_cols;
+            move_right = (fwd <= total_cols - fwd);
+        }
+        if (circular_x && total_cols > 1) {
+            pre_c = ((target_col + (move_right ? -1 : 1)) % total_cols + total_cols) % total_cols;
+        } else {
+            pre_c = std::clamp(target_col + (move_right ? -1 : 1), 0, total_cols - 1);
+        }
+    }
+
+    if (pre_c == cur_col && pre_r == cur_row) return false;
+    if (choose_list_step_pad_bit(pre_c, pre_r, target_col, target_row,
+                                 total_cols, circular_x, total_rows, circular_y) == 0u) {
+        return false;
+    }
+    *out_pre_col = pre_c;
+    *out_pre_row = pre_r;
+    return true;
+}
+
+unsigned dialog_confirm_pad_bit(uint32_t dlg_vt)
+{
+    constexpr uint32_t kVtTeamChat = 0x01B1E248u;
+    if (dlg_vt == kVtTeamChat) return 0x0020u; /* D-Pad Right = Transmit */
+    return 0x4000u; /* Cross = Confirm */
+}
+
+unsigned dialog_cancel_pad_bit(uint32_t dlg_vt)
+{
+    constexpr uint32_t kVtTeamChat = 0x01B1E248u;
+    if (dlg_vt == kVtTeamChat) return 0x0080u; /* D-Pad Left = Close */
+    return 0x2000u; /* Circle = Cancel / Back */
+}
+
 int32_t compute_slider_value(float vx, float track_l, float track_r, int32_t min_val, int32_t max_val)
 {
     if (!std::isfinite(vx) || !std::isfinite(track_l) || !std::isfinite(track_r) ||
@@ -1676,13 +1749,12 @@ void call_guest_emblem_scrollbar_set(ppu_context* ctx, uint32_t dlg_va, uint32_t
     restore_volatiles(ctx, saved);
 }
 
-bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
-                             ListCtrlKind kind, int32_t target_col, int32_t target_row)
+bool call_guest_list_set_cur_unchecked(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
+                                       ListCtrlKind kind, int32_t target_col, int32_t target_row)
 {
     if (!valid_guest_ptr(obj_va)) return false;
     if (dlg_va != 0u && vm_read32(obj_va + 0x0Cu) != dlg_va) return false;
     if (detect_list_ctrl_kind(obj_va) != kind) return false;
-    if (!list_allows_direct_set_cur(dlg_va, obj_va)) return false;
 
     const uint32_t vt = vm_read32(obj_va);
     if (!valid_vtable_ptr(vt)) return false;
@@ -1778,6 +1850,13 @@ bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
     }
 
     return false;
+}
+
+bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
+                             ListCtrlKind kind, int32_t target_col, int32_t target_row)
+{
+    if (!list_allows_direct_set_cur(dlg_va, obj_va)) return false;
+    return call_guest_list_set_cur_unchecked(ctx, dlg_va, obj_va, kind, target_col, target_row);
 }
 
 struct UiMouseState {
@@ -2084,6 +2163,7 @@ struct DialogAffine {
 constexpr uint32_t kVtMessageBoxDialog     = 0x01B1C8C0u;
 constexpr uint32_t kVtOptionDialog         = 0x01B23B18u;
 constexpr uint32_t kVtAc45DesignDialog     = 0x01B1AA98u;
+constexpr uint32_t kVtShopBuyCustomDialog  = 0x01B211C8u;
 constexpr uint32_t kVtSliderCtrl           = 0x01B17918u;
 constexpr uint32_t kVtSubDialogContainer   = 0x01B179E0u;
 constexpr uint32_t kVtSubButton            = 0x01B17A48u;
@@ -2426,6 +2506,14 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
                 h.is_lr_stepper = true;
                 h.lr_left_x     = sl + 488.0f * xf.sx;
                 h.lr_right_x    = sl + 963.0f * xf.sx;
+            } else if (vt == kVtShopBuyCustomDialog && obj_id == 1251 &&
+                       rw >= 300.0f && rh >= 20.0f && rh <= 56.0f) {
+                /* Shop customizable part buy dialog ("Buy <part>?", e.g. KO-4T5):
+                 * row id=1251 ("< Type: Power / Rapid / Accuracy >") switches performance
+                 * specialization via D-Pad Left / Right rather than Cross. */
+                h.is_lr_stepper = true;
+                h.lr_left_x     = sl + rw * 0.56f;
+                h.lr_right_x    = sl + rw * 0.94f;
             }
         }
         const bool has_sd      = (sub_dlg != 0u && sub_dlg != dlg_va);
@@ -2860,7 +2948,10 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
         } else if (clicked_list_kind != ListCtrlKind::None) {
             /* Direct single-frame jump (func_004A0CD0 / vt[+0x5C]) preserving the current visual
              * viewport anchor so clicking any visible row confirms immediately with zero D-Pad
-             * stepping delay. Falls back to closed-loop LuaListNav if a subclass rejects multi-step. */
+             * stepping delay. For Lua GridCtrlEx lists (Shop/Assembly, allow==0), pre-jump to
+             * 1 step before target and let one native D-Pad step fire OnBtnAccel before confirm. */
+            const uint32_t clicked_dlg_vt = valid_guest_ptr(clicked_dlg_va) ? vm_read32(clicked_dlg_va) : 0u;
+            const unsigned confirm_bit    = dialog_confirm_pad_bit(clicked_dlg_vt);
             if (vm_read32(clicked_dlg_va + 0x74u) != clicked_obj_va) {
                 call_guest_set_focus(ctx, clicked_dlg_va, clicked_obj_va);
             }
@@ -2871,7 +2962,7 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
             int32_t anchor_r = disp_r;
             has_active_view_lock(clicked_obj_va, &anchor_c, &anchor_r);
             if (cur_c == clicked_col && cur_r == clicked_row) {
-                direct_pad_bit = kPadCross;
+                direct_pad_bit = confirm_bit;
             } else if (call_guest_list_set_cur(ctx, clicked_dlg_va, clicked_obj_va,
                                                clicked_list_kind, clicked_col, clicked_row)) {
                 {
@@ -2881,8 +2972,26 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                                          tot_c, tot_r, t_now);
                 }
                 apply_guest_list_disp_cur(clicked_obj_va, clicked_list_kind, anchor_c, anchor_r);
-                direct_pad_bit = kPadCross;
+                direct_pad_bit = confirm_bit;
             } else {
+                int pre_c = cur_c, pre_r = cur_r;
+                if (!list_allows_direct_set_cur(clicked_dlg_va, clicked_obj_va)) {
+                    if (compute_list_prestep_pos(cur_c, cur_r, clicked_col, clicked_row,
+                                                 tot_c, target.circular_x, tot_r, target.circular_y,
+                                                 &pre_c, &pre_r) &&
+                        call_guest_list_set_cur_unchecked(ctx, clicked_dlg_va, clicked_obj_va,
+                                                          clicked_list_kind, pre_c, pre_r)) {
+                        cur_c = pre_c;
+                        cur_r = pre_r;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                        set_view_lock_locked(clicked_dlg_va, clicked_obj_va, clicked_list_kind,
+                                             anchor_c, anchor_r, cur_c, cur_r,
+                                             tot_c, tot_r, t_now);
+                    }
+                    apply_guest_list_disp_cur(clicked_obj_va, clicked_list_kind, anchor_c, anchor_r);
+                }
                 start_nav                  = true;
                 new_nav.active             = true;
                 new_nav.dlg_va             = active_dlg;
@@ -2898,10 +3007,11 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 new_nav.steps_left         = 24;
             }
         } else {
+            const uint32_t clicked_dlg_vt = valid_guest_ptr(clicked_dlg_va) ? vm_read32(clicked_dlg_va) : 0u;
             if (vm_read32(clicked_dlg_va + 0x74u) != clicked_obj_va) {
                 call_guest_set_focus(ctx, clicked_dlg_va, clicked_obj_va);
             }
-            direct_pad_bit = kPadCross;
+            direct_pad_bit = dialog_confirm_pad_bit(clicked_dlg_vt);
         }
     } else if (slider_dragging && !did_rclick) {
         bool found = false;
@@ -2976,10 +3086,22 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                                (!list_allows_direct_set_cur(target_dlg, target.obj_va) ||
                                 should_hover_select_list_cell(target.shifts_view, target.list_scrolling))) {
                         if (!list_allows_direct_set_cur(target_dlg, target.obj_va)) {
-                            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
-                            set_view_lock_locked(target_dlg, target.obj_va, target.list_kind,
-                                                 anchor_c, anchor_r, cur_c, cur_r,
-                                                 tot_c, tot_r, t_now);
+                            int pre_c = cur_c, pre_r = cur_r;
+                            if (compute_list_prestep_pos(cur_c, cur_r, target.cell_col, target.cell_row,
+                                                         tot_c, target.circular_x, tot_r, target.circular_y,
+                                                         &pre_c, &pre_r) &&
+                                call_guest_list_set_cur_unchecked(ctx, target_dlg, target.obj_va,
+                                                                  target.list_kind, pre_c, pre_r)) {
+                                cur_c = pre_c;
+                                cur_r = pre_r;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                                set_view_lock_locked(target_dlg, target.obj_va, target.list_kind,
+                                                     anchor_c, anchor_r, cur_c, cur_r,
+                                                     tot_c, tot_r, t_now);
+                            }
+                            apply_guest_list_disp_cur(target.obj_va, target.list_kind, anchor_c, anchor_r);
                         }
                         start_nav                  = true;
                         new_nav.active             = true;
@@ -3080,7 +3202,7 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                     }
                 }
             }
-            if (scroll_obj != 0u && list_allows_direct_set_cur(scroll_dlg, scroll_obj)) {
+            if (scroll_obj != 0u) {
                 int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
                 read_live_list_pos(scroll_obj, scroll_kind,
                                    &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
@@ -3104,7 +3226,8 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                         new_disp_r, y_ax.vis, y_ax.total, y_ax.anchor_mode, y_ax.scroll_mode);
                     call_guest_notify_scrollbar(ctx, scroll_obj, y_ax.total, y_ax.vis, new_top);
                 }
-                wheel_consumed = true;
+                wheel_consumed   = true;
+                cancel_hover_nav = true;
             }
         }
     }
@@ -3137,8 +3260,9 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
 
         if (did_rclick) {
             /* Cancel any queued wheel/nav/confirm pulses so Back fires immediately. */
+            const uint32_t active_vt = valid_guest_ptr(active_dlg) ? vm_read32(active_dlg) : 0u;
             clear_pulses_locked();
-            g_ui_mouse.pulses.enqueue(kPadCircle, 2, 2);
+            g_ui_mouse.pulses.enqueue(dialog_cancel_pad_bit(active_vt), 2, 2);
         } else if (did_lclick && hit_idx >= 0) {
             if (start_slider_drag) {
                 clear_pulses_locked();
@@ -3246,10 +3370,11 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                     const uint32_t c_obj  = g_ui_mouse.nav.obj_va;
                     g_ui_mouse.nav = UiMouseState::LuaListNav{};
                     if (fire_cross) {
+                        const uint32_t c_dlg_vt = valid_guest_ptr(c_dlg) ? vm_read32(c_dlg) : 0u;
                         g_ui_mouse.confirm_active = true;
                         g_ui_mouse.confirm_dlg    = c_dlg;
                         g_ui_mouse.confirm_obj    = c_obj;
-                        g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+                        g_ui_mouse.pulses.enqueue(dialog_confirm_pad_bit(c_dlg_vt), 2, 2);
                     }
                 } else {
                     if (g_ui_mouse.nav.last_cur_col == cur_c &&
@@ -3910,8 +4035,7 @@ void maintain_list_view_lock_after_update(uint32_t obj_va)
     if (cur_x != snap.expected_cur_x || cur_y != snap.expected_cur_y) {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         const bool nav_driving = g_ui_mouse.nav.active &&
-                                 g_ui_mouse.nav.obj_va == obj_va &&
-                                 !g_ui_mouse.nav.then_cross;
+                                 g_ui_mouse.nav.obj_va == obj_va;
         if (!nav_driving) {
             if (auto* l = find_view_lock_locked(obj_va)) *l = UiMouseState::ListViewLock{};
             return;

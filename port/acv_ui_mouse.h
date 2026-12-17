@@ -154,6 +154,22 @@ unsigned choose_list_step_pad_bit(int cur_col, int cur_row,
                                   int total_cols, bool circular_x,
                                   int total_rows = 1, bool circular_y = false);
 
+/* Compute a pre-step cell 1 single D-Pad step before (target_col, target_row) when
+ * jumping a Lua GridCtrlEx (allow==0, e.g. Shop/Assembly PartsList) across |delta| > 1.
+ * Returns false if already at target or within 1 step. */
+bool compute_list_prestep_pos(int cur_col, int cur_row,
+                              int target_col, int target_row,
+                              int total_cols, bool circular_x,
+                              int total_rows, bool circular_y,
+                              int* out_pre_col, int* out_pre_row);
+
+/* Confirm / cancel PS3 cellPad digital bit for a given ACV dialog vtable.
+ * Most dialogs confirm with Cross (0x4000) and back out with Circle (0x2000), while
+ * Team Chat (vt=0x01B1E248) transmits with D-Pad Right (0x0020) and closes with
+ * D-Pad Left (0x0080). */
+unsigned dialog_confirm_pad_bit(uint32_t dlg_vt);
+unsigned dialog_cancel_pad_bit(uint32_t dlg_vt);
+
 /* Presentation viewport rectangle inside a host window / backbuffer, matching
  * rsx_d3d12_backend.c's blit_to_window() including optional RSX_ASPECT override. */
 struct PresentationRect {

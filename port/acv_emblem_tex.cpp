@@ -549,8 +549,9 @@ void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
 
     int drawn_layers = 0;
     if (emblem_blob_or_null && emblem_bytes >= 0x70Cu) {
-        /* 12-byte header + 128 layers * 14 bytes (reverse/forward order per ACV func_01083298) */
-        for (int i = 127; i >= 0; --i) {
+        /* 12-byte header + 128 layers * 14 bytes (forward 0..127 painter's order per ACV func_01083298:
+         * layer 0 is background, layer 127 is foreground). */
+        for (int i = 0; i < 128; ++i) {
             const uint8_t* L = emblem_blob_or_null + 0x0Cu + static_cast<size_t>(i) * 14u;
             const uint16_t raw_id = rd_be16(L + 6u);
             const uint16_t piece_id = static_cast<uint16_t>(raw_id & 0x0FFFu);

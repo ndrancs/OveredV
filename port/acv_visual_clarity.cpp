@@ -68,7 +68,9 @@ std::atomic<uint64_t> g_last_scan_frame{0u};
 std::atomic<bool>     g_ever_saw_scan{false};
 #endif
 
-constexpr uint64_t kFpScanGrade = 0x732df126817cf0f3ull;
+constexpr uint64_t kFpScanGrade      = 0x732df126817cf0f3ull;
+constexpr uint64_t kFpLineNoise      = 0x05006a89be8e200full;
+constexpr uint64_t kFpMakeLineNoise  = 0xa46bf09fbdc2f91aull;
 
 inline uint32_t pack_modes(ScanTintMode s, ScreenDistortionMode d)
 {
@@ -164,6 +166,17 @@ bool visual_clarity_is_scan_mode_draw(const ClarityDrawContext& ctx,
     return (k2[3] > 0.35f) &&
            (k11[0] < -0.25f) &&
            (k11[2] > k11[0] + 0.15f);
+}
+
+bool visual_clarity_should_clip_damage_line(const ClaritySettings& cfg,
+                                            const ClarityDrawContext& ctx)
+{
+    if (cfg.distortion == ScreenDistortionMode::Vanilla) return false;
+    if (ctx.fp_hash64 != kFpMakeLineNoise || ctx.blend != 0u) return false;
+    if (ctx.rt_w != 64u || ctx.rt_h != 72u) return false;
+    if (cfg.distortion == ScreenDistortionMode::Off) return true;
+    /* Reduced (~35%): keep 1 of every 3 horizontal tear segments deterministically. */
+    return (ctx.draw_slot % 3u) != 0u;
 }
 
 bool visual_clarity_apply_draw(const ClaritySettings& cfg,
@@ -265,6 +278,24 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
                 fpk[2 * 4 + 1] = lerp_neutral(fpk[2 * 4 + 1], 0.0f, s);
                 return true;
             }
+        }
+        /* 3. Getting-hit LineNoise damage distortion pass:
+         *    fp64 = 0x05006a89be8e200f (fp 0x033D0801), 1280x720, blend=0, fpk_count >= 8.
+         *    k[0..2, 4] = [R_shift, G_shift, B_shift, static_weight], k[5]=[1,0,0,0],
+         *    k[6]=[-0.5,0,0,0], k[7]=[contrast,0,0,0]. Preserve literals k[5]/k[6]. */
+        if (ctx.fp_hash64 == kFpLineNoise &&
+            ctx.blend == 0u &&
+            ctx.rt_w >= 1200u && ctx.rt_h >= 680u &&
+            fpk_count >= 8) {
+            static constexpr int kShiftSlots[] = { 0, 1, 2, 4 };
+            for (int idx : kShiftSlots) {
+                float* kv = &fpk[idx * 4];
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] = lerp_neutral(kv[c], 0.0f, s);
+                }
+            }
+            fpk[7 * 4 + 0] = lerp_neutral(fpk[7 * 4 + 0], 0.0f, s);
+            return true;
         }
     }
 
@@ -430,12 +461,26 @@ void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
     ctx.fp_hash64    = info->fp_hash64;
     ctx.vp_hash64    = info->vp_hash64;
     ctx.fp_addr      = info->fp_addr;
+    ctx.draw_slot    = info->draw_slot;
     ctx.rt_w         = info->rt_w;
     ctx.rt_h         = info->rt_h;
     ctx.vertex_count = info->vertex_count;
     ctx.index_count  = info->index_count;
     ctx.blend        = info->blend;
     ctx.depth        = info->depth;
+    if (visual_clarity_should_clip_damage_line(cfg, ctx)) {
+        /* LineNoise_ScreenSpaceLineShaderVS sets o[0].zw = vp_c[467].xx; zeroing
+         * vp_c[467] clips this segment cleanly (w=0) without touching guest RAM. */
+        if (info->vp_ov_count < RSX_D3D12_MAX_VP_OVERRIDES) {
+            const int ov = info->vp_ov_count++;
+            info->vp_ov_reg[ov]    = 467u;
+            info->vp_ov_val[ov][0] = 0.0f;
+            info->vp_ov_val[ov][1] = 0.0f;
+            info->vp_ov_val[ov][2] = 0.0f;
+            info->vp_ov_val[ov][3] = 0.0f;
+        }
+        return;
+    }
     visual_clarity_apply_draw(cfg, ctx, info->fpk, info->fpk_count);
 }
 
