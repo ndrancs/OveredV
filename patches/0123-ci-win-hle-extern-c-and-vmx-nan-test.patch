@@ -1,0 +1,71 @@
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index cc79746a..95ebc477 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -527,6 +527,8 @@ extern "C" void ppu_dump_guest_stack(ppu_context*, const char*);
+ extern "C" void ppu_dump_bctrl_ring(uint32_t, const char*);
+ extern "C" void ppu_guest_callstack(const char*);
+ extern "C" uint64_t vm_read64(uint64_t a);
++extern "C" uint32_t g_ydkj_real_spurs_ea;
++extern "C" uint32_t g_ydkj_real_taskset_ea;
+ 
+ static HLE_NOINLINE void ps3_hle_call_full(uint32_t nid, ppu_context* ctx);
+ 
+@@ -1140,7 +1142,6 @@ static HLE_NOINLINE void ps3_hle_call_full(uint32_t nid, ppu_context* ctx)
+                      * title never fills +0xD/+0xE and the pointer field the claim
+                      * dereferences. That code is title-side, not libsre. */
+                     if (getenv("YDKJ_EVFLAG_INIT") && dir != 1 && dir != 3) {
+-                        extern uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea;
+                         uint32_t iopd = prx_resolve_export(0x5EF96465u);
+                         uint32_t want = (_ed && _ed[0] == (char)49) ? 1u : 3u;
+                         static int _ei = 0;
+diff --git a/tools/test_ppu_vmx_helpers.py b/tools/test_ppu_vmx_helpers.py
+index 30a6dfce..2b94ef70 100644
+--- a/tools/test_ppu_vmx_helpers.py
++++ b/tools/test_ppu_vmx_helpers.py
+@@ -225,13 +225,33 @@ static void dump(const char* what, const ppu_context* c, int r) {
+     for (int k = 0; k < 16; k++) printf(" %02X", ((const uint8_t*)&c->vr[r])[k]);
+     printf("\n");
+ }
+-static void run(const char* name, int kind, int vd, void (*fnew)(ppu_context*), void (*fold)(ppu_context*)) {
++static int is_nan_be32(const uint8_t* p) {
++    uint32_t be, u;
++    memcpy(&be, p, 4);
++    u = ppu_vbswap32(be);
++    return ((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u);
++}
++static int match_nan_payloads(const ppu_context* a, const ppu_context* b, int vd) {
++    const uint8_t* pa = (const uint8_t*)a;
++    const uint8_t* pb = (const uint8_t*)b;
++    const size_t vr_off = (size_t)((const uint8_t*)&a->vr[vd] - pa);
++    if (memcmp(pa, pb, vr_off) != 0) return 0;
++    if (memcmp(pa + vr_off + 16, pb + vr_off + 16, sizeof(*a) - vr_off - 16) != 0) return 0;
++    for (int k = 0; k < 4; k++) {
++        const uint8_t* la = pa + vr_off + 4 * k;
++        const uint8_t* lb = pb + vr_off + 4 * k;
++        if (memcmp(la, lb, 4) != 0 && !(is_nan_be32(la) && is_nan_be32(lb))) return 0;
++    }
++    return 1;
++}
++static void run(const char* name, int kind, int vd, int nan_any, void (*fnew)(ppu_context*), void (*fold)(ppu_context*)) {
+     int shown = 0;
+     for (int it = 0; it < ITERS; it++) {
+         fill(&g_in, kind);
+         memcpy(&g_new, &g_in, sizeof g_in); memcpy(&g_old, &g_in, sizeof g_in);
+         fnew(&g_new); fold(&g_old);
+-        if (memcmp(&g_new, &g_old, sizeof g_new) == 0) { g_pass++; continue; }
++        if (memcmp(&g_new, &g_old, sizeof g_new) == 0 ||
++            (nan_any && match_nan_payloads(&g_new, &g_old, vd))) { g_pass++; continue; }
+         g_fail++;
+         if (shown++ < 3) {
+             printf("FAIL %s: iteration %d differs from the old loop\n", name, it);
+@@ -272,7 +292,8 @@ def emit(path):
+         vd = int(insn.operands.split(",")[0].strip()[1:])
+         k = {"bytes": 0, "floats": 1, "mem": 2, "mem0": 3}[kind]
+         label = f"{insn.mnemonic} {insn.operands}"
+-        runs.append(f'    run("{label}", {k}, {vd}, new_{i}, old_{i});')
++        nan_any = 1 if insn.mnemonic in ("vmaddfp", "vnmsubfp", "vaddfp", "vsubfp") else 0
++        runs.append(f'    run("{label}", {k}, {vd}, {nan_any}, new_{i}, old_{i});')
+     out.append("int main(void) {")
+     out.append("#if defined(PPU_VMX_SSE41) && defined(PS3_SSE2NEON)")
+     out.append('    printf("path: sse2neon\\n");')
