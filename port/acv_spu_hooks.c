@@ -344,6 +344,21 @@ static inline int acv_jq_push_would_eagain(const uint8_t* p, uint32_t size)
     return head == tail;                     /* full   -> 0x80410A01 EAGAIN */
 }
 
+static inline int acv_jq_port_accepts_native(const uint8_t* p, uint32_t size)
+{
+    const uint32_t w4 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x10u), __ATOMIC_ACQUIRE));
+    const uint32_t w5 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x14u), __ATOMIC_ACQUIRE));
+    const uint32_t w6 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x18u), __ATOMIC_ACQUIRE));
+    const uint32_t w7 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x1Cu), __ATOMIC_ACQUIRE));
+    const uint8_t  lock = (uint8_t)((w5 >> 8) & 0xFFu);
+    const uint16_t max_sz = (uint16_t)(w7 & 0xFFFFu);
+    if (w6 == 0u) return 0;                  /* closed -> 0x80410A09 */
+    if (size > (uint32_t)max_sz) return 0;   /* inval  -> 0x80410A02 */
+    if (lock != 0u) return 0;                /* busy   -> 0x80410A0A */
+    if (w4 > 0x0FFFFFFEu) return 0;          /* busy   -> 0x80410A0A */
+    return 1;
+}
+
 int acv_hook_jq_push(spu_context* ctx)
 {
     if (!acv_jq_backoff_on() || !vm_base) return 0;
@@ -356,7 +371,8 @@ int acv_hook_jq_push(spu_context* ctx)
     if (job_ls == 0u || (job_ls & 15u) != 0u) return 0;
     if ((size != 64u && (size & 127u) != 0u) || size > 1023u) return 0;
     if (tag > 15u || dma_tag > 31u) return 0;
-    if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u) {
+    if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u &&
+        eal <= 0xDFFFFF00u && acv_jq_port_accepts_native(vm_base + eal, size)) {
         /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
         int r = acv_jqn_submit(ctx->ls + job_ls, size);
         if (r == 2) {
@@ -1577,7 +1593,8 @@ ACV_INLINE uint32_t acv_stencil_op(const uint8_t* lut_hi, const uint8_t* lut_lo,
 }
 
 static void acv_spu1_flush_rs_exec(uint8_t* ls, uint32_t gcm_ctx,
-                                   uint32_t state_base, uint32_t dirty_base)
+                                   uint32_t state_base, uint32_t dirty_base,
+                                   uint32_t cur0)
 {
     uint8_t* const dp0 = ls + dirty_base;
     if (acv_be32(dp0) == 0u)
@@ -1620,7 +1637,6 @@ static void acv_spu1_flush_rs_exec(uint8_t* ls, uint32_t gcm_ctx,
     const int fsten_on = (d2._u32[0] != 0u);
     const int bsten_on = (d3._u32[0] != 0u);
 
-    const uint32_t cur0 = acv_be32(ls + gcm_ctx + 8u);
     uint32_t cur = cur0;
 
     if (acv_u128_ne(acv_ls_get128(ls, sh + 0x00u), d0)) {
@@ -1740,6 +1756,7 @@ int acv_hook_spu1_flush_rs(spu_context* ctx)
     const uint32_t worst_end = cur + 120u;
 
     if (acv_ranges_overlap(state_base + 10320u, state_base + 10432u, dirty_base, dirty_base + 384u) ||
+        acv_ranges_overlap(gcm_ctx, gcm_ctx + 16u, dirty_base, dirty_base + 384u) ||
         acv_ranges_overlap(cur, worst_end, gcm_ctx, gcm_ctx + 16u) ||
         acv_ranges_overlap(cur, worst_end, state_base + 10320u, state_base + 10432u) ||
         acv_ranges_overlap(cur, worst_end, dirty_base, dirty_base + 384u) ||
@@ -1758,7 +1775,7 @@ int acv_hook_spu1_flush_rs(spu_context* ctx)
             ref->host_depth = 1;
             ref->drain_ret_pc = 0;
 
-            acv_spu1_flush_rs_exec(ls, gcm_ctx, state_base, dirty_base);
+            acv_spu1_flush_rs_exec(ls, gcm_ctx, state_base, dirty_base, cur);
 
             rc->checking = 1;
             spu_0001_at_01A20380_spu_func_00006680(ref);
@@ -1793,7 +1810,7 @@ int acv_hook_spu1_flush_rs(spu_context* ctx)
         }
     }
 
-    acv_spu1_flush_rs_exec(ls, gcm_ctx, state_base, dirty_base);
+    acv_spu1_flush_rs_exec(ls, gcm_ctx, state_base, dirty_base, cur);
     return 1;
 }
 
@@ -2163,6 +2180,7 @@ ACV_DEF_TLS(acv_fp_check, t_acv_fp, acv_fp_tls)
 
 static void acv_spu1_flush_fp_exec(spu_context* ctx, uint32_t gcm_ctx,
                                    uint32_t state_base, uint32_t dirty_base,
+                                   uint32_t cur0,
                                    int has_consts, uint32_t n_const, uint32_t ea)
 {
     uint8_t* const ls = ctx->ls;
@@ -2184,7 +2202,6 @@ static void acv_spu1_flush_fp_exec(spu_context* ctx, uint32_t gcm_ctx,
     acv_ls_put128(ls, fp_sh + 0x00u, q0_eff);
     acv_ls_put128(ls, fp_sh + 0x10u, q1);
 
-    const uint32_t cur0 = acv_be32(ls + gcm_ctx + 8u);
     uint32_t cur = cur0;
     int any_c_dirty = 0;
 
@@ -2194,6 +2211,8 @@ static void acv_spu1_flush_fp_exec(spu_context* ctx, uint32_t gcm_ctx,
         const uint32_t fp_off_base = q0_eff._u32[0];
         for (uint32_t k = 0u; k < n_const; k++) {
             const uint32_t idx = acv_be32(ram_patch + k * 8u);
+            if (__builtin_expect(idx > 0xFFF0u || fp_consts + (idx << 4) > SPU_LS_SIZE - 16u, 0))
+                continue;
             const uint8_t* const csrc = ls + fp_consts + (idx << 4);
             uint8_t* const cdst = ram_vals + (k << 4);
             if (memcmp(cdst, csrc, 16u) != 0) {
@@ -2342,6 +2361,7 @@ int acv_hook_spu1_flush_fp(spu_context* ctx)
     const uint32_t worst_end = cur + worst_bytes;
 
     if (acv_ranges_overlap(fp_state, fp_state + 48u, fp_sh, fp_sh + 32u) ||
+        acv_ranges_overlap(gcm_ctx, gcm_ctx + 16u, fp_sh, fp_sh + 32u) ||
         acv_ranges_overlap(state_base + 10480u, state_base + 10496u, fp_sh, fp_sh + 32u) ||
         acv_ranges_overlap(cur, worst_end, gcm_ctx, gcm_ctx + 16u) ||
         acv_ranges_overlap(cur, worst_end, fp_state, fp_state + 48u) ||
@@ -2370,7 +2390,7 @@ int acv_hook_spu1_flush_fp(spu_context* ctx)
             if (ram_sz)
                 memcpy(fc->orig_ram, vm_base + ea, ram_sz);
 
-            acv_spu1_flush_fp_exec(ctx, gcm_ctx, state_base, dirty_base, has_consts, n_const, ea);
+            acv_spu1_flush_fp_exec(ctx, gcm_ctx, state_base, dirty_base, cur, has_consts, n_const, ea);
 
             if (ram_sz) {
                 memcpy(fc->got_ram, vm_base + ea, ram_sz);
@@ -2422,7 +2442,7 @@ int acv_hook_spu1_flush_fp(spu_context* ctx)
         }
     }
 
-    acv_spu1_flush_fp_exec(ctx, gcm_ctx, state_base, dirty_base, has_consts, n_const, ea);
+    acv_spu1_flush_fp_exec(ctx, gcm_ctx, state_base, dirty_base, cur, has_consts, n_const, ea);
     return 1;
 }
 

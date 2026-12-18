@@ -26,7 +26,7 @@ FOOTER_TEMPLATE = """\
 
 ### First-Time Setup & Updating
 - **Updating from a previous OveredV release:** Simply replace your `OveredV-x86_64.AppImage` (or `OveredV-win64.zip` folder). Your compiled game module (`overedv_game.so` / `.dll`), saves, and shader cache stay intact unless a release explicitly notes a rebuild.
-- **First-time setup:** Launch OveredV to open the built-in graphical **Setup Wizard**, point it at your own legally dumped PS3 copy of **Armored Core V (`BLUS30516` US)** + **PS3 firmware** (auto-detected if RPCS3 is installed; official **Update `01.03`** and portable build tools download automatically), and click **Start Setup & Build** (pass `--setup` anytime to re-open the wizard).
+- **First-time setup:** Launch OveredV to open the **Overed Hub**, click **Armored Core V** for inline Setup, point it at your own legally dumped PS3 copy of **Armored Core V (`BLUS30516` US)** + **PS3 firmware** (auto-detected if RPCS3 is installed; official **Update `01.03`** and portable build tools download automatically), and click **BUILD GAME** (pass `--setup` anytime to re-open Setup).
 
 ### Clean-Room Notice
 These release binaries contain **zero copyrighted game files, game code, encryption keys, or Sony PS3 firmware**.

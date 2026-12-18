@@ -1,0 +1,673 @@
+diff --git a/include/ps3emu/ppu_lift.h b/include/ps3emu/ppu_lift.h
+index 215137f8..1b04752c 100644
+--- a/include/ps3emu/ppu_lift.h
++++ b/include/ps3emu/ppu_lift.h
+@@ -182,7 +182,7 @@ extern struct spu_coh_armed_line_t { int v; unsigned stk_lim; unsigned stk_run;
+ /* Cold slow-path wrappers keep all caller registers live across the fast-path
+  * guest loads and stores on x86-64 Clang (eliminating XMM/GPR spills around
+  * every inline vm_read/vm_write check). */
+-#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
++#if defined(__clang__) && defined(__x86_64__) && !defined(_WIN32) && !defined(_MSC_VER)
+ #  define PPU_COLD_CALL __attribute__((noinline, cold, preserve_all))
+ #elif defined(__GNUC__) || defined(__clang__)
+ #  define PPU_COLD_CALL __attribute__((noinline, cold))
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 02b362c5..defa82cf 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1118,6 +1118,7 @@ int (*g_gcm_nv3089_gpu_blit_hook)(u32 src_raw, u32 sx, u32 sy, u32 src_pitch,
+ /* Notification fired when CPU-side NV3089/NV309E writes pixels into guest
+  * memory, so the GPU backend drops overlapping OffRTs and invalidates cached
+  * VP textures whose sparse checksum might miss a partial sub-rect edit. */
++void (*g_gcm_nv3089_pre_cpu_write_hook)(void) = NULL;
+ void (*g_gcm_nv3089_cpu_wrote_hook)(u32 guest_addr, u32 nbytes) = NULL;
+ 
+ static void nv3089_blit(void)
+@@ -1201,6 +1202,7 @@ static void nv3089_blit(void)
+         u32 dst2 = cellGcmResolveLocated(1, s_nv309e.offset);
+         u32 u0b = s_nv3089.in_uv & 0xFFFF, v0b = s_nv3089.in_uv >> 16;
+         nv3089_engine_read(in_pitch, out_w, out_h);
++        if (g_gcm_nv3089_pre_cpu_write_hook) g_gcm_nv3089_pre_cpu_write_hook();
+         /* Copy words verbatim through raw pointers rather than vm_read32/
+          * vm_write32: this moves ~500k pixels per blit and several blits run per
+          * frame, and the two byte swaps would cancel anyway. */
+@@ -1297,6 +1299,7 @@ static void nv3089_blit(void)
+         }
+     }
+     if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
++    if (g_gcm_nv3089_pre_cpu_write_hook) g_gcm_nv3089_pre_cpu_write_hook();
+     for (u32 y = 0; y < out_h; y++) {
+         u32 dy = out_y + y;
+         if (dy < cy0 || dy >= cy1) continue;
+@@ -2101,11 +2104,18 @@ static void gcm_rsx_process_fifo_unlocked(void)
+             why = "no-io-mapping";
+             break;
+         }
+-        u32 w = vm_read32(ea);
+-        /* Pair with mfc_put_copy's release store of word 0 on 128B JTS holes
+-         * (0 instructions on x86-64; load-acquire barrier on arm64). */
+-        if ((s_fifo_getoff & 0x7Fu) == 0u)
+-            atomic_thread_fence(memory_order_acquire);
++        u32 w;
++        if ((s_fifo_getoff & 0x7Fu) == 0u && vm_base &&
++            ea >= 0x10000u && ea < 0xD0000000u && (ea & 3u) == 0u) {
++            /* Formal atomic acquire load pairing with mfc_put_copy's release store
++             * of word 0 on 128B JTS holes (bswap on little-endian hosts). */
++            u32 w_be = __atomic_load_n((const u32*)(vm_base + ea), __ATOMIC_ACQUIRE);
++            w = __builtin_bswap32(w_be);
++        } else {
++            w = vm_read32(ea);
++            if ((s_fifo_getoff & 0x7Fu) == 0u)
++                atomic_thread_fence(memory_order_acquire);
++        }
+         /* Only remember offsets BELOW put -- those are positions in the
+          * ring the title is writing. A park in another region is where the
+          * walker gave up, not how far it got through the ring. */
+@@ -2374,7 +2384,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
+                     if (m == 0x64u)      s_sema_offset = v;
+                     else if (m == 0x6Cu) {
+-                        if (!g_rsx_label_defer_hook || !g_rsx_label_defer_hook(s_sema_offset & 0xFFFFu, v))
++                        const u32 masked = s_sema_offset & 0xFFFFu;
++                        if ((!g_rsx_wb_label_defer_hook || !g_rsx_wb_label_defer_hook(masked, v)) &&
++                            (!g_rsx_label_defer_hook || !g_rsx_label_defer_hook(masked, v)))
+                             vm_write32(la, v);
+                         RSX_MARK("sem_release", s_sema_offset, v);
+                     }
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 2b8a41b9..d0266e7e 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -409,6 +409,7 @@ void (*g_rsx_sync_write_hook)(u32 ea, u32 len) = NULL;
+  * took ownership of publishing (sem_off, val) asynchronously after writeback. */
+ int (*g_rsx_backend_label_hook)(u32 sem_off, u32 val) = NULL;
+ int (*g_rsx_label_defer_hook)(u32 sem_off, u32 val) = NULL;
++int (*g_rsx_wb_label_defer_hook)(u32 sem_off, u32 val) = NULL;
+ void (*g_rsx_zq_poll_hook)(int fifo_idle) = NULL;
+ 
+ /* See rsx_commands.h. The per-word handlers these replace are the
+@@ -691,7 +692,8 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+     }
+     case 0x1D74: {
+         extern void vm_write32(uint32_t a, uint32_t v);
+-        vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
++        if (!g_rsx_wb_label_defer_hook || !g_rsx_wb_label_defer_hook(s_sem_off & 0x00FFFFFFu, data))
++            vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
+         RSX_MARK("texture_label", s_sem_off, data);
+         return 0;
+     }
+@@ -823,6 +825,10 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+     case NV4097_CLEAR_SURFACE:
+         { static int _c=0; if (__builtin_expect(_c < 12, 0) && ++_c) fprintf(stderr, "[RSX] CLEAR_SURFACE mask=0x%X color=0x%08X\n", data, state->color_clear_value); }
+         if (s_backend && s_backend->clear) {
++            if (s_backend->set_render_target) {
++                s_backend->set_render_target(s_backend->userdata, state);
++                state->surface_dirty = 0;
++            }
+             float depth = (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
+             u8 stencil = state->zstencil_clear_value & 0xFF;
+             s_backend->clear(s_backend->userdata, data,
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index d2ee1c6a..de0e9d80 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -278,12 +278,6 @@ typedef struct rsx_state {
+     /* Clear */
+     u32 color_clear_value;
+     u32 zstencil_clear_value;
+-    u32 clear_rect_x, clear_rect_y, clear_rect_w, clear_rect_h;
+-
+-    /* Polygon offset / depth bias */
+-    int   poly_offset_fill_enable;
+-    float poly_offset_scale;
+-    float poly_offset_bias;
+ 
+     /* Blend */
+     int blend_enable;
+@@ -417,6 +411,13 @@ typedef struct rsx_state {
+ 
+     /* SET_ZMIN_MAX_CONTROL: depth clip and clamp (reset 1, clip on) */
+     u32 zminmax_control;
++
++    /* NV4097_SET_CLEAR_RECT_HORIZONTAL/VERTICAL + NV4097_SET_POLY_OFFSET_*
++     * Kept at the end of rsx_state to preserve .rcap RSXS prefix compatibility. */
++    u32   clear_rect_x, clear_rect_y, clear_rect_w, clear_rect_h;
++    int   poly_offset_fill_enable;
++    float poly_offset_scale;
++    float poly_offset_bias;
+ } rsx_state;
+ 
+ /* ---------------------------------------------------------------------------
+@@ -451,6 +452,7 @@ void rsx_process_method_batch(rsx_state* state, u32 method, int inc, const u8* s
+  * Returns 1 when the backend deferred the write until pending ZPASS reports
+  * resolve; 0 when the caller should publish to guest memory immediately. */
+ extern int (*g_rsx_label_defer_hook)(u32 sem_off, u32 val);
++extern int (*g_rsx_wb_label_defer_hook)(u32 sem_off, u32 val);
+ /* Called from the FIFO walker idle/park/acquire-block path to complete resolved
+  * ZPASS batches and publish their deferred labels without blocking render_frame().
+  * fifo_mode: 0 = active drain, 1 = idle (get==put or >=10ms park),
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 069ee706..be009122 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -727,7 +727,7 @@ static int  off_rt_resolve_nv3089_local(u32* io_raw, u32* io_x, u32* io_y,
+ static int  off_rt_defer_release_ex(ID3D12Resource* res, int was_srv);
+ static void off_rt_defer_release(ID3D12Resource* res);
+ static void grave_stamp_pending(u64 fence_val);
+-static void ensure_gpu_drained_this_batch(void);
++static int ensure_gpu_drained_this_batch(void);
+ static u64  s_c2d_used_fence[MAX_OFF_RTS];
+ static int draw_room(void)
+ {
+@@ -2304,7 +2304,7 @@ static int knob_outfilter(void)
+     PS3_KNOB(v, ps3_env_int("RSX_OUTFILTER", 0));
+     return v;
+ }
+-static void wait_for_gpu(void);
++static int wait_for_gpu(void);
+ static void off_rt_release_deferred(void);
+ static HRESULT shader_compile_cached_ex(const char* src, size_t n, const char* name,
+                                         const char* profile, ID3DBlob** out, ID3DBlob** err,
+@@ -3232,7 +3232,7 @@ static void swap_present(int game_frame)
+     display_note(q.QuadPart);
+ }
+ 
+-static void wait_for_gpu(void);
++static int wait_for_gpu(void);
+ 
+ /* Between frames, on the render thread, before swap_resize: exclusive
+  * fullscreen follows what the window thread asks for (window_mode_apply).
+@@ -3965,8 +3965,10 @@ static int init_d3d12(u32 width, u32 height)
+             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+             hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(
+                 s_d3d.device, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.srv_heap);
+-            if (FAILED(hr)) printf("[D3D12] SRV heap creation failed (0x%08lX)\n", hr);
+-            else {
++            if (FAILED(hr)) {
++                printf("[D3D12] SRV heap creation failed (0x%08lX)\n", hr);
++                return -1;
++            } else {
+                 s_d3d.srv_inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+                     s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                 D3D12_SHADER_RESOURCE_VIEW_DESC nv = {0};
+@@ -4311,9 +4313,9 @@ static void dred_report(const char* where)
+     fflush(stderr);
+ }
+ 
+-static void wait_for_gpu(void)
++static int wait_for_gpu(void)
+ {
+-    if (!s_d3d.cmd_queue || !s_d3d.fence) return;
++    if (!s_d3d.cmd_queue || !s_d3d.fence) return 0;
+     u32 fi = s_d3d.frame_index;
+     const u64 target = ++s_d3d.fence_seq;
+     s_d3d.fence_values[fi] = target;
+@@ -4333,10 +4335,17 @@ static void wait_for_gpu(void)
+          * running headless). */
+         int done = 0;
+         for (int tries = 0; tries < 3; tries++) {
+-            if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT) {
++            DWORD wr = WaitForSingleObject(s_d3d.fence_event, 2000);
++            if (wr == WAIT_OBJECT_0 &&
++                s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= target) {
+                 done = 1;
+                 break;
+             }
++            if (wr != WAIT_TIMEOUT) {
++                printf("[D3D12] wait_for_gpu event wait failed (wr=0x%08lX)\n", (unsigned long)wr);
++                fflush(stdout);
++                break;
++            }
+             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+             printf("[D3D12] wait_for_gpu STUCK %ds: want %llu got %llu removed=0x%08lX\n",
+                    2 * (tries + 1),
+@@ -4347,17 +4356,18 @@ static void wait_for_gpu(void)
+             if (rr != 0 /* S_OK: device still alive, keep waiting a bit */)
+                 break;
+         }
+-        if (!done) return;
++        if (!done) return 0;
+     }
+     s_rf_gpu_drained_serial = s_rf_serial;
+     s_d3d.samp_gpu_drained_serial = (u64)s_rf_serial;
++    return 1;
+ }
+ 
+-static void ensure_gpu_drained_this_batch(void)
++static int ensure_gpu_drained_this_batch(void)
+ {
+-    if (!s_d3d.cmd_queue || !s_d3d.fence) return;
+-    if (s_rf_gpu_drained_serial == s_rf_serial) return;
+-    wait_for_gpu();
++    if (!s_d3d.cmd_queue || !s_d3d.fence) return 0;
++    if (s_rf_gpu_drained_serial == s_rf_serial) return 1;
++    return wait_for_gpu();
+ }
+ 
+ static int wait_parity_fence(int parity)
+@@ -10268,11 +10278,26 @@ static u64 fpcb_hash_floats(const float* p, u32 nfloats)
+     return h;
+ }
+ 
+-static u64 rsx_tex_tpg_span(u32 w, u32 h, u32 fmt, u32 pitch, int cube)
++static u64 rsx_tex_tpg_span(u32 w, u32 h, u32 fmt, u32 pitch, int cube, u32 mips)
+ {
+     const u64 ww = (u64)(w ? w : 64u);
+     const u64 hh = (u64)(h ? h : 64u);
+     const u32 bf = fmt & 0x9Fu;
++    const int dxt = (bf == 0x86u || bf == 0x87u || bf == 0x88u);
++    const int is_pot = (w >= 1u && h >= 1u && (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u);
++    if (rsx_mips_on() && mips > 1u && !(fmt & 0x20u) && is_pot &&
++        (!dxt || (w >= 4u && h >= 4u))) {
++        rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++        const u32 cand = rsx_texture_mip_chain(fmt, w, h, mips, 0, lv);
++        if (cand > 1u) {
++            const u32 chain_bytes = lv[cand - 1u].offset + lv[cand - 1u].tl.face_bytes;
++            const u32 fstride = cube ? ((chain_bytes + 127u) & ~127u) : chain_bytes;
++            u64 span = (u64)fstride * (cube ? 6ull : 1ull);
++            if (span < 4096ull) span = 4096ull;
++            if (span > (16ull << 20)) span = 16ull << 20;
++            return span;
++        }
++    }
+     u64 row;
+     if (bf == 0x86u) {
+         /* DXT1: 8 bytes per 4x4 block */
+@@ -10315,7 +10340,7 @@ static float* vp_fpcb_writable_slot(D3D12DrawRecord* dr, u32* cow_cursor)
+                 if (cow_cursor && *cow_cursor < MAX_DRAWS)
+                     dst_slot = (*cow_cursor)++;
+                 else
+-                    dst_slot = dr->fpcb_slot;
++                    return NULL; /* pool exhausted: never mutate shared slot in place */
+             }
+             float* dst = (float*)((char*)s_d3d.vp_fpcb_mapped
+                 + ((u64)s_rf_parity * MAX_DRAWS + dst_slot) * VP_FPCB_STRIDE);
+@@ -10362,7 +10387,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+                     const u32 off = dr->tex[_u].off;
+                     const u64 span = rsx_tex_tpg_span(dr->tex[_u].w, dr->tex[_u].h,
+                                                       dr->tex[_u].fmt, dr->tex[_u].pitch,
+-                                                      dr->tex[_u].cube);
++                                                      dr->tex[_u].cube, dr->tex[_u].mips);
+                     const u32 p0 = off >> 16;
+                     u32 p1 = (u32)((off + span - 1ull) >> 16);
+                     if (p1 < p0 || p1 >= 65536u) p1 = 65535u;
+@@ -10535,17 +10560,18 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+      * below (DBG_ZOOM, the projection fallbacks) need their own copy. */
+     int vcb_sparse = 0;
+     const VPVSEntry* vcb_vse = NULL;
+-    { static int reuse = -1, dbgk = -1, sparse_en = -1;
++    { static int reuse = -1, dbgk = -1, sparse_en = -1, fp_off_vcb = -1;
+       PS3_KNOB(reuse, ps3_env_int("VP_CB_REUSE", 1));
+       PS3_KNOB(sparse_en, ps3_env_int("RSX_VCB_SPARSE", 1));
++      PS3_KNOB(fp_off_vcb, ps3_env_int("FP_OFF", 0));
+       PS3_KNOB(dbgk, (getenv("DBG_ZOOM") || getenv("VP_GUESSPROJ") || getenv("VP_FIXPROJ") ||
+                       getenv("VP_MVP") || getenv("RSX_DBG_CB")) ? 1 : 0);
+       if (reuse && !dbgk && !has_vp_ov && s_vcb_last < MAX_DRAWS && s_vcb_st == st &&
+           s_vcb_gen == st->vertex_constants_gen &&
+-          (s_vcb_full || s_vcb_vs == vs_idx) &&
++          (s_vcb_full || (!fp_off_vcb && s_vcb_vs == vs_idx)) &&
+           s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2])
+           return s_vcb_last;
+-      if (sparse_en && !dbgk && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
++      if (sparse_en && !dbgk && !fp_off_vcb && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+           const VPVSEntry* e = &s_d3d.vp_vs[vs_idx];
+           if (!e->c_dyn) { vcb_sparse = 1; vcb_vse = e; }
+       }
+@@ -11380,6 +11406,7 @@ static void rsx_shadow_scale_apply(void)
+     printf("[D3D12] RSX_SHADOW_SCALE: shadow atlases at %u%%%c", want, 10);
+     for (int i = 0; i < MAX_ZETA; i++) {
+         if (!s_zeta[i].res || !zeta_is_atlas(s_zeta[i].w, s_zeta[i].h)) continue;
++        if (zeta_color_seen(s_zeta[i].off)) continue;
+         off_rt_defer_release(s_zeta[i].res); s_zeta[i].res = NULL; s_zeta[i].used = 0;
+         s_zeta[i].c2d_synced_gen = 0;
+         s_zeta[i].c2d_checked_gen = 0;
+@@ -12281,10 +12308,14 @@ static CpuWroteRange s_cpu_wrote[CPU_WROTE_MAX];
+ static int           s_cpu_wrote_n = 0;
+ static int           s_cpu_wrote_overflow = 0;
+ 
++static void d3d12_pre_nv3089_cpu_write(void)
++{
++    if (rsx_submit_has_wb()) rsx_submit_wait();
++}
++
+ static void d3d12_note_nv3089_cpu_wrote(u32 guest_addr, u32 nbytes)
+ {
+     if (!guest_addr || !nbytes) return;
+-    if (rsx_submit_has_wb()) rsx_submit_wait();
+     AcquireSRWLockExclusive(&s_cpu_wrote_lock);
+     if (s_cpu_wrote_n < CPU_WROTE_MAX) {
+         s_cpu_wrote[s_cpu_wrote_n].addr = guest_addr;
+@@ -12623,8 +12654,15 @@ static u32       s_srv_win_res_gen = 0;
+ 
+ static void srv_win_cache_reset(void)
+ {
+-    if (s_d3d.initialized && s_d3d.cmd_queue && s_d3d.fence)
+-        ensure_gpu_drained_this_batch();
++    if (s_d3d.initialized && s_d3d.cmd_queue && s_d3d.fence) {
++        if (!ensure_gpu_drained_this_batch()) {
++            /* GPU wait timed out/failed: only drop hash lookups so live
++             * in-flight descriptors aren't overwritten. */
++            memset(s_srv_win_ht, 0, sizeof s_srv_win_ht);
++            s_srv_win_res_gen = s_res_gen;
++            return;
++        }
++    }
+     s_srv_win_n = 0;
+     s_srv_scratch_n = 0;
+     memset(s_srv_win_ht, 0, sizeof s_srv_win_ht);
+@@ -15340,6 +15378,7 @@ static int                s_sub_q_head, s_sub_q_tail, s_sub_q_cnt;
+ static AsyncRenderJob     s_sub_q[RSX_SUB_Q_CAP];
+ static int                s_sub_cur_wb;
+ static u32                s_sub_cur_wb_lbl;
++static u64                s_sub_cur_wb_seq;
+ static u64                s_sub_wb_seq_next;
+ static SubTailLbl         s_sub_tail_lbl[RSX_SUB_TAIL_LBL_MAX];
+ static int                s_sub_tail_lbl_n;
+@@ -15373,14 +15412,27 @@ static int rsx_submit_defer_tail_lbl(u32 masked_off, u32 val)
+     if (!InterlockedCompareExchange(&s_sub_wb_cnt, 0, 0)) return 0;
+     int hit = 0;
+     int queued = 0;
++    u64 dep_seq = 0;
+     AcquireSRWLockExclusive(&s_sub_lk);
+-    if (s_sub_owner == 1 && s_sub_cur_wb && s_sub_cur_wb_lbl == masked_off) hit = 1;
+-    for (int k = 0; !hit && k < s_sub_q_cnt; k++) {
++    if (s_sub_owner == 1 && s_sub_cur_wb && s_sub_cur_wb_lbl == masked_off) {
++        hit = 1;
++        if (s_sub_cur_wb_seq > dep_seq) dep_seq = s_sub_cur_wb_seq;
++    }
++    for (int k = 0; k < s_sub_q_cnt; k++) {
+         const AsyncRenderJob* j = &s_sub_q[(s_sub_q_head + k) % RSX_SUB_Q_CAP];
+-        if (j->wb_sync && j->wb_lbl_off == masked_off) hit = 1;
++        if (j->wb_sync && j->wb_lbl_off == masked_off) {
++            hit = 1;
++            if (j->wb_seq > dep_seq) dep_seq = j->wb_seq;
++        }
++    }
++    for (int k = 0; k < s_sub_tail_lbl_n; k++) {
++        if (s_sub_tail_lbl[k].off == masked_off) {
++            hit = 1;
++            if (s_sub_tail_lbl[k].seq > dep_seq) dep_seq = s_sub_tail_lbl[k].seq;
++        }
+     }
+     if (hit && s_sub_tail_lbl_n < RSX_SUB_TAIL_LBL_MAX) {
+-        s_sub_tail_lbl[s_sub_tail_lbl_n].seq = s_sub_wb_seq_next;
++        s_sub_tail_lbl[s_sub_tail_lbl_n].seq = dep_seq ? dep_seq : s_sub_wb_seq_next;
+         s_sub_tail_lbl[s_sub_tail_lbl_n].off = masked_off;
+         s_sub_tail_lbl[s_sub_tail_lbl_n].val = val;
+         s_sub_tail_lbl_n++;
+@@ -15394,6 +15446,10 @@ static int rsx_submit_defer_tail_lbl(u32 masked_off, u32 val)
+     }
+     return 0;
+ }
++static int d3d12_wb_label_defer(u32 masked_off, u32 val)
++{
++    return rsx_submit_defer_tail_lbl(masked_off & 0x00FFFFFFu, val);
++}
+ static void rsx_submit_wait(void)
+ {
+     if (!InterlockedCompareExchange(&s_sub_busy, 0, 0)) return;
+@@ -15429,20 +15485,22 @@ static DWORD WINAPI rsx_submit_thread_proc(LPVOID unused)
+         s_sub_owner = 1;
+         s_sub_cur_wb = job.wb_sync;
+         s_sub_cur_wb_lbl = job.wb_lbl_off;
++        s_sub_cur_wb_seq = job.wb_seq;
+         InterlockedExchange(&s_sub_busy, 1);
+         ReleaseSRWLockExclusive(&s_sub_lk);
+ 
+         const int job_has_zq = (job.zq_nev > 0 || job.zq_lbl_cur_n > 0) ? 1 : 0;
+         render_frame_exec(&job);
+         if (job.wb_sync) {
++            int wb_ok = 1;
+             if (s_wb_pending) {
+-                wait_for_gpu();
++                wb_ok = wait_for_gpu();
+                 s_wb_pending = 0;
+-                rt_writeback_store();
++                if (wb_ok) rt_writeback_store();
+                 InterlockedExchange(&s_wb_has_host, 0);
+                 InterlockedExchange(&s_wb_has_local_bake, 0);
+             }
+-            {
++            if (wb_ok) {
+                 extern uint32_t ppu_hle_inject_base;
+                 extern void vm_write32(uint32_t a, uint32_t v);
+                 __atomic_thread_fence(__ATOMIC_RELEASE);
+@@ -15472,6 +15530,7 @@ static DWORD WINAPI rsx_submit_thread_proc(LPVOID unused)
+         if (job.wb_sync) InterlockedDecrement(&s_sub_wb_cnt);
+         s_sub_cur_wb = 0;
+         s_sub_cur_wb_lbl = 0;
++        s_sub_cur_wb_seq = 0;
+         s_sub_owner = 0;
+         InterlockedExchange(&s_sub_busy, (s_sub_q_cnt > 0) ? 1 : 0);
+         WakeAllConditionVariable(&s_sub_cv_done);
+@@ -16142,7 +16201,7 @@ rtt_dump_done:;
+ } while (0)
+     static int s_srv_win_cache_en = -1;
+     PS3_KNOB(s_srv_win_cache_en, ps3_env_int("RSX_SRV_WIN_CACHE", 1));
+-    const int use_srv_cache = s_srv_win_cache_en != 0;
++    const int use_srv_cache = s_srv_win_cache_en != 0 && s_rf_draw_count <= SRV_WIN_SCRATCH_PER_PARITY;
+     if (use_srv_cache) srv_win_frame_begin();
+     else               srv_win_cache_reset();
+     /* Hoist per-frame knobs out of the 3,500-draw pre-pass loop. */
+@@ -16159,12 +16218,30 @@ rtt_dump_done:;
+         D3D12DrawRecord* dr = &s_rf_draws[_d];
+         if (!dr->is_vp) continue;
+         if (dr->is_clear) {
+-            if (dr->is_clear == 1 && (dr->clr_flags & 1u)) {
+-                LW_RECORD_ZETA(dr->z_slot);
++            if (dr->is_clear == 1 && (dr->clr_flags & 1u) && dr->z_slot >= 0) {
++                D3D12_RECT _zr;
++                if (rsx_clear_rect_for_surface(dr, s_zeta[dr->z_slot].w, s_zeta[dr->z_slot].h,
++                                               s_zeta[dr->z_slot].hw, s_zeta[dr->z_slot].hh, &_zr) >= 0)
++                    LW_RECORD_ZETA(dr->z_slot);
+             }
+             if ((dr->is_clear == 1 && dr->ctgt && (dr->clr_flags & 0xF0u)) || dr->is_clear == 2) {
+-                LW_RECORD_SLOT(dr->rt_slot);
+-                for (int _m = 0; _m < 3; _m++) LW_RECORD_SLOT(dr->rt_mrt_slot[_m]);
++                if (dr->rt_slot >= 0 && dr->rt_slot < MAX_OFF_RTS && s_d3d.off_rt[dr->rt_slot].res) {
++                    D3D12_RECT _cr;
++                    if (dr->is_clear == 2 ||
++                        rsx_clear_rect_for_surface(dr, s_d3d.off_rt[dr->rt_slot].w, s_d3d.off_rt[dr->rt_slot].h,
++                                                   s_d3d.off_rt[dr->rt_slot].hw, s_d3d.off_rt[dr->rt_slot].hh, &_cr) >= 0)
++                        LW_RECORD_SLOT(dr->rt_slot);
++                }
++                for (int _m = 0; _m < 3; _m++) {
++                    const int ms = dr->rt_mrt_slot[_m];
++                    if (ms >= 0 && ms < MAX_OFF_RTS && s_d3d.off_rt[ms].res) {
++                        D3D12_RECT _mr;
++                        if (dr->is_clear == 2 ||
++                            rsx_clear_rect_for_surface(dr, s_d3d.off_rt[ms].w, s_d3d.off_rt[ms].h,
++                                                       s_d3d.off_rt[ms].hw, s_d3d.off_rt[ms].hh, &_mr) >= 0)
++                            LW_RECORD_SLOT(ms);
++                    }
++                }
+             }
+             continue;
+         }
+@@ -22139,11 +22216,14 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+           const u32 prev_fmt   = s_d3d.cur_texs[unit].fmt;
+           const u32 prev_pitch = s_d3d.cur_texs[unit].pitch;
+           const int prev_cube  = s_d3d.cur_texs[unit].cube;
++          const u32 prev_mips  = s_d3d.cur_texs[unit].mips;
+           const int new_cube   = (tex->format & 4) ? 1 : 0;
++          const u32 new_mips   = (tex->format >> 16) & 0xFFFFu;
+           const u32 new_pitch  = (format & 0x20u) ? (tex->control3 & 0xFFFFFu) : 0u;
+           s_d3d.cur_texs[unit].off = _r;
+           if (prev_off != _r || prev_w != width || prev_h != height ||
+-              prev_fmt != format || prev_pitch != new_pitch || prev_cube != new_cube)
++              prev_fmt != format || prev_pitch != new_pitch ||
++              prev_cube != new_cube || prev_mips != new_mips)
+               s_d3d.cur_texs[unit].tpg_ep = 0; }
+         s_d3d.cur_texs[unit].raw = offset;
+         s_d3d.cur_texs[unit].w = width; s_d3d.cur_texs[unit].h = height;
+@@ -22263,8 +22343,11 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+     { extern int (*g_rsx_backend_label_hook)(u32, u32); g_rsx_backend_label_hook = d3d12_backend_label_sync; }
+     { extern int (*g_gcm_nv3089_gpu_blit_hook)(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, int);
+       g_gcm_nv3089_gpu_blit_hook = d3d12_record_nv3089_blit; }
++    { extern void (*g_gcm_nv3089_pre_cpu_write_hook)(void);
++      g_gcm_nv3089_pre_cpu_write_hook = d3d12_pre_nv3089_cpu_write; }
+     { extern void (*g_gcm_nv3089_cpu_wrote_hook)(u32, u32);
+       g_gcm_nv3089_cpu_wrote_hook = d3d12_note_nv3089_cpu_wrote; }
++    g_rsx_wb_label_defer_hook = d3d12_wb_label_defer;
+     AcquireSRWLockExclusive(&s_cpu_wrote_lock);
+     s_cpu_wrote_n = 0;
+     s_cpu_wrote_overflow = 0;
+@@ -22372,7 +22455,10 @@ void rsx_d3d12_backend_shutdown(void)
+     rsx_submit_shutdown();
+     g_rsx_report_hook = NULL;
+     g_rsx_label_defer_hook = NULL;
++    g_rsx_wb_label_defer_hook = NULL;
+     g_rsx_zq_poll_hook = NULL;
++    { extern void (*g_gcm_nv3089_pre_cpu_write_hook)(void);
++      g_gcm_nv3089_pre_cpu_write_hook = NULL; }
+     /* Finish already-submitted ZPASS queries only on verified GPU completion;
+      * never publish labels for unsubmitted draws/reports in s_zq_lbl_cur. */
+     int zq_safe_release = (zq_drain_pending(1) >= 0);
+@@ -22448,6 +22534,20 @@ void rsx_d3d12_backend_shutdown(void)
+     }
+     if (s_d3d.rtv_heap) s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap);
+     if (s_d3d.swap_rtv_heap) s_d3d.swap_rtv_heap->lpVtbl->Release(s_d3d.swap_rtv_heap);
++    if (s_d3d.vp_cb) {
++        if (s_d3d.vp_cb_mapped) { s_d3d.vp_cb->lpVtbl->Unmap(s_d3d.vp_cb, 0, NULL); s_d3d.vp_cb_mapped = NULL; }
++        s_d3d.vp_cb->lpVtbl->Release(s_d3d.vp_cb);
++        s_d3d.vp_cb = NULL;
++    }
++    if (s_d3d.vp_fpcb) {
++        if (s_d3d.vp_fpcb_mapped) { s_d3d.vp_fpcb->lpVtbl->Unmap(s_d3d.vp_fpcb, 0, NULL); s_d3d.vp_fpcb_mapped = NULL; }
++        s_d3d.vp_fpcb->lpVtbl->Release(s_d3d.vp_fpcb);
++        s_d3d.vp_fpcb = NULL;
++    }
++    if (s_d3d.srv_heap) {
++        s_d3d.srv_heap->lpVtbl->Release(s_d3d.srv_heap);
++        s_d3d.srv_heap = NULL;
++    }
+     if (s_of.pso) s_of.pso->lpVtbl->Release(s_of.pso);
+     if (s_of.rs) s_of.rs->lpVtbl->Release(s_of.rs);
+     memset(&s_of, 0, sizeof s_of);
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 95ebc477..254941e5 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -547,16 +547,20 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+             ppu_prof_stamp(ctx, __builtin_return_address(0));
+ 
+             static PPU_THREAD_LOCAL HleFastSlot t_cache[HLE_TLS_N];
+-            static PPU_THREAD_LOCAL uint32_t    t_gen = 0;
++            static PPU_THREAD_LOCAL uint32_t    t_gen_reg = ~0u;
++            static PPU_THREAD_LOCAL uint32_t    t_gen_prx = ~0u;
++            static PPU_THREAD_LOCAL uint32_t    t_gen_env = ~0u;
+             static PPU_THREAD_LOCAL uint32_t    t_jq_eagain_port = 0;
+             static PPU_THREAD_LOCAL uint32_t    t_jq_eagain_run  = 0;
+ 
+-            const uint32_t cur_gen = (__atomic_load_n(&g_hle_reg_gen, __ATOMIC_ACQUIRE) ^
+-                                      (prx_export_registry_count() << 16) ^
+-                                      (ps3_env_gen << 8)) | 1u;
+-            if (__builtin_expect(t_gen != cur_gen, 0)) {
++            const uint32_t cur_reg = __atomic_load_n(&g_hle_reg_gen, __ATOMIC_ACQUIRE);
++            const uint32_t cur_prx = prx_export_registry_count();
++            const uint32_t cur_env = ps3_env_gen;
++            if (__builtin_expect(t_gen_reg != cur_reg || t_gen_prx != cur_prx || t_gen_env != cur_env, 0)) {
+                 memset(t_cache, 0, sizeof t_cache);
+-                t_gen = cur_gen;
++                t_gen_reg = cur_reg;
++                t_gen_prx = cur_prx;
++                t_gen_env = cur_env;
+             }
+ 
+             HleFastSlot* sl = &t_cache[(nid * 0x9E3779B1u) >> (32 - HLE_TLS_BITS)];
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index e55c1b9c..3f900685 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -378,7 +378,10 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
+                 return;
+             }
+         }
+-        if (!lwm_try(s)) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu; return; } // EBUSY
++        if (!lwm_try(s)) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Au; return; } // CELL_EBUSY
++    } else if (lwm != 0u) {
++        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010011u; // CELL_EKRESOURCE
++        return;
+     }
+     if (__builtin_expect(lwm_trace(), 0)) { LwmTrace* tr = lwm_trace_for(s ? s : lwm_find(lwm)); if (tr) { tr->holder = (long)self; tr->acq_us = lwm_now_us(); tr->acq_fences = g_gcm_ref_pub_count; tr->acq_cpu_us = ppu_thread_cpu_us(self); } }
+     lwm_wr32(lwm + LWM_OWNER, self);
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index fe54fe83..f28b81eb 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -1324,23 +1324,25 @@ static inline int mfc_fast_xfer(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+         mfc_copy(ls_ptr, ea_ptr, size);
+         mfc_note_get(spu, ea32, (const uint8_t*)ls_ptr, size);
+     } else {
++        /* The PUT coherence of mfc_do_transfer: see the comment there. */
++        extern void spu_coh_notify_write_except(uint32_t, const void*);
++        extern void spu_lockline_lock_ea(uint32_t, uint32_t);
++        extern void spu_lockline_unlock_ea(uint32_t, uint32_t);
++        const uint32_t a0 = ea32 & ~127u;
++        const uint32_t a1 = (ea32 + size - 1u) & ~127u;
++        const int is_resv = mfc_span_coh_reserved(a0, a1);
+         /* A small PUT whose payload actually changed (e.g. a ring consumer updating
+          * an advancing cursor while native hooks handle GETs) is making forward
+-         * progress, not spinning on identical transfers. */
+-        if (size <= 64u && memcmp(ea_ptr, ls_ptr, size) != 0) {
++         * progress, not spinning on identical transfers. Skip the unlocked pre-read
++         * on SPU-reserved lines to avoid racing another SPU's locked PUT. */
++        if (!is_resv && size <= 64u && memcmp(ea_ptr, ls_ptr, size) != 0) {
+             mfc->rep_ea = ea32; mfc->rep_lsa = lsa_raw; mfc->rep_n = 0;
+         } else {
+             mfc_repeat_check(mfc, spu, ea32, lsa_raw);
+         }
+         mfc->tag_completed &= ~(1u << tag);
+         t_spu_xfers++;
+-        /* The PUT coherence of mfc_do_transfer: see the comment there. */
+-        extern void spu_coh_notify_write_except(uint32_t, const void*);
+-        extern void spu_lockline_lock_ea(uint32_t, uint32_t);
+-        extern void spu_lockline_unlock_ea(uint32_t, uint32_t);
+-        const uint32_t a0 = ea32 & ~127u;
+-        const uint32_t a1 = (ea32 + size - 1u) & ~127u;
+-        if (mfc_span_coh_reserved(a0, a1)) {
++        if (is_resv) {
+             spu_lockline_lock_ea(a0, a1 - a0 + 128u);
+             mfc_put_copy(ea_ptr, ls_ptr, size);
+             for (uint32_t a = a0; ; a += 128u) {
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index 6ec078cd..11fd530b 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -107,7 +107,8 @@ static void ppu_host_raise_self(int level)
+     const int want = level > 1 ? -10 : -5;
+     errno = 0;
+     int cur_nice = getpriority(PRIO_PROCESS, 0);
+-    if (errno == 0 && cur_nice <= want) return;
++    const int have_nice = (errno == 0);
++    if (have_nice && cur_nice <= want) return;
+     if (SDL_LinuxSetThreadPriority((Sint64)syscall(SYS_gettid), want) != 0) {
+         int raised = 0;
+         struct rlimit rl;
+@@ -122,7 +123,8 @@ static void ppu_host_raise_self(int level)
+                 if (target < floor_nice) target = floor_nice;
+             }
+         }
+-        if (target < 0 && setpriority(PRIO_PROCESS, 0, target) == 0)
++        if (target < 0 && (!have_nice || target < cur_nice) &&
++            setpriority(PRIO_PROCESS, 0, target) == 0)
+             raised = 1;
+         if (!raised) {
+             static int told;
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index d875bd5d..e441ba91 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -3869,7 +3869,11 @@ class PPULifter:
+         if label:
+             lines.append(f"/* {label} */")
+         has_resv = any("reserve_addr" in b for b in func.body_lines)
+-        ctx_qual = "" if has_resv else "__restrict "
++        is_pure_leaf = (not func.calls and not any(
++            ("ps3_indirect_call" in b or "ps3_hle_call" in b or "ppu_lwarx" in b or
++             "ppu_stdcx" in b or "ppu_stwcx" in b or "ppu_ldarx" in b or "func_" in b)
++            for b in func.body_lines))
++        ctx_qual = "__restrict " if (is_pure_leaf and not has_resv) else ""
+         lines.append(f"void {func.name}(ppu_context* {ctx_qual}ctx) {{")
+         lines.append(f"    DS_FRAME(0x{func.start_addr:08X});")
+         nh = self.native_hooks.get(func.start_addr)

@@ -3,12 +3,33 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.6.1-beta] - 2026-12-19
+
+### Release Packaging & Windows `clang-cl` Build Fixes + Multi-Model Audit Hardening
+- **Fixed Game Module Build Blockers on Linux & Windows (Supersedes `v0.6.0-beta` pre-release):**
+  - Staged `port/acv_ppu_hooks.c` in both the Linux AppImage (`scripts/build_appimage.sh`) and Windows standalone zip (`.github/workflows/release.yml`), fixing `FileNotFoundError` during first-run and `v0.5.0 → v0.6.1` (`spu_schema 4 → 5`) Hub Setup builds; added automated release-bundle completeness tests in `scripts/test_overedv_builder.py`.
+  - Restricted `PPU_COLD_CALL` (`__attribute__((preserve_all))`) in `ppu_lift.h` (`patches/0124`) to non-MSVC x86-64 ABIs so Windows `clang-cl` compiles all lifted PPU modules cleanly without hitting `error: cannot mangle this calling convention yet`; added a Windows `clang-cl` freestanding `ppu_lift.h` + `acv_ppu_hooks.c` compile check to CI.
+- **RSX D3D12, GCM & Synchronization Hardening (`patches/0124`, `port/acv_fps.cpp`):**
+  - Restored the `s_rf_draw_count <= SRV_WIN_SCRATCH_PER_PARITY` (`6,144`) capacity guard on the expanded SRV descriptor window cache (keeping all 4,000–4,700 draw ACV scenes cached while preventing live descriptor overwrites above 6,144 draws).
+  - Drained pending async GPU writebacks *before* CPU NV3089/NV309E blits write guest RAM (`g_gcm_nv3089_pre_cpu_write_hook`), preventing late GPU readbacks from overwriting newer CPU blits.
+  - Fixed async backend label ordering (`rsx_submit_defer_tail_lbl` tracks queued tail labels and exact dependency `wb_seq`; routed `0x1D74` texture release and `0x006C` semaphore release through the same pending-writeback check).
+  - Included full mip chains + cube face stride in `rsx_tex_tpg_span()` and `prev_mips != new_mips` in `tpg_ep` invalidation; made `CreateDescriptorHeap` (`srv_heap`) failure fatal on init and returned completion status from `wait_for_gpu()` (requiring `WAIT_OBJECT_0` + completed fence before reusing descriptors or publishing readbacks).
+  - Preserved `.rcap` capture prefix compatibility by moving the 7 `clear_rect_*`/`poly_offset_*` fields to the end of `rsx_state`; published render-target state before `NV4097_CLEAR_SURFACE`; skipped last-writer updates on empty scissored clears; disabled sparse VP CB under `FP_OFF=1`; protected shared FP CB slots at `MAX_DRAWS`; excluded color-backed depth surfaces from `rsx_shadow_scale_apply()`; released `srv_heap`, `vp_cb`, and `vp_fpcb` on shutdown.
+  - Serialized `sync_gameplay_vblank()` under a mutex and capped `ACV_GAMEPLAY_VBLANK_MHZ` at `240000` mHz to match the `1/240` physics `dt` clamp.
+- **SPU, PPU, JQ Native & Scheduler Hardening (`patches/0124`, `port/acv_spu_hooks.c`, `port/acv_jq_native.c`, `scripts/overedv_builder.py`):**
+  - Formalized 128B-aligned RSX FIFO reads in `cellGcmSys.c` with `__atomic_load_n(..., __ATOMIC_ACQUIRE)` pairing with `mfc_put_copy` release stores, and skipped unlocked small-PUT `memcmp` on SPU-reserved lines.
+  - Scoped generated `ppu_context* __restrict ctx` in `ppu_lifter.py` strictly to pure leaf functions (preventing transitive aliasing UB via `g_active_ctx`), fixed `g_hle_reg_gen` `| 1u` cache collision in `ppu_hle.cpp`, fixed `sys_lwmutex_trylock` returning `CELL_EBUSY` (`0x8001000A`) instead of `CELL_ETIMEDOUT` (and returning `CELL_EKRESOURCE` on slot exhaustion), and prevented Linux `RLIMIT_NICE` fallback from demoting an already-nicer PPU thread.
+  - Added `gcm_ctx` vs shadow overlap checks & explicit cursor passing in `acv_spu_hooks.c`, validated JobQueue port state before native submission, pre-allocated `acv_jq_native` worker contexts before thread spawn, enforced `>= 0x60` stack / `16 KiB` MFC DMA list / depth-under-mutex / window-clamp bounds, and hashed PPU lifter hook args into `.lift_ppu.stamp`.
+- **Same `spu_schema=5` (`abi=4`) as `v0.6.0-beta`:** Users upgrading from `v0.5.0-beta` will be prompted in Hub Setup for a quick 1-click **BUILD GAME** rebuild with all existing game files and saves automatically preserved.
+
+---
+
 ## [v0.6.0-beta] - 2026-12-18
 
 ### 60 FPS Overhaul (Offline & Online), 4-Cascade Shadows, 4,096+ Draw SRV Cache, Damage Distortion (#9) & Windows Hybrid P-Core Scheduling
 - **7-Wave 60 FPS Performance Campaign Across RSX, PPU, SPU, EdgeGeometry & Scheduling (`patches/0113..0123`, `port/acv_edge_hooks.c`, `port/acv_jq_native.c`, `port/acv_fps.cpp`, `port/CMakeLists.txt`, `scripts/overedv_builder.py`):**
   - **RSX & D3D12 Hotpath (`patches/0113`, `0117`, `0121`, `0122`):** Expanded the SRV descriptor window cache (`12,288` cached + `2 × 6,144` scratch = `30,720` windows, `32,768`-slot hash table) and removed the `4,096`-draw cache disable cliff + mid-frame `wait_for_gpu()` stalls on `s_res_gen` bumps — eliminating Overed Boost hitches and frame-rate cliffs in 4,000–4,700 draw combat arenas. Added sparse VP constant-buffer upload (`RSX_VCB_SPARSE=1`), VPJ batching + inline drain in `vpj_sync`, FIFO command batching, async label sync, and a fast atomic `jump-park` spin loop in `cellGcmSys.c`.
-  - **PPU Lifter, HLE & Game Libc (`patches/0114`, `0115`, `0118`, `0121`):** Added SSE4.1 VMX helpers, `local vm_base` + `__restrict` pointer aliasing annotations, `preserve_all` helper calling convention, lean HLE `YDKJ_NO_REENTRY_ISO` fast paths, SIMD `game_libc`, fast `sysprx` indirect call dispatch, and `-fno-semantic-interposition` in split module builds.
+  - **PPU Lifter, HLE & Game Libc (`patches/0114`, `0115`, `0118`, `0121`):** Added SSE4.1 VMX helpers, `local vm_base` + `__restrict` pointer aliasing annotations, `preserve_all` helper calling convention, lean HLE `YDKJ_NO_REENTRY_ISO` fast paths, SIMD `game_libc`, and fast `sysprx` indirect call dispatch.
   - **SPU & EdgeGeometry (`patches/0116`, `0119`, `0121`, `port/acv_edge_hooks.c`, `port/acv_jq_native.c`):** Added AVX2/FMA EdgeGeometry acceleration, SPU coherency/channel/DMA fast paths, exact-lookup rejoin bloom + `__builtin_setjmp`, background-load-aware scheduling, and fixed a torn 128B/256B MFC PUT DMA ordering race (eliminating RSX FIFO resyncs and VPVB spikes during sustained combat).
   - **Online & Offline Dynamic-`dt` 60 FPS (`port/acv_config.cpp`, `port/acv_fps.cpp`):** Unlocked 60 FPS with continuous dynamic-`dt` physics & Havok decoupling across both Offline and Online sessions (while keeping DevTools, FOV, and Visual Clarity competitive locks enforced online), and fixed the `0.5 ms` Havok deadband stall, mode-2 transition restore, and `func_00B7C194` early-return timer guard.
 - **4-Cascade Scissored Shadow Atlas & Combat Shadow Scaling (`patches/0117`, `patches/0122`, addresses [#10](https://github.com/shameless-vibecoder/OveredV/issues/10)):**

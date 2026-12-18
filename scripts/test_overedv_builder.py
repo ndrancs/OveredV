@@ -4,6 +4,7 @@ detection, env file quoting, constructor stripping, and scan edge cases)."""
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -925,6 +926,16 @@ class TestOveredvBuilder(unittest.TestCase):
             hdr.write_text("/* v2 */\n", encoding="utf-8")
             fp3 = ob.compute_toolkit_fingerprint(fake_src, fake_sdk, mode="compile")
             self.assertNotEqual(fp1, fp3)
+
+    def test_release_bundles_stage_all_builder_port_sources(self) -> None:
+        builder_src = (ROOT / "scripts" / "overedv_builder.py").read_text(encoding="utf-8")
+        appimage_sh = (ROOT / "scripts" / "build_appimage.sh").read_text(encoding="utf-8")
+        release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        port_files = sorted(set(re.findall(r'src_root\s*/\s*"port"\s*/\s*"([^"]+)"', builder_src)))
+        self.assertIn("acv_ppu_hooks.c", port_files)
+        for fn in port_files:
+            self.assertIn(fn, appimage_sh, f"{fn} missing from scripts/build_appimage.sh staging list")
+            self.assertIn(fn, release_yml, f"{fn} missing from .github/workflows/release.yml staging list")
 
     def test_os_agnostic_compiler_env_and_windows_rpcs3_hardening(self) -> None:
         from unittest import mock

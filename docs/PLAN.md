@@ -26,7 +26,7 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 2 — 60 FPS Gameplay (Offline Partial / Online Locked to 30 FPS) — PARTIAL (FULL PHYSICS DECOUPLING OPEN)
+## Wave 2 — 60 FPS Gameplay (Historical Bring-Up — Superseded by Dynamic-`dt` 60 FPS Offline & Online in `v0.6.0-beta`)
 
 1. **Static + Runtime Audit of `EBOOT.elf` / `work/recomp/`:** **DONE (RE-AUDITED 2026-12-16)**
    - **What is `dt`-driven today:** Core camera yaw, gravity, EN regen/drain, Hi-Boost startup/cost, and weapon fire rates already track real-seconds `dt` (`0.994×–1.016×` measured parity in AC Test Arena), and the 60 FPS toggle is live-switchable in Offline/Independent solo play (`port/acv_fps.{h,cpp}`).
@@ -65,13 +65,13 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.6.0-beta` & Remaining Follow-Ups
+## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.6.1-beta` & Remaining Follow-Ups
 
-1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.6.0-beta`):**
+1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.6.1-beta`):**
    - Hardened Windows atomic `GPROG.DAT` writes (`MoveFileExW`), Force Upload pre-flight validation, unified `LaunchPlan` save routing, HTTPS enforcement, `RSX_AA`/tpg-bank/ultrawide polish, 4-quadrant FCS reticle fix, `VP_GPU_FETCH` bounds guards, Steam Deck 16:10 frustum fix, Decal depth/projection & `NV3089` emblem/AC Data/CORE bake fixes, damage screen distortion (`#9`), Launcher emblem layer order, `64×64` sub-rect emblem refresh, Matching2 bin-attr stride & World backup hardening, and torn 128B/256B MFC PUT DMA ordering.
 2. **Inline Overed Hub Setup & Decoration/Shop/Chat KB+M Overhaul — SHIPPED (`v0.5.0-beta` .. `v0.6.0-beta`):**
    - Replaced the external first-run setup handoff with an inline 4-box setup flow directly inside the Overed Hub (`ISO / Disc`, `Update 01.03`, `RPCS3 / Save Import`, `Firmware`) → live build progress → `Sign In to OVERED` / `Play Independent`, plus unified Backups & Restore, Emblem/Decal KB+M canvas & native top-bar `ShortKeyGuide`, snappy Shop/Assembly `GridCtrlEx` jumps, customizable-part `< Type >` stepper, and Team Chat mouse navigation.
-3. **True 60 FPS Performance Overhaul (Offline & Online) — SHIPPED (`v0.6.0-beta`, `patches/0109..0123`, `spu_schema=5`):**
+3. **True 60 FPS Performance Overhaul (Offline & Online) — SHIPPED (`v0.6.0-beta` .. `v0.6.1-beta`, `patches/0109..0124`, `spu_schema=5`):**
    - Shipped 7 waves of RSX, PPU lifter, SPU runtime, EdgeGeometry AVX2, VPJ/FIFO batching, 4-cascade scissored shadow clears, 30,720-entry SRV window cache (eliminating the 4,096-draw cliff & Overed Boost hitches), sparse VP CB upload, jump-park fast spin, combat shadow atlas scaling & Windows hybrid P-core soft preference (`#10`), and unlocked dynamic-`dt` 60 FPS physics both offline and online (keeping DevTools/FOV/Visual Clarity competitive locks intact).
 4. **Remaining Follow-Ups:**
    - Iterative micro-optimizations toward even tighter high-combat frame-time floors, 30 FPS Laser Blades in Mercenary Registration live trace, optional Competitive/Ranked room ruleset preset, and Layer 1 (`overed-core`) extraction + thin multi-title Hub split (see [`docs/hub-architecture.md`](hub-architecture.md)).

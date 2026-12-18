@@ -127,7 +127,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0123) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0124) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -304,6 +304,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl link test_rsx_shader_fixes failed" }
           .\test_rsx_shader_fixes.exe
           if ($LASTEXITCODE -ne 0) { throw "test_rsx_shader_fixes failed" }
+          # Regression guard: verify freestanding Win64 clang-cl compilation of lifted PPU header (ppu_lift.h) & acv_ppu_hooks.c
+          @'
+          #define PPU_VM_INLINE 1
+          #include "ps3emu/ppu_lift.h"
+          void test_win_ppu_lift(ppu_context* ctx) { ctx->gpr[3] = vm_read32(ctx->gpr[4]); vm_write32_stk(ctx->gpr[1] + 16, (uint32_t)ctx->gpr[3]); }
+          '@ | Set-Content -Path test_win_ppu_lift.cpp -Encoding utf8
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c++20 /EHs-c- /GR- /clang:-O2 /clang:-msse4.1 /c test_win_ppu_lift.cpp /Fo:test_win_ppu_lift.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding ppu_lift.h check failed" }
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/acv_ppu_hooks.c /Fo:acv_ppu_hooks_win.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acv_ppu_hooks.c check failed" }
 
       - name: Run Python test suites on Windows
         run: |

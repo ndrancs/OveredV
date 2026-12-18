@@ -264,7 +264,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.6.0",
+            "-U", "OveredV-Setup/0.6.1",
             "-O", dl_tmp.name,
             url,
         ]
@@ -276,7 +276,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.6.0",
+            "-A", "OveredV-Setup/0.6.1",
             "-o", dl_tmp.name,
             url,
         ]
@@ -375,7 +375,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.6.0"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.6.1"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -893,7 +893,7 @@ def ensure_update_0103_pkg(
                         else:
                             req = urllib.request.Request(
                                 UPDATE_0103_PKG_URL,
-                                headers={"User-Agent": "OveredV-Setup/0.6.0"},
+                                headers={"User-Agent": "OveredV-Setup/0.6.1"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
@@ -3292,7 +3292,9 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     em.emit("step", index=1, total=total_steps, name="Lifting PPU Code",
             detail="Analyzing ELF and lifting PowerPC functions to C++...")
     ppu_stamp = work / ".lift_ppu.stamp"
-    ppu_key = f"{got_sha}:{lift_ppu_fp}"
+    ppu_native_hooks = ("0x0016BE94=acv_hook_ppu_memcpy",)
+    ppu_hooks_tag = ",".join(ppu_native_hooks)
+    ppu_key = f"{got_sha}:{lift_ppu_fp}:hooks={ppu_hooks_tag}:chunk=150000"
     if not (recomp_dir / "ppu_recomp.h").is_file() or not ppu_stamp.is_file() or ppu_stamp.read_text(encoding="utf-8", errors="ignore").strip() != ppu_key:
         for stale in recomp_dir.glob("*.cpp"):
             stale.unlink(missing_ok=True)

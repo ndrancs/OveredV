@@ -345,15 +345,19 @@ static int jqn_desc_ok(const uint8_t* d, uint32_t* top_out)
     const uint32_t io = jqn_be32(d + 0x14), out = jqn_be32(d + 0x18);
     const uint32_t stack = (uint32_t)jqn_be16(d + 0x1C) << 4, scratch = (uint32_t)jqn_be16(d + 0x1E) << 4;
     if (out != 0u || jqn_be32(d + 0x24) != 0u) return 0;        /* no oBuffer, no cache list */
+    if (stack != 0u && stack < 0x60u) return 0;                 /* must fit initial 96-byte SPU frame */
     if ((io & 127u) || io > 0x20000u || scratch > 0x30000u) return 0;
     const uint32_t top = JQN_IO_LS + io + scratch + (stack ? stack : 0x2000u);
     if (top > JQN_LIMIT_LS) return 0;
     /* The list has to fit the ioBuffer the header asks for. */
     uint32_t used = 0;
     for (uint32_t i = 0; i < list; i += 8u) {
-        const uint32_t sz = jqn_be32(d + 0x30 + i) & 0x7FFFu, ea = jqn_be32(d + 0x34 + i);
+        const uint32_t raw_w0 = jqn_be32(d + 0x30 + i);
+        if (raw_w0 & 0x80000000u) return 0;                     /* stall-and-notify not supported natively */
+        const uint32_t sz = raw_w0 & 0x7FFFu, ea = jqn_be32(d + 0x34 + i);
+        if (sz > 0x4000u) return 0;                             /* MFC_MAX_DMA_SIZE = 16 KiB */
         if (!sz) continue;
-        if (ea < 0x10000u || ea > 0xE0000000u) return 0;
+        if (ea < 0x10000u || ea > 0xE0000000u || sz > 0xE0000000u - ea) return 0;
         /* Cell MFC GETL requires 16-byte alignment for transfers >= 16 bytes;
          * rejecting unaligned >=16 B EAs keeps jqn_run's lsa step exact. */
         if (sz >= 16u && (ea & 15u) != 0u) return 0;
@@ -456,19 +460,10 @@ static void jqn_alloc_release(unsigned idx, unsigned seq)
 
 static void jqn_worker_main(unsigned idx)
 {
-    spu_context* ctx = jqn_alloc_ctx();
+    spu_context* ctx = __atomic_load_n(&s_w[idx].ctx, __ATOMIC_ACQUIRE);
     if (!ctx) return;
-    memset(ctx, 0, sizeof *ctx);
-    spu_context_init(ctx, 0);
-    ctx->image_id = s_image;
-    ctx->spu_id = 0x4A510000u + idx;
-    memcpy(ctx->ls + JQN_BIN_LS, vm_base + JQN_BIN_EA, JQN_BIN_SIZE);
-    ctx->resident_code[0].image_id = s_image;
-    ctx->resident_code[0].lsa = JQN_BIN_LS;
-    ctx->resident_code[0].size = JQN_BIN_SIZE;
     t_jqn_ctx = ctx;
     t_jqn_idx = (int)idx;
-    __atomic_store_n(&s_w[idx].ctx, ctx, __ATOMIC_RELEASE);
 
     /* A job may start only while it is within s_window of the oldest unfinished one.
      *
@@ -566,11 +561,32 @@ static int jqn_start(void)
     }
     s_window = 2 * n;
     if ((e = getenv("ACV_JQ_NATIVE_WINDOW")) != 0 && atoi(e) > 0) s_window = atoi(e);
+    if (s_window > (int)JQN_RING) s_window = (int)JQN_RING;
     s_ring = malloc((size_t)JQN_RING * JQN_DESC_SIZE);
     s_ring_top = malloc((size_t)JQN_RING * sizeof(uint32_t));
     s_fin = calloc(JQN_RING, 1);
     s_adone = calloc(JQN_RING, 1);
     if (!s_ring || !s_ring_top || !s_fin || !s_adone) return 0;
+    /* Pre-allocate worker contexts before spawning threads so an OOM can never
+     * publish a positive worker count whose thread immediately exits and hangs
+     * queued jobs. */
+    for (int i = 0; i < n; i++) {
+        spu_context* ctx = jqn_alloc_ctx();
+        if (!ctx) { n = i; break; }
+        memset(ctx, 0, sizeof *ctx);
+        spu_context_init(ctx, 0);
+        ctx->image_id = s_image;
+        ctx->spu_id = 0x4A510000u + (unsigned)i;
+        memcpy(ctx->ls + JQN_BIN_LS, vm_base + JQN_BIN_EA, JQN_BIN_SIZE);
+        ctx->resident_code[0].image_id = s_image;
+        ctx->resident_code[0].lsa = JQN_BIN_LS;
+        ctx->resident_code[0].size = JQN_BIN_SIZE;
+        __atomic_store_n(&s_w[i].ctx, ctx, __ATOMIC_RELEASE);
+    }
+    if (n <= 0) {
+        fprintf(stderr, "[acv-jqn] failed to allocate worker contexts: staying off\n");
+        return 0;
+    }
     jqn_init_conds();
 #ifdef _WIN32
     /* Match lv2_register.c's 16 MB reserved stack for lifted SPU call chains. */
@@ -644,6 +660,11 @@ int acv_jqn_submit(const uint8_t* desc, uint32_t size)
         return 2;
     }
     jqn_mutex_lock(&s_mu);
+    if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= s_depth) {
+        jqn_mutex_unlock(&s_mu);
+        __atomic_fetch_add(&s_full, 1, __ATOMIC_RELAXED);
+        return 2;
+    }
     if (s_head - s_tail >= JQN_RING) { jqn_mutex_unlock(&s_mu); return 2; }
     const unsigned slot = s_head & (JQN_RING - 1u);
     memcpy(s_ring[slot], desc, JQN_DESC_SIZE);

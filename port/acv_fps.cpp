@@ -532,7 +532,7 @@ int fps_gameplay_target_vblank_mhz()
     if (s_mhz < 0) {
         if (const char* e = std::getenv("ACV_GAMEPLAY_VBLANK_MHZ")) {
             const int v = std::atoi(e);
-            s_mhz = (v >= 59940 && v <= 480000) ? v : 0;
+            s_mhz = (v >= 59940 && v <= 240000) ? v : 0;
         } else if (const char* e120 = std::getenv("ACV_120FPS")) {
             s_mhz = (e120[0] && e120[0] != '0') ? 120000 : 0;
         } else {
@@ -542,18 +542,24 @@ int fps_gameplay_target_vblank_mhz()
     return s_mhz;
 }
 
+inline bool fps_is_compensating_30fps();
+
 void sync_gameplay_vblank(bool gameplay_active)
 {
     const int target = fps_gameplay_target_vblank_mhz();
     if (target <= 0) return;
-    static std::atomic<int> s_applied_mhz{0};
-    const int want = gameplay_active ? target : 0;
-    const int prev = s_applied_mhz.exchange(want, std::memory_order_acq_rel);
-    if (prev != want) {
+    (void)gameplay_active;
+    static std::mutex s_vblank_mtx;
+    static int s_applied_mhz = 0;
+    std::lock_guard<std::mutex> lk(s_vblank_mtx);
+    const bool active_now = fps_is_compensating_30fps();
+    const int want = active_now ? target : 0;
+    if (s_applied_mhz != want) {
+        s_applied_mhz = want;
         ps3_vblank_set_mhz(want);
         if (fps_trace_enabled()) {
             std::fprintf(stderr, "[ACV-FPS] gameplay vblank -> %d mHz (active=%d)\n",
-                         want, gameplay_active ? 1 : 0);
+                         want, active_now ? 1 : 0);
         }
     }
 }

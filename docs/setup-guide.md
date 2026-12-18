@@ -61,7 +61,7 @@ python3 scripts/acv_setup.py --dry-run --apply-patches
 
 ## 3. Patch, Lift, and Build
 
-Run the complete pipeline (applies `patches/0001..0123` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
+Run the complete pipeline (applies `patches/0001..0124` to `ps3recomp/`, lifts PPU + SPU + firmware PRXs + JobQueue/FMOD overlays + JobChain workers, configures CMake/Ninja, and compiles `build/OveredV`):
 
 ```bash
 python3 scripts/acv_setup.py --run --apply-patches --jobs 8
@@ -133,7 +133,7 @@ run.bat
 | `SPURS_BOOST_MULTI_SPUS` | `4` | Multi-SPU EdgeGeometry worker promotion (`4` SPUs) |
 | `SPURS_ROUND_NOTIFY_SKIP` | `40459180,01D7A980,01D7AA00` | Prevents synthetic round-notify on SPU-owned DCX / FMOD mix / FMOD MP3-decode flags |
 | `RSX_ZPASS_LABEL_SYNC` | `1` | ZPASS occlusion-query label deferral (`0`=off, `1`=ZPASS-scoped auto-learn, `2`=legacy defer-all) |
-| `ACV_60FPS` | `0` | Enable **60 FPS** gameplay mode offline (`1`=60 FPS, `0`=native 30 FPS; locked to 30 FPS online; legacy `ACV_SP_60FPS` alias still supported) |
+| `ACV_60FPS` | `0` | Enable **60 FPS** gameplay mode offline & online with dynamic-`dt` physics (`1`=60 FPS, `0`=native 30 FPS; legacy `ACV_SP_60FPS` alias still supported) |
 | `ACV_FPS_TRACE` | `0` | Log `SetFlipMode` remaps and rolling 1 s measured flip FPS (`1`=enabled) |
 | `ACV_CAMERA_TRACE` | `0` | Log live aspect-ratio / FOV camera hook overrides (`1`=enabled) |
 | `ACV_WELCOME_STOCK` | `0` | Set `1` to keep the stock v01.03 online-termination notice on the Welcome Screen instead of the OveredV beta notice |
