@@ -696,7 +696,7 @@ static int jqn_wait_until(int limit, unsigned usec)
         return __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit;
     }
     /* Hybrid spin-then-sleep: catch fast completions lock-free before sleeping. */
-    const unsigned spin_max = (wm >= 2) ? 1500u : 128u;
+    const unsigned spin_max = (wm >= 2) ? 192u : 128u;
     for (unsigned k = 0; k < spin_max; k++) {
         JQN_PAUSE();
         if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < limit) return 1;
@@ -751,7 +751,7 @@ int acv_jqn_alloc_gate(spu_context* ctx)
         /* Only spin the full budget when literally next in line (gap == 1).
          * Workers 2+ slots behind sleep quickly on their own seq bucket so they
          * do not burn cores or wake spuriously when earlier turns complete. */
-        const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 1500u : 128u) : 64u;
+        const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 256u : 128u) : 64u;
         if (++spins < spin_lim) { JQN_PAUSE(); continue; }
         jqn_deadline_t dl; jqn_deadline(&dl, 1000u);
         jqn_mutex_lock(&s_amu[b]);

@@ -127,7 +127,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0120) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0121) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -143,6 +143,8 @@ jobs:
           /tmp/test_spu_rejoin_depth_asan
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include port/tests/test_ps3_pcore.c -o /tmp/test_ps3_pcore
           /tmp/test_ps3_pcore
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O2 -Ips3recomp/include -Ips3recomp/runtime/spu -Ips3recomp/runtime/platform port/tests/test_mfc_put_copy.c -lpthread -o /tmp/test_mfc_put_copy
+          /tmp/test_mfc_put_copy
           clang -std=gnu17 -w -Ips3recomp/include -Ips3recomp/runtime/spu -Ips3recomp/runtime/platform port/tests/test_spu_taskset_line_filter.c ps3recomp/runtime/spu/spu_drain.c ps3recomp/runtime/spu/spu_lockstep.c ps3recomp/runtime/spu/spu_coherency.c ps3recomp/runtime/spu/spu_channels.c ps3recomp/runtime/spu/spurs_policy.c ps3recomp/runtime/spu/spurs_job.c ps3recomp/runtime/spu/spu_tsp_weak.c ps3recomp/runtime/spu/spu_vm_pagemap.c ps3recomp/runtime/spu/spurs_policy_blob_weak.c ps3recomp/runtime/spu/spu_interp.c ps3recomp/runtime/spu/spu_async_pool.c ps3recomp/runtime/platform/plat_posix.c ps3recomp/runtime/platform/win32_compat.c -lpthread -lm -o /tmp/test_spu_taskset_line_filter
           /tmp/test_spu_taskset_line_filter
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_fma
@@ -289,6 +291,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_ps3_pcore failed" }
           .\test_ps3_pcore.exe
           if ($LASTEXITCODE -ne 0) { throw "test_ps3_pcore failed" }
+          & $clangCl /W3 /WX /O2 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/spu /Ips3recomp/runtime/platform port/tests/test_mfc_put_copy.c /Fe:test_mfc_put_copy.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_mfc_put_copy failed" }
+          .\test_mfc_put_copy.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_mfc_put_copy failed" }
           & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/video /c port/tests/test_rsx_shader_fixes.c /Fo:test_rsx_shader_fixes.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_rsx_shader_fixes failed" }
           & $clangCl /w /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/video test_rsx_shader_fixes.obj ps3recomp/libs/video/rsx_fp_decompiler.c ps3recomp/libs/video/rsx_vp_decompiler.c /Fe:test_rsx_shader_fixes.exe
