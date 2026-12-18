@@ -978,12 +978,14 @@ struct SetupApp {
             if (i) cmdline.push_back(L' ');
             cmdline += quote_win_arg_w(utf8_to_wide(argv[i]));
         }
+        HANDLE h_nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
         si.hStdOutput = wr;
         si.hStdError = wr;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdInput = (h_nul != INVALID_HANDLE_VALUE) ? h_nul : nullptr;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
         std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
@@ -1000,6 +1002,7 @@ struct SetupApp {
         {
             std::lock_guard<std::mutex> plk(proc_mtx);
             if (cancel_requested.load()) {
+                if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
                 CloseHandle(wr);
                 CloseHandle(rd);
                 if (job) CloseHandle(job);
@@ -1017,6 +1020,7 @@ struct SetupApp {
                 ResumeThread(pi.hThread);
             }
         }
+        if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
         CloseHandle(wr);
         if (!ok) {
             CloseHandle(rd);

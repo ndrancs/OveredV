@@ -264,7 +264,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.6.1",
+            "-U", "OveredV-Setup/0.6.2",
             "-O", dl_tmp.name,
             url,
         ]
@@ -276,7 +276,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.6.1",
+            "-A", "OveredV-Setup/0.6.2",
             "-o", dl_tmp.name,
             url,
         ]
@@ -286,6 +286,7 @@ def _download_with_curl(
     proc = subprocess.Popen(
         cmd,
         cwd=str(dl_tmp.parent),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         env=env,
@@ -375,7 +376,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.6.1"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.6.2"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -893,7 +894,7 @@ def ensure_update_0103_pkg(
                         else:
                             req = urllib.request.Request(
                                 UPDATE_0103_PKG_URL,
-                                headers={"User-Agent": "OveredV-Setup/0.6.1"},
+                                headers={"User-Agent": "OveredV-Setup/0.6.2"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
@@ -1556,10 +1557,12 @@ def compute_toolkit_fingerprint(
         try:
             ver = subprocess.check_output(
                 [clang_bin, "--version"],
+                stdin=subprocess.DEVNULL,
                 stderr=subprocess.STDOUT,
                 text=True,
                 timeout=10,
                 env=compiler_subprocess_env(clang_bin),
+                creationflags=_WIN_NO_WINDOW,
             )
             h.update(f"clang={ver.splitlines()[0] if ver else clang_bin}\0".encode())
         except Exception:
@@ -1797,6 +1800,7 @@ def find_rpcs3_binary(rpcs3_dirs: list[Path], explicit: str | None = None) -> st
         r = subprocess.run(
             ["flatpak", "info", "net.rpcs3.RPCS3"],
             env=clean_host_env(strip_appimage=True),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if r.returncode == 0:
@@ -1813,6 +1817,7 @@ def _probe_compiler_tool(path: Path, *, is_clang: bool = False) -> bool:
         env = compiler_subprocess_env(str(path), str(path))
         r = subprocess.run(
             [str(path), "--version"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2597,6 +2602,7 @@ def _run_logged(
         cmd,
         cwd=str(cwd),
         env=env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -2874,6 +2880,7 @@ def compile_freestanding_game_module(
             cmd = [clang_bin, *flags, "-c", str(src), "-o", str(tmp_o)]
         r = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -3422,7 +3429,9 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                         spu3_exec_ranges.append((p_vaddr, p_vaddr + p_filesz))
         spu3_dis = subprocess.check_output(
             [sys.executable, "-B", str(tools / "spu_disasm.py"), str(spu3_elf)],
+            stdin=subprocess.DEVNULL,
             text=True,
+            creationflags=_WIN_NO_WINDOW,
         )
         spu3_rets = sorted({
             a

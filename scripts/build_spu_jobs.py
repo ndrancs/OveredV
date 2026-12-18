@@ -74,7 +74,7 @@ def main(argv=None):
         if extra_funcs:
             cmd += ["--extra-funcs", str(extra_funcs)]
         print("+", " ".join(os.path.basename(c) if c.endswith(".py") else c for c in cmd), flush=True)
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
         if r.returncode != 0:
             print(r.stdout[-2000:], r.stderr[-2000:], file=sys.stderr)
             return 1
@@ -214,7 +214,7 @@ def main(argv=None):
                 for b0, b1, b_sym in native_blocks:
                     cmd += ["--native-block", f"0x{lsa + b0:X}-0x{lsa + b1:X}={b_sym.format(slot=slot)}"]
                 print("+", vname, f"ea=0x{ea:08X} lsa=0x{lsa:05X} size={sz}", flush=True)
-                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
                 if r.returncode != 0:
                     print(r.stdout[-2000:], r.stderr[-2000:], file=sys.stderr)
                     return 1
@@ -249,7 +249,7 @@ def main(argv=None):
             cmd = [sys.executable, os.path.join(tools, "spu_lifter.py"), "--auto-functions", elf, "--regions",
                    "--symbol-prefix", name + "_", "-o", out]
             print("+", name, f"ea=0x{ea:08X} base=0x0 size={sz}", flush=True)
-            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_win_no_win)
             if r.returncode != 0:
                 print(r.stdout[-2000:], r.stderr[-2000:], file=sys.stderr)
                 return 1

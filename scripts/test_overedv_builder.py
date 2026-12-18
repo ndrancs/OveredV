@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/overedv_builder.py (PARAM.SFO parsing, wrong-region
 detection, env file quoting, constructor stripping, and scan edge cases)."""
+import ast
 import hashlib
 import json
 import os
@@ -936,6 +937,50 @@ class TestOveredvBuilder(unittest.TestCase):
         for fn in port_files:
             self.assertIn(fn, appimage_sh, f"{fn} missing from scripts/build_appimage.sh staging list")
             self.assertIn(fn, release_yml, f"{fn} missing from .github/workflows/release.yml staging list")
+
+    def test_windows_subprocesses_never_inherit_invalid_stdin(self) -> None:
+        # Regression guard for Issue #11 ([WinError 6] The handle is invalid):
+        # Every subprocess call in builder scripts must pass stdin=subprocess.DEVNULL,
+        # and Win32 CreateProcessW setup launchers must never pass INVALID_HANDLE_VALUE
+        # or forward an unchecked STD_INPUT_HANDLE into si.hStdInput.
+        for rel in ("scripts/overedv_builder.py", "scripts/build_spu_jobs.py"):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=rel)
+            checked = 0
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "subprocess"
+                    and fn.attr in ("Popen", "run", "check_output", "call", "check_call")
+                ):
+                    checked += 1
+                    stdin_kw = next((kw for kw in node.keywords if kw.arg == "stdin"), None)
+                    self.assertIsNotNone(
+                        stdin_kw,
+                        f"{rel}:{node.lineno}: subprocess.{fn.attr}() missing stdin=subprocess.DEVNULL",
+                    )
+                    val = stdin_kw.value
+                    self.assertTrue(
+                        isinstance(val, ast.Attribute)
+                        and isinstance(val.value, ast.Name)
+                        and val.value.id == "subprocess"
+                        and val.attr == "DEVNULL",
+                        f"{rel}:{node.lineno}: subprocess.{fn.attr}() must pass stdin=subprocess.DEVNULL",
+                    )
+            self.assertGreater(checked, 0, f"Expected subprocess calls in {rel}")
+
+        for rel in ("port/overedv_setup_gui.cpp", "port/acv_setup_engine.h"):
+            cpp = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("hStdInput = INVALID_HANDLE_VALUE", cpp, f"{rel} sets invalid Win32 hStdInput")
+            self.assertNotIn(
+                "hStdInput = GetStdHandle(STD_INPUT_HANDLE)",
+                cpp,
+                f"{rel} forwards unchecked STD_INPUT_HANDLE into child CreateProcessW",
+            )
 
     def test_os_agnostic_compiler_env_and_windows_rpcs3_hardening(self) -> None:
         from unittest import mock

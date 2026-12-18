@@ -7256,6 +7256,7 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
+        "- Fixed Windows Hub Setup [WinError 6] invalid stdin handle during PPU lift (#11)",
         "- Fixed Linux & Windows game-module staging (acv_ppu_hooks.c) & Win64 clang-cl PPU build",
         "- Hardened RSX SRV cache cap (6,144), async label/writeback ordering & D3D12 shutdown",
         "- 7-Wave 60 FPS overhaul (RSX/PPU/SPU/Edge AVX2/VPJ/FIFO): stable 60 FPS across scenes",
@@ -7265,7 +7266,6 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
         "- Fixed torn 128B/256B MFC PUT DMA ordering: 0 FIFO resyncs & flat VPVB usage",
         "- Combat Shadow Atlas Scale & Windows hybrid P-core soft scheduling preference (#10)",
         "- Fixed damage screen distortion (#9) & 64x64 emblem/decal refresh + Hub layer order",
-        "- Game module schema updated (spu_schema 4 -> 5): quick 1-click rebuild in Hub Setup",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {

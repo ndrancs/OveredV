@@ -630,7 +630,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.6.1-beta"
+#  define OVEREDV_VERSION_STR "v0.6.2-beta"
 #endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
@@ -1564,16 +1564,22 @@ int win_launch_host(const std::filesystem::path& host_exe,
             std::wstring cmd = quote_win_arg_w(utf8_to_wide(python_bin)) + L" -E -B -X utf8 " +
                                quote_win_arg_w(rap_py.wstring()) + L" " +
                                quote_win_arg_w(rap.wstring()) + L" --hex";
+            HANDLE h_nul_rap = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            si.hStdInput = (h_nul_rap != INVALID_HANDLE_VALUE) ? h_nul_rap : nullptr;
             si.hStdOutput = wr;
+            si.hStdError = (h_nul_rap != INVALID_HANDLE_VALUE) ? h_nul_rap : nullptr;
             si.wShowWindow = SW_HIDE;
             PROCESS_INFORMATION pi{};
             std::vector<wchar_t> mcmd(cmd.begin(), cmd.end());
             mcmd.push_back(L'\0');
             BOOL ok = CreateProcessW(nullptr, mcmd.data(), nullptr, nullptr, TRUE,
                                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+            if (h_nul_rap != INVALID_HANDLE_VALUE) CloseHandle(h_nul_rap);
             CloseHandle(wr);
             if (ok) {
                 std::string hex;
@@ -1603,6 +1609,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     HANDLE h_log = INVALID_HANDLE_VALUE;
+    HANDLE h_nul_in = INVALID_HANDLE_VALUE;
     DWORD flags = 0;
     BOOL inherit = FALSE;
     const fs::path log_path = data_dir / "overedv.log";
@@ -1642,8 +1649,11 @@ int win_launch_host(const std::filesystem::path& host_exe,
                             append_log ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (append_log && h_log != INVALID_HANDLE_VALUE) SetFilePointer(h_log, 0, nullptr, FILE_END);
         if (h_log != INVALID_HANDLE_VALUE) {
+            h_nul_in = CreateFileW(L"NUL", GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, &sa_log,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             si.dwFlags = STARTF_USESTDHANDLES;
-            si.hStdInput = INVALID_HANDLE_VALUE;
+            si.hStdInput = (h_nul_in != INVALID_HANDLE_VALUE) ? h_nul_in : nullptr;
             si.hStdOutput = h_log;
             si.hStdError = h_log;
             inherit = TRUE;
@@ -1656,6 +1666,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
     std::wstring wcwd = data_dir.wstring();
     BOOL launched = CreateProcessW(host_exe.wstring().c_str(), mcmd.data(), nullptr, nullptr, inherit,
                                    flags, nullptr, wcwd.c_str(), &si, &pi);
+    if (h_nul_in != INVALID_HANDLE_VALUE) CloseHandle(h_nul_in);
     if (h_log != INVALID_HANDLE_VALUE) CloseHandle(h_log);
     if (!launched) {
         const DWORD le = GetLastError();

@@ -3,6 +3,17 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.6.2-beta] - 2026-12-19
+
+### Windows In-Game Hub Setup `[WinError 6]` Fix
+- **Fixed Windows Hub Setup `[WinError 6]` (`The handle is invalid` / `Controlador no válido`) during `Lifting PPU Code` ([#11](https://github.com/shameless-vibecoder/OveredV/issues/11)):**
+  - When `OveredV.exe` launched `OveredV-Host.exe` without a console (standard Explorer double-click), it passed `si.hStdInput = INVALID_HANDLE_VALUE` (`port/overedv_setup_gui.cpp`), which `acv_setup_engine.h` forwarded to `overedv_builder.py` via `GetStdHandle(STD_INPUT_HANDLE)`, causing CPython's Windows `subprocess.Popen` (`Running ppu_loader.py...` and compiler/SPU probes) to fail with `[WinError 6]`.
+  - Opened an inheritable `NUL` stdin handle in `port/overedv_setup_gui.cpp` (host launch & `rap2rifkey.py`) and `port/acv_setup_engine.h` (`run_builder_sync`), explicitly passed `stdin=subprocess.DEVNULL` to every `subprocess` call in `scripts/overedv_builder.py` and `scripts/build_spu_jobs.py`, and added an AST/source regression test in `scripts/test_overedv_builder.py`.
+- **Includes all `v0.6.0-beta` / `v0.6.1-beta` changes (same `spu_schema=5`, `abi=4`):**
+  - 7-Wave 60 FPS overhaul (offline & online), 4-cascade scissored shadow atlas, expanded SRV cache (`30,720`), Windows hybrid P-core scheduling, damage distortion fix (#9), and Linux/Windows `acv_ppu_hooks.c` + Win64 `clang-cl` build fixes.
+
+---
+
 ## [v0.6.1-beta] - 2026-12-19
 
 ### Release Packaging & Windows `clang-cl` Build Fixes + Multi-Model Audit Hardening
