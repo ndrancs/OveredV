@@ -127,7 +127,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0121) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0122) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -161,6 +161,9 @@ jobs:
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/video -c port/tests/test_rsx_shader_fixes.c -o /tmp/test_rsx_shader_fixes.o
           clang -std=gnu17 -w -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/video /tmp/test_rsx_shader_fixes.o ps3recomp/libs/video/rsx_fp_decompiler.c ps3recomp/libs/video/rsx_vp_decompiler.c -lm -o /tmp/test_rsx_shader_fixes
           /tmp/test_rsx_shader_fixes
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/video -c port/tests/test_rsx_clear_rect.c -o /tmp/test_rsx_clear_rect.o
+          clang -std=gnu17 -w -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/video /tmp/test_rsx_clear_rect.o ps3recomp/libs/video/rsx_commands.c -lm -o /tmp/test_rsx_clear_rect
+          /tmp/test_rsx_clear_rect
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_acv_rpcn.c ps3recomp/libs/network/rpcn/rpcn.c -o /tmp/test_acv_rpcn
           /tmp/test_acv_rpcn
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_np_rpcn_lan.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_np_rpcn_lan
