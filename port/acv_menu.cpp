@@ -742,7 +742,7 @@ ResolvedGameFiles probe_game_files_locked()
             std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             const int abi = static_cast<int>(acv::setup::json_get_number(txt, "abi", 0.0));
             const int spu = static_cast<int>(acv::setup::json_get_number(txt, "spu_schema", 0.0));
-            if (abi != 4 || spu != 4) ok = false;
+            if (abi != 4 || spu != 5) ok = false;
         }
     }
     /* If boot_main already loaded the game module & ELF before acv_launcher_prework(),
@@ -7256,16 +7256,16 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- Inline 4-Box Hub Setup: install disc, 01.03 update, RPCS3 saves & firmware in-Hub",
-        "- Unified LaunchPlan & Backups/Restore modal (ZIP, World & pre-reset snapshots)",
-        "- RSX_GPU_OVERLAP=1 3-parity GPU pipelining: cuts frame spikes & wait stalls",
-        "- True dynamic-dt 60/120 FPS physics & Havok decoupling (offline; live-verified)",
-        "- Fixed 4-quadrant circular FCS reticle meters stuck full (combat EN gauge)",
-        "- Fixed Decal projections, 64x64 emblem/decal & 128x128 AC Data thumbs + CORE bake",
-        "- Decoration KB+M overhaul: direct Emblem/Decal gestures, toolbars & micro-nudging",
-        "- Clickable native top-bar ShortKeyGuide ([RMB] Back), AC Data tabs & Shop hover",
-        "- ACV Beta Monochrome Scan Mode filter, Matching2 Conquest wire fields & Win32 FMA",
-        "- Win32 Raw Input (WM_INPUT) mouse look, proxy-aware updater & PowerShell ZIP fallback",
+        "- 7-Wave 60 FPS overhaul (RSX/PPU/SPU/Edge AVX2/VPJ/FIFO): stable 60 FPS across scenes",
+        "- Dynamic-dt 60 FPS physics unlocked both Offline & Online (competitive locks preserved)",
+        "- 4-cascade scissored shadow atlas fix: crisp near/mid/far & distant mountain shadows",
+        "- Expanded SRV window cache (30,720): fixes 4,096-draw perf cliff & Overed Boost hitches",
+        "- Fixed torn 128B/256B MFC PUT DMA ordering: 0 FIFO resyncs & flat VPVB usage",
+        "- Combat Shadow Atlas Scale & Windows hybrid P-core soft scheduling preference (#10)",
+        "- Fixed damage screen distortion (#9) & expanded Screen Distortion clarity coverage",
+        "- Fixed 64x64 emblem/decal thumbnail refresh & forward painter's order in Hub",
+        "- Shop/Assembly snappy KB+M jump, Team Chat mouse controls & Matching2/World hardening",
+        "- Game module schema updated (spu_schema 4 -> 5): quick 1-click rebuild in Hub Setup",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {

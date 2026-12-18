@@ -3,6 +3,29 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.6.0-beta] - 2026-12-18
+
+### 60 FPS Overhaul (Offline & Online), 4-Cascade Shadows, 4,096+ Draw SRV Cache, Damage Distortion (#9) & Windows Hybrid P-Core Scheduling
+- **7-Wave 60 FPS Performance Campaign Across RSX, PPU, SPU, EdgeGeometry & Scheduling (`patches/0113..0122`, `port/acv_edge_hooks.c`, `port/acv_jq_native.c`, `port/acv_fps.cpp`, `port/CMakeLists.txt`, `scripts/overedv_builder.py`):**
+  - **RSX & D3D12 Hotpath (`patches/0113`, `0117`, `0121`, `0122`):** Expanded the SRV descriptor window cache (`12,288` cached + `2 × 6,144` scratch = `30,720` windows, `32,768`-slot hash table) and removed the `4,096`-draw cache disable cliff + mid-frame `wait_for_gpu()` stalls on `s_res_gen` bumps — eliminating Overed Boost hitches and frame-rate cliffs in 4,000–4,700 draw combat arenas. Added sparse VP constant-buffer upload (`RSX_VCB_SPARSE=1`), VPJ batching + inline drain in `vpj_sync`, FIFO command batching, async label sync, and a fast atomic `jump-park` spin loop in `cellGcmSys.c`.
+  - **PPU Lifter, HLE & Game Libc (`patches/0114`, `0115`, `0118`, `0121`):** Added SSE4.1 VMX helpers, `local vm_base` + `__restrict` pointer aliasing annotations, `preserve_all` helper calling convention, lean HLE `YDKJ_NO_REENTRY_ISO` fast paths, SIMD `game_libc`, fast `sysprx` indirect call dispatch, and `-fno-semantic-interposition` in split module builds.
+  - **SPU & EdgeGeometry (`patches/0116`, `0119`, `0121`, `port/acv_edge_hooks.c`, `port/acv_jq_native.c`):** Added AVX2/FMA EdgeGeometry acceleration, SPU coherency/channel/DMA fast paths, exact-lookup rejoin bloom + `__builtin_setjmp`, background-load-aware scheduling, and fixed a torn 128B/256B MFC PUT DMA ordering race (eliminating RSX FIFO resyncs and VPVB spikes during sustained combat).
+  - **Online & Offline Dynamic-`dt` 60 FPS (`port/acv_config.cpp`, `port/acv_fps.cpp`):** Unlocked 60 FPS with continuous dynamic-`dt` physics & Havok decoupling across both Offline and Online sessions (while keeping DevTools, FOV, and Visual Clarity competitive locks enforced online), and fixed the `0.5 ms` Havok deadband stall, mode-2 transition restore, and `func_00B7C194` early-return timer guard.
+- **4-Cascade Scissored Shadow Atlas & Combat Shadow Scaling (`patches/0117`, `patches/0122`, addresses [#10](https://github.com/shameless-vibecoder/OveredV/issues/10)):**
+  - Implemented `NV4097_SET_CLEAR_RECT_HORIZONTAL/VERTICAL` (`0x1D98`/`0x1D9C`), `NV4097_SET_POLY_OFFSET_*`, and scissored `CLEAR_SURFACE` (`RSX_SCISSOR_CLEAR=1`), preventing Cascade 3 clears from wiping Cascades 0–2 in ACV's `1280×1280` 4-cascade shadow atlas — restoring crisp near/mid/far shadows and clean white-border falloff on distant mountains.
+  - Wired Combat Shadow Atlas scaling (`RSX_SHADOW_SCALE`) and added Windows hybrid CPU P-core soft scheduling preference (`patches/0120`, `ps3_pcore.h`) for hybrid Intel/AMD CPUs ([#10](https://github.com/shameless-vibecoder/OveredV/issues/10)).
+- **Damage Screen Distortion, Emblem Refresh & Rendering Fixes (`patches/0109`, `0110`, `0112`, `port/acv_visual_clarity.{h,cpp}`, `port/acv_emblem_tex.cpp`, fixes [#9](https://github.com/shameless-vibecoder/OveredV/issues/9)):**
+  - Kept `64×72` `F_X32` line-noise render targets at 1:1 guest dimensions under `RSX_SCALE > 100%`, propagated compatible `A8R8G8B8` clears to format-aliased OffRTs so stale distortion segments no longer accumulate, and extended the **Screen Distortion** (`Vanilla` / `Reduced` / `Off`) toggle to `LineNoisePS` and `MakeLineNoisePS`.
+  - Fixed `64×64` emblem/decal grid thumbnail refresh via GPU sub-offset `LOCAL` `NV3089` blits + CPU-write OffRT/`VPTexSlots` invalidation, and fixed Hub emblem layer compositing to forward `0..127` painter's order.
+  - Hardened `RSX_GPU_OVERLAP=1` (`s_wb_pending` gating, deferred writeback clipping around `s_cpu_wrote`, `s_zq_lock` ZPASS serialization, parity fence recycling, cubemap mip pyramids, full mip-chain hashing, and placed-heap cleanup).
+- **Matching2, World Backups, KB+M & Setup Polish (`patches/0111`, `port/acv_ui_mouse.{h,cpp}`, `port/acv_world.cpp`, `port/acv_launch_plan.h`, `port/acv_menu.cpp`, `port/overedv_setup_gui.cpp`):**
+  - Fixed `PSNR_MEMBER_DATA` binary-attribute stride (`20 → 24`), `parse_joined` bounds checks, thread-local Matching2 room/search options, and checked notification errors.
+  - Added snappy Shop/Assembly `GridCtrlEx` multi-row jump + wheel scrolling, Buy New Parts customizable `< Type >` stepper, and Team Chat hover/wheel/LMB/RMB navigation.
+  - Expanded World companion backups to capture unhyphenated `BLUS30516PAINT014` & `BLUS30516DESDOC`, routed Skip-Launcher through `resolve_launch_plan()`, hardened Force Upload/restore/Win32 rollback & PowerShell escaping, and added Win32 `MOUSE_MOVE_ABSOLUTE` fallback.
+- **One-time game module rebuild required (`spu_schema` `4 → 5`, `abi=4`):** Upgrading from `v0.5.0-beta` will prompt **Setup Required** in the Overed Hub with your existing disc, 01.03 update, firmware, and saves already detected — click **Build Game** once to re-lift `overedv_game.so/.dll` with all Wave 4–6 PPU/SPU lifter optimizations.
+
+---
+
 ## [v0.5.0-beta] - 2026-12-17
 
 ### Inline Hub Setup, RSX GPU Pipelining, Dynamic-dt 60/120 FPS Physics, Reticle/Decal/Emblem Bake & Decoration KB+M Overhaul

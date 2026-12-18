@@ -264,7 +264,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.5.0",
+            "-U", "OveredV-Setup/0.6.0",
             "-O", dl_tmp.name,
             url,
         ]
@@ -276,7 +276,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.5.0",
+            "-A", "OveredV-Setup/0.6.0",
             "-o", dl_tmp.name,
             url,
         ]
@@ -375,7 +375,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.5.0"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.6.0"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -489,7 +489,7 @@ def ensure_compiler(
 
 OVEREDV_SPLIT_ABI = 4
 OVEREDV_MANIFEST_VERSION = 1
-OVEREDV_SPU_SCHEMA = 4
+OVEREDV_SPU_SCHEMA = 5
 EXPECTED_TITLE_ID = "BLUS30516"
 DLC_RAP_NAME = "UP0700-BLUS30516_00-ACVDLC0000010000.rap"
 SAVE_DIR_NAME = "BLUS30516GAMEDAT0C8"
@@ -893,7 +893,7 @@ def ensure_update_0103_pkg(
                         else:
                             req = urllib.request.Request(
                                 UPDATE_0103_PKG_URL,
-                                headers={"User-Agent": "OveredV-Setup/0.5.0"},
+                                headers={"User-Agent": "OveredV-Setup/0.6.0"},
                             )
                             h256 = hashlib.sha256()
                             got = 0

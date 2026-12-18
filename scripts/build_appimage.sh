@@ -791,7 +791,7 @@ is_ready_to_play() {
     mf="$(dirname "$GAME_MOD")/build_manifest.json"
     if [ -r "$mf" ]; then
         grep -Eq '"abi"[[:space:]]*:[[:space:]]*4(,|[[:space:]]|$)' "$mf" || return 1
-        grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*4(,|[[:space:]]|$)' "$mf" || return 1
+        grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*5(,|[[:space:]]|$)' "$mf" || return 1
     fi
     return 0
 }

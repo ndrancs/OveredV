@@ -885,6 +885,19 @@ class TestOveredvBuilder(unittest.TestCase):
             self.assertFalse(info_old["already_built"])
             self.assertEqual(info_old["firmware"]["flash_mp3_pic"], str((dev_ext / "flashMP3.pic").resolve()))
 
+            # Stale previous spu_schema (e.g. v0.5.0-beta schema 4 -> schema 5) -> already_built=False
+            (data_dir / "build_manifest.json").write_text(
+                json.dumps({
+                    "version": ob.OVEREDV_MANIFEST_VERSION,
+                    "abi": ob.OVEREDV_SPLIT_ABI,
+                    "spu_schema": ob.OVEREDV_SPU_SCHEMA - 1,
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]):
+                info_stale = ob.scan_environment(data_dir, ROOT, firmware_dir=str(root / "dev_flash"))
+            self.assertFalse(info_stale["already_built"])
+
             # Updated manifest with current spu_schema -> already_built=True
             (data_dir / "build_manifest.json").write_text(
                 json.dumps({
