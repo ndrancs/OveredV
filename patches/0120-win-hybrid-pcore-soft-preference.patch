@@ -1,0 +1,271 @@
+diff --git a/include/ps3emu/ps3_pcore.h b/include/ps3emu/ps3_pcore.h
+new file mode 100644
+index 00000000..717b9c0f
+--- /dev/null
++++ b/include/ps3emu/ps3_pcore.h
+@@ -0,0 +1,161 @@
++#pragma once
++/* Windows hybrid-CPU P-core soft-preference helper (Intel 12th/13th/14th-gen
++ * and Core Ultra P+E topologies, especially Windows 10 without Thread Director).
++ *
++ * Uses GetSystemCpuSetInformation() + SetThreadSelectedCpuSets() (a SOFT hint,
++ * never hard SetThreadAffinityMask) to prefer performance cores for latency-
++ * critical guest/render threads (MainPPU, DrawThread, RSX FIFO/Submit, SPU
++ * workloads) while leaving parallel worker pools (Edge JQ, VPJ, TCJ, PSJ) free
++ * across all P+E cores. No-op on homogeneous CPUs and non-Windows platforms.
++ * Opt out with PS3_WIN_PCORE_PREF=0. */
++
++#include <stdint.h>
++#include <stdlib.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    uint32_t id;
++    uint8_t  efficiency_class;
++    uint8_t  parked;
++} ps3_cpuset_desc;
++
++/* Pure selection logic (unit-testable on all platforms):
++ * Selects all unparked logical processors in the highest EfficiencyClass when
++ * the CPU has >= 2 distinct EfficiencyClass tiers (hybrid CPU) and at least 4
++ * unparked P-core logical threads exist. Returns 0 on homogeneous CPUs or
++ * insufficient P-core threads so OS scheduling stays completely untouched. */
++static inline unsigned ps3_select_pcore_cpusets(const ps3_cpuset_desc* sets,
++                                                unsigned count,
++                                                uint32_t* out_ids,
++                                                unsigned out_cap)
++{
++    if (!sets || !out_ids || count == 0u || out_cap == 0u) return 0u;
++    uint8_t min_eff = 255u, max_eff = 0u;
++    for (unsigned i = 0; i < count; i++) {
++        if (sets[i].parked) continue;
++        if (sets[i].efficiency_class < min_eff) min_eff = sets[i].efficiency_class;
++        if (sets[i].efficiency_class > max_eff) max_eff = sets[i].efficiency_class;
++    }
++    if (min_eff >= max_eff) return 0u; /* homogeneous CPU */
++    unsigned n = 0u;
++    for (unsigned i = 0; i < count; i++) {
++        if (sets[i].parked) continue;
++        if (sets[i].efficiency_class == max_eff) {
++            if (n < out_cap) out_ids[n] = sets[i].id;
++            n++;
++        }
++    }
++    /* Need >= 4 P-core threads for MainPPU + Draw + RSX + SPU; otherwise leave
++     * scheduling unconstrained across all cores. */
++    if (n < 4u || n > out_cap) return 0u;
++    return n;
++}
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <stdio.h>
++
++#if defined(_MSC_VER)
++#define PS3_PCORE_SHARED __declspec(selectany)
++#else
++#define PS3_PCORE_SHARED __attribute__((weak))
++#endif
++
++enum { PS3_PCORE_MAX_IDS = 256 };
++PS3_PCORE_SHARED volatile LONG ps3_pcore_state_ = 0; /* 0=uninit, 1=initing, 2=ready */
++PS3_PCORE_SHARED ULONG         ps3_pcore_ids_[PS3_PCORE_MAX_IDS] = { 0 };
++PS3_PCORE_SHARED ULONG         ps3_pcore_count_ = 0;
++
++typedef BOOL (WINAPI *ps3_pfn_GetSystemCpuSetInformation)(
++    PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
++typedef BOOL (WINAPI *ps3_pfn_SetThreadSelectedCpuSets)(
++    HANDLE, const ULONG*, ULONG);
++PS3_PCORE_SHARED ps3_pfn_SetThreadSelectedCpuSets ps3_pcore_set_fn_ = NULL;
++
++static inline void ps3_win_pcore_init_once(void)
++{
++    if (InterlockedCompareExchange(&ps3_pcore_state_, 1, 0) != 0) {
++        while (InterlockedCompareExchange(&ps3_pcore_state_, 0, 0) < 2)
++            YieldProcessor();
++        return;
++    }
++    const char* env = getenv("PS3_WIN_PCORE_PREF");
++    if (env && atoi(env) == 0) {
++        InterlockedExchange(&ps3_pcore_state_, 2);
++        return;
++    }
++    HMODULE k32 = GetModuleHandleA("kernel32.dll");
++    if (k32) {
++        ps3_pfn_GetSystemCpuSetInformation pGet =
++            (ps3_pfn_GetSystemCpuSetInformation)(uintptr_t)GetProcAddress(
++                k32, "GetSystemCpuSetInformation");
++        ps3_pfn_SetThreadSelectedCpuSets pSet =
++            (ps3_pfn_SetThreadSelectedCpuSets)(uintptr_t)GetProcAddress(
++                k32, "SetThreadSelectedCpuSets");
++        if (pGet && pSet) {
++            ULONG need = 0;
++            pGet(NULL, 0, &need, GetCurrentProcess(), 0);
++            if (need > 0 && need <= 1024u * 1024u) {
++                uint8_t* buf = (uint8_t*)malloc(need);
++                if (buf) {
++                    if (pGet((PSYSTEM_CPU_SET_INFORMATION)buf, need, &need,
++                             GetCurrentProcess(), 0)) {
++                        ps3_cpuset_desc descs[PS3_PCORE_MAX_IDS];
++                        unsigned nd = 0;
++                        ULONG off = 0;
++                        while (off + sizeof(DWORD) <= need && nd < PS3_PCORE_MAX_IDS) {
++                            const SYSTEM_CPU_SET_INFORMATION* info =
++                                (const SYSTEM_CPU_SET_INFORMATION*)(buf + off);
++                            if (info->Size == 0 || off + info->Size > need) break;
++                            if (info->Type == CpuSetInformation) {
++                                descs[nd].id = (uint32_t)info->CpuSet.Id;
++                                descs[nd].efficiency_class = info->CpuSet.EfficiencyClass;
++                                descs[nd].parked = (info->CpuSet.AllFlags & 0x01u) ? 1u : 0u;
++                                nd++;
++                            }
++                            off += info->Size;
++                        }
++                        uint32_t chosen[PS3_PCORE_MAX_IDS];
++                        unsigned nc = ps3_select_pcore_cpusets(descs, nd, chosen, PS3_PCORE_MAX_IDS);
++                        if (nc > 0u) {
++                            for (unsigned i = 0; i < nc; i++) ps3_pcore_ids_[i] = (ULONG)chosen[i];
++                            ps3_pcore_count_ = (ULONG)nc;
++                            ps3_pcore_set_fn_ = pSet;
++                            fprintf(stderr,
++                                    "[win] hybrid CPU detected: preferring %u P-core thread(s) "
++                                    "of %u total for critical threads (PS3_WIN_PCORE_PREF=1)\n",
++                                    nc, nd);
++                        }
++                    }
++                    free(buf);
++                }
++            }
++        }
++    }
++    InterlockedExchange(&ps3_pcore_state_, 2);
++}
++
++static inline void ps3_win_prefer_pcores(HANDLE thread_handle)
++{
++    if (!thread_handle) return;
++    if (InterlockedCompareExchange(&ps3_pcore_state_, 0, 0) < 2)
++        ps3_win_pcore_init_once();
++    if (ps3_pcore_count_ > 0u && ps3_pcore_set_fn_)
++        (void)ps3_pcore_set_fn_(thread_handle, ps3_pcore_ids_, ps3_pcore_count_);
++}
++#else
++static inline void ps3_win_prefer_pcores(void* thread_handle)
++{
++    (void)thread_handle;
++}
++#endif
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 4d307c07..d339def3 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -127,6 +127,7 @@ static float rsx_aspect(void)
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
++#include "ps3emu/ps3_pcore.h"
+ #include <wtsapi32.h>         /* session lock notifications (s_session_locked) */
+ #include <dwmapi.h>           /* DWM_TIMING_INFO (dwmapi.dll is loaded, not linked) */
+ 
+@@ -15370,6 +15371,9 @@ static int rsx_submit_dispatch_ex(const AsyncRenderJob* job, int max_inflight)
+         s_sub_stop = 0;
+         s_sub_thread = CreateThread(NULL, 0, rsx_submit_thread_proc, NULL, 0, NULL);
+         if (!s_sub_thread) return 0;
++#ifdef _WIN32
++        ps3_win_prefer_pcores(s_sub_thread);
++#endif
+         s_sub_started = 1;
+         printf("[D3D12] async render pipeline active (RSX_ASYNC_RENDER=1)\n");
+     }
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 85ee178d..61712ee8 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -115,6 +115,7 @@ int      ps3_game_module_present(void);
+ 
+ #ifdef _WIN32
+ #include <windows.h>
++#include "ps3emu/ps3_pcore.h"   /* Windows hybrid P-core soft preference */
+ #include <intrin.h>   /* _ReturnAddress */
+ /* timeBeginPeriod: windows.h is included with WIN32_LEAN_AND_MEAN, which
+  * excludes the multimedia timer API, so it must be asked for by name -- and
+@@ -655,6 +656,7 @@ static DWORD WINAPI vblank_clock(LPVOID)
+     else fprintf(stderr, "[vblank] no guest stack for the clock thread; sharing the callback stack%c", 10);
+ #ifdef _WIN32
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++    ps3_win_prefer_pcores(GetCurrentThread());
+     /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803+); a plain timer
+      * rounds to the scheduler tick. */
+     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002u, TIMER_ALL_ACCESS);
+@@ -754,6 +756,9 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+         rsx_ok = (rsx_backend_init(rsx_w, rsx_h, _title) == 0);
+     }
+     fprintf(stderr, "[rsx] backend init %s\n", rsx_ok ? "OK -- window open" : "FAILED");
++#ifdef _WIN32
++    ps3_win_prefer_pcores(GetCurrentThread());
++#endif
+     unsigned last_flip = 0;
+     /* The game's frame pacing (vblank/flip handlers -> display frame counter) must
+      * advance at ~60Hz regardless of how long present() blocks. On a hidden/occluded
+@@ -2687,6 +2692,7 @@ int main(int argc, char** argv)
+ #endif
+     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n", entry, stack_top);
+ #ifdef _WIN32
++    ps3_win_prefer_pcores(GetCurrentThread());
+     fprintf(stderr, "[boot] MAIN guest thread tid=%lu\n", (unsigned long)GetCurrentThreadId());
+ #endif
+     if (g_ds_register_shadow_hook) g_ds_register_shadow_hook(1);
+diff --git a/runtime/spu/spu_async_pool.c b/runtime/spu/spu_async_pool.c
+index 1f7fbd46..29557c2b 100644
+--- a/runtime/spu/spu_async_pool.c
++++ b/runtime/spu/spu_async_pool.c
+@@ -18,6 +18,7 @@
+ #include "spu_async_pool.h"
+ #include "ps3emu/ps3_knob.h"
+ #include "../platform/plat.h"
++#include "ps3emu/ps3_pcore.h"
+ #include <stdlib.h>
+ 
+ /* A test builds this file with shorter limits. */
+@@ -85,6 +86,9 @@ static plat_thread_ret PLAT_THREAD_CALL spu_async_thread(void* p)
+      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
+      * instead of killing the process silently with 0x80000001. */
+     plat_thread_stack_guarantee(SPU_ASYNC_GUARANTEE);
++#ifdef _WIN32
++    ps3_win_prefer_pcores(GetCurrentThread());
++#endif
+     spu_async_worker* w = (spu_async_worker*)p;
+     for (;;) {
+         spu_async_pool_fn fn = w->fn;
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index 1fb88081..0aac9fa9 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -27,6 +27,7 @@ void (*g_ds_register_shadow_hook)(unsigned long long guest_tid) = 0;
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>   /* getenv (else return value truncated to int on x64) */
++#include "ps3emu/ps3_pcore.h"
+ #ifndef _WIN32
+ #include <errno.h>
+ #endif
+@@ -664,7 +665,8 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+      * ppu_host_thread_proc: Linux's nice is per thread id, macOS's QoS only
+      * for the calling thread.) */
+     { const int lv = ppu_host_raise_level(priority, t->name);
+-      if (lv) SetThreadPriority(t->host_thread, lv > 1 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL); }
++      if (lv) SetThreadPriority(t->host_thread, lv > 1 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
++      ps3_win_prefer_pcores(t->host_thread); }
+ #else
+     /* Same reservation, for the same reason. This is the HOST stack the
+      * recompiled C frames run on, not the guest stack (allocated above out of

@@ -300,11 +300,11 @@ static void jqn_init_conds(void)
 #endif
 }
 /* Wait policy for feeder and alloc-gate waits:
- *   0 = spin (default on >8 hw threads: avoids ~25 us futex wakeup latency on tight
- *       15-30 us Edge job chains; ACV_JQ_NATIVE_SLEEP=0 forces this anywhere)
+ *   0 = spin (ACV_JQ_NATIVE_SLEEP=0 forces this anywhere)
  *   1 = short-spin (~2.5 us) then sleep on per-seq bucketed condvars (default on <=8
  *       hw threads / Steam Deck where cores are scarce; ACV_JQ_NATIVE_SLEEP=1)
- *   2 = adaptive spin (~30 us next-in-line, ~1 us >=2 behind) then sleep (opt-in) */
+ *   2 = adaptive spin (~30 us next-in-line, ~1 us >=2 behind) + next-in-line pre-wake
+ *       (default on >8 hw threads: avoids both futex bubbles and multi-thread spin waste) */
 static int jqn_wait_mode(void)
 {
     static int v = -1;
@@ -315,7 +315,7 @@ static int jqn_wait_mode(void)
             int iv = atoi(e);
             cur = (iv <= 0) ? 0 : (iv >= 2 ? 2 : 1);
         } else {
-            cur = (jqn_hw_threads() <= 8u) ? 1 : 0;
+            cur = (jqn_hw_threads() <= 8u) ? 1 : 2;
         }
         __atomic_store_n(&v, cur, __ATOMIC_RELEASE);
     }
@@ -432,15 +432,26 @@ static void jqn_alloc_release(unsigned idx, unsigned seq)
         jqn_alloc_lock();
     }
     unsigned next = s_alloc_next;
+    int advanced = 0;
     if ((int)(seq - next) >= 0) {
         s_adone[seq & (JQN_RING - 1u)] = 1;
         while (s_adone[next & (JQN_RING - 1u)]) s_adone[next++ & (JQN_RING - 1u)] = 0;
         __atomic_store_n(&s_alloc_next, next, __ATOMIC_SEQ_CST);
-        const unsigned b = next & (JQN_ALLOC_BUCKETS - 1u);
-        jqn_wake(&s_amu[b], &s_acv[b], &s_awaiters[b]);
+        advanced = 1;
     }
     s_w[idx].holding = 0;
     __atomic_store_n(&s_alloc_lock, 0, __ATOMIC_RELEASE);
+    if (advanced) {
+        const unsigned b = next & (JQN_ALLOC_BUCKETS - 1u);
+        jqn_wake(&s_amu[b], &s_acv[b], &s_awaiters[b]);
+        /* In adaptive mode (wm >= 2), pre-wake the worker that just became
+         * next-in-line (gap == 1) while `next` runs, hiding futex wakeup
+         * latency behind `next`'s transaction without spinning workers >= 2 behind. */
+        if (jqn_wait_mode() >= 2) {
+            const unsigned b1 = (next + 1u) & (JQN_ALLOC_BUCKETS - 1u);
+            jqn_wake(&s_amu[b1], &s_acv[b1], &s_awaiters[b1]);
+        }
+    }
 }
 
 static void jqn_worker_main(unsigned idx)

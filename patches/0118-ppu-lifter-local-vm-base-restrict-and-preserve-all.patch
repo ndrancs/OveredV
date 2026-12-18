@@ -1,0 +1,287 @@
+diff --git a/include/ps3emu/ppu_lift.h b/include/ps3emu/ppu_lift.h
+index ffa881f2..215137f8 100644
+--- a/include/ps3emu/ppu_lift.h
++++ b/include/ps3emu/ppu_lift.h
+@@ -164,6 +164,9 @@ int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
+  * sets the limits. The call was ~20% of Demon's Souls' HighGraphics thread.
+  * Only for the lifted sources (their preamble defines PPU_VM_INLINE), not the
+  * runtime that defines the accessors; PPU_VM_NO_INLINE always calls. */
++#ifndef PPU_VM_BASE
++#define PPU_VM_BASE vm_base
++#endif
+ #if defined(PPU_VM_INLINE) && !defined(PPU_VM_NO_INLINE)
+ #include <string.h>
+ #ifdef __cplusplus
+@@ -176,6 +179,26 @@ extern struct spu_coh_armed_line_t { int v; unsigned stk_lim; unsigned stk_run;
+ #ifdef __cplusplus
+ }
+ #endif
++/* Cold slow-path wrappers keep all caller registers live across the fast-path
++ * guest loads and stores on x86-64 Clang (eliminating XMM/GPR spills around
++ * every inline vm_read/vm_write check). */
++#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
++#  define PPU_COLD_CALL __attribute__((noinline, cold, preserve_all))
++#elif defined(__GNUC__) || defined(__clang__)
++#  define PPU_COLD_CALL __attribute__((noinline, cold))
++#elif defined(_MSC_VER)
++#  define PPU_COLD_CALL __declspec(noinline)
++#else
++#  define PPU_COLD_CALL
++#endif
++static PPU_COLD_CALL uint8_t  vm_read8_slow (uint64_t a) { return (vm_read8)(a); }
++static PPU_COLD_CALL uint16_t vm_read16_slow(uint64_t a) { return (vm_read16)(a); }
++static PPU_COLD_CALL uint32_t vm_read32_slow(uint64_t a) { return (vm_read32)(a); }
++static PPU_COLD_CALL uint64_t vm_read64_slow(uint64_t a) { return (vm_read64)(a); }
++static PPU_COLD_CALL void vm_write8_slow (uint64_t a, uint8_t  v) { (vm_write8)(a, v); }
++static PPU_COLD_CALL void vm_write16_slow(uint64_t a, uint16_t v) { (vm_write16)(a, v); }
++static PPU_COLD_CALL void vm_write32_slow(uint64_t a, uint32_t v) { (vm_write32)(a, v); }
++static PPU_COLD_CALL void vm_write64_slow(uint64_t a, uint64_t v) { (vm_write64)(a, v); }
+ static inline int vm_inl_rd(uint32_t ea) { return ea - 0x10000u < g_vm_inl_rd_lim; }
+ static inline int vm_inl_wr(uint32_t ea)
+ {
+@@ -184,74 +207,77 @@ static inline int vm_inl_wr(uint32_t ea)
+     const uint32_t line = ea >> 7;
+     return !((g_spu_coh_bitmap[line >> 3] >> (line & 7)) & 1u);
+ }
+-static inline uint8_t vm_read8_inl(uint64_t a)
++static inline uint8_t vm_read8_inl(uint8_t* vb, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+-    if (__builtin_expect(vm_inl_rd(ea), 1)) return vm_base[ea];
+-    return (vm_read8)(a);
++    if (__builtin_expect(vm_inl_rd(ea), 1)) return vb[ea];
++    return vm_read8_slow(a);
+ }
+-static inline uint16_t vm_read16_inl(uint64_t a)
++static inline uint16_t vm_read16_inl(uint8_t* vb, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_rd(ea), 1)) {
+-        uint16_t v; memcpy(&v, vm_base + ea, 2); return __builtin_bswap16(v);
++        uint16_t v; memcpy(&v, vb + ea, 2); return __builtin_bswap16(v);
+     }
+-    return (vm_read16)(a);
++    return vm_read16_slow(a);
+ }
+-static inline uint32_t vm_read32_inl(uint64_t a)
++static inline uint32_t vm_read32_inl(uint8_t* vb, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+-    if (__builtin_expect(vm_inl_rd(ea) && ea != g_vm_inl_rd_hole, 1)) {
+-        uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v);
++    if (__builtin_expect(ea - 0x10000u >= g_vm_inl_rd_lim, 0))
++        return vm_read32_slow(a);
++    if (__builtin_expect(ea == g_vm_inl_rd_hole, 0))
++        return vm_read32_slow(a);
++    {
++        uint32_t v; memcpy(&v, vb + ea, 4); return __builtin_bswap32(v);
+     }
+-    return (vm_read32)(a);
+ }
+-static inline uint64_t vm_read64_inl(uint64_t a)
++static inline uint64_t vm_read64_inl(uint8_t* vb, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_rd(ea), 1)) {
+-        uint64_t v; memcpy(&v, vm_base + ea, 8); return __builtin_bswap64(v);
++        uint64_t v; memcpy(&v, vb + ea, 8); return __builtin_bswap64(v);
+     }
+-    return (vm_read64)(a);
++    return vm_read64_slow(a);
+ }
+-static inline void vm_write8_inl(uint64_t a, uint8_t val)
++static inline void vm_write8_inl(uint8_t* vb, uint64_t a, uint8_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+-    if (__builtin_expect(vm_inl_wr(ea), 1)) { vm_base[ea] = val; return; }
+-    (vm_write8)(a, val);
++    if (__builtin_expect(vm_inl_wr(ea), 1)) { vb[ea] = val; return; }
++    vm_write8_slow(a, val);
+ }
+-static inline void vm_write16_inl(uint64_t a, uint16_t val)
++static inline void vm_write16_inl(uint8_t* vb, uint64_t a, uint16_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_wr(ea), 1)) {
+-        const uint16_t v = __builtin_bswap16(val); memcpy(vm_base + ea, &v, 2); return;
++        const uint16_t v = __builtin_bswap16(val); memcpy(vb + ea, &v, 2); return;
+     }
+-    (vm_write16)(a, val);
++    vm_write16_slow(a, val);
+ }
+-static inline void vm_write32_inl(uint64_t a, uint32_t val)
++static inline void vm_write32_inl(uint8_t* vb, uint64_t a, uint32_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_wr(ea), 1)) {
+-        const uint32_t v = __builtin_bswap32(val); memcpy(vm_base + ea, &v, 4); return;
++        const uint32_t v = __builtin_bswap32(val); memcpy(vb + ea, &v, 4); return;
+     }
+-    (vm_write32)(a, val);
++    vm_write32_slow(a, val);
+ }
+-static inline void vm_write64_inl(uint64_t a, uint64_t val)
++static inline void vm_write64_inl(uint8_t* vb, uint64_t a, uint64_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_wr(ea), 1)) {
+-        const uint64_t v = __builtin_bswap64(val); memcpy(vm_base + ea, &v, 8); return;
++        const uint64_t v = __builtin_bswap64(val); memcpy(vb + ea, &v, 8); return;
+     }
+-    (vm_write64)(a, val);
++    vm_write64_slow(a, val);
+ }
+-#define vm_read8(a)      vm_read8_inl(a)
+-#define vm_read16(a)     vm_read16_inl(a)
+-#define vm_read32(a)     vm_read32_inl(a)
+-#define vm_read64(a)     vm_read64_inl(a)
+-#define vm_write8(a, v)  vm_write8_inl((a), (v))
+-#define vm_write16(a, v) vm_write16_inl((a), (v))
+-#define vm_write32(a, v) vm_write32_inl((a), (v))
+-#define vm_write64(a, v) vm_write64_inl((a), (v))
++#define vm_read8(a)      vm_read8_inl(PPU_VM_BASE, (a))
++#define vm_read16(a)     vm_read16_inl(PPU_VM_BASE, (a))
++#define vm_read32(a)     vm_read32_inl(PPU_VM_BASE, (a))
++#define vm_read64(a)     vm_read64_inl(PPU_VM_BASE, (a))
++#define vm_write8(a, v)  vm_write8_inl(PPU_VM_BASE, (a), (v))
++#define vm_write16(a, v) vm_write16_inl(PPU_VM_BASE, (a), (v))
++#define vm_write32(a, v) vm_write32_inl(PPU_VM_BASE, (a), (v))
++#define vm_write64(a, v) vm_write64_inl(PPU_VM_BASE, (a), (v))
+ /* Stores with base r1, frame saves and spills (the lifter writes them as
+  * vm_write*_stk; two thirds of Demon's Souls' lifted stores): an address in
+  * the stack region, 0xD0000000 up, is stored straight away while it is below
+@@ -263,35 +289,39 @@ static inline int vm_inl_stk(uint32_t ea)
+ {
+     return ea - 0xD0000000u < *(volatile unsigned*)&g_spu_coh_armed_line.stk_lim;
+ }
+-static inline void vm_write8_stk(uint64_t a, uint8_t val)
++static PPU_COLD_CALL void vm_write8_stk_slow (uint8_t* vb, uint64_t a, uint8_t  v) { vm_write8_inl(vb, a, v); }
++static PPU_COLD_CALL void vm_write16_stk_slow(uint8_t* vb, uint64_t a, uint16_t v) { vm_write16_inl(vb, a, v); }
++static PPU_COLD_CALL void vm_write32_stk_slow(uint8_t* vb, uint64_t a, uint32_t v) { vm_write32_inl(vb, a, v); }
++static PPU_COLD_CALL void vm_write64_stk_slow(uint8_t* vb, uint64_t a, uint64_t v) { vm_write64_inl(vb, a, v); }
++static inline void vm_write8_stk_inl(uint8_t* vb, uint64_t a, uint8_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+-    if (__builtin_expect(vm_inl_stk(ea), 1)) { vm_base[ea] = val; return; }
+-    vm_write8_inl(a, val);
++    if (__builtin_expect(vm_inl_stk(ea), 1)) { vb[ea] = val; return; }
++    vm_write8_stk_slow(vb, a, val);
+ }
+-static inline void vm_write16_stk(uint64_t a, uint16_t val)
++static inline void vm_write16_stk_inl(uint8_t* vb, uint64_t a, uint16_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_stk(ea), 1)) {
+-        const uint16_t v = __builtin_bswap16(val); memcpy(vm_base + ea, &v, 2); return;
++        const uint16_t v = __builtin_bswap16(val); memcpy(vb + ea, &v, 2); return;
+     }
+-    vm_write16_inl(a, val);
++    vm_write16_stk_slow(vb, a, val);
+ }
+-static inline void vm_write32_stk(uint64_t a, uint32_t val)
++static inline void vm_write32_stk_inl(uint8_t* vb, uint64_t a, uint32_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_stk(ea), 1)) {
+-        const uint32_t v = __builtin_bswap32(val); memcpy(vm_base + ea, &v, 4); return;
++        const uint32_t v = __builtin_bswap32(val); memcpy(vb + ea, &v, 4); return;
+     }
+-    vm_write32_inl(a, val);
++    vm_write32_stk_slow(vb, a, val);
+ }
+-static inline void vm_write64_stk(uint64_t a, uint64_t val)
++static inline void vm_write64_stk_inl(uint8_t* vb, uint64_t a, uint64_t val)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_inl_stk(ea), 1)) {
+-        const uint64_t v = __builtin_bswap64(val); memcpy(vm_base + ea, &v, 8); return;
++        const uint64_t v = __builtin_bswap64(val); memcpy(vb + ea, &v, 8); return;
+     }
+-    vm_write64_inl(a, val);
++    vm_write64_stk_slow(vb, a, val);
+ }
+ /* A run of stack stores the lifter writes under one test (ppu_lifter.py,
+  * _stack_store_runs: a function's frame saves). The host address of ea when
+@@ -299,11 +329,11 @@ static inline void vm_write64_stk(uint64_t a, uint64_t val)
+  * 0, and the run's stores take vm_write*_stk one by one. The limit is the run
+  * limit, the third word on the armed flag's line: the stack limit, or 0 while
+  * PPU_STK_RUN=0 (spu_coh_stk_eval). */
+-static inline uint8_t* vm_stk_run(uint64_t a, uint32_t span)
++static inline uint8_t* vm_stk_run_inl(uint8_t* vb, uint64_t a, uint32_t span)
+ {
+     const uint32_t ea = (uint32_t)a;
+     const unsigned lim = *(volatile unsigned*)&g_spu_coh_armed_line.stk_run;
+-    return ea - 0xD0000000u < lim && ea + span - 1u - 0xD0000000u < lim ? vm_base + ea : (uint8_t*)0;
++    return ea - 0xD0000000u < lim && ea + span - 1u - 0xD0000000u < lim ? vb + ea : (uint8_t*)0;
+ }
+ /* A run of stores through one other base register (a structure filled in),
+  * spanning at most 256 bytes: the host address of ea when every byte of
+@@ -311,7 +341,7 @@ static inline uint8_t* vm_stk_run(uint64_t a, uint32_t span)
+  * limit, no line of it reserved), else 0 and the run's stores take vm_write*
+  * one by one. The fourth word on the armed flag's line is 0 while
+  * PPU_ST_RUN=0 (spu_coh_stk_eval), which does the same. */
+-static inline uint8_t* vm_st_run(uint64_t a, uint32_t span)
++static inline uint8_t* vm_st_run_inl(uint8_t* vb, uint64_t a, uint32_t span)
+ {
+     const uint32_t ea = (uint32_t)a, last = ea + span - 1u;
+     if (!(ea - 0x10000u < g_vm_inl_wr_lim && last - 0x10000u < g_vm_inl_wr_lim)) return (uint8_t*)0;
+@@ -319,8 +349,14 @@ static inline uint8_t* vm_st_run(uint64_t a, uint32_t span)
+     if (*(volatile int*)&g_spu_coh_armed_line.v)
+         for (uint32_t line = ea >> 7; line <= last >> 7; line++)
+             if ((g_spu_coh_bitmap[line >> 3] >> (line & 7)) & 1u) return (uint8_t*)0;
+-    return vm_base + ea;
++    return vb + ea;
+ }
++#define vm_write8_stk(a, v)  vm_write8_stk_inl(PPU_VM_BASE, (a), (v))
++#define vm_write16_stk(a, v) vm_write16_stk_inl(PPU_VM_BASE, (a), (v))
++#define vm_write32_stk(a, v) vm_write32_stk_inl(PPU_VM_BASE, (a), (v))
++#define vm_write64_stk(a, v) vm_write64_stk_inl(PPU_VM_BASE, (a), (v))
++#define vm_stk_run(a, s)     vm_stk_run_inl(PPU_VM_BASE, (a), (s))
++#define vm_st_run(a, s)      vm_st_run_inl(PPU_VM_BASE, (a), (s))
+ #else
+ #define vm_write8_stk(a, v)  vm_write8((a), (v))
+ #define vm_write16_stk(a, v) vm_write16((a), (v))
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index d975e183..d875bd5d 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -3868,12 +3868,18 @@ class PPULifter:
+         label = self.name_map.get(func.start_addr)
+         if label:
+             lines.append(f"/* {label} */")
+-        lines.append(f"void {func.name}(ppu_context* ctx) {{")
++        has_resv = any("reserve_addr" in b for b in func.body_lines)
++        ctx_qual = "" if has_resv else "__restrict "
++        lines.append(f"void {func.name}(ppu_context* {ctx_qual}ctx) {{")
+         lines.append(f"    DS_FRAME(0x{func.start_addr:08X});")
+         nh = self.native_hooks.get(func.start_addr)
+         if nh is not None:
+             lines.append(f"    if ({nh}(ctx)) return;  /* --native-hook */")
+-        blines = [_STK_STORE_RE.sub(r"vm_write\1_stk(ctx->gpr[1] + ", b) for b in func.body_lines]
++        uses_vm = any("vm_" in b for b in func.body_lines)
++        if uses_vm:
++            lines.append("    uint8_t* const _vb = vm_base; (void)_vb;")
++        blines = [_STK_STORE_RE.sub(r"vm_write\1_stk(ctx->gpr[1] + ", b).replace("vm_base + ", "PPU_VM_BASE + ")
++                  for b in func.body_lines]
+         for bline in _stack_store_runs(blines):
+             lines.append(f"    {bline}" if not bline.endswith(":") else bline)
+ 
+@@ -3979,7 +3985,9 @@ class PPULifter:
+         func_by_addr = {f.start_addr: f for f in emit_funcs}
+         sorted_addrs = sorted(func_by_addr.keys())
+         addr_index = {a: i for i, a in enumerate(sorted_addrs)}
+-        lines = self._preamble_lines() + self._hook_decl_lines(emit_funcs) + self._sjlj_decl_lines(emit_funcs)
++        lines = (self._preamble_lines() + self._hook_decl_lines(emit_funcs) +
++                 self._sjlj_decl_lines(emit_funcs) +
++                 ["#undef PPU_VM_BASE", "#define PPU_VM_BASE _vb", ""])
+         for func in emit_funcs:
+             lines += self._function_def_lines(func, func_by_addr, sorted_addrs, addr_index)
+         lines += self._table_lines()
+@@ -4009,6 +4017,7 @@ class PPULifter:
+             # The hook declarations do not count towards max_lines, so the cut
+             # points stay where they are without them.
+             lines = (preamble + self._hook_decl_lines(funcs) + self._sjlj_decl_lines(funcs) +
++                     ["#undef PPU_VM_BASE", "#define PPU_VM_BASE _vb", ""] +
+                      body_lines + (trailer or []))
+             changed = _write_if_changed(path, "\n".join(lines))
+             written.append(path)

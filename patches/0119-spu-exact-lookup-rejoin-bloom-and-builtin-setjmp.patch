@@ -1,0 +1,426 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 5ae2321a..a06effe1 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2299,11 +2299,41 @@ static uint32_t s_hash_head[SPU_FN_HASH_SIZE];
+ static uint32_t s_hash_tail[SPU_FN_HASH_SIZE];
+ static uint32_t s_hash_next[SPU_FN_REGISTRY_MAX];
+ 
++#if defined(__GNUC__) || defined(__clang__)
++#define SPU_CH_COLD       __attribute__((noinline, cold))
++#define SPU_CH_LIKELY(x)   __builtin_expect(!!(x), 1)
++#define SPU_CH_UNLIKELY(x) __builtin_expect(!!(x), 0)
++#else
++#define SPU_CH_COLD       __declspec(noinline)
++#define SPU_CH_LIKELY(x)   (x)
++#define SPU_CH_UNLIKELY(x) (x)
++#endif
++
++/* Flat read-only open-addressed table keyed on (image_id, addr) for image_id > 0.
++ * Eliminates cross-image bucket chain walks across overlapping SPURS images and
++ * packs key + fn pointer into a single 16-byte cache-line fetch. Used whenever
++ * no image_id==0 wildcard entries are registered and load factor stays < 0.75. */
++#define SPU_EXACT_HASH_SIZE 131072u
++typedef struct {
++    uint64_t key;
++    spu_fn   fn;
++} spu_exact_entry;
++static spu_exact_entry s_exact_tab[SPU_EXACT_HASH_SIZE];
++static uint32_t s_exact_count = 0;
++static int s_exact_overflow = 0;
++static int s_has_wildcard_reg = 0;
++
+ static inline uint32_t spu_fn_hash(uint32_t addr)
+ {
+     return ((addr >> 2) * 2654435761u) & (SPU_FN_HASH_SIZE - 1);
+ }
+ 
++static inline uint32_t spu_exact_hash(uint32_t addr, int image_id)
++{
++    return (((addr >> 2) * 2654435761u) ^ ((uint32_t)image_id * 2246822519u)) &
++           (SPU_EXACT_HASH_SIZE - 1u);
++}
++
+ /* Image currently being registered. SPURS images (kernel/policy/job) overlap in
+  * LS, so each registers under a distinct id via spu_begin_image() before calling
+  * its (prefixed) spu_recomp_register(). Single-image callers leave it 0. */
+@@ -2348,6 +2378,26 @@ void spu_register_function(uint32_t addr, spu_fn fn)
+     else
+         s_hash_next[s_hash_tail[h] - 1] = i + 1;
+     s_hash_tail[h] = i + 1;
++    if (s_reg_image <= 0) {
++        s_has_wildcard_reg = 1;
++    } else if (!s_exact_overflow) {
++        if (s_exact_count * 4u >= SPU_EXACT_HASH_SIZE * 3u) {
++            s_exact_overflow = 1;
++        } else {
++            const uint64_t key = ((uint64_t)(uint32_t)s_reg_image << 32) | (uint64_t)addr;
++            uint32_t eh = spu_exact_hash(addr, s_reg_image);
++            for (;;) {
++                if (s_exact_tab[eh].key == key) break; /* first-registered wins */
++                if (s_exact_tab[eh].key == 0) {
++                    s_exact_tab[eh].key = key;
++                    s_exact_tab[eh].fn = fn;
++                    s_exact_count++;
++                    break;
++                }
++                eh = (eh + 1u) & (SPU_EXACT_HASH_SIZE - 1u);
++            }
++        }
++    }
+ }
+ 
+ /* Report a CROSS-IMAGE match: the registry served a function some other image
+@@ -2393,25 +2443,30 @@ static void spu_report_cross_image(uint32_t addr, int want, int got)
+  * interpreter instead of its lift -- a differential for a lift that is
+  * suspected of mis-decoding something. The image's lifted functions are hidden
+  * from the registry so the interpreter never rejoins them. */
+-static int spu_interp_img(uint32_t* entry_lsa)
++static int s_interp_img_id = -2;
++static uint32_t s_interp_img_entry = 0;
++static SPU_CH_COLD int spu_interp_img_init(void)
+ {
+-    static int s_img = -2; static uint32_t s_entry = 0;
+-    if (s_img == -2) {
+-        const char* e = getenv("SPU_INTERP_IMG");
+-        s_img = -1;
+-        if (e && *e) {
+-            char* end = 0;
+-            s_img = (int)strtol(e, &end, 10);
+-            if (end && *end == ':') s_entry = (uint32_t)strtoul(end + 1, 0, 16);
+-        }
++    const char* e = getenv("SPU_INTERP_IMG");
++    int id = -1;
++    if (e && *e) {
++        char* end = 0;
++        id = (int)strtol(e, &end, 10);
++        if (end && *end == ':') s_interp_img_entry = (uint32_t)strtoul(end + 1, 0, 16);
+     }
+-    if (entry_lsa) *entry_lsa = s_entry;
+-    return s_img;
++    s_interp_img_id = id;
++    return id;
++}
++static inline int spu_interp_img(uint32_t* entry_lsa)
++{
++    int id = s_interp_img_id;
++    if (SPU_CH_UNLIKELY(id == -2)) id = spu_interp_img_init();
++    if (entry_lsa) *entry_lsa = s_interp_img_entry;
++    return id;
+ }
+ 
+-spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
++static SPU_CH_COLD spu_fn spu_lookup_slow(uint32_t addr, int image_id)
+ {
+-    if (image_id > 0 && image_id == spu_interp_img(0)) return 0;
+     /* Match the context's active image; image_id 0 (context or entry) matches
+      * any, for back-compat with single-image contexts. */
+     for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
+@@ -2427,6 +2482,24 @@ spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-p
+     return NULL;
+ }
+ 
++spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
++{
++    if (SPU_CH_LIKELY(image_id > 0)) {
++        if (SPU_CH_UNLIKELY(image_id == spu_interp_img(0))) return NULL;
++        if (SPU_CH_LIKELY(!s_has_wildcard_reg && !s_exact_overflow)) {
++            const uint64_t key = ((uint64_t)(uint32_t)image_id << 32) | (uint64_t)addr;
++            uint32_t eh = spu_exact_hash(addr, image_id);
++            for (;;) {
++                const uint64_t k = s_exact_tab[eh].key;
++                if (SPU_CH_LIKELY(k == key)) return s_exact_tab[eh].fn;
++                if (k == 0) return NULL;
++                eh = (eh + 1u) & (SPU_EXACT_HASH_SIZE - 1u);
++            }
++        }
++    }
++    return spu_lookup_slow(addr, image_id);
++}
++
+ /* Which image registered a function at this LS address, or -1 if none did.
+  *
+  * Deliberately NOT spu_lookup(addr, 0): that call means "dispatch here in a
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index f13e2d0a..4cf5a03f 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -47,6 +47,44 @@ PS3_SPLIT_DEFINE(void* volatile, g_pm_flow_ctx, 0);   /* the game module's once
+ #include <stdlib.h>
+ #include <stdio.h>
+ 
++#if defined(__GNUC__) || defined(__clang__)
++#define SPU_DRAIN_COLD       __attribute__((noinline, cold))
++#define SPU_DRAIN_NOINLINE   __attribute__((noinline))
++#define SPU_DRAIN_INLINE     static inline __attribute__((always_inline))
++#define SPU_DRAIN_LIKELY(x)   __builtin_expect(!!(x), 1)
++#define SPU_DRAIN_UNLIKELY(x) __builtin_expect(!!(x), 0)
++#else
++#define SPU_DRAIN_COLD       __declspec(noinline)
++#define SPU_DRAIN_NOINLINE   __declspec(noinline)
++#define SPU_DRAIN_INLINE     static __forceinline
++#define SPU_DRAIN_LIKELY(x)   (x)
++#define SPU_DRAIN_UNLIKELY(x) (x)
++#endif
++
++/* Clang x86-64 __builtin_setjmp/longjmp avoids the 200-byte jmp_buf frame,
++ * stack canary, and PLT __sigsetjmp call on every SPU brsl/bisl call.
++ * Disabled under sanitizers (ASan/MSan/TSan intercept libc longjmp to unpoison
++ * stacks) and on Windows/MSVC/non-x86-64. */
++#if defined(__clang__) && defined(__x86_64__) && !defined(_WIN32) && !defined(__SANITIZE_ADDRESS__)
++#  if defined(__has_feature)
++#    if !__has_feature(address_sanitizer) && !__has_feature(memory_sanitizer) && !__has_feature(thread_sanitizer)
++#      define SPU_REJOIN_BUILTIN_SETJMP 1
++#    endif
++#  else
++#    define SPU_REJOIN_BUILTIN_SETJMP 1
++#  endif
++#endif
++
++#ifdef SPU_REJOIN_BUILTIN_SETJMP
++typedef void* spu_rejoin_jmpbuf[5];
++#define SPU_REJOIN_SETJMP(buf)      __builtin_setjmp((buf))
++#define SPU_REJOIN_LONGJMP(buf, v)  __builtin_longjmp((buf), (v))
++#else
++typedef jmp_buf spu_rejoin_jmpbuf;
++#define SPU_REJOIN_SETJMP(buf)      setjmp((buf))
++#define SPU_REJOIN_LONGJMP(buf, v)  longjmp((buf), (v))
++#endif
++
+ /* Sync-model ring-drain: the wwsjob PM's job ring drains only when jobs mark
+  * their record's "done" bit (0x8000 in the record's first halfword @LS 0xDF0).
+  * On hardware the async load-completion INTERRUPT sets it; our loads complete
+@@ -92,7 +130,7 @@ volatile int g_spu_bi_switch = 0;
+ #else
+ PS3_SPLIT_DEFINE(volatile int, g_spu_bi_switch, 0);   /* the game module's once it loads */
+ #endif
+-static void spu_step_diag_load(void)
++static SPU_DRAIN_COLD void spu_step_diag_load(void)
+ {
+     { const char* e = getenv("SPU_BI_SWITCH"); g_spu_bi_switch = !(e && e[0] == '0'); }
+     s_step_no_ls0 = getenv("SPU_NO_LS0_END") ? 1 : 0;
+@@ -112,25 +150,30 @@ static void spu_step_diag_load(void)
+         }
+     }
+ }
+-static void spu_task_launch_check_full(spu_context* ctx, void* fn);
+-static inline void spu_step_check(spu_context* ctx, void* fn)
++static SPU_DRAIN_COLD void spu_task_launch_check_full(spu_context* ctx, void* fn);
++static SPU_DRAIN_COLD void spu_step_ls0_halt(spu_context* ctx)
+ {
+-    if (s_step_diag_gen != ps3_env_gen) spu_step_diag_load();
+-    if (s_step_diag || g_pm_flow_ctx) { spu_task_launch_check_full(ctx, fn); return; }
++    static int _n = 0;
++    if (_n < 8 && ++_n)
++        fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete%c",
++                ctx->image_id, 10);
++    spu_halt(ctx);
++}
++SPU_DRAIN_INLINE void spu_step_check(spu_context* ctx, void* fn)
++{
++    if (SPU_DRAIN_UNLIKELY(s_step_diag_gen != ps3_env_gen)) spu_step_diag_load();
++    if (SPU_DRAIN_UNLIKELY(s_step_diag || g_pm_flow_ctx)) { spu_task_launch_check_full(ctx, fn); return; }
+     const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
+     t_recent[t_recent_n++ & 31] = pc;
+-    if (g_spu_stack_reset_n && ctx->host_depth && !ctx->policy_mode) {
++    if (SPU_DRAIN_UNLIKELY(g_spu_stack_reset_n && ctx->host_depth && !ctx->policy_mode)) {
+         extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
+         spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
+     }
+     /* As in the full path: a job branching back to LS 0 has finished. */
+-    if (!s_step_no_ls0 && ctx->steps++ && pc == 0 &&
+-        !ctx->policy_mode && ctx->image_id > 0) {
+-        static int _n = 0;
+-        if (_n < 8 && ++_n)
+-            fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete%c",
+-                    ctx->image_id, 10);
+-        spu_halt(ctx);
++    const uint32_t steps = ctx->steps++;
++    if (SPU_DRAIN_UNLIKELY(pc == 0 && !s_step_no_ls0 && steps &&
++                           !ctx->policy_mode && ctx->image_id > 0)) {
++        spu_step_ls0_halt(ctx);
+     }
+ }
+ 
+@@ -139,7 +182,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
+     spu_step_check(ctx, fn);
+ }
+ 
+-static void spu_task_launch_check_full(spu_context* ctx, void* fn)
++static SPU_DRAIN_COLD void spu_task_launch_check_full(spu_context* ctx, void* fn)
+ {
+     t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
+@@ -479,19 +522,31 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
+ 
+ /* Each context owns its pending links. A drain owns its pending link;
+  * a synchronous interpreter call owns the LR/SP present before its first
+- * instruction (there may not be a spu_call_done/drain frame yet). */
++ * instruction (there may not be a spu_call_done/drain frame yet).
++ * `bloom` caches the bitwise OR of spu_rejoin_pc_bit(f->pc) over this frame
++ * and every ancestor, rejecting non-matching PCs in one L1 load without
++ * chasing the stack-allocated linked list on every trampoline hop. */
+ typedef struct spu_rejoin_frame {
+-    jmp_buf env;
++    spu_rejoin_jmpbuf env;
+     struct spu_rejoin_frame* prev;
++    uint64_t bloom;
+     uint32_t pc, sp, depth, drain_ret_pc;
+     int image_id;
+     void* irq_frame;
+ } spu_rejoin_frame;
+ 
+-static void spu_rejoin_push(spu_context* ctx, spu_rejoin_frame* f, uint32_t pc)
++SPU_DRAIN_INLINE uint64_t spu_rejoin_pc_bit(uint32_t pc)
++{
++    return 1ULL << (((pc >> 2) ^ (pc >> 8)) & 63u);
++}
++
++SPU_DRAIN_INLINE void spu_rejoin_push(spu_context* ctx, spu_rejoin_frame* f, uint32_t pc)
+ {
+-    f->prev = (spu_rejoin_frame*)ctx->rejoin_frame;
+-    f->pc = pc & SPU_LS_MASK;
++    spu_rejoin_frame* prev = (spu_rejoin_frame*)ctx->rejoin_frame;
++    const uint32_t mpc = pc & SPU_LS_MASK;
++    f->prev = prev;
++    f->pc = mpc;
++    f->bloom = (prev ? prev->bloom : 0ULL) | spu_rejoin_pc_bit(mpc);
+     f->sp = ctx->gpr[1]._u32[0];
+     f->depth = ctx->host_depth;
+     f->image_id = ctx->image_id;
+@@ -500,12 +555,13 @@ static void spu_rejoin_push(spu_context* ctx, spu_rejoin_frame* f, uint32_t pc)
+     ctx->rejoin_frame = f;
+ }
+ 
+-int spu_rejoin_return(spu_context* ctx)
++static SPU_DRAIN_COLD int spu_rejoin_return_walk(spu_context* ctx, spu_rejoin_frame* f,
++                                                 uint32_t pc, uint64_t bit)
+ {
+-    for (spu_rejoin_frame* f = (spu_rejoin_frame*)ctx->rejoin_frame;
+-         f; f = f->prev) {
+-        if ((ctx->pc & SPU_LS_MASK) != f->pc ||
+-            ctx->gpr[1]._u32[0] != f->sp || ctx->image_id != f->image_id)
++    const uint32_t sp = ctx->gpr[1]._u32[0];
++    const int img = ctx->image_id;
++    for (; f && (f->bloom & bit); f = f->prev) {
++        if (pc != f->pc || sp != f->sp || img != f->image_id)
+             continue;
+         /* Guest registers and LS already describe the return. Only restore
+          * host bookkeeping for the frames abandoned by this guest return. */
+@@ -514,12 +570,27 @@ int spu_rejoin_return(spu_context* ctx)
+         ctx->drain_ret_pc = f->drain_ret_pc;
+         ctx->rejoin_frame = f;
+         g_spu_trampoline_fn = 0;
+-        longjmp(f->env, 1);
++        SPU_REJOIN_LONGJMP(f->env, 1);
+     }
+     return 0;
+ }
+ 
+-static void spu_drain_call_sp(spu_context*, uint32_t, uint32_t, int);
++SPU_DRAIN_INLINE int spu_rejoin_return_fast(spu_context* ctx)
++{
++    spu_rejoin_frame* f = (spu_rejoin_frame*)ctx->rejoin_frame;
++    if (SPU_DRAIN_UNLIKELY(!f)) return 0;
++    const uint32_t pc = ctx->pc & SPU_LS_MASK;
++    const uint64_t bit = spu_rejoin_pc_bit(pc);
++    if (SPU_DRAIN_LIKELY(!(f->bloom & bit))) return 0;
++    return spu_rejoin_return_walk(ctx, f, pc, bit);
++}
++
++int spu_rejoin_return(spu_context* ctx)
++{
++    return spu_rejoin_return_fast(ctx);
++}
++
++static SPU_DRAIN_NOINLINE void spu_drain_call_sp(spu_context*, uint32_t, uint32_t);
+ 
+ /* Own the architectural return BEFORE entering the callee. A callee may
+  * return a tail chain at its own SP, before its epilogue restores caller r1.
+@@ -529,11 +600,11 @@ void spu_call_invoke(spu_context* ctx, void (*fn)(spu_context*), uint32_t pc)
+ {
+     spu_rejoin_frame f;
+     spu_rejoin_push(ctx, &f, pc);
+-    if (!setjmp(f.env)) {
++    if (!SPU_REJOIN_SETJMP(f.env)) {
+         fn(ctx);
+-        if (g_spu_trampoline_fn || ((ctx->pc ^ pc) & SPU_LS_MASK) ||
+-            ctx->gpr[1]._u32[0] != f.sp)
+-            spu_drain_call_sp(ctx, pc, f.sp, 0);
++        if (SPU_DRAIN_UNLIKELY(g_spu_trampoline_fn || ((ctx->pc ^ pc) & SPU_LS_MASK) ||
++                               ctx->gpr[1]._u32[0] != f.sp))
++            spu_drain_call_sp(ctx, pc, f.sp);
+     }
+     ctx->rejoin_frame = f.prev;
+ }
+@@ -546,7 +617,7 @@ int spu_interp_call(spu_context* ctx)
+     }
+     spu_rejoin_frame f;
+     spu_rejoin_push(ctx, &f, ctx->gpr[0]._u32[0]);
+-    if (setjmp(f.env)) {
++    if (SPU_REJOIN_SETJMP(f.env)) {
+         ctx->rejoin_frame = f.prev;
+         return 1; /* the lifted caller, rather than a fresh dispatch, owns pc */
+     }
+@@ -558,7 +629,7 @@ int spu_interp_call(spu_context* ctx)
+          * rejoin. Sampling SP after interpretation would mistake recursion
+          * through the same return PC for the pending caller's return. */
+         g_spu_trampoline_fn = spu_indirect_branch;
+-        spu_drain_call_sp(ctx, f.pc, f.sp, 0);
++        spu_drain_call_sp(ctx, f.pc, f.sp);
+         ctx->rejoin_frame = f.prev;
+         return 1;
+     }
+@@ -568,21 +639,19 @@ int spu_interp_call(spu_context* ctx)
+ 
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+ {
+-    spu_drain_call_sp(ctx, return_pc, ctx->gpr[1]._u32[0], 1);
++    const uint32_t return_sp = ctx->gpr[1]._u32[0];
++    spu_rejoin_frame rf;
++    spu_rejoin_push(ctx, &rf, return_pc);
++    rf.sp = return_sp;
++    if (!SPU_REJOIN_SETJMP(rf.env)) {
++        spu_drain_call_sp(ctx, return_pc, return_sp);
++    }
++    ctx->rejoin_frame = rf.prev;
+ }
+ 
+-static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t return_sp, int owns_return)
++static SPU_DRAIN_NOINLINE void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t return_sp)
+ {
+     spu_depth_guard(ctx);
+-    spu_rejoin_frame rf;
+-    if (owns_return) {
+-        spu_rejoin_push(ctx, &rf, return_pc);
+-        rf.sp = return_sp;
+-        if (setjmp(rf.env)) {
+-            ctx->rejoin_frame = rf.prev;
+-            return;
+-        }
+-    }
+     const uint32_t prev_drain_ret_pc = ctx->drain_ret_pc;
+     /* The frame an interrupt taken in THIS loop returns to. It stays armed
+      * after the handler's first host function returns -- the handler keeps
+@@ -593,10 +662,10 @@ static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t ret
+     /* The pc the resume below last re-entered, and the hops run since. */
+     uint32_t resumed_at = ~0u;
+     unsigned hops = 0;
+-#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = prev_drain_ret_pc; if (owns_return) ctx->rejoin_frame = rf.prev; } while (0)
++#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = prev_drain_ret_pc; } while (0)
+     for (;;) {
+         while (g_spu_trampoline_fn) {
+-            spu_rejoin_return(ctx);
++            spu_rejoin_return_fast(ctx);
+ #ifndef PS3_GAME_SPLIT
+             if (g_spu_trampoline_fn == spu_indirect_branch &&
+ #else
+@@ -646,7 +715,7 @@ static void spu_drain_call_sp(spu_context* ctx, uint32_t return_pc, uint32_t ret
+             hops++;
+             fn(ctx);
+         }
+-        spu_rejoin_return(ctx);
++        spu_rejoin_return_fast(ctx);
+         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
+             ctx->gpr[1]._u32[0] == return_sp) {
+             SPU_DRAIN_POP_IRQ();

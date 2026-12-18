@@ -2680,7 +2680,8 @@ def compile_freestanding_game_module(
         ]
         cpp_flags = [*common, "/std:c++20", "/EHs-c-", "/GR-", "/bigobj",
                      f"/clang:{ppu_opt}", "/clang:-msse4.1", "/clang:-fwrapv",
-                     "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off"]
+                     "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off",
+                     "/clang:-mllvm", "/clang:-capture-tracking-max-uses-to-explore=4096"]
         c_flags = [*common, "/std:c17", "/clang:-O2", "/clang:-msse4.1",
                    "/clang:-fwrapv", "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off"]
         spu_extra = [
@@ -2714,7 +2715,8 @@ def compile_freestanding_game_module(
             "-fno-stack-protector",
             f"-include{freestanding_h}",
         ]
-        cpp_flags = [*common, "-std=gnu++20", ppu_opt, "-fno-rtti", "-fno-exceptions"]
+        cpp_flags = [*common, "-std=gnu++20", ppu_opt, "-fno-rtti", "-fno-exceptions",
+                     "-mllvm", "-capture-tracking-max-uses-to-explore=4096"]
         c_flags = [*common, "-std=gnu17", "-O2"]
         spu_extra = [
             f"-I{ps3recomp_dir / 'runtime' / 'spu'}",

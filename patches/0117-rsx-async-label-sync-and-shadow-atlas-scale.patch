@@ -1,0 +1,876 @@
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index b416a936..b3383f42 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -398,8 +398,9 @@ void (*g_rsx_sync_hook)(void) = NULL;
+  * don't call g_rsx_sync_hook. */
+ void (*g_rsx_sync_write_hook)(u32 ea, u32 len) = NULL;
+ /* Called before a back-end label write (NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE,
+- * method 0x1D70) becomes visible to the guest CPU/SPU. */
+-void (*g_rsx_backend_label_hook)(u32 sem_off) = NULL;
++ * method 0x1D70) becomes visible to the guest CPU/SPU. Returns 1 if the backend
++ * took ownership of publishing (sem_off, val) asynchronously after writeback. */
++int (*g_rsx_backend_label_hook)(u32 sem_off, u32 val) = NULL;
+ int (*g_rsx_label_defer_hook)(u32 sem_off, u32 val) = NULL;
+ void (*g_rsx_zq_poll_hook)(int fifo_idle) = NULL;
+ 
+@@ -541,8 +542,9 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+          * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
+          * Apply the same swap the hardware does so the pre-swap cancels out. */
+         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+-        if (g_rsx_backend_label_hook) g_rsx_backend_label_hook(s_sem_off);
+-        if (!g_rsx_label_defer_hook || !g_rsx_label_defer_hook(s_sem_off & 0x00FFFFFFu, val))
++        int lbl_async = g_rsx_backend_label_hook ? g_rsx_backend_label_hook(s_sem_off, val) : 0;
++        if (!lbl_async &&
++            (!g_rsx_label_defer_hook || !g_rsx_label_defer_hook(s_sem_off & 0x00FFFFFFu, val)))
+             vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
+         RSX_MARK("backend_label", s_sem_off, val);
+         { static u32 seen[64]; static int ns = 0; int k;   /* first write per label */
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 3c04e212..4d307c07 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -699,15 +699,15 @@ static int  rsx_async_render_on(void);
+ static void rsx_submit_wait(void);
+ static int  rsx_submit_busy(void);
+ 
+-/* FIFO-thread-only double-banked 64 KB guest-page epoch table of textures
+- * referenced by the current vs in-flight async frame, so Frame N+1 recording
+- * cannot overwrite Frame N's frozen page set before Submit finishes uploads. */
+-static u32              s_tpg[2][65536];
+-static int              s_tpg_bank = 0;
+-static int              s_tpg_inf_bank = -1;
++/* FIFO-thread-only per-parity 64 KB guest-page epoch table of textures
++ * referenced by the current vs in-flight async frames, so Frame N+1 recording
++ * cannot overwrite in-flight frames' frozen page sets before Submit finishes uploads. */
++static u32              s_tpg[VP_PARITY_MAX][65536];
++static u32              s_tpg_inf_ep[VP_PARITY_MAX];
+ static u32              s_tpg_ep = 1;
+-static u32              s_tpg_inflight_ep = 0;
+ static int  rsx_submit_has_zq(void);
++static int  rsx_submit_has_wb(void);
++static int  rsx_submit_defer_tail_lbl(u32 masked_off, u32 val);
+ static void rsx_submit_shutdown(void);
+ static void off_rt_publish(void);
+ static int  off_rt_resolve_nv3089_local(u32* io_raw, u32* io_x, u32* io_y,
+@@ -6237,9 +6237,23 @@ static int dr_unit_shadow(const D3D12DrawRecord* dr, int u)
+ 
+ /* Colour targets bound for a draw: 0 for a depth-only pass (colour target
+  * NONE, as Demon's Souls's shadow cascades), else A plus any MRTs. */
++/* Depth-only passes include both colour target NONE (ctgt==0) and passes with
++ * a dummy colour target whose colour write mask is 0 (or a depth/stencil-only
++ * clear) targeting a real zeta surface -- e.g. shadow atlases such as 1280x1280
++ * cascades bound alongside an unused colour buffer. Requires fp_addr != 0 on
++ * non-clear draws so fallback vpso (NumRenderTargets=1) is never paired with 0 RTVs. */
++static int dr_is_depth_only(const D3D12DrawRecord* dr)
++{
++    if (dr->ctgt == 0) return 1;
++    if (!dr->zfmt) return 0;
++    if (dr->is_clear == 1) return (dr->clr_flags & 0xF0u) == 0 && (dr->clr_flags & 3u) != 0;
++    if (!dr->is_clear) return dr->fp_addr != 0 && (dr->cmask & 0xFu) == 0 && (dr->depth & 1u) != 0;
++    return 0;
++}
++
+ static int dr_num_rts(const D3D12DrawRecord* dr)
+ {
+-    if (dr->ctgt == 0) return 0;
++    if (dr_is_depth_only(dr)) return 0;
+     int n = 1;
+     while (n < 4 && dr->rt_mrt[n - 1]) n++;
+     return n;
+@@ -8475,6 +8489,7 @@ static DWORD WINAPI tcj_worker(LPVOID arg)
+ static void tcj_dispatch(void)
+ {
+     extern uint8_t* vm_base;
++    if (!s_rf_present) return;            /* keep previous scene's list intact across bake flushes */
+     static int want = -1;
+     PS3_KNOB(want, ps3_env_int("TEX_CSUM_THREADS", 2));
+     const int norder = s_tcj_order_n;
+@@ -8518,6 +8533,7 @@ static void tcj_dispatch(void)
+ /* Slot i's first bind this frame: the next frame's workers sum it. */
+ static void tcj_order_add(int i)
+ {
++    if (!s_rf_present) return;
+     if (s_tcj_order_n < VP_TEX_SLOTS) s_tcj_order[s_tcj_order_n++] = (u16)i;
+ }
+ 
+@@ -10250,7 +10266,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+                     const u32 p0 = off >> 16;
+                     u32 p1 = (u32)((off + span - 1ull) >> 16);
+                     if (p1 < p0 || p1 >= 65536u) p1 = 65535u;
+-                    for (u32 p = p0; p <= p1; p++) s_tpg[s_tpg_bank][p] = s_tpg_ep;
++                    for (u32 p = p0; p <= p1; p++) s_tpg[s_d3d.vp_parity][p] = s_tpg_ep;
+                     s_d3d.cur_texs[_u].tpg_ep = s_tpg_ep;
+                 }
+             }
+@@ -11225,7 +11241,7 @@ static u32 rsx_shadow_scale_wanted(void)
+     PS3_KNOB(p, ps3_env_int("RSX_SHADOW_SCALE", 100));
+     return p == 50 || p == 200 ? (u32)p : 100u;
+ }
+-static int zeta_is_atlas(u32 w, u32 h) { return w == h && (w == 1024 || w == 2048); }
++static int zeta_is_atlas(u32 w, u32 h) { return w == h && (w == 1024 || w == 1280 || w == 2048); }
+ static int zeta_color_seen(u32 off)
+ {
+     for (int i = 0; i < s_zeta_color_n; i++) if (s_zeta_color_off[i] == off) return 1;
+@@ -12151,6 +12167,7 @@ static int           s_cpu_wrote_overflow = 0;
+ static void d3d12_note_nv3089_cpu_wrote(u32 guest_addr, u32 nbytes)
+ {
+     if (!guest_addr || !nbytes) return;
++    if (rsx_submit_has_wb()) rsx_submit_wait();
+     AcquireSRWLockExclusive(&s_cpu_wrote_lock);
+     if (s_cpu_wrote_n < CPU_WROTE_MAX) {
+         s_cpu_wrote[s_cpu_wrote_n].addr = guest_addr;
+@@ -15041,6 +15058,10 @@ typedef struct {
+     ZqEvent zq_ev[ZQ_EV_MAX];
+     int     zq_lbl_cur_n;
+     ZqLabel zq_lbl_cur[ZQ_LBL_MAX];
++    int     wb_sync;
++    u32     wb_lbl_off;
++    u32     wb_lbl_val;
++    u64     wb_seq;
+ } AsyncRenderJob;
+ 
+ typedef struct {
+@@ -15151,17 +15172,62 @@ static int off_rt_resolve_nv3089_local(u32* io_raw, u32* io_x, u32* io_y,
+         *io_y   = y + best_ey;
+         return 2;
+     }
++    /* If an async label-sync bake is still in flight on the Submit thread, its
++     * newly created OffRT may not have been published to s_offrt_pub yet. Drain
++     * once and re-check s_offrt_pub so an immediate NV3089 blit never misses it. */
++    if (rsx_submit_has_wb()) {
++        rsx_submit_wait();
++        AcquireSRWLockShared(&s_offrt_pub_lock);
++        for (int i = 0; i < s_offrt_pub_n; i++) {
++            const OffRtPub* p = &s_offrt_pub[i];
++            if (p->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) continue;
++            if (cw_ovf) continue;
++            if (cw_n > 0 && p->gaddr != 0xFFFFFFFFu && p->glen > 0 &&
++                cpu_wrote_overlaps(cw, cw_n, (u64)p->gaddr, (u64)p->gaddr + (u64)p->glen))
++                continue;
++            if (p->off == raw) { exact = 1; break; }
++            if (!can_sub || !p->off || p->off > raw) continue;
++            const u32 delta = raw - p->off;
++            if ((delta & 3u) != 0u || delta >= best_delta) continue;
++            const int pitch_ok = p->gpitch ? (p->gpitch == pitch) : (p->w * 4u == pitch);
++            if (!pitch_ok) continue;
++            const u32 ey = delta / pitch;
++            const u32 ex = (delta % pitch) / 4u;
++            if (x + ex + w <= p->w && y + ey + h <= p->h) {
++                best_base = p->off; best_ex = ex; best_ey = ey; best_delta = delta;
++            }
++        }
++        ReleaseSRWLockShared(&s_offrt_pub_lock);
++        if (exact) return 1;
++        if (best_delta != 0xFFFFFFFFu) {
++            *io_raw = best_base;
++            *io_x   = x + best_ex;
++            *io_y   = y + best_ey;
++            return 2;
++        }
++    }
+     return 0;
+ }
+ 
++#define RSX_SUB_Q_CAP 2
++#define RSX_SUB_TAIL_LBL_MAX 64
++typedef struct { u64 seq; u32 off, val; } SubTailLbl;
+ static SRWLOCK            s_sub_lk = SRWLOCK_INIT;
+ static CONDITION_VARIABLE s_sub_cv_work = CONDITION_VARIABLE_INIT;
+ static CONDITION_VARIABLE s_sub_cv_done = CONDITION_VARIABLE_INIT;
+ static HANDLE             s_sub_thread;
+ static int                s_sub_started, s_sub_stop;
+-static volatile LONG      s_sub_busy;
+-static volatile LONG      s_sub_has_zq;
+-static AsyncRenderJob     s_sub_job;
++static volatile LONG      s_sub_busy;       /* !=0 while any queued/running/exclusive job exists */
++static volatile LONG      s_sub_has_zq;     /* count of queued+running jobs with ZQ work */
++static volatile LONG      s_sub_wb_cnt;     /* count of queued+running async wb_sync jobs */
++static int                s_sub_owner;      /* 0=idle, 1=submit thread running, 2=sync/overlay exclusive */
++static int                s_sub_q_head, s_sub_q_tail, s_sub_q_cnt;
++static AsyncRenderJob     s_sub_q[RSX_SUB_Q_CAP];
++static int                s_sub_cur_wb;
++static u32                s_sub_cur_wb_lbl;
++static u64                s_sub_wb_seq_next;
++static SubTailLbl         s_sub_tail_lbl[RSX_SUB_TAIL_LBL_MAX];
++static int                s_sub_tail_lbl_n;
+ 
+ static int rsx_async_render_on(void)
+ {
+@@ -15169,6 +15235,12 @@ static int rsx_async_render_on(void)
+     PS3_KNOB(on, ps3_env_int("RSX_ASYNC_RENDER", 1));
+     return on;
+ }
++static int rsx_async_label_sync_on(void)
++{
++    static int on = -1;
++    PS3_KNOB(on, ps3_env_int("RSX_ASYNC_LABEL_SYNC", 1));
++    return on;
++}
+ static int rsx_submit_busy(void)
+ {
+     return InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0;
+@@ -15177,11 +15249,49 @@ static int rsx_submit_has_zq(void)
+ {
+     return InterlockedCompareExchange(&s_sub_has_zq, 0, 0) != 0;
+ }
++static int rsx_submit_has_wb(void)
++{
++    return InterlockedCompareExchange(&s_sub_wb_cnt, 0, 0) != 0;
++}
++static int rsx_submit_defer_tail_lbl(u32 masked_off, u32 val)
++{
++    if (!InterlockedCompareExchange(&s_sub_wb_cnt, 0, 0)) return 0;
++    int hit = 0;
++    int queued = 0;
++    AcquireSRWLockExclusive(&s_sub_lk);
++    if (s_sub_owner == 1 && s_sub_cur_wb && s_sub_cur_wb_lbl == masked_off) hit = 1;
++    for (int k = 0; !hit && k < s_sub_q_cnt; k++) {
++        const AsyncRenderJob* j = &s_sub_q[(s_sub_q_head + k) % RSX_SUB_Q_CAP];
++        if (j->wb_sync && j->wb_lbl_off == masked_off) hit = 1;
++    }
++    if (hit && s_sub_tail_lbl_n < RSX_SUB_TAIL_LBL_MAX) {
++        s_sub_tail_lbl[s_sub_tail_lbl_n].seq = s_sub_wb_seq_next;
++        s_sub_tail_lbl[s_sub_tail_lbl_n].off = masked_off;
++        s_sub_tail_lbl[s_sub_tail_lbl_n].val = val;
++        s_sub_tail_lbl_n++;
++        queued = 1;
++    }
++    ReleaseSRWLockExclusive(&s_sub_lk);
++    if (queued) return 1;
++    if (hit) {
++        rsx_submit_wait();
++        memset(s_tpg_inf_ep, 0, sizeof s_tpg_inf_ep);
++    }
++    return 0;
++}
+ static void rsx_submit_wait(void)
+ {
+     if (!InterlockedCompareExchange(&s_sub_busy, 0, 0)) return;
+     AcquireSRWLockExclusive(&s_sub_lk);
+-    while (InterlockedCompareExchange(&s_sub_busy, 0, 0))
++    while (s_sub_q_cnt > 0 || s_sub_owner != 0)
++        SleepConditionVariableSRW(&s_sub_cv_done, &s_sub_lk, INFINITE, 0);
++    ReleaseSRWLockExclusive(&s_sub_lk);
++}
++static void rsx_submit_wait_slot(int max_inflight)
++{
++    if (max_inflight <= 1) { rsx_submit_wait(); return; }
++    AcquireSRWLockExclusive(&s_sub_lk);
++    while (s_sub_owner == 2 || (s_sub_q_cnt + (s_sub_owner != 0)) >= max_inflight)
+         SleepConditionVariableSRW(&s_sub_cv_done, &s_sub_lk, INFINITE, 0);
+     ReleaseSRWLockExclusive(&s_sub_lk);
+ }
+@@ -15190,22 +15300,71 @@ static DWORD WINAPI rsx_submit_thread_proc(LPVOID unused)
+ {
+     (void)unused;
+     for (;;) {
++        AsyncRenderJob job;
+         AcquireSRWLockExclusive(&s_sub_lk);
+-        while (!s_sub_stop && InterlockedCompareExchange(&s_sub_busy, 0, 0) != 1)
++        while (!s_sub_stop && (s_sub_q_cnt == 0 || s_sub_owner != 0))
+             SleepConditionVariableSRW(&s_sub_cv_work, &s_sub_lk, INFINITE, 0);
+-        const int stop = s_sub_stop;
++        if (s_sub_stop && s_sub_q_cnt == 0) {
++            ReleaseSRWLockExclusive(&s_sub_lk);
++            break;
++        }
++        job = s_sub_q[s_sub_q_head];
++        s_sub_q_head = (s_sub_q_head + 1) % RSX_SUB_Q_CAP;
++        s_sub_q_cnt--;
++        s_sub_owner = 1;
++        s_sub_cur_wb = job.wb_sync;
++        s_sub_cur_wb_lbl = job.wb_lbl_off;
++        InterlockedExchange(&s_sub_busy, 1);
+         ReleaseSRWLockExclusive(&s_sub_lk);
+-        if (stop) break;
+-        render_frame_exec(&s_sub_job);
++
++        const int job_has_zq = (job.zq_nev > 0 || job.zq_lbl_cur_n > 0) ? 1 : 0;
++        render_frame_exec(&job);
++        if (job.wb_sync) {
++            if (s_wb_pending) {
++                wait_for_gpu();
++                s_wb_pending = 0;
++                rt_writeback_store();
++                InterlockedExchange(&s_wb_has_host, 0);
++                InterlockedExchange(&s_wb_has_local_bake, 0);
++            }
++            {
++                extern uint32_t ppu_hle_inject_base;
++                extern void vm_write32(uint32_t a, uint32_t v);
++                __atomic_thread_fence(__ATOMIC_RELEASE);
++                vm_write32(ppu_hle_inject_base + (job.wb_lbl_off & 0x00FFFFFFu), job.wb_lbl_val);
++                __atomic_thread_fence(__ATOMIC_RELEASE);
++            }
++        }
++
+         AcquireSRWLockExclusive(&s_sub_lk);
+-        InterlockedExchange(&s_sub_has_zq, 0);
+-        InterlockedExchange(&s_sub_busy, 0);
++        if (job.wb_sync && s_sub_tail_lbl_n > 0) {
++            extern uint32_t ppu_hle_inject_base;
++            extern void vm_write32(uint32_t a, uint32_t v);
++            int keep = 0;
++            for (int k = 0; k < s_sub_tail_lbl_n; k++) {
++                if (s_sub_tail_lbl[k].seq <= job.wb_seq) {
++                    vm_write32(ppu_hle_inject_base + (s_sub_tail_lbl[k].off & 0x00FFFFFFu),
++                               s_sub_tail_lbl[k].val);
++                } else {
++                    if (keep != k) s_sub_tail_lbl[keep] = s_sub_tail_lbl[k];
++                    keep++;
++                }
++            }
++            if (keep != s_sub_tail_lbl_n) __atomic_thread_fence(__ATOMIC_RELEASE);
++            s_sub_tail_lbl_n = keep;
++        }
++        if (job_has_zq) InterlockedDecrement(&s_sub_has_zq);
++        if (job.wb_sync) InterlockedDecrement(&s_sub_wb_cnt);
++        s_sub_cur_wb = 0;
++        s_sub_cur_wb_lbl = 0;
++        s_sub_owner = 0;
++        InterlockedExchange(&s_sub_busy, (s_sub_q_cnt > 0) ? 1 : 0);
+         WakeAllConditionVariable(&s_sub_cv_done);
+         ReleaseSRWLockExclusive(&s_sub_lk);
+     }
+     return 0;
+ }
+-static int rsx_submit_dispatch(const AsyncRenderJob* job)
++static int rsx_submit_dispatch_ex(const AsyncRenderJob* job, int max_inflight)
+ {
+     if (!s_sub_started) {
+         s_sub_stop = 0;
+@@ -15214,11 +15373,19 @@ static int rsx_submit_dispatch(const AsyncRenderJob* job)
+         s_sub_started = 1;
+         printf("[D3D12] async render pipeline active (RSX_ASYNC_RENDER=1)\n");
+     }
++    if (max_inflight < 1) max_inflight = 1;
++    if (max_inflight > RSX_SUB_Q_CAP) max_inflight = RSX_SUB_Q_CAP;
+     AcquireSRWLockExclusive(&s_sub_lk);
+-    while (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0)
++    while (s_sub_owner == 2 || (s_sub_q_cnt + (s_sub_owner != 0)) >= max_inflight ||
++           s_sub_q_cnt >= RSX_SUB_Q_CAP)
+         SleepConditionVariableSRW(&s_sub_cv_done, &s_sub_lk, INFINITE, 0);
+-    s_sub_job = *job;
+-    InterlockedExchange(&s_sub_has_zq, (job->zq_nev > 0 || job->zq_lbl_cur_n > 0) ? 1 : 0);
++    AsyncRenderJob qjob = *job;
++    if (qjob.wb_sync) qjob.wb_seq = ++s_sub_wb_seq_next;
++    s_sub_q[s_sub_q_tail] = qjob;
++    s_sub_q_tail = (s_sub_q_tail + 1) % RSX_SUB_Q_CAP;
++    s_sub_q_cnt++;
++    if (qjob.zq_nev > 0 || qjob.zq_lbl_cur_n > 0) InterlockedIncrement(&s_sub_has_zq);
++    if (qjob.wb_sync) InterlockedIncrement(&s_sub_wb_cnt);
+     InterlockedExchange(&s_sub_busy, 1);
+     WakeConditionVariable(&s_sub_cv_work);
+     ReleaseSRWLockExclusive(&s_sub_lk);
+@@ -15239,8 +15406,14 @@ static void rsx_submit_shutdown(void)
+     }
+     s_sub_started = 0;
+     s_sub_stop = 0;
++    s_sub_q_head = s_sub_q_tail = s_sub_q_cnt = 0;
++    s_sub_owner = 0;
++    s_sub_cur_wb = 0;
++    s_sub_cur_wb_lbl = 0;
++    s_sub_tail_lbl_n = 0;
+     InterlockedExchange(&s_sub_busy, 0);
+     InterlockedExchange(&s_sub_has_zq, 0);
++    InterlockedExchange(&s_sub_wb_cnt, 0);
+ }
+ 
+ static void render_frame_exec(const AsyncRenderJob* job)
+@@ -15290,6 +15463,7 @@ static void render_frame_exec(const AsyncRenderJob* job)
+           s_wb_pending = 0;
+           rt_writeback_store();
+           InterlockedExchange(&s_wb_has_host, 0);
++          InterlockedExchange(&s_wb_has_local_bake, 0);
+       }
+       /* The last batch's counts: block only when this batch actually needs
+        * ZPASS (or overlap is disabled); otherwise poll non-blocking so we do
+@@ -15680,28 +15854,31 @@ rtt_dump_done:;
+         u32 _offs[4] = { dr->rt_off, dr->rt_mrt[0], dr->rt_mrt[1], dr->rt_mrt[2] };
+         int _is_lin = ((dr->rt_fmt >> 8) & 0xF) != 2;
+         u32 _gbpp = rt_guest_bpp((u32)rsx_surface_dxgi(dr->rt_fmt));
+-        for (int _m = 0; _m < 4; _m++) {
+-            if (!dr->is_vp || !_offs[_m]) continue;
+-            u32 _sw = dr->rt_w;
+-            if (_is_lin && _gbpp && dr->rt_pitch[_m] >= dr->rt_w * _gbpp &&
+-                dr->rt_pitch[_m] <= 4096u * _gbpp) {
+-                u32 _pw = dr->rt_pitch[_m] / _gbpp;
+-                if (_pw > _sw && _pw <= 4096u) _sw = _pw;
+-            }
+-            if (_sw > _zw) _zw = _sw;
+-            int _s = off_rt_get_dma(_offs[_m], _sw, dr->rt_h, dr->rt_fmt, dr->rt_dma[_m]);
+-            if (_s >= 0) {
+-                s_d3d.off_rt[_s].gfmt = dr->rt_fmt;
+-                s_d3d.off_rt[_s].gpitch = dr->rt_pitch[_m];
+-                s_d3d.off_rt[_s].gdma = dr->rt_dma[_m];
+-                /* Preserve baked square <=512 emblem flag across VP redraws into the same RT. */
+-                if (!(s_d3d.off_rt[_s].is_nv3089_tex &&
+-                      s_d3d.off_rt[_s].w == s_d3d.off_rt[_s].h &&
+-                      s_d3d.off_rt[_s].w <= 512u)) {
+-                    s_d3d.off_rt[_s].is_nv3089_tex = 0;
++        const int _depth_only = dr_is_depth_only(dr);
++        if (!_depth_only) {
++            for (int _m = 0; _m < 4; _m++) {
++                if (!dr->is_vp || !_offs[_m]) continue;
++                u32 _sw = dr->rt_w;
++                if (_is_lin && _gbpp && dr->rt_pitch[_m] >= dr->rt_w * _gbpp &&
++                    dr->rt_pitch[_m] <= 4096u * _gbpp) {
++                    u32 _pw = dr->rt_pitch[_m] / _gbpp;
++                    if (_pw > _sw && _pw <= 4096u) _sw = _pw;
++                }
++                if (_sw > _zw) _zw = _sw;
++                int _s = off_rt_get_dma(_offs[_m], _sw, dr->rt_h, dr->rt_fmt, dr->rt_dma[_m]);
++                if (_s >= 0) {
++                    s_d3d.off_rt[_s].gfmt = dr->rt_fmt;
++                    s_d3d.off_rt[_s].gpitch = dr->rt_pitch[_m];
++                    s_d3d.off_rt[_s].gdma = dr->rt_dma[_m];
++                    /* Preserve baked square <=512 emblem flag across VP redraws into the same RT. */
++                    if (!(s_d3d.off_rt[_s].is_nv3089_tex &&
++                          s_d3d.off_rt[_s].w == s_d3d.off_rt[_s].h &&
++                          s_d3d.off_rt[_s].w <= 512u)) {
++                        s_d3d.off_rt[_s].is_nv3089_tex = 0;
++                    }
++                    if (_m == 0) dr->rt_slot = _s;
++                    else         dr->rt_mrt_slot[_m - 1] = _s;
+                 }
+-                if (_m == 0) dr->rt_slot = _s;
+-                else         dr->rt_mrt_slot[_m - 1] = _s;
+             }
+         }
+         if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))) {
+@@ -15711,7 +15888,7 @@ rtt_dump_done:;
+                 u32 _zpw = dr->zeta_pitch / _zbpp;
+                 if (_zpw > _zw && _zpw <= 4096u) _zw = _zpw;
+             }
+-            dr->z_slot = zeta_get(dr->zeta, _zw, dr->rt_h, dr->ctgt == 0);
++            dr->z_slot = zeta_get(dr->zeta, _zw, dr->rt_h, _depth_only);
+         }
+     }
+     off_rt_publish();
+@@ -16634,8 +16811,8 @@ rtt_dump_done:;
+                         if (dr->tex_z[_u] == wz) { wro = 1; break; }
+                     }
+                 }
+-                /* Colour target NONE: a depth-only pass. */
+-                const int nocol = dr->ctgt == 0;
++                /* Colour target NONE or depth-only pass (cmask==0 / depth-only clear). */
++                const int nocol = dr_is_depth_only(dr);
+                 if (wz >= 0 && !dr->is_clear && (dr->depth & 1u)) {
+                     const double _t0 = _vp_prof ? perf_now() : 0.0;
+                     if (c2d_sync_if_needed(wz)) {
+@@ -17907,19 +18084,29 @@ skip_dump_consider: ;
+     }
+ }
+ 
+-static void render_frame(void)
++static int render_frame_submit(int wb_sync, u32 wb_lbl_off, u32 wb_lbl_val)
+ {
+     static u64 s_async_n = 0, s_sync_n = 0;
+     static double s_wait_acc = 0.0;
+     vpj_sync();           /* finish any vertex-copy worker writing into this parity half */
+     const double _wt0 = perf_on() ? perf_now() : 0.0;
+-    rsx_submit_wait();    /* join previous frame's submit before flipping parity / touching shared state */
++    if (wb_sync) {
++        /* Async label-sync bake: allow queueing behind one in-flight frame so
++         * RSX_FIFO can immediately advance to the 3rd parity slot without
++         * stalling on the previous frame's Submit/GPU work. */
++        rsx_submit_wait_slot(RSX_SUB_Q_CAP);
++    } else {
++        /* Normal presented frame: drain previous Submit work to preserve
++         * single-frame pipeline latency. */
++        rsx_submit_wait();
++        memset(s_tpg_inf_ep, 0, sizeof s_tpg_inf_ep);
++    }
+     if (perf_on()) s_wait_acc += perf_now() - _wt0;
+ 
+     AsyncRenderJob job;
+     job.parity             = s_d3d.vp_parity;
+     job.draw_count         = s_d3d.draw_count;
+-    job.present_this_frame = s_present_this_frame;
++    job.present_this_frame = wb_sync ? 0 : s_present_this_frame;
+     memcpy(job.clear_color, s_d3d.clear_color, sizeof job.clear_color);
+     job.vb_offset          = s_d3d.vb_offset;
+     job.need_legacy_atlas  = s_d3d.tex_bound && (s_d3d.vb_offset > 0 || s_batch_has_nofp);
+@@ -17948,6 +18135,10 @@ static void render_frame(void)
+     job.zq_lbl_cur_n       = s_zq_lbl_cur_n;
+     if (s_zq_lbl_cur_n > 0)
+         memcpy(job.zq_lbl_cur, s_zq_lbl_cur, (size_t)s_zq_lbl_cur_n * sizeof(ZqLabel));
++    job.wb_sync            = wb_sync;
++    job.wb_lbl_off         = wb_lbl_off;
++    job.wb_lbl_val         = wb_lbl_val;
++    job.wb_seq             = 0;
+ 
+     const u64 vp_want  = s_vp_want;
+     const u64 vp_iwant = s_vp_iwant;
+@@ -17957,10 +18148,9 @@ static void render_frame(void)
+                           (s_d3d.vf_buf && vf_want > s_vf_cap);
+ 
+     /* Advance FIFO-side state to the next parity slot so frame N+1 can record
+-     * into draws_buf[next] and vp_*[next] while the submit thread renders and
+-     * presents frame N from job.parity. Ensure the GPU has finished any prior
+-     * batch that read from next_parity before FIFO overwrites it (with 3 slots
+-     * and FRAME_COUNT=2 this fence is already complete in steady state). */
++     * into draws_buf[next] and vp_*[next] while the submit thread renders
++     * earlier jobs. Ensure the GPU has finished any prior batch that read from
++     * next_parity before FIFO overwrites it. */
+     const int next_parity = (s_d3d.vp_parity + 1) % (int)s_vp_slots;
+     if (s_d3d.fence && s_d3d.parity_fence_event) {
+         const u64 pf = s_d3d.parity_fences[next_parity];
+@@ -17984,8 +18174,7 @@ static void render_frame(void)
+                     }
+                 }
+                 if (done != UINT64_MAX && done < pf) {
+-                    /* Submit thread is already joined above; drain GPU cleanly
+-                     * rather than overwriting upload buffers still read by GPU. */
++                    if (wb_sync) rsx_submit_wait();
+                     wait_for_gpu();
+                 }
+             }
+@@ -18016,7 +18205,7 @@ static void render_frame(void)
+     s_zq_idle_since    = 0;
+ 
+     const int can_async = rsx_async_render_on() &&
+-                          job.present_this_frame &&
++                          (job.present_this_frame || wb_sync) &&
+                           job.draw_count > 0 &&
+                           s_d3d.vp_ready &&
+                           !job.need_legacy_atlas &&
+@@ -18027,16 +18216,14 @@ static void render_frame(void)
+                           !late_on() &&
+                           s_dp_left <= 0;
+ 
+-    if (can_async && rsx_submit_dispatch(&job)) {
+-        s_tpg_inf_bank = s_tpg_bank;
+-        s_tpg_inflight_ep = s_tpg_ep;
+-        s_tpg_bank ^= 1;
++    if (can_async && rsx_submit_dispatch_ex(&job, wb_sync ? RSX_SUB_Q_CAP : 1)) {
++        s_tpg_inf_ep[job.parity] = s_tpg_ep;
++        s_tpg_inf_ep[next_parity] = 0;
+         if (++s_tpg_ep == 0) {
+             rsx_submit_wait();
+             memset(s_tpg, 0, sizeof s_tpg);
++            memset(s_tpg_inf_ep, 0, sizeof s_tpg_inf_ep);
+             s_tpg_ep = 1;
+-            s_tpg_inf_bank = -1;
+-            s_tpg_inflight_ep = 0;
+             for (int _u = 0; _u < RSX_FP_UNITS; _u++) s_d3d.cur_texs[_u].tpg_ep = 0;
+         }
+         s_async_n++;
+@@ -18049,8 +18236,10 @@ static void render_frame(void)
+             s_wait_acc = 0.0; s_sub_wait_zq = 0.0; s_sub_wait_zq_n = 0;
+             s_sub_wait_lbl = 0.0; s_sub_wait_lbl_n = 0;
+         }
+-        return;
++        return 1;
+     }
++    /* Sync fallback: drain any queued async jobs before exclusive execution. */
++    job.wb_sync = 0;
+     s_sync_n++;
+     if (perf_print() && s_d3d.vp_ready && job.present_this_frame && job.draw_count > 0 && rsx_async_render_on()) {
+         static int s_why_n = 0;
+@@ -18072,22 +18261,22 @@ static void render_frame(void)
+         s_sub_wait_lbl = 0.0; s_sub_wait_lbl_n = 0;
+     }
+ 
++    /* Claim exclusive D3D12 ownership across synchronous render_frame_exec so
++     * rsx_submit_thread_proc and rsx_d3d12_overlay_tick cannot race with it. */
++    AcquireSRWLockExclusive(&s_sub_lk);
++    while (s_sub_q_cnt > 0 || s_sub_owner != 0)
++        SleepConditionVariableSRW(&s_sub_cv_done, &s_sub_lk, INFINITE, 0);
++    s_sub_owner = 2;
++    InterlockedExchange(&s_sub_busy, 1);
++    ReleaseSRWLockExclusive(&s_sub_lk);
+     if (s_vp_slots > 2) {
+-        s_tpg_inf_bank = -1;
+-        s_tpg_inflight_ep = 0;
++        memset(s_tpg_inf_ep, 0, sizeof s_tpg_inf_ep);
+         if (++s_tpg_ep == 0) {
+             memset(s_tpg, 0, sizeof s_tpg);
+             s_tpg_ep = 1;
+             for (int _u = 0; _u < RSX_FP_UNITS; _u++) s_d3d.cur_texs[_u].tpg_ep = 0;
+         }
+     }
+-    /* Claim exclusive D3D12 ownership across synchronous render_frame_exec so
+-     * rsx_d3d12_overlay_tick on the window thread cannot race with it. */
+-    AcquireSRWLockExclusive(&s_sub_lk);
+-    while (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0)
+-        SleepConditionVariableSRW(&s_sub_cv_done, &s_sub_lk, INFINITE, 0);
+-    InterlockedExchange(&s_sub_busy, 2);
+-    ReleaseSRWLockExclusive(&s_sub_lk);
+     render_frame_exec(&job);
+     if (need_grow) {
+         wait_for_gpu();
+@@ -18096,9 +18285,17 @@ static void render_frame(void)
+         if (s_d3d.vf_buf && vf_want > s_vf_cap) vf_grow(vf_want);
+     }
+     AcquireSRWLockExclusive(&s_sub_lk);
+-    InterlockedExchange(&s_sub_busy, 0);
++    s_sub_owner = 0;
++    InterlockedExchange(&s_sub_busy, (s_sub_q_cnt > 0) ? 1 : 0);
+     WakeAllConditionVariable(&s_sub_cv_done);
++    WakeConditionVariable(&s_sub_cv_work);
+     ReleaseSRWLockExclusive(&s_sub_lk);
++    return 0;
++}
++
++static void render_frame(void)
++{
++    (void)render_frame_submit(0, 0, 0);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -18371,24 +18568,27 @@ static int present_at_flip_on(void)
+  * read back / compress those pixels from main RAM. Deferring execution until the
+  * next flip (or deferring write-back one frame via RSX_WRITE_COLOR_DEFER) lets
+  * the guest read stale/black bytes or the previous asset's buffer. */
+-static void d3d12_backend_label_sync(u32 sem_off)
++static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+ {
+-    (void)sem_off;
+-    if (!s_d3d.initialized) return;
++    if (!s_d3d.initialized) return 0;
+     static int flush_mode = -1;
+     PS3_KNOB(flush_mode, ps3_env_int("RSX_LABEL_FLUSH", 1));
+-    if (!flush_mode) return;
++    if (!flush_mode) return 0;
++    const u32 masked_off = sem_off & 0x00FFFFFFu;
+ 
+     const u32 n_draws = s_d3d.draw_count < MAX_DRAWS ? s_d3d.draw_count : MAX_DRAWS;
+     if (n_draws < s_label_sync_cursor) {
+         s_label_sync_cursor = 0;
+         s_label_sync_found  = 0;
+     }
++    static u32 s_ls_why_off, s_ls_why_w, s_ls_why_h, s_ls_why_clr, s_ls_why_dma, s_ls_why_idx;
+     if (!s_label_sync_found) {
+         for (u32 i = s_label_sync_cursor; i < n_draws; i++) {
+             const D3D12DrawRecord* dr = &s_d3d.draws[i];
+             if (dr->rt_off != 0 && dr->rt_dma[0] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) {
+                 s_label_sync_found = 1;
++                s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
++                s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+                 break;
+             }
+             /* Square RGBA8 LOCAL texture bakes (e.g. ACV TexCreateThread 512x512 /
+@@ -18400,18 +18600,24 @@ static void d3d12_backend_label_sync(u32 sem_off)
+                     dr->vp_w >= 64u && dr->vp_w <= 1024u && dr->vp_w == dr->vp_h &&
+                     dr->rt_w <= 1024u && dr->rt_h <= 1024u) {
+                     s_label_sync_found = 1;
++                    s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
++                    s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+                     break;
+                 }
+                 if (!dr->is_clear && dr->ctgt &&
+                     dr->rt_w >= 64u && dr->rt_w <= 1024u && dr->rt_w == dr->rt_h &&
+                     (dr->rt_fmt & 0x1Fu) == 8u) {
+                     s_label_sync_found = 1;
++                    s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
++                    s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+                     break;
+                 }
+             }
+             for (int k = 0; k < 3; k++) {
+                 if (dr->rt_mrt[k] && dr->rt_dma[k + 1] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) {
+                     s_label_sync_found = 1;
++                    s_ls_why_off = dr->rt_mrt[k]; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
++                    s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[k + 1]; s_ls_why_idx = i;
+                     break;
+                 }
+             }
+@@ -18420,11 +18626,81 @@ static void d3d12_backend_label_sync(u32 sem_off)
+         s_label_sync_cursor = n_draws;
+     }
+     const int has_sync_draw = s_label_sync_found;
++    static int ls_log = -1;
++    PS3_KNOB(ls_log, ps3_env_int("RSX_LABEL_FLUSH_LOG", 0));
++
++    /* Pure offscreen bake fast path: dispatch onto the async Submit queue
++     * behind the previous frame so RSX_FIFO can keep parsing the next frame
++     * immediately without waiting ~12 ms on Submit+GPU drain. The Submit
++     * thread drains the GPU, runs rt_writeback_store(), and publishes
++     * (masked_off, val) strictly in order. */
++    if (has_sync_draw && rsx_async_label_sync_on() && rsx_async_render_on() &&
++        s_vp_slots >= 3 && s_d3d.vp_ready && n_draws > 0 &&
++        s_d3d.vb_offset == 0 && !s_batch_has_nofp &&
++        s_d3d.dump_frames_left <= 0 && !s_sc_dump_pending &&
++        write_color_on() && write_color_defer() && !late_on() && s_dp_left <= 0 &&
++        !s_zq_nev && !s_zq_cur_has_report && !s_zq_lbl_cur_n && !s_zq_await_lbl) {
++        const u64 vp_want  = s_vp_want;
++        const u64 vp_iwant = s_vp_iwant;
++        const u64 vf_want  = (u64)s_vf_off + s_vf_short;
++        const int need_grow = (vp_want > s_vp_cap) ||
++                              (!s_d3d.vp_ib || vp_iwant > s_vp_icap) ||
++                              (s_d3d.vf_buf && vf_want > s_vf_cap);
++        const int std_lbl = (masked_off < 0x1000u && (masked_off & 0xFu) == 0u);
++        const u32 lidx = std_lbl ? (masked_off >> 4) : 0u;
++        const int is_zq_lbl = std_lbl
++            ? (int)((s_zq_lbl_seen[lidx >> 6] >> (lidx & 63u)) & 1ULL)
++            : s_zq_lbl_nonstd_seen;
++        int has_display = 0;
++        if (!need_grow && !is_zq_lbl) {
++            for (u32 i = 0; i < n_draws; i++) {
++                const D3D12DrawRecord* dr = &s_d3d.draws[i];
++                if (!dr->is_vp || (dr->rt_off == 0 && (dr->ctgt || (dr->is_clear == 1 && (dr->clr_flags & 0xF0u))))) {
++                    has_display = 1;
++                    break;
++                }
++            }
++        }
++        if (!need_grow && !is_zq_lbl && !has_display) {
++            const double _at0 = (ls_log > 0) ? perf_now() : 0.0;
++            if (render_frame_submit(1, masked_off, val)) {
++                if (ls_log > 0) {
++                    fprintf(stderr, "[LBL-SYNC-ASYNC] sem=0x%X draws=%u why(idx=%u off=0x%X %ux%u clr=%u dma=0x%X) fifo_wait=%.2fms\n",
++                            sem_off, n_draws, s_ls_why_idx, s_ls_why_off, s_ls_why_w, s_ls_why_h,
++                            s_ls_why_clr, s_ls_why_dma, (perf_now() - _at0) * 1000.0);
++                }
++                return 1;
++            }
++            /* Fallback: render_frame_submit ran synchronously; finish writeback now. */
++            if (s_wb_pending) {
++                wait_for_gpu();
++                s_wb_pending = 0;
++                rt_writeback_store();
++                InterlockedExchange(&s_wb_has_host, 0);
++                InterlockedExchange(&s_wb_has_local_bake, 0);
++            }
++            return 0;
++        }
++    }
++
++    /* Preserve strict FIFO ordering for any label that still has an earlier
++     * async writeback-sync release queued on the Submit thread without stalling
++     * RSX_FIFO: attach the follow-up value behind that wb_sync job. */
++    if (!has_sync_draw && rsx_submit_defer_tail_lbl(masked_off, val)) {
++        if (ls_log > 1)
++            fprintf(stderr, "[LBL-SYNC-TAIL] sem=0x%X val=0x%08X deferred behind wb_sync\n", sem_off, val);
++        return 1;
++    }
++
++    const LONG wb_host_flag = InterlockedCompareExchange(&s_wb_has_host, 0, 0);
++    const LONG wb_local_flag = InterlockedCompareExchange(&s_wb_has_local_bake, 0, 0);
+     int has_sync_wb = 0;
+-    if (has_sync_draw ||
+-        InterlockedCompareExchange(&s_wb_has_host, 0, 0) ||
+-        InterlockedCompareExchange(&s_wb_has_local_bake, 0, 0)) {
++    double _ls_t0 = 0.0, _ls_t1 = 0.0, _ls_t2 = 0.0, _ls_t3 = 0.0;
++    if (has_sync_draw || wb_host_flag || wb_local_flag) {
++        if (ls_log > 0) _ls_t0 = perf_now();
+         rsx_submit_wait();
++        memset(s_tpg_inf_ep, 0, sizeof s_tpg_inf_ep);
++        if (ls_log > 0) _ls_t1 = perf_now();
+         if (s_wb_pending) {
+             for (int i = 0; i < MAX_OFF_RTS; i++) {
+                 const OffRT* r = &s_d3d.off_rt[i];
+@@ -18444,6 +18720,7 @@ static void d3d12_backend_label_sync(u32 sem_off)
+             render_frame();
+             s_present_this_frame = prev_present;
+         }
++        if (ls_log > 0) _ls_t2 = perf_now();
+         if (s_wb_pending) {
+             wait_for_gpu();
+             s_wb_pending = 0;
+@@ -18451,7 +18728,20 @@ static void d3d12_backend_label_sync(u32 sem_off)
+             InterlockedExchange(&s_wb_has_host, 0);
+             InterlockedExchange(&s_wb_has_local_bake, 0);
+         }
++        if (ls_log > 0) {
++            _ls_t3 = perf_now();
++            fprintf(stderr, "[LBL-SYNC] sem=0x%X draws=%u sync_draw=%d sync_wb=%d flags(h=%ld,l=%ld) why(idx=%u off=0x%X %ux%u clr=%u dma=0x%X) sub_wait=%.2fms rf=%.2fms wb=%.2fms tot=%.2fms\n",
++                    sem_off, n_draws, has_sync_draw, has_sync_wb, (long)wb_host_flag, (long)wb_local_flag,
++                    s_ls_why_idx, s_ls_why_off, s_ls_why_w, s_ls_why_h, s_ls_why_clr, s_ls_why_dma,
++                    (_ls_t1 - _ls_t0) * 1000.0, (_ls_t2 - _ls_t1) * 1000.0,
++                    (_ls_t3 - _ls_t2) * 1000.0, (_ls_t3 - _ls_t0) * 1000.0);
++        }
++    } else if (ls_log > 1 && (wb_host_flag || wb_local_flag)) {
++        fprintf(stderr, "[LBL-SYNC-STALLONLY] sem=0x%X draws=%u flags(h=%ld,l=%ld) sub_wait=%.2fms\n",
++                sem_off, n_draws, (long)wb_host_flag, (long)wb_local_flag,
++                (_ls_t1 - _ls_t0) * 1000.0);
+     }
++    return 0;
+ }
+ 
+ /* Preserve RSX FIFO ordering between NV4097_GET_REPORT (ZPASS pixel count) and
+@@ -19237,18 +19527,22 @@ static void vpj_sync_write_hook(u32 ea, u32 len)
+ {
+     static int on = -1;
+     PS3_KNOB(on, ps3_env_int("VF_SYNC_2D", 1));
+-    if (s_vp_slots > 2 && rsx_submit_busy() && s_tpg_inf_bank >= 0 && s_tpg_inflight_ep && len) {
++    if (s_vp_slots > 2 && rsx_submit_busy() && len) {
+         const u32 p0 = ea >> 16;
+         u32 p1 = (ea + len - 1u) >> 16;
+         if (p1 < p0 || p1 >= 65536u) p1 = 65535u;
+-        for (u32 p = p0; p <= p1; p++) {
+-            if (s_tpg[s_tpg_inf_bank][p] == s_tpg_inflight_ep) {
+-                rsx_submit_wait();
+-                s_tpg_inf_bank = -1;
+-                s_tpg_inflight_ep = 0;
+-                break;
++        int tpg_hit = 0;
++        for (int b = 0; !tpg_hit && b < (int)s_vp_slots; b++) {
++            if (b == s_d3d.vp_parity || !s_tpg_inf_ep[b]) continue;
++            const u32 ep = s_tpg_inf_ep[b];
++            for (u32 p = p0; p <= p1; p++) {
++                if (s_tpg[b][p] == ep) { tpg_hit = 1; break; }
+             }
+         }
++        if (tpg_hit) {
++            rsx_submit_wait();
++            memset(s_tpg_inf_ep, 0, sizeof s_tpg_inf_ep);
++        }
+     }
+     int hit = !on || s_vpj_conv || !len;
+     for (u32 p = ea >> 16; !hit && p <= (ea + len - 1) >> 16; p++) hit = s_vpg[p] == s_vfo_ep;
+@@ -21722,7 +22016,7 @@ static rsx_backend s_d3d12_backend = {0};
+ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+ {
+     { extern void (*g_gcm_fifo_flip_hook)(void); g_gcm_fifo_flip_hook = d3d12_fifo_flip; }
+-    { extern void (*g_rsx_backend_label_hook)(u32); g_rsx_backend_label_hook = d3d12_backend_label_sync; }
++    { extern int (*g_rsx_backend_label_hook)(u32, u32); g_rsx_backend_label_hook = d3d12_backend_label_sync; }
+     { extern int (*g_gcm_nv3089_gpu_blit_hook)(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, int);
+       g_gcm_nv3089_gpu_blit_hook = d3d12_record_nv3089_blit; }
+     { extern void (*g_gcm_nv3089_cpu_wrote_hook)(u32, u32);
+@@ -21745,10 +22039,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+     memset(&s_d3d, 0, sizeof(s_d3d));
+     s_vp_slots = rsx_async_render_on() ? 3u : 2u;
+     memset(s_tpg, 0, sizeof s_tpg);
+-    s_tpg_bank = 0;
+-    s_tpg_inf_bank = -1;
++    memset(s_tpg_inf_ep, 0, sizeof s_tpg_inf_ep);
+     s_tpg_ep = 1;
+-    s_tpg_inflight_ep = 0;
+     for (u32 _i = 0; _i < s_vp_slots; _i++)
+         s_d3d.draws_buf[_i] = (D3D12DrawRecord*)calloc(MAX_DRAWS, sizeof(D3D12DrawRecord));
+     for (u32 _i = 0; _i < s_vp_slots; _i++) {
+@@ -22153,15 +22445,16 @@ void rsx_d3d12_overlay_tick(void)
+     if ((!s_overlay_repaint && !wake) || !s_overlay_on || !s_overlay.frame || !s_d3d.initialized ||
+         !repaint_knob() || !knob_present() || s_session_locked)
+         return;
+-    /* Claim exclusive D3D12 command-list ownership (s_sub_busy = 2) atomically
++    /* Claim exclusive D3D12 command-list ownership (s_sub_owner = 2) atomically
+      * under s_sub_lk so rsx_submit_thread_proc cannot run concurrently. */
+     AcquireSRWLockExclusive(&s_sub_lk);
+-    if (InterlockedCompareExchange(&s_sub_busy, 0, 0) != 0 ||
++    if (s_sub_q_cnt > 0 || s_sub_owner != 0 ||
+         InterlockedCompareExchange(&s_session_locked, 0, 0) != 0) {
+         ReleaseSRWLockExclusive(&s_sub_lk);
+         return;
+     }
+-    InterlockedExchange(&s_sub_busy, 2);
++    s_sub_owner = 2;
++    InterlockedExchange(&s_sub_busy, 1);
+     ReleaseSRWLockExclusive(&s_sub_lk);
+     const int held = s_hold_valid && s_hold_w == s_d3d.host_w && s_hold_h == s_d3d.host_h;
+     if (!held && !wake) goto overlay_done;   /* (held before RSX_SCALE moved) */
+@@ -22255,8 +22548,10 @@ void rsx_d3d12_overlay_tick(void)
+     if (zq_is_pending()) zq_drain_pending(0);
+ overlay_done:
+     AcquireSRWLockExclusive(&s_sub_lk);
+-    InterlockedExchange(&s_sub_busy, 0);
++    s_sub_owner = 0;
++    InterlockedExchange(&s_sub_busy, (s_sub_q_cnt > 0) ? 1 : 0);
+     WakeAllConditionVariable(&s_sub_cv_done);
++    WakeConditionVariable(&s_sub_cv_work);
+     ReleaseSRWLockExclusive(&s_sub_lk);
+ }
+ 

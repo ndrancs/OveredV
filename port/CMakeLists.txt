@@ -511,14 +511,19 @@ endif()
 if(MSVC)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
-            COMPILE_OPTIONS "/w;/bigobj;/clang:-ffp-contract=off;/O2;/clang:-msse4.1;/clang:-fwrapv;/clang:-fno-strict-aliasing")
+            COMPILE_OPTIONS "/w;/bigobj;/clang:-ffp-contract=off;/O2;/clang:-msse4.1;/clang:-fwrapv;/clang:-fno-strict-aliasing;/clang:-mllvm;/clang:-capture-tracking-max-uses-to-explore=4096")
     else()
         set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
             COMPILE_OPTIONS "/w;/bigobj")
     endif()
 else()
-    set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "-w;-ffp-contract=off;-O2;-msse4.1;-fwrapv;-fno-strict-aliasing")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "-w;-ffp-contract=off;-O2;-msse4.1;-fwrapv;-fno-strict-aliasing;-mllvm;-capture-tracking-max-uses-to-explore=4096")
+    else()
+        set_source_files_properties(${RECOMP_SOURCES} ${PRX_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "-w;-ffp-contract=off;-O2;-msse4.1;-fwrapv;-fno-strict-aliasing")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
