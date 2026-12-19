@@ -7999,16 +7999,16 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- Custom Install/Data Folder picker & safe Move Data Folder (Linux + Windows)",
-        "- Built-in Safe Uninstaller (Hub Maintenance modal + --uninstall, keeps saves by default)",
-        "- 1-click Clear Shader Cache, Reclaim Build Scratch, Clean Rebuild & Support Bundle .zip",
-        "- Pre-flight disk space check in Setup & single-instance app guard (Linux + Windows)",
-        "- Fixed Windows Hub Setup [WinError 6] invalid stdin handle during PPU lift (#11)",
-        "- Fixed Linux & Windows game-module staging (acv_ppu_hooks.c) & Win64 clang-cl PPU build",
-        "- 7-Wave 60 FPS overhaul (RSX/PPU/SPU/Edge AVX2/VPJ/FIFO): stable 60 FPS across scenes",
-        "- Dynamic-dt 60 FPS physics unlocked both Offline & Online (competitive locks preserved)",
-        "- 4-cascade scissored shadow atlas fix & expanded 30,720-entry SRV window cache",
-        "- Combat Shadow Atlas Scale, Windows P-core preference (#10) & damage distortion fix (#9)",
+        "- GPU Adapter picker (Windows DXGI & Linux Vulkan/vkd3d) & live Windowed Size selector",
+        "- Live Master Volume slider, Audio Output Device picker (SDL2 + WASAPI) & UI Text Scale",
+        "- Live Preferred Controller picker, Controller Rumble toggle & Analog Stick Deadzone",
+        "- 10s Display Change Auto-Revert modal on Monitor / Exclusive Fullscreen switch",
+        "- --safe-mode recovery boot, Reset All Settings, Verify Install & 1-click Update Rollback",
+        "- OS Shortcuts (Linux .desktop + Windows Start Menu .lnk) & sanitized .ini Export/Import",
+        "- Built-in OveredLink Connection Self-Test (TLS API, RPCN TCP, UDP Relay) & F12 PNG shots",
+        "- Custom Install/Data Folder picker, Safe Uninstaller (--uninstall) & Support Bundle .zip",
+        "- 7-Wave 60 FPS overhaul (offline & online), 4-cascade shadows & 30,720-entry SRV cache",
+        "- Fixed Windows Setup [WinError 6] (#11), P-core scheduling (#10) & damage distortion (#9)",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {

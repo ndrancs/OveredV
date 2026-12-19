@@ -3,6 +3,29 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.6.4-beta] - 2026-12-19
+
+### Hardware, Audio, Input, Recovery, OS Integration & Screenshot Pack (Linux + Windows)
+- **GPU Adapter, Windowed Size, UI Scale & 10-Second Display Auto-Revert (`patches/0125`, `port/acv_menu.cpp`, `port/acv_config.{h,cpp}`):**
+  - **GPU / Adapter Picker:** Enumerates hardware DXGI adapters on Windows and Vulkan GPUs via vkd3d on Linux (`RSX_GPU_ADAPTER`), allowing hybrid/dual-GPU laptops to pin a specific discrete GPU directly in **Options → Display & Audio**.
+  - **Windowed Size & UI Text Scale:** Added live **Windowed Size** (`Auto 1280x720`, `1600x900`, `1920x1080`, `2560x1440` decoupled from internal `RSX_SCALE`) and live **UI Text Scale** (`90%`, `100%`, `115%`, `125%`) across both Hub and In-Game Overlay.
+  - **Display Auto-Revert Modal:** Switching **Monitor** or entering **Exclusive Fullscreen** now displays a 10-second *"Keep Display Changes?"* confirmation modal that automatically reverts on timeout or `ESC`.
+- **Live Master Volume & Audio Output Device Picker (`patches/0125`, `cellAudio.c`):**
+  - Added lock-free **Master Volume** (`0%..100%` gauge bar) and live **Audio Output Device** switching (`System Default` or any active speaker/headset) across both **Linux (SDL2)** and **Windows (WASAPI)** without restarting or disturbing mixer pacing.
+- **Live Controller Picker, Rumble Toggle & Analog Stick Deadzone (`port/acv_menu.cpp`, `port/acv_config.{h,cpp}`):**
+  - Added live **Preferred Controller** (`PAD_CONTROLLER` — prevents HOTAS/wheels/pedals from stealing Player 1), **Controller Rumble** (`ON/OFF`), and **Analog Stick Deadzone** (`5%..40%`) directly in **Options → Controls** (Hub & In-Game Overlay).
+- **Recovery, Verification, Shortcuts, Rollback, Settings Portability & Diagnostics (`port/acv_maintenance.h`, `port/acv_updater.{h,cpp}`, `port/overedv_setup_gui.cpp`, `scripts/build_appimage.sh`):**
+  - **`--safe-mode` Recovery Boot & Global Reset All Settings:** Launch with `--safe-mode` (or via the Safe Mode shortcut action) to boot in Windowed 720p / primary monitor / Balanced / 30 FPS without wiping your INI; added 2-step **Reset All Settings** in Maintenance (preserves saves, World bindings, and RPCN logins).
+  - **Verify Installation Integrity:** 7-check integrity report inside Maintenance checking `overedv_game`, `build_manifest.json` (`abi=4`, `spu_schema=5`), `EBOOT.elf`, `libsre`/`libspurs_jq`, `acv_paths.env`, and `PS3_GAME/PARAM.SFO`.
+  - **OS Shortcuts:** 1-click **Create / Remove OS Shortcuts** (Linux Applications `.desktop` with right-click Safe Mode action; Windows pure-COM `IShellLinkW` Start Menu & Safe Mode `.lnk` without PowerShell).
+  - **Updater 1-Click Rollback:** Preserves the prior AppImage (`.old`) on Linux and prior binaries (`OveredV.rollback/`) on Windows, with 2-step **Rollback Update** in Maintenance and `--rollback` CLI support.
+  - **Sanitized Settings & Control Schemes Export / Import (`.ini`):** Share or sync settings & custom control schemes between Desktop and Steam Deck (automatically strips credentials/callsigns/World bindings and saves a `.bak` backup on import).
+  - **OveredLink Connection Self-Test:** Added **Test OveredLink Connection (TLS / RPCN / UDP)** in **Options → System & Setup** checking HTTPS `/api/world/status` latency, RPCN TCP `:31313`, and UDP `:36100` reachability.
+  - **Built-in `F12` PNG Screenshot Capture:** Press `F12` anywhere to save crisp RGBA8 PNG screenshots into `<data_dir>/screenshots/` (pristine overlay-free frames during gameplay, Hub captures while in Hub) with a non-blocking corner toast.
+- **No game module rebuild required for `v0.6.0`–`v0.6.3` users (`spu_schema=5`, `abi=4` unchanged).**
+
+---
+
 ## [v0.6.3-beta] - 2026-12-19
 
 ### Custom Install Folder, Built-in Safe Uninstaller, Maintenance Tools & Single-Instance Guard (Linux + Windows)
