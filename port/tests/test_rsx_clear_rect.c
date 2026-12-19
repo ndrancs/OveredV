@@ -12,8 +12,8 @@
 
 #include "rsx_commands.h"
 
-/* Minimal runtime stubs required by rsx_commands.c when linked standalone. */
-unsigned ps3_env_gen = 1;
+/* Minimal runtime stubs required by rsx_commands.c when linked standalone.
+ * ps3_env_gen is already provided by ps3_knob.h (weak/selectany) via rsx_commands.c. */
 void (*volatile g_rsx_trace_mark)(const char* name, u32 a, u32 b) = NULL;
 void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; }
 uint64_t ps3_ms(void) { return 0; }

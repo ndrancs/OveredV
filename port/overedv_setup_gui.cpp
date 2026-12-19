@@ -1122,6 +1122,23 @@ enum class WinUpdateResult { NoOp, Applied, FailedPreserved, FailedCorrupt };
 
 // Setup owns replacement because the game host has already exited. Keep a
 // rollback copy of every existing binary until the entire copy phase commits.
+static bool is_name_surrogate_reparse(const std::filesystem::path &p)
+{
+    const DWORD a = GetFileAttributesW(p.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT))
+        return false;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(p.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return true;
+    FindClose(h);
+    // Only treat name-surrogate reparse tags (symlinks/junctions/mount points) as links;
+    // ignore benign cloud-sync tags (e.g. OneDrive Files On-Demand).
+    return (fd.dwReserved0 & 0x20000000u) != 0 ||
+           fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+           fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
 WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, const std::filesystem::path &exe_dir)
 {
     namespace fs = std::filesystem;
@@ -1130,22 +1147,6 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
     // stored on a different drive (e.g. LOCALAPPDATA versus a games drive).
     const fs::path backup = exe_dir / L"OveredV.update.rollback";
     const fs::path old_exe = exe_dir / L"OveredV.exe.old";
-    auto is_name_surrogate_reparse = [](const fs::path &p) -> bool
-    {
-        const DWORD a = GetFileAttributesW(p.c_str());
-        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT))
-            return false;
-        WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW(p.c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE)
-            return true;
-        FindClose(h);
-        // Only treat name-surrogate reparse tags (symlinks/junctions/mount points) as links;
-        // ignore benign cloud-sync tags (e.g. OneDrive Files On-Demand).
-        return (fd.dwReserved0 & 0x20000000u) != 0 ||
-               fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
-               fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT;
-    };
     auto safe_ancestors = [&](fs::path p)
     {
         while (!p.empty())
