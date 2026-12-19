@@ -3,6 +3,7 @@
 #include "ps3emu/ppu_lift.h"
 #include "acv_game_calls.h"
 #include "overed_title.h"
+#include "titles/acvd/acvd_game_host.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -70,6 +71,7 @@ extern "C" int ps3_game_title_loaded(const void* func_table, uint64_t count)
     if (!overed::find_title_hooks(overed::TitleId::Acv)) {
         overed::register_title_hooks({overed::TitleId::Acv, resolve_acv_lifted, nullptr});
     }
+    acvd::register_title_hooks();
     const overed::TitleId tid = overed::active_title_from_env();
     const overed::TitleHooks* hooks = overed::find_title_hooks(tid);
     if (!hooks || !hooks->resolve_lifted) {

@@ -932,9 +932,22 @@ class TestOveredvBuilder(unittest.TestCase):
         builder_src = (ROOT / "scripts" / "overedv_builder.py").read_text(encoding="utf-8")
         appimage_sh = (ROOT / "scripts" / "build_appimage.sh").read_text(encoding="utf-8")
         release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        port_files = sorted(set(re.findall(r'src_root\s*/\s*"port"\s*/\s*"([^"]+)"', builder_src)))
+        port_files = set(re.findall(r'src_root\s*/\s*"port"\s*/\s*"([^"]+)"', builder_src))
+        script_files = set()
+        for spec in ob.TITLE_SPECS.values():
+            for key in ("spu_hooks_src", "edge_hooks_src", "ppu_hooks_src"):
+                rel = spec.get(key)
+                if rel:
+                    port_files.add(Path(rel).name)
+            script_files.add(Path(spec["spu_table_rel"]).name)
         self.assertIn("acv_ppu_hooks.c", port_files)
-        for fn in port_files:
+        self.assertIn("acvd_spu_hooks.c", port_files)
+        self.assertIn("acvd_edge_hooks.c", port_files)
+        self.assertIn("acvd_spu_table.json", script_files)
+        for fn in sorted(port_files):
+            self.assertIn(fn, appimage_sh, f"{fn} missing from scripts/build_appimage.sh staging list")
+            self.assertIn(fn, release_yml, f"{fn} missing from .github/workflows/release.yml staging list")
+        for fn in sorted(script_files):
             self.assertIn(fn, appimage_sh, f"{fn} missing from scripts/build_appimage.sh staging list")
             self.assertIn(fn, release_yml, f"{fn} missing from .github/workflows/release.yml staging list")
 
@@ -1097,6 +1110,91 @@ class TestOveredvBuilder(unittest.TestCase):
                 # Ensure per-PID staging dirs were cleaned up in finally
                 leftovers = [p.name for p in work_unlock.iterdir() if p.name.startswith(("in_", "rpcs3_cfg_"))]
                 self.assertEqual(leftovers, [])
+
+    def test_acvd_title_spec_and_multi_title_scan_isolation(self) -> None:
+        # Verify ACVD title spec, SPU manifest, and isolated <data_dir>/acvd/ layout
+        acv_spec = ob.get_title_spec("acv")
+        acvd_spec = ob.get_title_spec("acvd")
+        self.assertEqual(acv_spec["title_id"], "BLUS30516")
+        self.assertEqual(acvd_spec["title_id"], "BLUS31194")
+        self.assertEqual(acvd_spec["update_ver"], "01.02")
+        self.assertEqual(acvd_spec["module_stem"], "overedvd_game")
+        self.assertEqual(acvd_spec["data_subdir"], "acvd")
+        self.assertEqual(ob.get_title_spec("vd")["key"], "acvd")
+        self.assertEqual(ob.get_title_spec("BLUS31194")["key"], "acvd")
+
+        acvd_table = ob.load_spu_table(ROOT, title="acvd")
+        self.assertEqual(acvd_table["title"]["title_id"], "BLUS31194")
+        self.assertEqual(acvd_table["title"]["version"], "01.02")
+        self.assertGreaterEqual(len(acvd_table["overlays"]), 30)
+        self.assertEqual(acvd_table["jc_jobs"][0]["name"], "jc_01B89580")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            acvd_dir = ob.title_work_root(data_dir, "acvd")
+            self.assertEqual(acvd_dir, data_dir / "acvd")
+
+            # Create minimal valid PARAM.SFO for BLUS31194 (accepted by acvd, rejected by acv)
+            def write_sfo(dst: Path, title_id: str, title_name: str) -> None:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                keys = b"TITLE\x00TITLE_ID\x00"
+                # 4-byte aligned
+                keys_padded = keys + b"\x00" * ((4 - len(keys) % 4) % 4)
+                val_title = title_name.encode("utf-8") + b"\x00"
+                val_tid = title_id.encode("utf-8") + b"\x00"
+                val_title_p = val_title + b"\x00" * ((4 - len(val_title) % 4) % 4)
+                val_tid_p = val_tid + b"\x00" * ((4 - len(val_tid) % 4) % 4)
+                key_tbl_off = 20 + 2 * 16
+                data_tbl_off = key_tbl_off + len(keys_padded)
+                hdr = struct.pack("<4sIIII", b"\x00PSF", 0x00000101, key_tbl_off, data_tbl_off, 2)
+                e0 = struct.pack("<HHIII", 0, 0x0204, len(val_title), len(val_title_p), 0)
+                e1 = struct.pack("<HHIII", 6, 0x0204, len(val_tid), len(val_tid_p), len(val_title_p))
+                dst.write_bytes(hdr + e0 + e1 + keys_padded + val_title_p + val_tid_p)
+
+            vd_disc = root / "vd_disc"
+            write_sfo(vd_disc / "PS3_GAME" / "PARAM.SFO", "BLUS31194", "Armored Core: Verdict Day")
+            ok_vd, tid_vd, _ = ob.validate_disc_dir(vd_disc, title="acvd")
+            self.assertTrue(ok_vd)
+            self.assertEqual(tid_vd, "BLUS31194")
+            ok_acv, tid_acv, msg_acv = ob.validate_disc_dir(vd_disc, title="acv")
+            self.assertFalse(ok_acv)
+            self.assertEqual(tid_acv, "BLUS31194")
+            self.assertIn("BLUS30516", msg_acv)
+
+            # Shared firmware placed under root ACV <data_dir>/work/firmware must be auto-found by ACVD scan
+            fw_dir = data_dir / "work" / "firmware"
+            fw_dir.mkdir(parents=True)
+            prx_hdr = b"\x7fELF\x02\x02\x01\x66" + b"\x00" * 8 + struct.pack(">HH", 0xFFA4, 21) + b"\x00" * 44
+            (fw_dir / "libsre.prx").write_bytes(prx_hdr)
+            (fw_dir / "libspurs_jq.prx").write_bytes(prx_hdr)
+
+            # Build manifest in <data_dir>/acvd/ must mark ACVD built without affecting ACV
+            acvd_dir.mkdir(parents=True, exist_ok=True)
+            mod_name = "overedvd_game.dll" if os.name == "nt" else "overedvd_game.so"
+            (acvd_dir / mod_name).write_bytes(b"\x7fELF")
+            (acvd_dir / "build_manifest.json").write_text(
+                json.dumps({
+                    "version": ob.OVEREDV_MANIFEST_VERSION,
+                    "abi": ob.OVEREDV_SPLIT_ABI,
+                    "spu_schema": ob.OVEREDV_SPU_SCHEMA,
+                    "title": "acvd",
+                    "title_id": "BLUS31194",
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]):
+                vd_info = ob.scan_environment(data_dir, ROOT, vfs_root=str(vd_disc), title="acvd")
+                acv_info = ob.scan_environment(data_dir, ROOT, title="acv")
+            self.assertEqual(vd_info["title"], "acvd")
+            self.assertEqual(vd_info["title_id"], "BLUS31194")
+            self.assertTrue(vd_info["disc"]["ok"])
+            self.assertTrue(vd_info["firmware"]["ok"])
+            self.assertEqual(vd_info["firmware"]["status"], "decrypted")
+            self.assertTrue(vd_info["already_built"])
+            self.assertTrue(str(vd_info["game_module"]).endswith(mod_name))
+            self.assertEqual(vd_info["eboot"]["status"], "auto_download")
+            self.assertFalse(acv_info["already_built"])
 
 
 if __name__ == "__main__":

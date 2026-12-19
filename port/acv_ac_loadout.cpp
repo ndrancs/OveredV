@@ -204,11 +204,27 @@ fs::path u8_path(const std::string& s) {
     return fs::path(reinterpret_cast<const char8_t*>(s.c_str()));
 }
 
+bool is_acvd_disc_sfo(const fs::path& usrdir) {
+    std::error_code ec;
+    const fs::path sfo = usrdir.parent_path() / "PARAM.SFO";
+    if (!fs::is_regular_file(sfo, ec)) return false;
+    std::ifstream f(sfo, std::ios::binary);
+    if (!f) return false;
+    std::string buf(4096, '\0');
+    f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    buf.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
+    return buf.find("BLUS31194") != std::string::npos ||
+           buf.find("BLES01898") != std::string::npos ||
+           buf.find("BLJM61014") != std::string::npos ||
+           buf.find("NPUB31245") != std::string::npos;
+}
+
 bool is_valid_acv_usrdir(const fs::path& p) {
     std::error_code ec;
     return !p.empty() &&
            fs::is_regular_file(p / "param" / "acvparts.bin", ec) &&
-           fs::is_directory(p / "model" / "ac" / "parts", ec);
+           fs::is_directory(p / "model" / "ac" / "parts", ec) &&
+           !is_acvd_disc_sfo(p);
 }
 
 fs::path probe_root_for_usrdir(const fs::path& root) {
@@ -456,6 +472,7 @@ fs::path discover_acv_usrdir(const std::string& gamedata_root, const std::string
         if (!ef) continue;
         std::string line;
         while (std::getline(ef, line)) {
+            if (line.rfind("export ", 0) == 0) line.erase(0, 7);
             if (line.rfind("PS3_VFS_ROOT=", 0) == 0 ||
                 line.rfind("GAME_DIR=", 0) == 0 ||
                 line.rfind("ACV_GAME_DIR=", 0) == 0) {

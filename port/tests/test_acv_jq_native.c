@@ -122,6 +122,25 @@ static void test_desc_validation(void)
     jqn_put32(d + 0x04, JQN_BIN_EA + 0x100u);
     assert(jqn_desc_ok(d, &top) == 0);
 
+    /* ACVD title selection switches expected binary EA / size / ioBuffer LS */
+    test_setenv("OVERED_TITLE", "acvd");
+    jqn_select_title_params();
+    assert(s_bin_ea == JQN_ACVD_BIN_EA);
+    assert(s_bin_size == JQN_ACVD_BIN_SIZE);
+    assert(s_io_ls == JQN_ACVD_IO_LS);
+    make_valid_desc(d, 0);
+    assert(jqn_desc_ok(d, &top) == 0); /* ACV EA rejected when ACVD active */
+    jqn_put32(d + 0x04, JQN_ACVD_BIN_EA);
+    d[0x08] = (uint8_t)((JQN_ACVD_BIN_SIZE >> 4) >> 8);
+    d[0x09] = (uint8_t)((JQN_ACVD_BIN_SIZE >> 4) & 0xFFu);
+    assert(jqn_desc_ok(d, &top) == 1);
+    assert(top > JQN_ACVD_IO_LS && top <= JQN_LIMIT_LS);
+
+    /* Restore ACV defaults for subsequent multi-thread push test */
+    test_setenv("OVERED_TITLE", "acv");
+    jqn_select_title_params();
+    assert(s_bin_ea == JQN_BIN_EA);
+
     printf("  [PASS] test_desc_validation\n");
 }
 

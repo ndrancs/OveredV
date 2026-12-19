@@ -83,7 +83,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         "Armored Core: Verdict Day",
         "ACVD",
         "ALPHA",
-        "Early Alpha (Singleplayer WIP)",
+        "Alpha (Singleplayer Only)",
         "BLUS31194",
         "01.02",
         "NPWR04749_00",
@@ -101,7 +101,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         5,
         false,
         false,
-        false,
+        true,
     };
     return (id == TitleId::Acvd) ? kAcvd : kAcv;
 }

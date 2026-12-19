@@ -1,0 +1,84 @@
+/* acvd_game_host.cpp: host-side forwarders & hook registration for
+ * Armored Core: Verdict Day (BLUS31194 v01.02) in OveredV split builds. */
+#ifdef PS3_GAME_SPLIT
+#include "acvd_game_host.h"
+#include "acvd_game_calls.h"
+#include "acvd_welcome.h"
+#include "overed_title.h"
+#include "ps3emu/ppu_lift.h"
+
+#include <cstdint>
+#include <cstdio>
+
+namespace acvd_game_calls {
+#define ACVD_GAME_CALL_DEF_(HEX)                                                 \
+    static void (*p_##HEX)(ppu_context*) = nullptr;                              \
+    void f_##HEX(ppu_context* ctx) { p_##HEX(ctx); }
+ACVD_ALL_GAME_CALLS(ACVD_GAME_CALL_DEF_)
+#undef ACVD_GAME_CALL_DEF_
+} // namespace acvd_game_calls
+
+namespace {
+struct LiftEntry {
+    uint64_t addr;
+    void (*func)(ppu_context*);
+    const char* name;
+};
+
+void (*find_lifted(const LiftEntry* t, uint64_t n, uint64_t addr))(ppu_context*)
+{
+    uint64_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        if (t[mid].addr < addr) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < n && t[lo].addr == addr) return t[lo].func;
+    for (uint64_t i = 0; i < n; i++) {
+        if (t[i].addr == addr) return t[i].func;
+    }
+    return nullptr;
+}
+
+int resolve_acvd_lifted(const void* func_table, uint64_t count)
+{
+    const auto* t = static_cast<const LiftEntry*>(func_table);
+    int missing = 0;
+#define ACVD_GAME_CALL_RESOLVE_(HEX)                                             \
+    if (!(acvd_game_calls::p_##HEX = find_lifted(t, count, 0x##HEX##ull))) {     \
+        if (missing < 8) {                                                       \
+            std::fprintf(stderr, "[overedv-acvd] func_%s missing from game module\n", #HEX); \
+        }                                                                        \
+        missing++;                                                               \
+    }
+    ACVD_ALL_GAME_CALLS(ACVD_GAME_CALL_RESOLVE_)
+#undef ACVD_GAME_CALL_RESOLVE_
+    if (missing > 0) {
+        std::fprintf(stderr,
+            "[overedv-acvd] game module is missing %d required BLUS31194 v01.02 function(s).\n"
+            "[overedv-acvd] Ensure you used US Armored Core: Verdict Day (BLUS31194) with Update 01.02 and re-run ACVD Setup.\n",
+            missing);
+    }
+    return missing;
+}
+
+void install_acvd_hooks()
+{
+    acvd::welcome_install_hooks();
+    std::fprintf(stderr, "[overedv-acvd] installed BLUS31194 v01.02 Alpha singleplayer hooks\n");
+}
+} // namespace
+
+namespace acvd {
+void register_title_hooks()
+{
+    if (!overed::find_title_hooks(overed::TitleId::Acvd)) {
+        overed::register_title_hooks({
+            overed::TitleId::Acvd,
+            resolve_acvd_lifted,
+            install_acvd_hooks,
+        });
+    }
+}
+} // namespace acvd
+#endif /* PS3_GAME_SPLIT */

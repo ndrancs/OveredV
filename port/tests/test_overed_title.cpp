@@ -44,7 +44,7 @@ int main()
     assert(std::strcmp(acvd.data_subdir, "acvd") == 0);
     assert(std::strcmp(acvd.save_game_dir, "BLUS31194GAME20C8") == 0);
     assert(acvd.gprog_min_bytes == 0x16B38u);
-    assert(!acvd.online_enabled && !acvd.world_enabled);
+    assert(!acvd.online_enabled && !acvd.world_enabled && acvd.builder_ready);
 
     /* Key parser */
     assert(overed::title_id_from_key(nullptr) == overed::TitleId::Acv);

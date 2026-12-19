@@ -437,7 +437,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $stage = "dist\OveredV"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
-          New-Item -ItemType Directory -Force "$stage\bin", "$stage\scripts", "$stage\port", "$stage\ps3recomp", "$stage\licenses\SDL2" | Out-Null
+          New-Item -ItemType Directory -Force "$stage\bin", "$stage\scripts", "$stage\port", "$stage\port\titles\acvd", "$stage\ps3recomp", "$stage\licenses\SDL2" | Out-Null
 
           # Top-level double-click launcher (overedv-setup.exe -> OveredV.exe)
           Copy-Item work\build_host\overedv-setup.exe "$stage\OveredV.exe"
@@ -480,11 +480,14 @@ jobs:
           Copy-Item "ps3recomp\third_party\smaa\LICENSE.txt", "ps3recomp\third_party\smaa\README.txt" "$stage\licenses\smaa\"
 
           # Clean-room scripts, glue & ps3recomp lifters/headers
-          foreach ($f in @("overedv_builder.py","ps3_iso.py","acv_setup.py","build_spu_jobs.py","gen_prx_glue.py","rap2rifkey.py","spu_table.json","toolchain.json")) {
+          foreach ($f in @("overedv_builder.py","ps3_iso.py","acv_setup.py","build_spu_jobs.py","gen_prx_glue.py","rap2rifkey.py","spu_table.json","acvd_spu_table.json","toolchain.json")) {
             Copy-Item "scripts\$f" "$stage\scripts\$f"
           }
           foreach ($f in @("acv_game_calls.h","acv_game_module.cpp","acv_spu_hooks.c","acv_edge_hooks.c","acv_ppu_hooks.c")) {
             Copy-Item "port\$f" "$stage\port\$f"
+          }
+          foreach ($f in @("acvd_spu_hooks.c","acvd_edge_hooks.c")) {
+            Copy-Item "port\titles\acvd\$f" "$stage\port\titles\acvd\$f"
           }
           @'
           import shutil, sys

@@ -40,8 +40,15 @@ AppDir/
 overedv_game.so
 overedv_game.dll
 overedv_game.map
+overedvd_game.so
+overedvd_game.dll
+overedvd_game.map
+/acvd/
 build_manifest.json
 .overedv_build.lock
+.overedv_instance.lock
+session_active.lock
+session_active.marker
 dist/
 port/overedv.ico
 shader_cache/

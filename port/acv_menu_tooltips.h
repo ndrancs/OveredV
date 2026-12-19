@@ -182,6 +182,7 @@ enum MenuActionId : int {
     ACT_PREBOOT_SCREEN,
     ACT_PLAY_OVERED,
     ACT_PLAY_INDEP_SAVE,
+    ACT_PLAY_ACVD_SINGLEPLAYER,
     ACT_CYCLE_INDEP_NET,
     ACT_RPCN_LOGOUT,
     ACT_RUN_SETUP_WIZARD,
@@ -651,8 +652,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_HUB_SELECT_GAME:
         if (param == 1) {
             return { "ALPHA", "ARMORED CORE: VERDICT DAY [ALPHA]",
-                     "Early Alpha singleplayer integration (BLUS31194 v01.02) inside OveredV.",
-                     "Local ACVD setup & build lands next in Phase M1; Online/Verdict War on hold.", false, false };
+                     "Setup or play Armored Core: Verdict Day (BLUS31194 v01.02) singleplayer.",
+                     "Early Alpha - Offline singleplayer only; Online / Verdict War on hold.", false, false };
         }
         return { "BETA", "ARMORED CORE V [BETA]",
                  "Open Armored Core V play modes: OveredV Online/World or Independent multi-save.",
@@ -861,6 +862,10 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "PLAY", "PLAY THIS SAVE",
                  "Launch Armored Core V immediately with this save (no account login required).",
                  "Independent & Offline saves never sync to or overwrite your OveredV World save.", false, false };
+    case ACT_PLAY_ACVD_SINGLEPLAYER:
+        return { "PLAY", "PLAY VERDICT DAY SINGLEPLAYER",
+                 "Launch Armored Core: Verdict Day (BLUS31194 v01.02) in offline singleplayer.",
+                 "Early Alpha - saves stay isolated under acvd/gamedata/savedata (ACV untouched).", false, false };
     case ACT_CYCLE_INDEP_NET:
         return { "MODE", "INDEPENDENT NETWORK MODE",
                  "Switch between Official Relay (no login), Offline (zero network), or Custom/LAN.",

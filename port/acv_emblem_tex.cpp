@@ -2,6 +2,7 @@
 #include "acv_ac_loadout.h"
 #include "acv_flver_loader.h"
 #include "acv_save_pvp.h"
+#include "overed_title.h"
 
 #include <algorithm>
 #include <cmath>
@@ -199,9 +200,11 @@ std::vector<fs::path> discover_image_roots(const std::string& gamedata_root,
     }
     push_if_dir(fs::path("gamedata") / "dev_hdd0" / "game" / "BLUS30516" / "USRDIR" / "image");
 
-    /* 2. Disc USRDIR via PS3_VFS_ROOT or discover_acv_param_dir() */
-    if (const char* vfs = std::getenv("PS3_VFS_ROOT"); vfs && vfs[0]) {
-        push_if_dir(fs::path(vfs) / "PS3_GAME" / "USRDIR" / "image");
+    /* 2. Disc USRDIR via PS3_VFS_ROOT (only when ACV active) or discover_acv_param_dir() */
+    if (overed::active_title_from_env() == overed::TitleId::Acv) {
+        if (const char* vfs = std::getenv("PS3_VFS_ROOT"); vfs && vfs[0]) {
+            push_if_dir(fs::path(vfs) / "PS3_GAME" / "USRDIR" / "image");
+        }
     }
     const std::string pdir = discover_acv_param_dir(gamedata_root.empty() ? std::string("gamedata") : gamedata_root);
     if (!pdir.empty()) {

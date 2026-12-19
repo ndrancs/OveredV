@@ -46,12 +46,61 @@ extern jqn_fn spu_lookup(uint32_t addr, int image_id);
 #define JQN_BIN_LS      0x07C00u
 #define JQN_CTX_LS      0x068D0u
 #define JQN_IO_LS       0x12880u
+#define JQN_ACVD_BIN_EA   0x01B8CC00u
+#define JQN_ACVD_BIN_SIZE 0xACA0u
+#define JQN_ACVD_IO_LS    0x12900u
 #define JQN_DESC_LS     0x3F000u
 #define JQN_RETURN_LS   0x3FF00u
 #define JQN_LIMIT_LS    0x3EF00u      /* stack top may not pass this */
 #define JQN_DESC_SIZE   256u
 #define JQN_RING        4096u         /* descriptors queued at once (power of two) */
 #define JQN_MAX_THREADS 12
+
+/* Active title binary constants (defaults to Armored Core V BLUS30516 v01.03;
+ * switched to Armored Core: Verdict Day BLUS31194 v01.02 when OVERED_TITLE=acvd). */
+static uint32_t s_bin_ea   = JQN_BIN_EA;
+static uint32_t s_bin_size = JQN_BIN_SIZE;
+static uint32_t s_io_ls    = JQN_IO_LS;
+
+static int jqn_str_has_ci(const char* hay, const char* needle)
+{
+    if (!hay || !needle || !*needle) return 0;
+    for (const char* p = hay; *p; p++) {
+        const char* a = p;
+        const char* b = needle;
+        while (*a && *b) {
+            unsigned char ca = (unsigned char)*a;
+            unsigned char cb = (unsigned char)*b;
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+            if (ca != cb) break;
+            a++; b++;
+        }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+static void jqn_select_title_params(void)
+{
+    const char* t = getenv("OVERED_TITLE");
+    if (!t || !*t) t = getenv("PS3_TITLE");
+    const int is_acvd = t && (
+        jqn_str_has_ci(t, "acvd") ||
+        jqn_str_has_ci(t, "blus31194") ||
+        jqn_str_has_ci(t, "verdict day") ||
+        ((t[0] == 'v' || t[0] == 'V') && (t[1] == 'd' || t[1] == 'D') && t[2] == '\0')
+    );
+    if (is_acvd) {
+        s_bin_ea   = JQN_ACVD_BIN_EA;
+        s_bin_size = JQN_ACVD_BIN_SIZE;
+        s_io_ls    = JQN_ACVD_IO_LS;
+    } else {
+        s_bin_ea   = JQN_BIN_EA;
+        s_bin_size = JQN_BIN_SIZE;
+        s_io_ls    = JQN_IO_LS;
+    }
+}
 
 static inline uint32_t jqn_be32(const uint8_t* p)
 {
@@ -337,8 +386,8 @@ static void jqn_wake(jqn_mutex_t* mu, jqn_cond_t* cv, const int* waiters)
 
 static int jqn_desc_ok(const uint8_t* d, uint32_t* top_out)
 {
-    if (jqn_be32(d + 0x00) != 0u || (jqn_be32(d + 0x04) & ~1u) != JQN_BIN_EA) return 0;
-    if (((uint32_t)jqn_be16(d + 0x08) << 4) != JQN_BIN_SIZE) return 0;
+    if (jqn_be32(d + 0x00) != 0u || (jqn_be32(d + 0x04) & ~1u) != s_bin_ea) return 0;
+    if (((uint32_t)jqn_be16(d + 0x08) << 4) != s_bin_size) return 0;
     const uint32_t list = jqn_be16(d + 0x0A);
     if (list > 0x40u || (list & 7u)) return 0;                  /* at most 8 elements, in the 256 B */
     if (jqn_be32(d + 0x0C) != 0u) return 0;                     /* eaHighInput */
@@ -347,7 +396,7 @@ static int jqn_desc_ok(const uint8_t* d, uint32_t* top_out)
     if (out != 0u || jqn_be32(d + 0x24) != 0u) return 0;        /* no oBuffer, no cache list */
     if (stack != 0u && stack < 0x60u) return 0;                 /* must fit initial 96-byte SPU frame */
     if ((io & 127u) || io > 0x20000u || scratch > 0x30000u) return 0;
-    const uint32_t top = JQN_IO_LS + io + scratch + (stack ? stack : 0x2000u);
+    const uint32_t top = s_io_ls + io + scratch + (stack ? stack : 0x2000u);
     if (top > JQN_LIMIT_LS) return 0;
     /* The list has to fit the ioBuffer the header asks for. */
     uint32_t used = 0;
@@ -375,11 +424,11 @@ static void jqn_run(spu_context* ctx, uint32_t top)
     const uint8_t* d = ls + JQN_DESC_LS;
     const uint32_t list = jqn_be16(d + 0x0A);
     const uint32_t io = jqn_be32(d + 0x14);
-    const uint32_t s_ls = JQN_IO_LS + io;
+    const uint32_t s_ls = s_io_ls + io;
 
     /* Input list, as an MFC GETL does it: each element lands at the running LSA with the low
      * four bits of its EA, and the LSA then moves on by the size rounded up to 16. */
-    uint32_t lsa = JQN_IO_LS;
+    uint32_t lsa = s_io_ls;
     for (uint32_t i = 0; i < list; i += 8u) {
         const uint32_t sz = jqn_be32(d + 0x30 + i) & 0x7FFFu, ea = jqn_be32(d + 0x34 + i);
         if (!sz) continue;
@@ -389,7 +438,7 @@ static void jqn_run(spu_context* ctx, uint32_t top)
 
     uint8_t* c = ls + JQN_CTX_LS;
     memset(c, 0, 0x30);
-    jqn_put32(c + 0x00, JQN_IO_LS);                 /* ioBuffer */
+    jqn_put32(c + 0x00, s_io_ls);                   /* ioBuffer */
     jqn_put32(c + 0x14, 0x20007A10u);               /* sizeJobDescriptor = 2 (256 B), as the PM leaves it */
     jqn_put32(c + 0x18, (list / 8u) << 16);         /* numIoBuffer, numCacheBuffer = 0 */
     jqn_put32(c + 0x1C, s_ls);                      /* oBuffer */
@@ -535,6 +584,7 @@ static void* jqn_watchdog_entry(void* arg)
 
 static int jqn_start(void)
 {
+    jqn_select_title_params();
     const char* e = getenv("ACV_JQ_NATIVE");
     int n = e ? atoi(e) : 0;
     if (n <= 0 || !vm_base) return 0;
@@ -577,10 +627,10 @@ static int jqn_start(void)
         spu_context_init(ctx, 0);
         ctx->image_id = s_image;
         ctx->spu_id = 0x4A510000u + (unsigned)i;
-        memcpy(ctx->ls + JQN_BIN_LS, vm_base + JQN_BIN_EA, JQN_BIN_SIZE);
+        memcpy(ctx->ls + JQN_BIN_LS, vm_base + s_bin_ea, s_bin_size);
         ctx->resident_code[0].image_id = s_image;
         ctx->resident_code[0].lsa = JQN_BIN_LS;
-        ctx->resident_code[0].size = JQN_BIN_SIZE;
+        ctx->resident_code[0].size = s_bin_size;
         __atomic_store_n(&s_w[i].ctx, ctx, __ATOMIC_RELEASE);
     }
     if (n <= 0) {
@@ -617,8 +667,8 @@ static int jqn_start(void)
         return 0;
     }
     const int wm = jqn_wait_mode();
-    fprintf(stderr, "[acv-jqn] native geometry job runner: %d threads, image %d, depth %d, window %d, wait %s%s\n",
-            n, s_image, s_depth, s_window,
+    fprintf(stderr, "[acv-jqn] native geometry job runner: %d threads, bin=0x%08X (0x%X), image %d, depth %d, window %d, wait %s%s\n",
+            n, s_bin_ea, s_bin_size, s_image, s_depth, s_window,
             wm == 0 ? "spin" : (wm == 1 ? "sleep" : "adaptive"),
             s_sync ? ", synchronous" : "");
     return n;

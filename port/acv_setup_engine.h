@@ -788,21 +788,31 @@ struct SetupApp {
 #endif
     }
 
+    void set_title(overed::TitleId tid)
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (title_id == tid) return;
+        title_id = tid;
+        override_disc.clear();
+        override_eboot.clear();
+        override_rpcs3_save.clear();
+        selected_rpcs3_save_idx = 0;
+        scan = ScanState{};
+        mode = ViewMode::Configure;
+        error_msg.clear();
+        error_detail.clear();
+        error_log_path.clear();
+        bootstrap_status.clear();
+    }
+
     std::vector<std::string> base_builder_argv(const char* mode_flag)
     {
-        std::vector<std::string> argv = {
-            python_bin, "-E", "-B", "-X", "utf8", builder_script, mode_flag, "--json",
-            "--data-dir", data_dir,
-            "--src-root", src_root,
-        };
-        if (!ps3recomp_dir.empty()) {
-            argv.push_back("--ps3recomp");
-            argv.push_back(ps3recomp_dir);
-        }
+        overed::TitleId tid = overed::TitleId::Acv;
         std::string ov_disc, ov_eboot, ov_fw, ov_rpcs3, ov_rpcs3_save;
         bool want_import_save = false;
         {
             std::lock_guard<std::mutex> lk(mtx);
+            tid = title_id;
             ov_disc = override_disc;
             ov_eboot = override_eboot;
             ov_fw = override_fw;
@@ -813,6 +823,16 @@ struct SetupApp {
                 ov_rpcs3_save = scan.rpcs3_saves[static_cast<size_t>(idx)].path;
             }
             want_import_save = import_save;
+        }
+        std::vector<std::string> argv = {
+            python_bin, "-E", "-B", "-X", "utf8", builder_script, mode_flag, "--json",
+            "--title", overed::title_descriptor(tid).key,
+            "--data-dir", data_dir,
+            "--src-root", src_root,
+        };
+        if (!ps3recomp_dir.empty()) {
+            argv.push_back("--ps3recomp");
+            argv.push_back(ps3recomp_dir);
         }
         if (!ov_disc.empty()) {
             argv.push_back("--vfs-root");

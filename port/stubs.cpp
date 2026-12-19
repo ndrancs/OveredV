@@ -28,6 +28,7 @@
 #include "acv_welcome.h"
 #include "acv_world.h"
 #include "overed_title.h"
+#include "titles/acvd/acvd_game_host.h"
 
 /* ---------------------------------------------------------------------------
  * PRX loading
@@ -63,6 +64,7 @@ int ps3_title_hub_setup_boot(char* elf_out, size_t elf_cap)
 void ps3_title_options_init(void)
 {
     acv_launcher_options_init();
+    acvd::register_title_hooks();
     const overed::TitleId tid = overed::active_title_from_env();
     if (tid == overed::TitleId::Acv) {
         acv::camera_install_hooks();

@@ -28,7 +28,7 @@ jobs:
             echo "ERROR: Personal author email header found in patches/" >&2
             exit 1
           fi
-          if git ls-files | grep -E "(^(work|build|gamedata|game|AppDir)/|PS3_GAME/|GPROG\.DAT|\.(AppImage|so|dll|rap|rifkey|pem|edat|sdat|elf|prx|sprx|dcx|bnd|tpf|fsb|fev|pam|bhd|bdt)$|overedv_game\.|overedvd_game\.|build_manifest\.json$)"; then
+          if git ls-files | grep -E "(^(work|build|gamedata|game|AppDir|acvd)/|PS3_GAME/|GPROG\.DAT|\.(AppImage|so|dll|rap|rifkey|pem|edat|sdat|elf|prx|sprx|dcx|bnd|tpf|fsb|fev|pam|bhd|bdt)$|overedv_game\.|overedvd_game\.|build_manifest\.json$)"; then
             echo "ERROR: Generated, packaged AppImage, or game-derived files tracked in git" >&2
             exit 1
           fi
@@ -151,6 +151,8 @@ jobs:
           /tmp/test_acv_hooks_fma
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mno-fma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_nofma
           /tmp/test_acv_hooks_nofma
+          clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_spu_hooks.c -o /tmp/acvd_spu_hooks.o
+          clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_edge_hooks.c -o /tmp/acvd_edge_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_jq_native.c -lpthread -o /tmp/test_acv_jq_native
           ACV_JQ_NATIVE_SLEEP=1 /tmp/test_acv_jq_native
           ACV_JQ_NATIVE_SLEEP=0 /tmp/test_acv_jq_native
@@ -332,6 +334,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding ppu_lift.h check failed" }
           & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/acv_ppu_hooks.c /Fo:acv_ppu_hooks_win.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acv_ppu_hooks.c check failed" }
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/spu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/titles/acvd/acvd_spu_hooks.c /Fo:acvd_spu_hooks_win.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_spu_hooks.c check failed" }
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/spu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/titles/acvd/acvd_edge_hooks.c /Fo:acvd_edge_hooks_win.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_edge_hooks.c check failed" }
 
       - name: Run Python test suites on Windows
         run: |

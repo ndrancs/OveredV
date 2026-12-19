@@ -1,0 +1,84 @@
+/* acvd_game_calls.h: boundary table between the clean-room OveredV host executable
+ * and the player-compiled freestanding ACVD game module (overedvd_game.so / .dll).
+ *
+ * Target binary: Armored Core: Verdict Day (BLUS31194 v01.02).
+ *
+ * Scoped under namespace acvd_game_calls so Armored Core V (BLUS30516 v01.03) and
+ * Armored Core: Verdict Day (BLUS31194 v01.02) coexist cleanly in one host binary. */
+#pragma once
+
+/* All 145 CMenuDialog::Update (vt[+0x20]) virtuals in BLUS31194 v01.02 */
+#define ACVD_CMENUDIALOG_UPDATES(X) \
+    X(0021DAF0) X(0021EEA0) X(0021FEC8) X(00226118) X(0022CF10) X(00259D18) X(0025BAD8) X(0025D6B0) \
+    X(00267798) X(00269330) X(00269B5C) X(004F6308) X(004F715C) X(004F77CC) X(004FA30C) X(004FC8F8) \
+    X(004FD470) X(004FD4C4) X(005006A8) X(005015F8) X(00501844) X(005018F0) X(00502C20) X(00506C10) \
+    X(00509F60) X(0050AB64) X(0050AD1C) X(0050D088) X(0050D258) X(0050F0A4) X(0050FA2C) X(00515418) \
+    X(005189D0) X(00518C80) X(0051CB74) X(0051E79C) X(0051E7F0) X(0051E844) X(0051EFBC) X(00522EF8) \
+    X(00522F4C) X(0052C7C0) X(0052F598) X(0052F5BC) X(0052F610) X(00531C1C) X(00537090) X(0053BAC8) \
+    X(0053D2E8) X(0053DE1C) X(0053DE84) X(0053E550) X(00543F68) X(00543FFC) X(00551840) X(00555A40) \
+    X(005567C4) X(005569E8) X(00559C80) X(0055AFE4) X(0055D100) X(0055F24C) X(005616A0) X(00561D28) \
+    X(00563568) X(005635BC) X(00564E20) X(00565F80) X(0056D150) X(0057114C) X(00573F18) X(005743A0) \
+    X(00574FD4) X(0057B3A4) X(0057D198) X(00583720) X(005860B4) X(00587518) X(00588A60) X(0058B414) \
+    X(0058FF50) X(005933C8) X(005A0BA4) X(005A3C30) X(005A8540) X(005AC524) X(005AEC3C) X(005B1638) \
+    X(005B9C50) X(005B9E28) X(005BD014) X(005BF948) X(005C8E9C) X(005CBAB0) X(005CC140) X(005D0F98) \
+    X(005D370C) X(005D4AA0) X(005D6078) X(005D61A0) X(005D7578) X(005D845C) X(005DA9D0) X(005DD6B8) \
+    X(005DF6A8) X(005E0AA0) X(005E3658) X(005ED398) X(005F0B08) X(005F4E78) X(005F50B4) X(005F7C68) \
+    X(00606F00) X(006086B4) X(0060BE10) X(00611AB4) X(00628F08) X(006650B4) X(0066E1F0) X(0066F424) \
+    X(00670830) X(006824A4) X(006825F4) X(006830A0) X(006974D8) X(00697970) X(00697AD8) X(006F1320) \
+    X(006F2720) X(007065A0) X(0073FB10) X(00740A18) X(007AC814) X(00860768) X(008CD7F8) X(00915EA8) \
+    X(00976530) X(0098A6B0) X(009DD8F8) X(009F4924) X(009F6F80) X(00CC555C) X(00F56860) X(00F56E88) \
+    X(00FD5708)
+
+/* All 45 CMenuDlgObj::Update (vt[+0x20]) virtuals in BLUS31194 v01.02 */
+#define ACVD_CMENUDLGOBJ_UPDATES(X) \
+    X(00229CEC) X(0025A05C) X(0025BF1C) X(0025D994) X(00267A34) X(004BF098) X(004C2FE0) X(004C3754) \
+    X(004C428C) X(004C43A4) X(004C5480) X(004C5850) X(004C7858) X(004D20A0) X(004D2B38) X(004F22B0) \
+    X(004FDA04) X(004FDA58) X(00501AEC) X(0050AFE0) X(005237E4) X(0052FD6C) X(00531CD8) X(0053E018) \
+    X(00540468) X(0055D9A8) X(0056176C) X(00564440) X(00570B4C) X(005755A4) X(005A9D54) X(005B6E30) \
+    X(005CBE20) X(005DF784) X(005E0EF0) X(005ED920) X(005EDD80) X(00610258) X(00611D78) X(00883CE0) \
+    X(009051B8) X(0099CB60) X(009DDF4C) X(009F6138) X(00FDE1F4)
+
+/* Verified BLUS31194 v01.02 direct lifted PPU functions hooked or called by port/titles/acvd/ */
+#define ACVD_DIRECT_GAME_CALLS(X) \
+    X(004C3484) /* CMenuSliderCtrl::SetPos */ \
+    X(004CBFC0) /* CMenuGridCtrl::GetCursorRect (vt[+0x54]) */ \
+    X(004CC380) /* CMenuListCtrl::GetCursorRect (vt[+0x54]) */ \
+    X(004CD398) /* CMenuListCtrl::SetCur */ \
+    X(0065CCB0) /* Garage scene GetClearColor virtual (inside func_00A31C50) */ \
+    X(00681440) /* MissionFrontend Co-op Friend AC Emblem/Arrow Update (vtbl 0x01C9A76C +0x08) */ \
+    X(006A2408) /* VsFE_Player Versus Friend AC Emblem/Arrow Update (vtbl 0x01C9B0EC +0x08) */ \
+    X(007B5EFC) /* WelcomeTips::Init (BLUS31194 v01.02) */ \
+    X(007B7AF0) /* WelcomeOwner::Update (BLUS31194 v01.02) */ \
+    X(00928D9C) /* BootMsgTask::Start (BLUS31194 v01.02) */ \
+    X(00A06B40) /* Combat scene GetClearColor virtual (inside func_00A31C50) */ \
+    X(00A13424) /* IngameWorldImpl frustum sync virtual (world_obj + 0x1150) */ \
+    X(00A17E10) /* Ingame HUD render pass pure virtual */ \
+    X(00A38350) /* Occlusion query buffer update virtual entrypoint */ \
+    X(00A39510) /* Occlusion query buffer update #2 virtual entrypoint */ \
+    X(00A3A580) /* Combat CSM shadow cascade splitter virtual */ \
+    X(00A47A58) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
+    X(00A5B7C0) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
+    X(00CF8868) /* CLockSightManager::Update */ \
+    X(00F91088) /* DLFrustum::BuildPerspective */ \
+    X(01141F18) /* CamDesc::GetViewMatrix */ \
+    X(011E4F20) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \
+    X(012C55D4) /* CMenuManager::Update per-frame subobject virtual */ \
+    X(014938A0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
+    X(01493B68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
+    X(014940A0) /* DLFrameSkipFlipController_Ps3Gcm::Flip */ \
+    X(0149493C) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */
+
+#define ACVD_ALL_GAME_CALLS(X) \
+    ACVD_DIRECT_GAME_CALLS(X) \
+    ACVD_CMENUDIALOG_UPDATES(X) \
+    ACVD_CMENUDLGOBJ_UPDATES(X)
+
+#if defined(__cplusplus) && defined(PS3_GAME_SPLIT) && !defined(PS3_GAME_MODULE)
+struct ppu_context;
+namespace acvd_game_calls {
+#define ACVD_GAME_CALL_DECL_(HEX) void f_##HEX(ppu_context* ctx);
+ACVD_ALL_GAME_CALLS(ACVD_GAME_CALL_DECL_)
+#undef ACVD_GAME_CALL_DECL_
+} // namespace acvd_game_calls
+#define ACVD_LIFTED_FN(HEX) acvd_game_calls::f_##HEX
+#endif

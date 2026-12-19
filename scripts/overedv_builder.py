@@ -35,8 +35,9 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def load_spu_table(src_root: Path) -> dict:
-    return json.loads((src_root / "scripts" / "spu_table.json").read_text(encoding="utf-8"))
+def load_spu_table(src_root: Path, title: str = "acv") -> dict:
+    spec = get_title_spec(title)
+    return json.loads((src_root / spec["spu_table_rel"]).read_text(encoding="utf-8"))
 
 
 def load_toolchain_manifest(src_root: Path) -> dict:
@@ -508,6 +509,159 @@ UPDATE_0103_PKG_URL = (
 UPDATE_0103_PKG_SIZE = 13913936
 UPDATE_0103_PKG_SHA256 = "e1328184afd610a9ed7af82d9dd3df52d3f3625414fec426a1f077d6b5a34372"
 
+# Official Sony PS3 CDN Update 01.02 cumulative PKG for US Armored Core: Verdict Day (BLUS31194).
+# Matches Sony's official BLUS31194-ver.xml manifest (SHA-1 body aa677e6e1bcc4af85256c0458c31d1fca071c9d8).
+UPDATE_0102_PKG_NAME = "UP0700-BLUS31194_00-ACVDDGPATCH00102-A0102-V0100-PE.pkg"
+UPDATE_0102_PKG_URL = (
+    "http://b0.ww.np.dl.playstation.net/tppkg/np/BLUS31194/BLUS31194_T1/"
+    "f715ab00b64011e8/UP0700-BLUS31194_00-ACVDDGPATCH00102-A0102-V0100-PE.pkg"
+)
+UPDATE_0102_PKG_SIZE = 36605104
+UPDATE_0102_PKG_SHA256 = "c2cd02b514ce5c037607a25c96d5d241ca1cbccf89cbdf936e6ea161921ce19f"
+
+TITLE_SPECS: dict[str, dict] = {
+    "acv": {
+        "key": "acv",
+        "display_name": "Armored Core V",
+        "title_id": EXPECTED_TITLE_ID,
+        "update_ver": "01.03",
+        "update_size_label": "13.3 MB",
+        "update_pkg_name": UPDATE_0103_PKG_NAME,
+        "update_pkg_url": UPDATE_0103_PKG_URL,
+        "update_pkg_size": UPDATE_0103_PKG_SIZE,
+        "update_pkg_sha256": UPDATE_0103_PKG_SHA256,
+        "dlc_rap_name": DLC_RAP_NAME,
+        "dlc_game_dir": "",
+        "save_dir_name": SAVE_DIR_NAME,
+        "save_sibling_prefixes": ("BLUS30516PAINT014", "BLUS30516DESDOC"),
+        "region_hints": {
+            "BLES01440": " (Europe)",
+            "BLJM60378": " (Japan)",
+        },
+        "disc_search_names": ("Armored Core V", "BLUS30516"),
+        "iso_keywords": ("blus30516", "armored", "acv"),
+        "spu_table_rel": "scripts/spu_table.json",
+        "data_subdir": "",
+        "module_stem": "overedv_game",
+        "paths_env_name": "acv_paths.env",
+        "ppu_native_hooks": ("0x0016BE94=acv_hook_ppu_memcpy",),
+        "spu_hooks_src": "port/acv_spu_hooks.c",
+        "edge_hooks_src": "port/acv_edge_hooks.c",
+        "ppu_hooks_src": "port/acv_ppu_hooks.c",
+        "spu_workloads_title": "acv",
+        "spu_fmod_elf": "spu_0003_at_01AA1200",
+        "spu_fmod_blocks": (
+            "0x5160-0x51E8=acv_hook_fmod_mix8",
+            "0xF97C-0xF994=acv_hook_fmod_throttle",
+        ),
+        "spu_inflate_elf": "spu_0000_at_01A06C00",
+        "spu_inflate_hook": "0x8768=spu_hook_inflate_ls",
+        "spu_disp_elf": "spu_0001_at_01A20380",
+        "spu_disp_bi_switches": (
+            "0x5548=0x554C:43",
+            "0x9230=0x9234:16",
+            "0x11958=0x1195C:4",
+            "0x12500=0x12504:4",
+        ),
+        "spu_disp_native_hooks": (
+            "0x6178=acv_hook_spu1_flush_rs0",
+            "0x6680=acv_hook_spu1_flush_rs",
+            "0x6E58=acv_hook_spu1_flush_fp",
+            "0x7638=acv_hook_spu1_flush_rs3",
+            "0x7928=acv_hook_spu1_flush_rs2",
+            "0x8128=acv_hook_spu1_flush_tex",
+            "0x8DA8=acv_hook_spu1_flush_vp_rt",
+            "0x9D50=acv_hook_spu1_flush_vp",
+            "0xA580=spu_hook_put_wait",
+            "0xA6F0=acv_hook_get_wait",
+            "0x12F90=acv_hook_jq_push",
+            "0x131E0=acv_hook_jq_trysync",
+        ),
+        "spu_disp_native_blocks": (
+            "0x5420-0x5524=acv_hook_ring_fetch",
+            "0x56E8-0x56F8=acv_hook_ring_post",
+        ),
+    },
+    "acvd": {
+        "key": "acvd",
+        "display_name": "Armored Core: Verdict Day",
+        "title_id": "BLUS31194",
+        "update_ver": "01.02",
+        "update_size_label": "34.9 MB",
+        "update_pkg_name": UPDATE_0102_PKG_NAME,
+        "update_pkg_url": UPDATE_0102_PKG_URL,
+        "update_pkg_size": UPDATE_0102_PKG_SIZE,
+        "update_pkg_sha256": UPDATE_0102_PKG_SHA256,
+        "dlc_rap_name": "UP0700-BLUS31194_00-ACVDCATALOG00100.rap",
+        "dlc_game_dir": "BLUS31194_DLC",
+        "save_dir_name": "BLUS31194GAME20C8",
+        "save_sibling_prefixes": ("BLUS31194",),
+        "region_hints": {
+            "BLES01898": " (Europe)",
+            "BLJM61014": " (Japan)",
+            "NPUB31245": " (PSN Digital)",
+        },
+        "disc_search_names": (
+            "Armored Core Verdict Day",
+            "Armored Core - Verdict Day",
+            "Armored Core: Verdict Day",
+            "ACVD",
+            "ACVD Unbound",
+            "BLUS31194",
+        ),
+        "iso_keywords": ("blus31194", "verdict", "acvd", "armored"),
+        "spu_table_rel": "scripts/acvd_spu_table.json",
+        "data_subdir": "acvd",
+        "module_stem": "overedvd_game",
+        "paths_env_name": "acvd_paths.env",
+        "ppu_native_hooks": (),
+        "spu_hooks_src": "port/titles/acvd/acvd_spu_hooks.c",
+        "edge_hooks_src": "port/titles/acvd/acvd_edge_hooks.c",
+        "ppu_hooks_src": None,
+        "spu_workloads_title": "acvd",
+        "spu_fmod_elf": "spu_0003_at_01BA7A00",
+        "spu_fmod_blocks": (
+            "0x4948-0x49D0=acv_hook_fmod_mix8",
+            "0x110A4-0x110BC=acv_hook_fmod_throttle",
+        ),
+        "spu_inflate_elf": "spu_0002_at_01B9D200",
+        "spu_inflate_hook": "0x7D70=spu_hook_inflate_ls",
+        "spu_disp_elf": "spu_0000_at_01B87900",
+        "spu_disp_bi_switches": (
+            "0x5548=0x554C:43",
+            "0x9390=0x9394:16",
+            "0x11AD8=0x11ADC:4",
+            "0x12680=0x12684:4",
+        ),
+        "spu_disp_native_hooks": (
+            "0xA6D8=spu_hook_put_wait",
+            "0xA848=acv_hook_get_wait",
+            "0x13110=acv_hook_jq_push",
+            "0x13360=acv_hook_jq_trysync",
+        ),
+        "spu_disp_native_blocks": (
+            "0x5420-0x5524=acv_hook_ring_fetch",
+            "0x56E8-0x56F8=acv_hook_ring_post",
+        ),
+    },
+}
+
+
+def get_title_spec(title: str | None = "acv") -> dict:
+    key = (title or "acv").strip().lower()
+    if key in ("vd", "overedvd", "blus31194"):
+        key = "acvd"
+    elif key in ("v", "overedv", "blus30516", ""):
+        key = "acv"
+    if key not in TITLE_SPECS:
+        raise ValueError(f"Unsupported title {title!r} (expected one of: {', '.join(sorted(TITLE_SPECS))})")
+    return TITLE_SPECS[key]
+
+
+def title_work_root(data_dir: Path, title: str | None = "acv") -> Path:
+    sub = get_title_spec(title)["data_subdir"]
+    return (data_dir / sub) if sub else data_dir
+
 _FAST_AES_FN = None
 _FAST_AES_PROBED = False
 
@@ -651,6 +805,7 @@ def extract_ps3_pkg_fast(
     ps3recomp_dir: Path,
     em: Emitter,
     validate_stage_cb=None,
+    update_label: str = "Update 01.03",
 ) -> Path:
     """Extract a PS3 .pkg using ps3recomp/tools/pkg_extract.py accelerated with OS-native AES.
 
@@ -782,7 +937,7 @@ def extract_ps3_pkg_fast(
                     fraction=0.65 + 0.30 * ((idx + 1) / max(1, len(file_items))),
                     done=idx + 1,
                     total=len(file_items),
-                    label=f"Extracting Update 01.03 ({idx + 1}/{len(file_items)}): {nm}",
+                    label=f"Extracting {update_label} ({idx + 1}/{len(file_items)}): {nm}",
                 )
 
             if validate_stage_cb is not None:
@@ -829,21 +984,32 @@ def extract_ps3_pkg_fast(
     return dst_dir
 
 
-def ensure_update_0103_pkg(
+def ensure_update_pkg(
     data_dir: Path,
     src_root: Path,
     ps3recomp_dir: Path,
     em: Emitter,
     local_pkg: Path | None = None,
+    title: str = "acv",
 ) -> tuple[Path, Path]:
-    """Download (if needed), cryptographically verify, and extract BLUS30516 Update 01.03 PKG
-    into <data_dir>/gamedata/dev_hdd0/game/BLUS30516/."""
-    table = load_spu_table(src_root)
+    """Download (if needed), cryptographically verify, and extract the official cumulative
+    title update PKG into <title_dir>/gamedata/dev_hdd0/game/<TITLE_ID>/."""
+    spec = get_title_spec(title)
+    title_dir = title_work_root(data_dir, title)
+    title_id = spec["title_id"]
+    upd_ver = spec["update_ver"]
+    upd_label = f"Update {upd_ver}"
+    pkg_name = spec["update_pkg_name"]
+    pkg_url = spec["update_pkg_url"]
+    pkg_size = int(spec["update_pkg_size"])
+    pkg_sha256 = spec["update_pkg_sha256"].lower()
+
+    table = load_spu_table(src_root, title=title)
     exp_bin = table["inputs"]["eboot_bin"]
     exp_bin_sha = exp_bin["sha256"].lower()
     exp_bin_sz = int(exp_bin["size"])
 
-    patch_dst = data_dir / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID
+    patch_dst = title_dir / "gamedata" / "dev_hdd0" / "game" / title_id
     eboot_bin_dst = patch_dst / "USRDIR" / "EBOOT.BIN"
     patch_bnd_dst = patch_dst / "USRDIR" / "bind" / "patch.bnd"
 
@@ -855,7 +1021,7 @@ def ensure_update_0103_pkg(
         and eboot_bin_dst.stat().st_size == exp_bin_sz
         and sha256_file(eboot_bin_dst) == exp_bin_sha
     ):
-        em.emit("log", line="Update 01.03 already installed and verified.")
+        em.emit("log", line=f"{upd_label} already installed and verified.")
         return eboot_bin_dst, patch_dst
 
     if local_pkg is not None:
@@ -863,19 +1029,19 @@ def ensure_update_0103_pkg(
         if not is_ps3_pkg_file(pkg_to_use):
             raise RuntimeError(f"Selected file is not a valid PS3 .pkg: {pkg_to_use}")
     else:
-        cache_dir = data_dir / "setup" / "cache"
+        cache_dir = title_dir / "setup" / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cached_pkg = cache_dir / UPDATE_0103_PKG_NAME
+        cached_pkg = cache_dir / pkg_name
         need_dl = True
-        if cached_pkg.is_file() and cached_pkg.stat().st_size == UPDATE_0103_PKG_SIZE:
-            if sha256_file(cached_pkg) == UPDATE_0103_PKG_SHA256:
+        if cached_pkg.is_file() and cached_pkg.stat().st_size == pkg_size:
+            if sha256_file(cached_pkg) == pkg_sha256:
                 need_dl = False
-                em.emit("log", line=f"Using cached Update 01.03 PKG ({UPDATE_0103_PKG_NAME}).")
+                em.emit("log", line=f"Using cached {upd_label} PKG ({pkg_name}).")
         if need_dl:
             em.emit(
                 "log",
-                line=f"Downloading official BLUS30516 Update 01.03 from Sony PS3 CDN "
-                     f"({UPDATE_0103_PKG_SIZE / (1024 * 1024):.1f} MB)...",
+                line=f"Downloading official {title_id} {upd_label} from Sony PS3 CDN "
+                     f"({pkg_size / (1024 * 1024):.1f} MB)...",
             )
             dl_tmp = cache_dir / f".dl_update_{os.getpid()}.pkg.tmp"
             try:
@@ -886,17 +1052,17 @@ def ensure_update_0103_pkg(
                     try:
                         if use_curl_fallback:
                             got, got_sha256 = _download_with_curl(
-                                UPDATE_0103_PKG_URL,
+                                pkg_url,
                                 dl_tmp,
-                                UPDATE_0103_PKG_SIZE,
+                                pkg_size,
                                 em,
-                                "Update 01.03",
+                                upd_label,
                                 0.60,
                                 300.0,
                             )
                         else:
                             req = urllib.request.Request(
-                                UPDATE_0103_PKG_URL,
+                                pkg_url,
                                 headers={"User-Agent": "OveredV-Setup/0.6.6"},
                             )
                             h256 = hashlib.sha256()
@@ -906,35 +1072,35 @@ def ensure_update_0103_pkg(
                             with urllib.request.urlopen(req, timeout=60, context=_ssl_context()) as resp, open(dl_tmp, "wb") as out:
                                 while True:
                                     if time.monotonic() - t0 > 300.0:
-                                        raise RuntimeError("Update 01.03 PKG download timed out after 300 seconds")
+                                        raise RuntimeError(f"{upd_label} PKG download timed out after 300 seconds")
                                     chunk = resp.read(256 * 1024)
                                     if not chunk:
                                         break
-                                    if got + len(chunk) > UPDATE_0103_PKG_SIZE:
+                                    if got + len(chunk) > pkg_size:
                                         raise RuntimeError(
-                                            f"Update 01.03 PKG download exceeded expected size ({UPDATE_0103_PKG_SIZE} bytes)"
+                                            f"{upd_label} PKG download exceeded expected size ({pkg_size} bytes)"
                                         )
                                     out.write(chunk)
                                     h256.update(chunk)
                                     got += len(chunk)
                                     now = time.monotonic()
-                                    if now - last_emit >= 0.20 or got >= UPDATE_0103_PKG_SIZE:
+                                    if now - last_emit >= 0.20 or got >= pkg_size:
                                         last_emit = now
-                                        frac = min(1.0, got / float(UPDATE_0103_PKG_SIZE))
+                                        frac = min(1.0, got / float(pkg_size))
                                         elapsed = max(0.05, now - t0)
                                         eta = (elapsed / frac - elapsed) if frac > 0.02 else None
                                         em.emit(
                                             "progress",
                                             fraction=frac * 0.60,
                                             done=got,
-                                            total=UPDATE_0103_PKG_SIZE,
+                                            total=pkg_size,
                                             eta_s=eta,
-                                            label=f"Downloading Update 01.03: {got / (1024*1024):.1f} / "
-                                                  f"{UPDATE_0103_PKG_SIZE / (1024*1024):.1f} MB",
+                                            label=f"Downloading {upd_label}: {got / (1024*1024):.1f} / "
+                                                  f"{pkg_size / (1024*1024):.1f} MB",
                                         )
                             got_sha256 = h256.hexdigest().lower()
-                        if got < UPDATE_0103_PKG_SIZE and attempt < 3:
-                            raise OSError(f"Incomplete PKG download ({got} / {UPDATE_0103_PKG_SIZE} bytes)")
+                        if got < pkg_size and attempt < 3:
+                            raise OSError(f"Incomplete PKG download ({got} / {pkg_size} bytes)")
                         break
                     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
                         dl_tmp.unlink(missing_ok=True)
@@ -943,24 +1109,24 @@ def ensure_update_0103_pkg(
                                 use_curl_fallback = True
                                 em.emit(
                                     "log",
-                                    line=f"Update 01.03 download attempt {attempt}/3 failed ({exc}); retrying via system curl...",
+                                    line=f"{upd_label} download attempt {attempt}/3 failed ({exc}); retrying via system curl...",
                                 )
                             else:
-                                em.emit("log", line=f"Update 01.03 download attempt {attempt}/3 failed ({exc}); retrying...")
+                                em.emit("log", line=f"{upd_label} download attempt {attempt}/3 failed ({exc}); retrying...")
                             time.sleep(2.0 * attempt)
                         else:
                             raise RuntimeError(
-                                f"Failed downloading BLUS30516 Update 01.03 from Sony PS3 CDN:\n{exc}\n"
+                                f"Failed downloading {title_id} {upd_label} from Sony PS3 CDN:\n{exc}\n"
                                 "Check internet connection, or click BROWSE FILE on Card 2 to select a local .pkg."
                             ) from exc
-                if got != UPDATE_0103_PKG_SIZE or got_sha256 != UPDATE_0103_PKG_SHA256:
+                if got != pkg_size or got_sha256 != pkg_sha256:
                     raise RuntimeError(
-                        "Update 01.03 PKG download failed integrity verification!\n"
-                        f"Expected SHA-256: {UPDATE_0103_PKG_SHA256} ({UPDATE_0103_PKG_SIZE} bytes)\n"
+                        f"{upd_label} PKG download failed integrity verification!\n"
+                        f"Expected SHA-256: {pkg_sha256} ({pkg_size} bytes)\n"
                         f"Got SHA-256:      {got_sha256} ({got} bytes)"
                     )
                 _retry_replace(dl_tmp, cached_pkg)
-                em.emit("log", line=f"Verified Update 01.03 PKG SHA-256 ({got_sha256[:16]}...).")
+                em.emit("log", line=f"Verified {upd_label} PKG SHA-256 ({got_sha256[:16]}...).")
             finally:
                 dl_tmp.unlink(missing_ok=True)
         pkg_to_use = cached_pkg
@@ -970,20 +1136,35 @@ def ensure_update_0103_pkg(
         pb = stage_root / "USRDIR" / "bind" / "patch.bnd"
         if not eb.is_file() or not pb.is_file():
             raise RuntimeError(
-                "Extracted PKG did not contain expected BLUS30516 Update 01.03 files "
+                f"Extracted PKG did not contain expected {title_id} {upd_label} files "
                 "(USRDIR/EBOOT.BIN and USRDIR/bind/patch.bnd)."
             )
         got_eb_sha = sha256_file(eb)
         if eb.stat().st_size != exp_bin_sz or got_eb_sha != exp_bin_sha:
             raise RuntimeError(
-                "Extracted PKG EBOOT.BIN does not match US BLUS30516 Update 01.03!\n"
+                f"Extracted PKG EBOOT.BIN does not match US {title_id} {upd_label}!\n"
                 f"Expected: {exp_bin_sha} ({exp_bin_sz} bytes)\n"
                 f"Got:      {got_eb_sha} ({eb.stat().st_size} bytes)"
             )
 
-    extract_ps3_pkg_fast(pkg_to_use, patch_dst, ps3recomp_dir, em, validate_stage_cb=_validate_stage)
-    em.emit("log", line=f"Installed Update 01.03 into {patch_dst}.")
+    extract_ps3_pkg_fast(
+        pkg_to_use, patch_dst, ps3recomp_dir, em,
+        validate_stage_cb=_validate_stage,
+        update_label=upd_label,
+    )
+    em.emit("log", line=f"Installed {upd_label} into {patch_dst}.")
     return eboot_bin_dst, patch_dst
+
+
+def ensure_update_0103_pkg(
+    data_dir: Path,
+    src_root: Path,
+    ps3recomp_dir: Path,
+    em: Emitter,
+    local_pkg: Path | None = None,
+) -> tuple[Path, Path]:
+    """Backwards-compatible wrapper for BLUS30516 Update 01.03."""
+    return ensure_update_pkg(data_dir, src_root, ps3recomp_dir, em, local_pkg=local_pkg, title="acv")
 
 
 class Emitter:
@@ -1552,10 +1733,12 @@ def compute_toolkit_fingerprint(
     ps3recomp_dir: Path,
     clang_bin: str | None = None,
     mode: str = "compile",
+    title: str = "acv",
 ) -> str:
     """Fast deterministic fingerprint over headers+compiler (compile) or lifter scripts (lift)."""
+    spec = get_title_spec(title)
     h = hashlib.sha256()
-    h.update(f"mode={mode}\0abi={OVEREDV_SPLIT_ABI}\0mf={OVEREDV_MANIFEST_VERSION}\0".encode())
+    h.update(f"title={spec['key']}\0mode={mode}\0abi={OVEREDV_SPLIT_ABI}\0mf={OVEREDV_MANIFEST_VERSION}\0".encode())
     if clang_bin:
         try:
             ver = subprocess.check_output(
@@ -1577,13 +1760,13 @@ def compute_toolkit_fingerprint(
                 "scripts/overedv_builder.py",
                 "scripts/build_spu_jobs.py",
                 "scripts/gen_prx_glue.py",
-                "scripts/spu_table.json",
+                spec["spu_table_rel"],
             ):
                 p = src_root / rel
                 if p.is_file():
                     watch_paths.append(p)
         elif mode == "lift_spu":
-            for rel in ("scripts/overedv_builder.py", "scripts/build_spu_jobs.py", "scripts/spu_table.json"):
+            for rel in ("scripts/overedv_builder.py", "scripts/build_spu_jobs.py", spec["spu_table_rel"]):
                 p = src_root / rel
                 if p.is_file():
                     watch_paths.append(p)
@@ -1701,9 +1884,14 @@ def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
     if env_r:
         cands.append(Path(env_r))
     for d in extra_dirs:
-        env_map = parse_env_file(d / "gamedata" / "acv_paths.env")
-        if env_map.get("RPCS3_DIR"):
-            cands.append(Path(env_map["RPCS3_DIR"]))
+        for env_rel in (
+            Path("gamedata") / "acv_paths.env",
+            Path("gamedata") / "acvd_paths.env",
+            Path("acvd") / "gamedata" / "acvd_paths.env",
+        ):
+            env_map = parse_env_file(d / env_rel)
+            if env_map.get("RPCS3_DIR"):
+                cands.append(Path(env_map["RPCS3_DIR"]))
         # Portable AppImage .home layouts nearby
         for pat in ("rpcs3*.AppImage.home/.config/rpcs3", "../rpcs3*.AppImage.home/.config/rpcs3"):
             for m in d.glob(pat):
@@ -1883,8 +2071,11 @@ def find_compiler(data_dir: Path, explicit_clang: str | None = None) -> dict[str
     return {"clang": clang_bin, "lld": lld_bin}
 
 
-def validate_disc_dir(cand: Path) -> tuple[bool, str, str]:
+def validate_disc_dir(cand: Path, title: str = "acv") -> tuple[bool, str, str]:
     """Return (ok, title_id, message) for a candidate PS3_VFS_ROOT (or PS3_GAME dir)."""
+    spec = get_title_spec(title)
+    exp_tid = spec["title_id"]
+    upd_ver = spec["update_ver"]
     if (cand / "PARAM.SFO").is_file() and cand.name == "PS3_GAME":
         cand = cand.parent
     sfo = cand / "PS3_GAME" / "PARAM.SFO"
@@ -1895,19 +2086,15 @@ def validate_disc_dir(cand: Path) -> tuple[bool, str, str]:
     except Exception as e:
         return False, "", f"Unreadable PARAM.SFO: {e}"
     tid = meta.get("TITLE_ID", "").strip()
-    title = meta.get("TITLE", "").strip() or "PS3 Title"
-    if tid != EXPECTED_TITLE_ID:
-        region_hint = ""
-        if tid == "BLES01440":
-            region_hint = " (Europe)"
-        elif tid == "BLJM60378":
-            region_hint = " (Japan)"
+    title_name = meta.get("TITLE", "").strip() or "PS3 Title"
+    if tid != exp_tid:
+        region_hint = spec["region_hints"].get(tid, "")
         return (
             False,
             tid,
-            f"Found {title} [{tid}{region_hint}] - OveredV requires US {EXPECTED_TITLE_ID} v01.03 only",
+            f"Found {title_name} [{tid}{region_hint}] - OveredV requires US {exp_tid} v{upd_ver} only",
         )
-    return True, tid, f"{title} ({tid})"
+    return True, tid, f"{title_name} ({tid})"
 
 
 def scan_environment(
@@ -1919,20 +2106,45 @@ def scan_environment(
     firmware_dir: str | None = None,
     rpcs3_bin: str | None = None,
     clang_path: str | None = None,
+    title: str = "acv",
 ) -> dict:
-    """Auto-discover game disc, v01.03 update EBOOT, PS3 firmware, RPCS3, DLC, save, and compiler."""
-    table = load_spu_table(src_root)
+    """Auto-discover game disc, update EBOOT, PS3 firmware, RPCS3, DLC, save, and compiler."""
+    spec = get_title_spec(title)
+    title_key = spec["key"]
+    title_dir = title_work_root(data_dir, title_key)
+    exp_tid = spec["title_id"]
+    upd_ver = spec["update_ver"]
+    upd_sz_lbl = spec["update_size_label"]
+    dlc_rap_name = spec["dlc_rap_name"]
+    dlc_game_dir_name = spec["dlc_game_dir"]
+    save_dir_name = spec["save_dir_name"]
+    paths_env_name = spec["paths_env_name"]
+    pkg_size = int(spec["update_pkg_size"])
+    pkg_sha256 = spec["update_pkg_sha256"].lower()
+
+    table = load_spu_table(src_root, title=title_key)
     exp_inputs = table["inputs"]
 
-    search_roots = [data_dir, src_root]
+    search_roots: list[Path] = []
+    for r in (title_dir, data_dir, src_root):
+        if r not in search_roots:
+            search_roots.append(r)
+
     env_map: dict[str, str] = {}
-    for base in (data_dir, src_root):
-        for k, v in parse_env_file(base / "gamedata" / "acv_paths.env").items():
+    for base in search_roots:
+        for k, v in parse_env_file(base / "gamedata" / paths_env_name).items():
             env_map.setdefault(k, v)
+    # Also borrow RPCS3_DIR / PS3_DEV_FLASH from the shared ACV env file if present.
+    if paths_env_name != "acv_paths.env":
+        for base in (data_dir, src_root):
+            acv_env = parse_env_file(base / "gamedata" / "acv_paths.env")
+            for shared_k in ("RPCS3_DIR", "PS3_DEV_FLASH"):
+                if acv_env.get(shared_k):
+                    env_map.setdefault(shared_k, acv_env[shared_k])
 
     rpcs3_dirs = find_rpcs3_dirs(search_roots)
     # Feed user-browsed --rpcs3 / --firmware parents into rpcs3_dirs so portable Windows
-    # RPCS3 folders auto-detect dev_flash/, Update 01.03, saves, and rpcs3.exe right beside them.
+    # RPCS3 folders auto-detect dev_flash/, game updates, saves, and rpcs3.exe right beside them.
     extra_user_rd: list[Path] = []
     if rpcs3_bin and not rpcs3_bin.startswith("flatpak:"):
         rp_p = Path(rpcs3_bin)
@@ -1952,9 +2164,6 @@ def scan_environment(
             rpcs3_dirs.insert(0, anc)
     rpcs3_exe = find_rpcs3_binary(rpcs3_dirs, explicit=rpcs3_bin)
 
-    # 1. Disc dump (PS3_VFS_ROOT)
-    # If the user explicitly browsed to a folder (--vfs-root), validate that folder directly
-    # so picking a wrong region (e.g. BLES01440) immediately reports the error clearly.
     # 1. Base disc folder (PS3_GAME/) OR decrypted PS3 ISO (.iso / .dec.iso)
     ps3_iso_mod = _load_ps3_iso_module(src_root)
     disc_candidates: list[Path] = []
@@ -1970,14 +2179,12 @@ def scan_environment(
             disc_candidates.append(Path(os.environ["PS3_VFS_ROOT"]))
         if env_map.get("PS3_VFS_ROOT"):
             disc_candidates.append(Path(env_map["PS3_VFS_ROOT"]))
-        for base in (data_dir, src_root):
+        for base in search_roots:
             disc_candidates.extend([base / "gamedata", base / "game", base])
         for rd in rpcs3_dirs:
-            disc_candidates.extend([
-                rd / "games" / "Armored Core V",
-                rd / "games" / EXPECTED_TITLE_ID,
-                rd / "dev_hdd0" / "disc" / EXPECTED_TITLE_ID,
-            ])
+            for dname in spec["disc_search_names"]:
+                disc_candidates.append(rd / "games" / dname)
+            disc_candidates.append(rd / "dev_hdd0" / "disc" / exp_tid)
             games_dir = rd / "games"
             if games_dir.is_dir():
                 try:
@@ -2015,7 +2222,7 @@ def scan_environment(
 
     found_disc = None
     disc_kind = "missing"
-    disc_msg = "Not found - select your BLUS30516 folder (PS3_GAME/) or decrypted .iso/.dec.iso"
+    disc_msg = f"Not found - select your {exp_tid} folder (PS3_GAME/) or decrypted .iso/.dec.iso"
     disc_ok = False
     for cand in disc_candidates:
         if not cand.exists():
@@ -2023,7 +2230,7 @@ def scan_environment(
                 disc_msg = f"Path does not exist: {cand}"
             continue
         actual = cand.parent if cand.name == "PS3_GAME" else cand
-        ok, tid, msg = validate_disc_dir(actual)
+        ok, tid, msg = validate_disc_dir(actual, title=title_key)
         if ok:
             found_disc = str(actual.resolve())
             disc_kind = "dir"
@@ -2033,15 +2240,15 @@ def scan_environment(
         elif vfs_root:
             disc_msg = msg
     if not disc_ok:
-        # Check up to 32 ISO candidates (<3 ms each; prefers filenames mentioning ACV/BLUS30516)
+        iso_kw = spec["iso_keywords"]
         iso_candidates.sort(
             key=lambda p: (
-                0 if any(k in p.name.lower() for k in ("blus30516", "armored", "acv")) else 1,
+                0 if any(k in p.name.lower() for k in iso_kw) else 1,
                 p.name.lower(),
             )
         )
         for cand in iso_candidates[:32]:
-            res = ps3_iso_mod.inspect_ps3_iso(cand, expected_title_id=EXPECTED_TITLE_ID)
+            res = ps3_iso_mod.inspect_ps3_iso(cand, expected_title_id=exp_tid)
             if res["ok"]:
                 found_disc = str(cand.resolve())
                 disc_kind = "iso"
@@ -2051,7 +2258,7 @@ def scan_environment(
             elif vfs_root:
                 disc_msg = res["message"]
 
-    # 2. v01.03 Update (decrypted EBOOT.elf, encrypted EBOOT.BIN, local .pkg, OR auto-download from Sony CDN)
+    # 2. Title Update (decrypted EBOOT.elf, encrypted EBOOT.BIN, local .pkg, OR auto-download from Sony CDN)
     eboot_cands: list[Path] = []
     explicit_pkg: Path | None = None
     if eboot_path:
@@ -2065,29 +2272,29 @@ def scan_environment(
                 ep / "EBOOT.BIN",
                 ep / "USRDIR" / "EBOOT.elf",
                 ep / "USRDIR" / "EBOOT.BIN",
-                ep / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
-                ep / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
+                ep / "game" / exp_tid / "USRDIR" / "EBOOT.BIN",
+                ep / "dev_hdd0" / "game" / exp_tid / "USRDIR" / "EBOOT.BIN",
             ])
         else:
             eboot_cands.append(ep)
     else:
-        for base in (data_dir, src_root):
+        for base in search_roots:
             eboot_cands.extend([
                 base / "work" / "game" / "EBOOT.elf",
-                base / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.elf",
-                base / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
+                base / "gamedata" / "dev_hdd0" / "game" / exp_tid / "USRDIR" / "EBOOT.elf",
+                base / "gamedata" / "dev_hdd0" / "game" / exp_tid / "USRDIR" / "EBOOT.BIN",
             ])
         for rd in rpcs3_dirs:
             eboot_cands.extend([
-                rd / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.elf",
-                rd / "dev_hdd0" / "game" / EXPECTED_TITLE_ID / "USRDIR" / "EBOOT.BIN",
+                rd / "dev_hdd0" / "game" / exp_tid / "USRDIR" / "EBOOT.elf",
+                rd / "dev_hdd0" / "game" / exp_tid / "USRDIR" / "EBOOT.BIN",
             ])
 
     found_eboot_elf = None
     found_eboot_bin = None
     found_pkg_path = None
     eboot_status = "missing"
-    eboot_msg = "Will download & install official BLUS30516 v01.03 update (13.3 MB) automatically"
+    eboot_msg = f"Will download & install official {exp_tid} v{upd_ver} update ({upd_sz_lbl}) automatically"
     exp_elf_sha = exp_inputs["eboot_elf"]["sha256"].lower()
     exp_bin_sha = exp_inputs["eboot_bin"]["sha256"].lower()
     saw_wrong_eboot = False
@@ -2095,10 +2302,10 @@ def scan_environment(
         if is_ps3_pkg_file(explicit_pkg):
             found_pkg_path = str(explicit_pkg.resolve())
             eboot_status = "pkg"
-            if explicit_pkg.stat().st_size == UPDATE_0103_PKG_SIZE and sha256_file(explicit_pkg) == UPDATE_0103_PKG_SHA256:
-                eboot_msg = "Official BLUS30516 v01.03 PKG verified (will extract & decrypt automatically)"
+            if explicit_pkg.stat().st_size == pkg_size and sha256_file(explicit_pkg) == pkg_sha256:
+                eboot_msg = f"Official {exp_tid} v{upd_ver} PKG verified (will extract & decrypt automatically)"
             else:
-                eboot_msg = f"Local PS3 PKG selected ({explicit_pkg.name}; will extract & verify v01.03)"
+                eboot_msg = f"Local PS3 PKG selected ({explicit_pkg.name}; will extract & verify v{upd_ver})"
         else:
             saw_wrong_eboot = True
             eboot_msg = f"Selected file is not a valid PS3 .pkg: {explicit_pkg.name}"
@@ -2110,7 +2317,7 @@ def scan_environment(
                 if cand.stat().st_size == exp_inputs["eboot_elf"]["size"] and sha256_file(cand) == exp_elf_sha:
                     found_eboot_elf = str(cand.resolve())
                     eboot_status = "decrypted"
-                    eboot_msg = "BLUS30516 v01.03 EBOOT.elf verified"
+                    eboot_msg = f"{exp_tid} v{upd_ver} EBOOT.elf verified"
                     break
                 saw_wrong_eboot = True
             elif is_sce_encrypted(cand):
@@ -2118,11 +2325,11 @@ def scan_environment(
                     found_eboot_bin = str(cand.resolve())
                     if not found_eboot_elf:
                         eboot_status = "encrypted"
-                        eboot_msg = "BLUS30516 v01.03 EBOOT.BIN verified (will auto-decrypt via RPCS3)"
+                        eboot_msg = f"{exp_tid} v{upd_ver} EBOOT.BIN verified (will auto-decrypt via RPCS3)"
                 else:
                     saw_wrong_eboot = True
         if not found_eboot_elf and not found_eboot_bin and eboot_path and saw_wrong_eboot:
-            eboot_msg = "Wrong EBOOT version or SHA-256 (needs BLUS30516 Update 01.03)"
+            eboot_msg = f"Wrong EBOOT version or SHA-256 (needs {exp_tid} Update {upd_ver})"
         if found_eboot_elf and not found_eboot_bin:
             for cand in eboot_cands:
                 if cand.is_file() and is_sce_encrypted(cand) and cand.stat().st_size == exp_inputs["eboot_bin"]["size"]:
@@ -2130,7 +2337,7 @@ def scan_environment(
                         found_eboot_bin = str(cand.resolve())
                         break
 
-    # Also detect v01.03 patch data directory (dev_hdd0/game/BLUS30516)
+    # Also detect title update patch data directory (dev_hdd0/game/<TITLE_ID>)
     patch_game_dir = None
     patch_cands: list[Path] = []
     for eb_found in (found_eboot_elf, found_eboot_bin):
@@ -2138,29 +2345,34 @@ def scan_environment(
             p = Path(eb_found)
             if p.parent.name == "USRDIR" and (p.parent / "bind" / "patch.bnd").is_file():
                 patch_cands.append(p.parent.parent)
-    for base in (data_dir, src_root):
-        patch_cands.append(base / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID)
+    for base in search_roots:
+        patch_cands.append(base / "gamedata" / "dev_hdd0" / "game" / exp_tid)
     for rd in rpcs3_dirs:
-        patch_cands.append(rd / "dev_hdd0" / "game" / EXPECTED_TITLE_ID)
+        patch_cands.append(rd / "dev_hdd0" / "game" / exp_tid)
     for cand in patch_cands:
-        if (cand / "USRDIR" / "bind" / "patch.bnd").is_file():
-            patch_game_dir = str(cand.resolve())
-            break
+        if not (cand / "USRDIR" / "bind" / "patch.bnd").is_file():
+            continue
+        # Guard against modded/wrong-version RPCS3 patch directories (e.g. ACVD Unbound EBOOT.BIN)
+        cand_eb = cand / "USRDIR" / "EBOOT.BIN"
+        if cand_eb.is_file() and is_sce_encrypted(cand_eb):
+            if cand_eb.stat().st_size != exp_inputs["eboot_bin"]["size"] or sha256_file(cand_eb) != exp_bin_sha:
+                continue
+        patch_game_dir = str(cand.resolve())
+        break
 
-    # Auto-download official BLUS30516 Update 01.03 PKG from Sony CDN if missing (unless user
-    # explicitly picked a wrong/invalid file). Even if EBOOT.elf is already decrypted but patch
-    # data (patch.bnd) is missing, we will auto-download the PKG to install patch data while
-    # preserving their decrypted EBOOT.elf.
+    # Auto-download official Update PKG from Sony CDN if missing (unless user explicitly picked
+    # a wrong/invalid file). Even if EBOOT.elf is already decrypted but patch.bnd is missing,
+    # we auto-download the PKG to install clean retail patch data while keeping EBOOT.elf.
     if eboot_status == "missing" and not (eboot_path and saw_wrong_eboot):
         eboot_status = "auto_download"
-        eboot_msg = "Will download & install official BLUS30516 v01.03 update (13.3 MB) automatically"
+        eboot_msg = f"Will download & install official {exp_tid} v{upd_ver} update ({upd_sz_lbl}) automatically"
     elif eboot_status == "encrypted" and not patch_game_dir:
         eboot_status = "auto_download"
-        eboot_msg = "Patch data missing - will download & install official v01.03 update (13.3 MB)"
+        eboot_msg = f"Patch data missing - will download & install official v{upd_ver} update ({upd_sz_lbl})"
     elif eboot_status == "decrypted" and not patch_game_dir:
-        eboot_msg = "EBOOT.elf verified (will auto-download official v01.03 patch data, 13.3 MB)"
+        eboot_msg = f"EBOOT.elf verified (will auto-download official v{upd_ver} patch data, {upd_sz_lbl})"
 
-    # 3. PS3 Firmware modules (libsre & libspurs_jq — decrypted .prx or encrypted .sprx)
+    # 3. PS3 Firmware modules (libsre & libspurs_jq — shared across titles!)
     fw_dirs: list[Path] = []
     if firmware_dir:
         fp = Path(firmware_dir)
@@ -2172,7 +2384,7 @@ def scan_environment(
         if env_map.get("PS3_DEV_FLASH"):
             df = Path(env_map["PS3_DEV_FLASH"])
             fw_dirs.extend([df / "sys" / "external", df])
-        for base in (data_dir, src_root):
+        for base in search_roots:
             fw_dirs.extend([base / "work" / "firmware", base / "gamedata" / "dev_flash" / "sys" / "external"])
         for rd in rpcs3_dirs:
             fw_dirs.append(rd / "dev_flash" / "sys" / "external")
@@ -2228,16 +2440,23 @@ def scan_environment(
             else "Not found - install PS3 firmware in RPCS3 or browse to dev_flash/"
         )
 
-    # 4. Optional DLC .rap and RPCS3 saves (scan ALL dev_hdd0/home/* user IDs, not just 00000001)
+    # 4. Optional DLC (.rap + DLC game overlay dir) and RPCS3 saves (scan ALL dev_hdd0/home/* user IDs)
     dlc_rap = None
+    dlc_game_dir = None
     rpcs3_save = None
     rpcs3_saves: list[dict[str, str]] = []
     seen_rpcs3_saves: set[str] = set()
     rap_cands: list[Path] = [
-        data_dir / "gamedata" / "exdata" / DLC_RAP_NAME,
-        src_root / "gamedata" / "exdata" / DLC_RAP_NAME,
+        title_dir / "gamedata" / "exdata" / dlc_rap_name,
+        data_dir / "gamedata" / "exdata" / dlc_rap_name,
+        src_root / "gamedata" / "exdata" / dlc_rap_name,
     ]
+    dlc_dir_cands: list[Path] = []
+    if dlc_game_dir_name:
+        dlc_dir_cands.append(title_dir / "gamedata" / "dev_hdd0" / "game" / dlc_game_dir_name)
     for rd in rpcs3_dirs:
+        if dlc_game_dir_name:
+            dlc_dir_cands.append(rd / "dev_hdd0" / "game" / dlc_game_dir_name)
         home_dir = rd / "dev_hdd0" / "home"
         if not home_dir.is_dir():
             continue
@@ -2249,8 +2468,8 @@ def scan_environment(
         except OSError:
             user_dirs = []
         for udir in user_dirs:
-            rap_cands.append(udir / "exdata" / DLC_RAP_NAME)
-            sv = udir / "savedata" / SAVE_DIR_NAME
+            rap_cands.append(udir / "exdata" / dlc_rap_name)
+            sv = udir / "savedata" / save_dir_name
             if (sv / "GPROG.DAT").is_file():
                 resolved_sv = str(sv.resolve())
                 if resolved_sv not in seen_rpcs3_saves:
@@ -2262,8 +2481,12 @@ def scan_environment(
         if c.is_file() and c.stat().st_size == 16:
             dlc_rap = str(c.resolve())
             break
+    for dc in dlc_dir_cands:
+        if (dc / "USRDIR").is_dir():
+            dlc_game_dir = str(dc.resolve())
+            break
 
-    # 5. Compiler (local clang+lld OR auto-downloaded portable LLVM)
+    # 5. Compiler (local clang+lld OR shared portable LLVM in <data_dir>/tools/llvm)
     comp = find_compiler(data_dir, explicit_clang=clang_path)
     tools_mf = load_toolchain_manifest(src_root)
     llvm_entry = tools_mf.get(current_llvm_tool_key()) or {}
@@ -2287,9 +2510,9 @@ def scan_environment(
         )
 
     # 6. Existing compiled game module status
-    mod_name = "overedv_game.dll" if os.name == "nt" else "overedv_game.so"
-    mod_path = data_dir / mod_name
-    manifest_path = data_dir / "build_manifest.json"
+    mod_name = f"{spec['module_stem']}.dll" if os.name == "nt" else f"{spec['module_stem']}.so"
+    mod_path = title_dir / mod_name
+    manifest_path = title_dir / "build_manifest.json"
     already_built = False
     if mod_path.is_file() and manifest_path.is_file():
         try:
@@ -2298,6 +2521,7 @@ def scan_environment(
                 mf.get("abi") == OVEREDV_SPLIT_ABI
                 and mf.get("version") == OVEREDV_MANIFEST_VERSION
                 and mf.get("spu_schema") == OVEREDV_SPU_SCHEMA
+                and mf.get("title_id", exp_tid) == exp_tid
             ):
                 already_built = True
         except Exception:
@@ -2314,7 +2538,7 @@ def scan_environment(
         and comp_ok
     )
 
-    disk_ok, disk_free, disk_req, disk_msg = check_disk_space_preflight(data_dir, {
+    disk_ok, disk_free, disk_req, disk_msg = check_disk_space_preflight(title_dir, {
         "disc": {"ok": disc_ok, "kind": disc_kind, "path": found_disc},
         "eboot": {"status": eboot_status},
         "compiler": {"status": comp_status},
@@ -2322,7 +2546,10 @@ def scan_environment(
     })
 
     return {
+        "title": title_key,
+        "title_id": exp_tid,
         "data_dir": str(data_dir),
+        "title_dir": str(title_dir),
         "disc": {"ok": disc_ok, "kind": disc_kind, "path": found_disc, "message": disc_msg},
         "eboot": {
             "ok": eboot_ok,
@@ -2370,6 +2597,7 @@ def scan_environment(
         },
         "extras": {
             "dlc_rap": dlc_rap,
+            "dlc_game_dir": dlc_game_dir,
             "rpcs3_save": rpcs3_save,
             "rpcs3_saves": rpcs3_saves,
         },
@@ -2713,11 +2941,15 @@ def compile_freestanding_game_module(
     em: Emitter,
     step_index: int,
     total_steps: int,
+    title: str = "acv",
 ) -> Path:
-    """Compile all lifted PPU, SPU, PRX, and hook sources into freestanding
-    overedv_game.so (Linux) or overedv_game.dll (Windows) with per-object resume."""
+    """Compile all lifted PPU, SPU, PRX, and hook sources into the freestanding
+    game module (overedv_game / overedvd_game .so|.dll) with per-object resume."""
+    spec = get_title_spec(title)
+    title_key = spec["key"]
+    title_dir = title_work_root(data_dir, title_key)
     is_win = os.name == "nt"
-    work = data_dir / "work"
+    work = title_dir / "work"
     obj_dir = work / "obj_split"
     obj_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2831,13 +3063,14 @@ def compile_freestanding_game_module(
     jm_src = _strip_constructor(spu_dir / "jobmods_register.c", obj_dir / "jobmods_register_split.c")
     tasks.append(("jobmods_register", jm_src, [*c_flags, "-DPS3_GAME_MODULE", f"-I{ps3recomp_dir / 'runtime' / 'spu'}"]))
 
-    # 5. Native ACV SPU & EdgeGeometry SIMD hooks
+    # 5. Native title-specific SPU, EdgeGeometry SIMD, and optional PPU hooks
     spu_hook_flags = [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"]
     if use_fma:
         spu_hook_flags.extend(["-mfma", "-mprefer-vector-width=128"] if not is_win else ["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
-    tasks.append(("acv_spu_hooks", src_root / "port" / "acv_spu_hooks.c", spu_hook_flags))
-    tasks.append(("acv_edge_hooks", src_root / "port" / "acv_edge_hooks.c", list(spu_hook_flags)))
-    tasks.append(("acv_ppu_hooks", src_root / "port" / "acv_ppu_hooks.c", [*c_flags, "-O3" if not is_win else "/clang:-O3"]))
+    tasks.append(("acv_spu_hooks", src_root / spec["spu_hooks_src"], spu_hook_flags))
+    tasks.append(("acv_edge_hooks", src_root / spec["edge_hooks_src"], list(spu_hook_flags)))
+    if spec.get("ppu_hooks_src"):
+        tasks.append(("acv_ppu_hooks", src_root / spec["ppu_hooks_src"], [*c_flags, "-O3" if not is_win else "/clang:-O3"]))
 
     # 6. Freestanding module glue (game_module.c, game_libc.c, acv_game_module.cpp)
     tasks.append((
@@ -2886,7 +3119,7 @@ def compile_freestanding_game_module(
     err_box: list[str] = []
     oom_retry_items: list[tuple[str, Path, list[str]]] = []
 
-    toolkit_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, clang_bin)
+    toolkit_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, clang_bin, title=title_key)
     comp_env = compiler_subprocess_env(clang_bin, lld_bin, tmp_dir=work / "tmp")
     is_clang_cl_name = Path(clang_bin).name.lower().startswith("clang-cl")
     win_cl_prefix = (
@@ -2924,7 +3157,7 @@ def compile_freestanding_game_module(
         stamp = obj_dir / f"{name}.stamp"
         src_size = src.stat().st_size
         key_h = hashlib.sha256()
-        key_h.update(f"{toolkit_fp}\0{clang_bin}\0{OVEREDV_SPLIT_ABI}\0".encode())
+        key_h.update(f"{title_key}\0{toolkit_fp}\0{clang_bin}\0{OVEREDV_SPLIT_ABI}\0".encode())
         # Normalize mount-specific prefixes (e.g. AppImage /tmp/.mount_OveredXXXXXX)
         # so cached .o files stay reusable across AppImage launches and updates.
         ps3_s = str(ps3recomp_dir)
@@ -3019,16 +3252,17 @@ def compile_freestanding_game_module(
             )
 
     # Link freestanding shared module
+    mod_stem = spec["module_stem"]
     em.emit(
         "step",
         index=step_index + 1,
         total=total_steps,
         name="Linking Game Module",
-        detail="Linking freestanding overedv_game shared library...",
+        detail=f"Linking freestanding {mod_stem} shared library...",
     )
-    mod_name = "overedv_game.dll" if is_win else "overedv_game.so"
-    out_mod = data_dir / mod_name
-    tmp_mod = data_dir / f"{mod_name}.tmp.{os.getpid()}"
+    mod_name = f"{mod_stem}.dll" if is_win else f"{mod_stem}.so"
+    out_mod = title_dir / mod_name
+    tmp_mod = title_dir / f"{mod_name}.tmp.{os.getpid()}"
     rsp = obj_dir / f"link_objects.{os.getpid()}.rsp"
     obj_paths.sort(key=lambda p: p.name)
     rsp.write_text("\n".join(f'"{p}"' for p in obj_paths) + "\n", encoding="utf-8")
@@ -3042,10 +3276,10 @@ def compile_freestanding_game_module(
             if not k32_def.is_file():
                 raise RuntimeError(f"Missing Windows import definition: {k32_def}")
             k32_lib = obj_dir / f"kernel32_min.{os.getpid()}.lib"
-            implib_tmp = obj_dir / f"overedv_game.{os.getpid()}.lib"
+            implib_tmp = obj_dir / f"{mod_stem}.{os.getpid()}.lib"
             _run_logged(
                 [lld_bin, "/lib", "/machine:x64", f"/def:{k32_def}", f"/out:{k32_lib}"],
-                data_dir, em, label="Generating minimal kernel32 import library...", env=comp_env,
+                title_dir, em, label="Generating minimal kernel32 import library...", env=comp_env,
             )
             link_cmd = [
                 lld_bin, "/dll", "/nodefaultlib", "/noentry", "/opt:ref",
@@ -3070,13 +3304,13 @@ def compile_freestanding_game_module(
             ]
             link_cmd_1t = [a if not a.startswith("-Wl,--threads=") else "-Wl,--threads=1" for a in link_cmd]
         try:
-            _run_logged(link_cmd, data_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...", env=comp_env)
+            _run_logged(link_cmd, title_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...", env=comp_env)
         except RuntimeError as link_err:
             err_s = str(link_err)
             if link_threads > 1 and (_looks_like_oom(0, err_s) or "exit -9" in err_s or "exit 137" in err_s):
                 tmp_mod.unlink(missing_ok=True)
                 em.emit("log", line=f"Link hit memory limit ({err_s}); retrying single-threaded...")
-                _run_logged(link_cmd_1t, data_dir, em, label=f"Linking {mod_name} (1 thread)...", env=comp_env)
+                _run_logged(link_cmd_1t, title_dir, em, label=f"Linking {mod_name} (1 thread)...", env=comp_env)
             else:
                 raise
         _retry_replace(
@@ -3097,10 +3331,21 @@ def compile_freestanding_game_module(
 
 
 def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
+    title_key = get_title_spec(getattr(args, "title", "acv"))["key"]
+    spec = get_title_spec(title_key)
+    exp_tid = spec["title_id"]
+    upd_ver = spec["update_ver"]
+    display_name = spec["display_name"]
+    dlc_rap_name = spec["dlc_rap_name"]
+    dlc_game_dir_name = spec["dlc_game_dir"]
+    save_dir_name = spec["save_dir_name"]
+
     data_dir = Path(args.data_dir).resolve()
+    title_dir = title_work_root(data_dir, title_key)
     src_root = Path(args.src_root).resolve() if args.src_root else ROOT
     ps3recomp_dir = Path(args.ps3recomp).resolve() if args.ps3recomp else (src_root / "ps3recomp")
     data_dir.mkdir(parents=True, exist_ok=True)
+    title_dir.mkdir(parents=True, exist_ok=True)
 
     info = scan_environment(
         data_dir,
@@ -3110,13 +3355,14 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         firmware_dir=args.firmware,
         rpcs3_bin=args.rpcs3,
         clang_path=args.clang,
+        title=title_key,
     )
 
     if not info["disc"]["ok"]:
-        em.emit("error", message="Armored Core V (BLUS30516) disc folder not found", detail=info["disc"]["message"])
+        em.emit("error", message=f"{display_name} ({exp_tid}) disc folder not found", detail=info["disc"]["message"])
         return 1
     if not info["eboot"]["ok"]:
-        em.emit("error", message="BLUS30516 v01.03 EBOOT not found", detail=info["eboot"]["message"])
+        em.emit("error", message=f"{exp_tid} v{upd_ver} EBOOT not found", detail=info["eboot"]["message"])
         return 1
     if not info["firmware"]["ok"]:
         em.emit("error", message="PS3 firmware modules (libsre + libspurs_jq) not found", detail=info["firmware"]["message"])
@@ -3127,22 +3373,22 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     if not info["compiler"]["ok"]:
         em.emit("error", message="Compiler (clang + lld) not found", detail=info["compiler"]["message"])
         return 1
-    disk_ok, _disk_free, _disk_req, disk_msg = check_disk_space_preflight(data_dir, info)
+    disk_ok, _disk_free, _disk_req, disk_msg = check_disk_space_preflight(title_dir, info)
     if not disk_ok:
-        em.emit("error", message="Not enough free disk space to build OveredV", detail=disk_msg)
+        em.emit("error", message=f"Not enough free disk space to build {display_name}", detail=disk_msg)
         return 1
 
     total_steps = 7
-    work = data_dir / "work"
+    work = title_dir / "work"
     (work / "game").mkdir(parents=True, exist_ok=True)
     (work / "firmware").mkdir(parents=True, exist_ok=True)
-    (data_dir / "gamedata" / "dev_hdd0").mkdir(parents=True, exist_ok=True)
-    (data_dir / "gamedata" / "dev_hdd1").mkdir(parents=True, exist_ok=True)
-    (data_dir / "gamedata" / "savedata").mkdir(parents=True, exist_ok=True)
+    (title_dir / "gamedata" / "dev_hdd0").mkdir(parents=True, exist_ok=True)
+    (title_dir / "gamedata" / "dev_hdd1").mkdir(parents=True, exist_ok=True)
+    (title_dir / "gamedata" / "savedata").mkdir(parents=True, exist_ok=True)
 
-    # Step 0: Extract ISO (if .iso/.dec.iso), Download/Install Update 01.03 PKG (if needed), Decrypt & Stage inputs
+    # Step 0: Extract ISO (if .iso/.dec.iso), Download/Install Update PKG (if needed), Decrypt & Stage inputs
     em.emit("step", index=0, total=total_steps, name="Preparing Game Files",
-            detail="Preparing BLUS30516 game files, Update 01.03, and PS3 firmware...")
+            detail=f"Preparing {exp_tid} game files, Update {upd_ver}, and PS3 firmware...")
 
     vfs_root_final = info["disc"]["path"] or ""
     if info["disc"].get("kind") == "iso":
@@ -3171,8 +3417,8 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
 
         extracted_root = ps3_iso_mod.extract_ps3_game_from_iso(
             iso_src,
-            data_dir / "gamedata",
-            expected_title_id=EXPECTED_TITLE_ID,
+            title_dir / "gamedata",
+            expected_title_id=exp_tid,
             progress_cb=_iso_prog,
         )
         vfs_root_final = str(extracted_root.resolve())
@@ -3184,8 +3430,8 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         info["eboot"]["status"] == "decrypted" and not patch_dir_resolved
     ):
         local_pkg = Path(info["eboot"]["pkg_path"]) if info["eboot"].get("pkg_path") else None
-        pkg_eboot_bin, pkg_patch_dir = ensure_update_0103_pkg(
-            data_dir, src_root, ps3recomp_dir, em, local_pkg=local_pkg
+        pkg_eboot_bin, pkg_patch_dir = ensure_update_pkg(
+            data_dir, src_root, ps3recomp_dir, em, local_pkg=local_pkg, title=title_key
         )
         patch_dir_resolved = pkg_patch_dir
         if not info["eboot"]["elf_path"]:
@@ -3200,7 +3446,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         to_decrypt.append(Path(info["firmware"]["libspurs_jq_sprx"]))
 
     decrypted_map: dict[Path, Path] = {}
-    unlock_root = data_dir / "setup" / "unlock"
+    unlock_root = title_dir / "setup" / "unlock"
     try:
         if to_decrypt:
             decrypted_map = decrypt_with_rpcs3(
@@ -3252,7 +3498,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                     shutil.rmtree(p, ignore_errors=True)
 
     # Verify exact SHA-256 of EBOOT.elf and firmware PRXs before lifting or offset extraction
-    table = load_spu_table(src_root)
+    table = load_spu_table(src_root, title=title_key)
     exp_elf = table["inputs"]["eboot_elf"]
     got_sha = sha256_file(eboot_elf)
     if eboot_elf.stat().st_size != exp_elf["size"] or got_sha != exp_elf["sha256"].lower():
@@ -3260,7 +3506,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             f"Decrypted EBOOT.elf hash mismatch!\n"
             f"Expected: {exp_elf['sha256']} ({exp_elf['size']} bytes)\n"
             f"Got:      {got_sha} ({eboot_elf.stat().st_size} bytes)\n"
-            f"Make sure you are using US BLUS30516 Update 01.03."
+            f"Make sure you are using US {exp_tid} Update {upd_ver}."
         )
     # Validate decrypted PS3 firmware PRXs structurally (works across official PS3 4.8x - 4.92+
     # without locking players to one specific firmware build's SHA-256; exports & jq_pm are
@@ -3288,12 +3534,12 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         ref_note = "matches reference" if same_ref else "dynamic PRX verification"
         em.emit("log", line=f"Verified {fw_label} ({ver_note}{fw_path.stat().st_size} bytes, sha256={got_fw_sha[:12]}..., {ref_note}).")
 
-    # Stage v01.03 patch data (dev_hdd0/game/BLUS30516) if found in RPCS3 and not already in data_dir
-    patch_dst = data_dir / "gamedata" / "dev_hdd0" / "game" / EXPECTED_TITLE_ID
+    # Stage title update patch data (dev_hdd0/game/<TITLE_ID>) if found in RPCS3 and not already staged
+    patch_dst = title_dir / "gamedata" / "dev_hdd0" / "game" / exp_tid
     if patch_dir_resolved:
         patch_src = patch_dir_resolved
         if patch_src.resolve() != patch_dst.resolve() and not (patch_dst / "USRDIR" / "bind" / "patch.bnd").is_file():
-            em.emit("log", line=f"Staging v01.03 patch data from {patch_src}...")
+            em.emit("log", line=f"Staging v{upd_ver} patch data from {patch_src}...")
             patch_dst.parent.mkdir(parents=True, exist_ok=True)
             if os.name == "nt":
                 shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
@@ -3304,34 +3550,51 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                     try:
                         os.symlink(patch_src, patch_dst)
                     except OSError:
-                        # exFAT/FAT32/NTFS mounts disallow symlinks; copy ~13 MB patch cleanly.
+                        # exFAT/FAT32/NTFS mounts disallow symlinks; copy patch cleanly.
                         shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
                 else:
-                    # Incomplete pre-existing directory: populate cleanly in place
                     shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
+
+    # Stage optional DLC game directory (e.g. BLUS31194_DLC)
+    if dlc_game_dir_name and info["extras"].get("dlc_game_dir"):
+        dlc_src = Path(info["extras"]["dlc_game_dir"])
+        dlc_dst = title_dir / "gamedata" / "dev_hdd0" / "game" / dlc_game_dir_name
+        if dlc_src.resolve() != dlc_dst.resolve() and not (dlc_dst / "USRDIR").is_dir():
+            em.emit("log", line=f"Staging optional DLC data ({dlc_game_dir_name}) from {dlc_src}...")
+            dlc_dst.parent.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                shutil.copytree(dlc_src, dlc_dst, dirs_exist_ok=True)
+            else:
+                if dlc_dst.is_symlink():
+                    dlc_dst.unlink()
+                if not dlc_dst.exists():
+                    try:
+                        os.symlink(dlc_src, dlc_dst)
+                    except OSError:
+                        shutil.copytree(dlc_src, dlc_dst, dirs_exist_ok=True)
 
     # Stage optional DLC .rap
     if info["extras"]["dlc_rap"]:
-        rap_dst = data_dir / "gamedata" / "exdata" / DLC_RAP_NAME
+        rap_dst = title_dir / "gamedata" / "exdata" / dlc_rap_name
         stage_file(Path(info["extras"]["dlc_rap"]), rap_dst)
 
-    # Optionally import RPCS3 save (never overwrites existing OveredV save; if default
+    # Optionally import RPCS3 save (never overwrites existing save; if default
     # already has GPROG.DAT, imports into a new named Independent profile instead of no-oping!)
     rpcs3_save_chosen = getattr(args, "rpcs3_save_path", None) or info["extras"]["rpcs3_save"]
     if args.import_save and rpcs3_save_chosen:
         sv_src = Path(rpcs3_save_chosen)
-        if sv_src.is_dir() and (sv_src / SAVE_DIR_NAME / "GPROG.DAT").is_file():
-            sv_src = sv_src / SAVE_DIR_NAME
+        if sv_src.is_dir() and (sv_src / save_dir_name / "GPROG.DAT").is_file():
+            sv_src = sv_src / save_dir_name
         if (sv_src / "GPROG.DAT").is_file():
-            sv_dst_default = data_dir / "gamedata" / "savedata" / SAVE_DIR_NAME
+            sv_dst_default = title_dir / "gamedata" / "savedata" / save_dir_name
             if not (sv_dst_default / "GPROG.DAT").is_file():
-                dst_root = data_dir / "gamedata" / "savedata"
+                dst_root = title_dir / "gamedata" / "savedata"
                 label_dst = "default save"
             else:
                 uid_hint = sv_src.parent.parent.name if sv_src.parent.name == "savedata" else "import"
                 uid_clean = "".join(ch for ch in uid_hint if ch.isalnum() or ch in ("_", "-"))[:16] or "import"
                 prof_base = f"rpcs3_{uid_clean}"
-                profs_root = data_dir / "gamedata" / "profiles"
+                profs_root = title_dir / "gamedata" / "profiles"
                 dst_root = profs_root / prof_base
                 suffix = 2
                 while dst_root.exists():
@@ -3339,12 +3602,13 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                     suffix += 1
                 label_dst = f"profile '{dst_root.name}'"
             em.emit("log", line=f"Importing RPCS3 save from {sv_src} -> {label_dst}...")
-            shutil.copytree(sv_src, dst_root / SAVE_DIR_NAME, dirs_exist_ok=True)
-            for sib in sv_src.parent.iterdir():
-                if not sib.is_dir():
+            shutil.copytree(sv_src, dst_root / save_dir_name, dirs_exist_ok=True)
+            sib_prefixes = spec["save_sibling_prefixes"]
+            for sib in sorted(sv_src.parent.iterdir()):
+                if not sib.is_dir() or sib.name == save_dir_name:
                     continue
                 nm = sib.name.upper()
-                if nm.startswith("BLUS30516PAINT014") or nm.startswith("BLUS30516DESDOC"):
+                if any(nm.startswith(pref) for pref in sib_prefixes):
                     dst_sib = dst_root / sib.name
                     if not dst_sib.exists():
                         shutil.copytree(sib, dst_sib, dirs_exist_ok=True)
@@ -3354,8 +3618,8 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     # Step 1: Analyze & Lift PPU
     tools = ps3recomp_dir / "tools"
     jobs = recommended_jobs(args.jobs)
-    lift_ppu_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift_ppu")
-    lift_spu_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift_spu")
+    lift_ppu_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift_ppu", title=title_key)
+    lift_spu_fp = compute_toolkit_fingerprint(src_root, ps3recomp_dir, mode="lift_spu", title=title_key)
     prx_glue_script = src_root / "scripts" / "gen_prx_glue.py"
     prx_glue_sha = sha256_file(prx_glue_script)[:16] if prx_glue_script.is_file() else "none"
     loader_dir = work / "loader"
@@ -3366,9 +3630,9 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     em.emit("step", index=1, total=total_steps, name="Lifting PPU Code",
             detail="Analyzing ELF and lifting PowerPC functions to C++...")
     ppu_stamp = work / ".lift_ppu.stamp"
-    ppu_native_hooks = ("0x0016BE94=acv_hook_ppu_memcpy",)
+    ppu_native_hooks = tuple(spec["ppu_native_hooks"])
     ppu_hooks_tag = ",".join(ppu_native_hooks)
-    ppu_key = f"{got_sha}:{lift_ppu_fp}:hooks={ppu_hooks_tag}:chunk=150000"
+    ppu_key = f"{title_key}:{got_sha}:{lift_ppu_fp}:hooks={ppu_hooks_tag}:chunk=150000"
     if not (recomp_dir / "ppu_recomp.h").is_file() or not ppu_stamp.is_file() or ppu_stamp.read_text(encoding="utf-8", errors="ignore").strip() != ppu_key:
         for stale in recomp_dir.glob("*.cpp"):
             stale.unlink(missing_ok=True)
@@ -3376,23 +3640,24 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             stale.unlink(missing_ok=True)
         _run_logged(
             [sys.executable, "-B", str(tools / "ppu_loader.py"), str(eboot_elf), "-o", str(loader_dir)],
-            data_dir, em, label="Running ppu_loader.py...",
+            title_dir, em, label="Running ppu_loader.py...",
         )
         em.emit("progress", fraction=0.2, done=1, total=5, label="Analyzing functions...")
-        _run_logged(
-            [
-                sys.executable, "-B", str(tools / "ppu_lifter.py"),
-                str(eboot_elf),
-                "--functions", str(loader_dir / "EBOOT.functions.json"),
-                "--hle-stubs", str(loader_dir / "EBOOT.imports.json"),
-                "--shadow-stack",
-                "--native-hook", "0x0016BE94=acv_hook_ppu_memcpy",
-                "--chunk-lines", "150000",
-                "--output", str(recomp_dir),
-                "-j", str(jobs),
-            ],
-            data_dir, em, label="Running ppu_lifter.py...",
-        )
+        ppu_lift_cmd = [
+            sys.executable, "-B", str(tools / "ppu_lifter.py"),
+            str(eboot_elf),
+            "--functions", str(loader_dir / "EBOOT.functions.json"),
+            "--hle-stubs", str(loader_dir / "EBOOT.imports.json"),
+            "--shadow-stack",
+        ]
+        for nh in ppu_native_hooks:
+            ppu_lift_cmd.extend(["--native-hook", nh])
+        ppu_lift_cmd.extend([
+            "--chunk-lines", "150000",
+            "--output", str(recomp_dir),
+            "-j", str(jobs),
+        ])
+        _run_logged(ppu_lift_cmd, title_dir, em, label="Running ppu_lifter.py...")
         ppu_stamp.write_text(ppu_key, encoding="utf-8")
     else:
         em.emit("log", line="PPU lift cache up to date; skipping.")
@@ -3421,7 +3686,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             lifted_dir.mkdir(parents=True, exist_ok=True)
             _run_logged(
                 [sys.executable, "-B", str(tools / "lift_prx.py"), str(prx_p), "--base", base, "-o", str(mod_dir)],
-                data_dir, em, label=f"Extracting {mod}...",
+                title_dir, em, label=f"Extracting {mod}...",
             )
             validate_lifted_prx_exports(mod, mod_dir / f"{mod}_exports.json")
             toc = str(json.loads((mod_dir / f"{mod}_exports.json").read_text(encoding="utf-8"))["toc"])
@@ -3435,7 +3700,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                     "--output", str(mod_dir / "lifted"),
                     "--toc", toc,
                 ],
-                data_dir, em, label=f"Lifting {mod}...",
+                title_dir, em, label=f"Lifting {mod}...",
             )
             em.emit("progress", fraction=0.4 * (idx_m + 1), done=idx_m + 1, total=3, label=f"Lifted {mod}")
         libsre_img_sz = (work / "libsre" / "libsre_image.bin").stat().st_size
@@ -3449,7 +3714,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 f"libsre={work / 'libsre'}:0x{libsre_bridge:08X}",
                 f"libspurs_jq={work / 'libspurs_jq'}:0x{jq_bridge:08X}",
             ],
-            data_dir, em, label="Generating prx_glue.c...",
+            title_dir, em, label="Generating prx_glue.c...",
         )
         prx_stamp.write_text(prx_key, encoding="utf-8")
     else:
@@ -3468,7 +3733,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
 
     spu_stamp = work / ".lift_spu.stamp"
     flash_mp3_sha = sha256_file(flash_mp3_pic_dst) if flash_mp3_pic_dst.is_file() else "none"
-    spu_key = f"schema={OVEREDV_SPU_SCHEMA}:{got_sha}:{prx_key}:{lift_spu_fp}:{flash_mp3_sha}"
+    spu_key = f"{title_key}:schema={OVEREDV_SPU_SCHEMA}:{got_sha}:{prx_key}:{lift_spu_fp}:{flash_mp3_sha}"
     if (
         not (spu_lifted_dir / "spu_workloads.c").is_file()
         or not (spu_lifted_dir / "jobmods_register.c").is_file()
@@ -3477,10 +3742,11 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     ):
         _run_logged(
             [sys.executable, "-B", str(tools / "extract_spu_images.py"), str(eboot_elf), "-o", str(spu_raw_dir)],
-            data_dir, em, label="Extracting SPU images from EBOOT.elf...",
+            title_dir, em, label="Extracting SPU images from EBOOT.elf...",
         )
         em.emit("progress", fraction=0.2, done=1, total=5, label="Computing FMOD SPU return targets...")
-        spu3_elf = spu_raw_dir / "spu_0003_at_01AA1200.elf"
+        fmod_elf_name = spec["spu_fmod_elf"]
+        spu3_elf = spu_raw_dir / f"{fmod_elf_name}.elf"
         spu3_bytes = spu3_elf.read_bytes()
         spu3_exec_ranges: list[tuple[int, int]] = []
         if len(spu3_bytes) >= 52 and spu3_bytes[:4] == b"\x7fELF" and spu3_bytes[4] == 1 and spu3_bytes[5] == 2:
@@ -3519,67 +3785,59 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 "--out", str(spu_lifted_dir / "spu_workloads.c"),
                 "--register-fn", "acv_spu_register_all",
                 "--constructor",
-                "--title", "acv",
-                "--extra-funcs", f"spu_0003_at_01AA1200={spu3_addrs}",
+                "--title", spec["spu_workloads_title"],
+                "--extra-funcs", f"{fmod_elf_name}={spu3_addrs}",
                 "--relift",
             ],
-            data_dir, em, label="Lifting SPU workloads...",
+            title_dir, em, label="Lifting SPU workloads...",
         )
 
         em.emit("progress", fraction=0.55, done=3, total=5, label="Applying native inflate & dispatcher SPU hooks...")
+        inf_elf = spec["spu_inflate_elf"]
         _run_logged(
             [
                 sys.executable, "-B", str(tools / "spu_lifter.py"),
                 "--auto-functions",
-                str(spu_raw_dir / "spu_0000_at_01A06C00.elf"),
-                "--symbol-prefix", "spu_0000_at_01A06C00_",
-                "--native-hook", "0x8768=spu_hook_inflate_ls",
-                "-o", str(spu_lifted_dir / "spu_0000_at_01A06C00"),
+                str(spu_raw_dir / f"{inf_elf}.elf"),
+                "--symbol-prefix", f"{inf_elf}_",
+                "--native-hook", spec["spu_inflate_hook"],
+                "-o", str(spu_lifted_dir / inf_elf),
             ],
-            data_dir, em, label="Applying zlib inflate SPU hook...",
+            title_dir, em, label="Applying zlib inflate SPU hook...",
         )
+        disp_elf = spec["spu_disp_elf"]
+        disp_cmd = [
+            sys.executable, "-B", str(tools / "spu_lifter.py"),
+            "--auto-functions",
+            str(spu_raw_dir / f"{disp_elf}.elf"),
+            "--regions",
+            "--symbol-prefix", f"{disp_elf}_",
+        ]
+        for sw in spec["spu_disp_bi_switches"]:
+            disp_cmd.extend(["--bi-switch", sw])
+        for nh in spec["spu_disp_native_hooks"]:
+            disp_cmd.extend(["--native-hook", nh])
+        for nb in spec["spu_disp_native_blocks"]:
+            disp_cmd.extend(["--native-block", nb])
+        disp_cmd.extend(["-o", str(spu_lifted_dir / disp_elf)])
         _run_logged(
-            [
-                sys.executable, "-B", str(tools / "spu_lifter.py"),
-                "--auto-functions",
-                str(spu_raw_dir / "spu_0001_at_01A20380.elf"),
-                "--regions",
-                "--symbol-prefix", "spu_0001_at_01A20380_",
-                "--bi-switch", "0x5548=0x554C:43",
-                "--bi-switch", "0x9230=0x9234:16",
-                "--bi-switch", "0x11958=0x1195C:4",
-                "--bi-switch", "0x12500=0x12504:4",
-                "--native-hook", "0x6178=acv_hook_spu1_flush_rs0",
-                "--native-hook", "0x6680=acv_hook_spu1_flush_rs",
-                "--native-hook", "0x6E58=acv_hook_spu1_flush_fp",
-                "--native-hook", "0x7638=acv_hook_spu1_flush_rs3",
-                "--native-hook", "0x7928=acv_hook_spu1_flush_rs2",
-                "--native-hook", "0x8128=acv_hook_spu1_flush_tex",
-                "--native-hook", "0x8DA8=acv_hook_spu1_flush_vp_rt",
-                "--native-hook", "0x9D50=acv_hook_spu1_flush_vp",
-                "--native-hook", "0xA580=spu_hook_put_wait",
-                "--native-hook", "0xA6F0=acv_hook_get_wait",
-                "--native-hook", "0x12F90=acv_hook_jq_push",
-                "--native-hook", "0x131E0=acv_hook_jq_trysync",
-                "--native-block", "0x5420-0x5524=acv_hook_ring_fetch",
-                "--native-block", "0x56E8-0x56F8=acv_hook_ring_post",
-                "-o", str(spu_lifted_dir / "spu_0001_at_01A20380"),
-            ],
-            data_dir, em, label="Applying ACV graphics dispatcher SPU hooks...",
+            disp_cmd,
+            title_dir, em, label=f"Applying {title_key.upper()} graphics dispatcher SPU hooks...",
         )
+        fmod_cmd = [
+            sys.executable, "-B", str(tools / "spu_lifter.py"),
+            "--auto-functions",
+            str(spu3_elf),
+            "--regions",
+            "--symbol-prefix", f"{fmod_elf_name}_",
+            "--extra-funcs", spu3_addrs,
+        ]
+        for fb in spec["spu_fmod_blocks"]:
+            fmod_cmd.extend(["--native-block", fb])
+        fmod_cmd.extend(["-o", str(spu_lifted_dir / fmod_elf_name)])
         _run_logged(
-            [
-                sys.executable, "-B", str(tools / "spu_lifter.py"),
-                "--auto-functions",
-                str(spu_raw_dir / "spu_0003_at_01AA1200.elf"),
-                "--regions",
-                "--symbol-prefix", "spu_0003_at_01AA1200_",
-                "--extra-funcs", spu3_addrs,
-                "--native-block", "0x5160-0x51E8=acv_hook_fmod_mix8",
-                "--native-block", "0xF97C-0xF994=acv_hook_fmod_throttle",
-                "-o", str(spu_lifted_dir / "spu_0003_at_01AA1200"),
-            ],
-            data_dir, em, label="Optimizing FMOD SPU mixer with region gotos & native hooks...",
+            fmod_cmd,
+            title_dir, em, label="Optimizing FMOD SPU mixer with region gotos & native hooks...",
         )
 
         # Extract jq_pm.bin dynamically from relocated libspurs_jq_image.bin (works across PS3 4.8x-4.92+)
@@ -3590,7 +3848,11 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         if not jq_pm_exact:
             # Avoid injecting 4.88-specific extra_funcs if a different PS3 firmware modified jq_pm code
             jq_meta_out["extra_funcs"] = ""
-        jobs_manifest: dict[str, object] = {"jq_pm": jq_meta_out}
+        jobs_manifest: dict[str, object] = {
+            "jq_pm": jq_meta_out,
+            "_jq_overlays": table.get("overlays", []),
+            "_jc_jobs": table.get("jc_jobs", []),
+        }
 
         # Extract lifted MP3 SPU decoder overlay (fmod_msmp3) from PS3 firmware flashMP3.pic
         # so FMOD music & SFX decode natively on SPU instead of hitting the slow interpreter.
@@ -3631,14 +3893,14 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 "--ps3recomp", str(ps3recomp_dir),
                 "--eboot", str(eboot_elf),
             ],
-            data_dir, em, label="Running build_spu_jobs.py...",
+            title_dir, em, label="Running build_spu_jobs.py...",
         )
         spu_stamp.write_text(spu_key, encoding="utf-8")
     else:
         em.emit("log", line="SPU lift cache up to date; skipping.")
     em.emit("progress", fraction=1.0, done=1, total=1, label="SPU lift complete")
 
-    # Ensure local or portable LLVM compiler is present (auto-downloads once if needed)
+    # Ensure local or shared portable LLVM compiler is present (<data_dir>/tools/llvm)
     comp = find_compiler(data_dir, explicit_clang=args.clang)
     if not comp["clang"] or not comp["lld"]:
         em.emit("step", index=4, total=total_steps, name="Compiling Game Module",
@@ -3656,6 +3918,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         em,
         step_index=4,
         total_steps=total_steps,
+        title=title_key,
     )
 
     # Step 6: Save manifest & local paths config
@@ -3672,29 +3935,33 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         env_kv["PS3_DEV_FLASH"] = info["firmware"]["dev_flash"]
     if info["rpcs3"]["dirs"]:
         env_kv["RPCS3_DIR"] = info["rpcs3"]["dirs"][0]
-    write_env_file(data_dir / "gamedata" / "acv_paths.env", env_kv)
+    write_env_file(title_dir / "gamedata" / spec["paths_env_name"], env_kv)
 
     manifest = {
         "version": OVEREDV_MANIFEST_VERSION,
         "abi": OVEREDV_SPLIT_ABI,
         "spu_schema": OVEREDV_SPU_SCHEMA,
-        "title_id": EXPECTED_TITLE_ID,
+        "title": title_key,
+        "title_id": exp_tid,
         "game_module": str(game_mod),
         "game_module_sha256": sha256_file(game_mod),
         "eboot_elf": str(eboot_elf),
         "vfs_root": vfs_root_final,
         "built_at": int(time.time()),
     }
-    mf_path = data_dir / "build_manifest.json"
+    mf_path = title_dir / "build_manifest.json"
     mf_tmp = mf_path.with_suffix(".json.tmp")
     mf_tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     _retry_replace(mf_tmp, mf_path)
 
-    em.emit("progress", fraction=1.0, done=1, total=1, label="OveredV is ready to play!")
+    em.emit("progress", fraction=1.0, done=1, total=1, label=f"{display_name} is ready to play!")
     em.emit(
         "done",
+        title=title_key,
+        title_id=exp_tid,
         game_module=str(game_mod),
         data_dir=str(data_dir),
+        title_dir=str(title_dir),
         eboot_elf=str(eboot_elf),
         vfs_root=vfs_root_final,
     )
@@ -3713,31 +3980,35 @@ def default_data_dir() -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="OveredV automated setup & freestanding builder")
+    ap.add_argument("--title", default="acv", choices=sorted(TITLE_SPECS.keys()),
+                    help="target title to scan or build (acv = BLUS30516, acvd = BLUS31194)")
     ap.add_argument("--scan", action="store_true", help="auto-detect inputs and print status")
-    ap.add_argument("--build", action="store_true", help="decrypt (if needed), lift, and compile overedv_game")
+    ap.add_argument("--build", action="store_true", help="decrypt (if needed), lift, and compile the title game module")
     ap.add_argument("--compile-only", action="store_true",
-                    help="compile freestanding overedv_game from existing work/ lift in --data-dir")
+                    help="compile freestanding game module from existing work/ lift in --data-dir")
     ap.add_argument("--ensure-compiler", action="store_true",
                     help="download and verify portable LLVM if no local clang/lld is available")
     ap.add_argument("--json", action="store_true", help="emit structured JSON-lines progress for GUI")
     ap.add_argument("--data-dir", default=str(default_data_dir()), help="persistent OveredV data directory")
     ap.add_argument("--src-root", default=str(ROOT), help="OveredV source/scripts root")
     ap.add_argument("--ps3recomp", default=None, help="path to ps3recomp SDK headers & tools")
-    ap.add_argument("--vfs-root", default=None, help="explicit path to BLUS30516 disc dump (parent of PS3_GAME)")
-    ap.add_argument("--eboot", default=None, help="explicit path to v01.03 EBOOT.BIN or EBOOT.elf")
+    ap.add_argument("--vfs-root", default=None, help="explicit path to disc dump (parent of PS3_GAME) or decrypted ISO")
+    ap.add_argument("--eboot", default=None, help="explicit path to update EBOOT.BIN, EBOOT.elf, or .pkg")
     ap.add_argument("--firmware", default=None, help="explicit path to PS3 dev_flash or folder with libsre/libspurs_jq")
     ap.add_argument("--rpcs3", default=None, help="explicit path to RPCS3 executable or AppImage")
     ap.add_argument("--clang", default=None, help="explicit path to clang / clang-cl")
     ap.add_argument("--jobs", type=int, default=0, help="parallel compile jobs (0 = auto RAM-aware)")
-    ap.add_argument("--import-save", action="store_true", help="import RPCS3 ACV save if present")
-    ap.add_argument("--rpcs3-save-path", default=None, help="explicit RPCS3 savedata/BLUS30516GAMEDAT0C8 path to import")
+    ap.add_argument("--import-save", action="store_true", help="import RPCS3 save if present")
+    ap.add_argument("--rpcs3-save-path", default=None, help="explicit RPCS3 savedata directory path to import")
     args = ap.parse_args(argv)
 
+    title_key = get_title_spec(args.title)["key"]
     data_dir = Path(args.data_dir).resolve()
+    title_dir = title_work_root(data_dir, title_key)
     src_root = Path(args.src_root).resolve()
     ps3recomp_dir = Path(args.ps3recomp).resolve() if args.ps3recomp else (src_root / "ps3recomp")
     write_log = bool(args.build or args.compile_only or args.ensure_compiler)
-    log_path = (data_dir / "setup" / "build.log") if write_log else None
+    log_path = (title_dir / "setup" / "build.log") if write_log else None
     em = Emitter(json_mode=args.json, log_path=log_path)
 
     try:
@@ -3753,8 +4024,9 @@ def main(argv: list[str] | None = None) -> int:
                 mod = compile_freestanding_game_module(
                     data_dir, src_root, ps3recomp_dir, comp["clang"], comp["lld"],
                     recommended_jobs(args.jobs), em, step_index=0, total_steps=2,
+                    title=title_key,
                 )
-            em.emit("done", game_module=str(mod), data_dir=str(data_dir))
+            em.emit("done", title=title_key, game_module=str(mod), data_dir=str(data_dir), title_dir=str(title_dir))
             return 0
 
         if args.build:
@@ -3769,6 +4041,7 @@ def main(argv: list[str] | None = None) -> int:
             firmware_dir=args.firmware,
             rpcs3_bin=args.rpcs3,
             clang_path=args.clang,
+            title=title_key,
         )
         if args.json:
             sys.stdout.write(json.dumps({"type": "scan", **info}, ensure_ascii=True) + "\n")

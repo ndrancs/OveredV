@@ -47,14 +47,27 @@ static void test_setup_app_json_state_machine()
     app.import_save = true;
 
     const auto argv = app.base_builder_argv("--build");
-    bool saw_build = false, saw_vfs = false, saw_fw = false, saw_import = false;
+    bool saw_build = false, saw_vfs = false, saw_fw = false, saw_import = false, saw_title_acv = false;
     for (size_t i = 0; i < argv.size(); ++i) {
         if (argv[i] == "--build") saw_build = true;
+        if (argv[i] == "--title" && i + 1 < argv.size() && argv[i + 1] == "acv") saw_title_acv = true;
         if (argv[i] == "--vfs-root" && i + 1 < argv.size() && argv[i + 1] == "/tmp/disc") saw_vfs = true;
         if (argv[i] == "--firmware" && i + 1 < argv.size() && argv[i + 1] == "/tmp/dev_flash") saw_fw = true;
         if (argv[i] == "--import-save") saw_import = true;
     }
-    assert(saw_build && saw_vfs && saw_fw && saw_import);
+    assert(saw_build && saw_title_acv && saw_vfs && saw_fw && saw_import);
+
+    /* Switching title to ACVD resets title-specific overrides & passes --title acvd */
+    app.set_title(overed::TitleId::Acvd);
+    assert(app.override_disc.empty() && app.override_eboot.empty());
+    assert(app.override_fw == "/tmp/dev_flash"); /* shared PS3 firmware preserved */
+    const auto argv_vd = app.base_builder_argv("--scan");
+    bool saw_title_acvd = false;
+    for (size_t i = 0; i + 1 < argv_vd.size(); ++i) {
+        if (argv_vd[i] == "--title" && argv_vd[i + 1] == "acvd") saw_title_acvd = true;
+    }
+    assert(saw_title_acvd);
+    app.set_title(overed::TitleId::Acv);
 
     /* 1. Scan event populates ScanState cleanly */
     app.handle_json_line(

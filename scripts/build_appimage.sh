@@ -162,6 +162,7 @@ mkdir -p \
     "$APPDIR/usr/lib" \
     "$APPDIR/usr/share/overedv/scripts" \
     "$APPDIR/usr/share/overedv/port" \
+    "$APPDIR/usr/share/overedv/port/titles/acvd" \
     "$APPDIR/usr/share/overedv/ps3recomp"
 printf 'OveredV AppDir staging marker\n' > "$APPDIR/.overedv-appdir-marker"
 
@@ -170,7 +171,7 @@ install -m 0755 "$HOST_BIN" "$APPDIR/usr/bin/OveredV"
 install -m 0755 "$SETUP_BIN" "$APPDIR/usr/bin/overedv-setup"
 
 # Stage clean-room Python scripts & manifests
-for f in overedv_builder.py ps3_iso.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json toolchain.json; do
+for f in overedv_builder.py ps3_iso.py acv_setup.py build_spu_jobs.py gen_prx_glue.py rap2rifkey.py spu_table.json acvd_spu_table.json toolchain.json; do
     install -m 0644 "$DIR/scripts/$f" "$APPDIR/usr/share/overedv/scripts/$f"
 done
 
@@ -213,6 +214,9 @@ fi
 # Stage clean-room freestanding game-module glue & PPU/SPU/Edge hooks
 for f in acv_game_calls.h acv_game_module.cpp acv_spu_hooks.c acv_edge_hooks.c acv_ppu_hooks.c; do
     install -m 0644 "$DIR/port/$f" "$APPDIR/usr/share/overedv/port/$f"
+done
+for f in acvd_spu_hooks.c acvd_edge_hooks.c; do
+    install -m 0644 "$DIR/port/titles/acvd/$f" "$APPDIR/usr/share/overedv/port/titles/acvd/$f"
 done
 
 # Stage clean-room ps3recomp lifters, freestanding headers, and module runtime C sources
