@@ -1165,9 +1165,20 @@ class TestOveredvBuilder(unittest.TestCase):
             # Shared firmware placed under root ACV <data_dir>/work/firmware must be auto-found by ACVD scan
             fw_dir = data_dir / "work" / "firmware"
             fw_dir.mkdir(parents=True)
-            prx_hdr = b"\x7fELF\x02\x02\x01\x66" + b"\x00" * 8 + struct.pack(">HH", 0xFFA4, 21) + b"\x00" * 44
-            (fw_dir / "libsre.prx").write_bytes(prx_hdr)
-            (fw_dir / "libspurs_jq.prx").write_bytes(prx_hdr)
+            def _make_valid_prx(tag: bytes) -> bytes:
+                buf = bytearray(16384)
+                buf[:4] = b"\x7fELF"
+                buf[4] = 2  # ELFCLASS64
+                buf[5] = 2  # ELFDATA2MSB
+                struct.pack_into(">HH", buf, 16, 0xFFA4, 0x0015)  # ET_SCE_PRX, EM_PPC64
+                struct.pack_into(">Q", buf, 0x20, 0x40)           # e_phoff
+                struct.pack_into(">HH", buf, 0x36, 0x38, 2)       # e_phentsize, e_phnum
+                struct.pack_into(">IIQQQQQQ", buf, 0x40, 1, 5, 0x100, 0, 0x200, 0x2000, 0x2200, 0x1000)
+                struct.pack_into(">IIQQQQQQ", buf, 0x40 + 0x38, 0x700000A4, 0, 0x2100, 0, 0, 24 * 4, 0, 4)
+                buf[0x200:0x200 + len(tag)] = tag
+                return bytes(buf)
+            (fw_dir / "libsre.prx").write_bytes(_make_valid_prx(b"SHARED_LIBSRE"))
+            (fw_dir / "libspurs_jq.prx").write_bytes(_make_valid_prx(b"SHARED_JQ"))
 
             # Build manifest in <data_dir>/acvd/ must mark ACVD built without affecting ACV
             acvd_dir.mkdir(parents=True, exist_ok=True)
@@ -1191,6 +1202,7 @@ class TestOveredvBuilder(unittest.TestCase):
             self.assertTrue(vd_info["disc"]["ok"])
             self.assertTrue(vd_info["firmware"]["ok"])
             self.assertEqual(vd_info["firmware"]["status"], "decrypted")
+            self.assertEqual(Path(vd_info["firmware"]["libsre_prx"]).parent, fw_dir.resolve())
             self.assertTrue(vd_info["already_built"])
             self.assertTrue(str(vd_info["game_module"]).endswith(mod_name))
             self.assertEqual(vd_info["eboot"]["status"], "auto_download")
