@@ -844,6 +844,113 @@ bool restore_clobbered_settings_preserve_voice(
     return true;
 }
 
+namespace {
+
+constexpr size_t kBulletParamSize  = 0x9Cu;
+constexpr size_t kExplodeParamSize = 0x24u;
+
+inline uint32_t read_be32_buf(const uint8_t* p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline float read_be_f32_buf(const uint8_t* p)
+{
+    const uint32_t bits = read_be32_buf(p);
+    float val = 0.0f;
+    std::memcpy(&val, &bits, sizeof(val));
+    return val;
+}
+
+} // namespace
+
+bool is_all_zero_bytes(const uint8_t* buf, size_t len)
+{
+    if (!buf || len == 0u) return true;
+    for (size_t i = 0; i < len; ++i) {
+        if (buf[i] != 0u) return false;
+    }
+    return true;
+}
+
+uint32_t weapon_param_offset_for_category(uint8_t category)
+{
+    switch (category) {
+    case 10u: /* ArmUnit (PTSPRM_ARMUNIT_ST: PTSPRM_WEAPON_ST at +0x134) */
+    case 11u: /* Back / Overed Weapon (PTSPRM_BACK_ST: PTSPRM_WEAPON_ST at +0x134) */
+        return 0x134u;
+    case 12u: /* Shoulder Unit (PTSPRM_SHOULDER_ST: PTSPRM_WEAPON_ST at +0x15C) */
+        return 0x15Cu;
+    default:
+        return 0u;
+    }
+}
+
+bool backfill_missing_weapon_params(uint8_t* dst_bp,
+                                    uint8_t* dst_exp,
+                                    const uint8_t* src_bp,
+                                    const uint8_t* src_exp)
+{
+    bool changed = false;
+    if (dst_bp && src_bp && is_all_zero_bytes(dst_bp, kBulletParamSize)) {
+        std::memcpy(dst_bp, src_bp, kBulletParamSize);
+        changed = true;
+    }
+    if (dst_exp && src_exp && is_all_zero_bytes(dst_exp, kExplodeParamSize)) {
+        std::memcpy(dst_exp, src_exp, kExplodeParamSize);
+        changed = true;
+    }
+    return changed;
+}
+
+bool heal_poisoned_blade_bullet_param(uint8_t bp[0x9C],
+                                      const uint8_t base_bp[0x9C])
+{
+    if (!bp || !base_bp) return false;
+    /* Only applies to BulletBlade (type == 5), where func_00448148 overwrites
+     * bp+0x08 (blade length) and bp+0x24 (blade width) from GPROG.DAT+0x40. */
+    if (read_be32_buf(bp) != 5u || read_be32_buf(base_bp) != 5u) {
+        return false;
+    }
+    bool healed = false;
+    const float cur_len  = read_be_f32_buf(bp + 0x08u);
+    const float base_len = read_be_f32_buf(base_bp + 0x08u);
+    if (!(cur_len > 0.0f) && (base_len > 0.0f)) {
+        std::memcpy(bp + 0x08u, base_bp + 0x08u, 4u);
+        healed = true;
+    }
+    const float cur_wid  = read_be_f32_buf(bp + 0x24u);
+    const float base_wid = read_be_f32_buf(base_bp + 0x24u);
+    if (!(cur_wid > 0.0f) && (base_wid > 0.0f)) {
+        std::memcpy(bp + 0x24u, base_bp + 0x24u, 4u);
+        healed = true;
+    }
+    return healed;
+}
+
+bool heal_poisoned_explode_param(uint8_t exp[0x24],
+                                 const uint8_t base_exp[0x24])
+{
+    if (!exp || !base_exp) return false;
+    if (is_all_zero_bytes(exp, kExplodeParamSize)) return false;
+    /* func_00448234 overwrites exp+0x14 and exp+0x18 from GPROG.DAT+0x44.
+     * When an earlier online save serialized all-zero ExplodeParam, both
+     * floats become 0.0f while the base regulation row has positive radii. */
+    const float cur_r1  = read_be_f32_buf(exp + 0x14u);
+    const float cur_r2  = read_be_f32_buf(exp + 0x18u);
+    const float base_r1 = read_be_f32_buf(base_exp + 0x14u);
+    const float base_r2 = read_be_f32_buf(base_exp + 0x18u);
+    if (!(cur_r1 > 0.0f) && !(cur_r2 > 0.0f) && ((base_r1 > 0.0f) || (base_r2 > 0.0f))) {
+        std::memcpy(exp + 0x14u, base_exp + 0x14u, 4u);
+        std::memcpy(exp + 0x18u, base_exp + 0x18u, 4u);
+        return true;
+    }
+    return false;
+}
+
 #ifndef ACV_WORLD_UNIT_TEST
 
 namespace {
@@ -892,19 +999,28 @@ void restore_ppu_volatiles(ppu_context* ctx, const PpuVolSave& s)
     std::memcpy(ctx->vr,  s.vr,  sizeof(s.vr));
 }
 
-constexpr uint32_t kGuestAddrLimit           = 0xE0000000u; /* covers 0xD0000000..0xDFFFFFFF PPU stack region */
-constexpr uint32_t kGlobalFlowObjPtr         = 0x01F455D4u;
-constexpr uint32_t kGlobalDesDocPtr          = 0x01E01C00u;
-constexpr uint32_t kAddrFlowObjGetActiveDoc  = 0x001C3C54u;
-constexpr uint32_t kAddrSaveDlcValidate      = 0x001C75E0u;
-constexpr uint32_t kAddrTitleFlowInit        = 0x006DFDACu;
-constexpr uint32_t kAddrWorldSortieEnter     = 0x0082A2E4u;
-constexpr uint32_t kAddrVersusBriefingAction = 0x0087B3A8u;
-constexpr uint32_t kAddrLobbyManagerEnter    = 0x0088E368u;
-constexpr uint32_t kAddrSetupJobBuilder      = 0x009890A8u;
-constexpr uint32_t kAddrServerIfaceInit      = 0x00FCF1E8u;
-constexpr uint32_t kAddrServerClientInit     = 0x016F4F2Cu;
-constexpr uint32_t kAddrLoginTick            = 0x018B3730u;
+constexpr uint32_t kGuestAddrLimit              = 0xE0000000u; /* covers 0xD0000000..0xDFFFFFFF PPU stack region */
+constexpr uint32_t kGlobalFlowObjPtr            = 0x01F455D4u;
+constexpr uint32_t kGlobalDesDocPtr             = 0x01E01C00u;
+constexpr uint32_t kVtblPartHolderOwned         = 0x01B74DF8u;
+constexpr uint32_t kVtblPartHolderShop          = 0x01B74E20u;
+constexpr uint32_t kVtblServerPartsParamImpl    = 0x01B74E48u;
+constexpr uint32_t kAddrFlowObjGetActiveDoc     = 0x001C3C54u;
+constexpr uint32_t kAddrSaveDlcValidate         = 0x001C75E0u;
+constexpr uint32_t kAddrTitleFlowInit           = 0x006DFDACu;
+constexpr uint32_t kAddrWorldSortieEnter        = 0x0082A2E4u;
+constexpr uint32_t kAddrVersusBriefingAction    = 0x0087B3A8u;
+constexpr uint32_t kAddrLobbyManagerEnter       = 0x0088E368u;
+constexpr uint32_t kAddrSetupJobBuilder         = 0x009890A8u;
+constexpr uint32_t kAddrServerIfaceInit         = 0x00FCF1E8u;
+constexpr uint32_t kAddrPartHolderSetServerParam = 0x01000440u;
+constexpr uint32_t kAddrServerGetItemData       = 0x016F3730u;
+constexpr uint32_t kAddrServerClientInit        = 0x016F4F2Cu;
+constexpr uint32_t kAddrServerGetSingleItemData = 0x016F6FC8u;
+constexpr uint32_t kAddrServerGetJunkShopItem   = 0x016F7020u;
+constexpr uint32_t kAddrServerGetPartsShopItem  = 0x016F704Cu;
+constexpr uint32_t kAddrServerGetShopSingleItem = 0x016F7078u;
+constexpr uint32_t kAddrLoginTick               = 0x018B3730u;
 
 inline bool guest_range(uint64_t va, uint64_t len)
 {
@@ -1349,14 +1465,369 @@ void hook_world_login_tick(ppu_context* ctx)
     }
 }
 
+/* Defensive BulletParam (0x9C) / ExplodeParam (0x24) lookup via ACV's own
+ * regulation.bnd param managers (func_00CD9AA8 / func_00CD8B38).
+ *
+ * When a World Mode server sends ACVItemData or PlayerShopForPartsLineupData
+ * without optional F6 (BulletItem) or F7 (ExplodeData), ACV's unpackers leave
+ * out+bp_off (0x9C) and out+exp_off (0x24) all zeros, which func_00FFD468 /
+ * func_00FFEB9C copy directly into ServerPartsParamImpl+0x70 / +0x10C.
+ * Because bp->type becomes 0 (BulletRigid) instead of 5 (Blade), 3 (Missile),
+ * etc., Laser Blades spawn with beh74==NULL (no particles, no hitbox) and
+ * explosive weapons lose their ExplodeParam.
+ *
+ * We backfill ONLY when the unpacked block is all zeros, preserving 100%
+ * passthrough whenever a server supplies non-zero F6/F7 data. */
+thread_local bool g_in_weapon_param_backfill = false;
+std::atomic<uint32_t> g_server_bp_backfill_count{0u};
+std::atomic<uint32_t> g_server_exp_backfill_count{0u};
+std::atomic<uint32_t> g_save_heal_count{0u};
+
+uint32_t lookup_guest_bullet_param(ppu_context* ctx, int32_t bul_id)
+{
+    if (bul_id <= 0) return 0u;
+    const uint64_t saved_sp = ctx->gpr[1];
+    if (saved_sp < 0x00020000ull + 0x140ull || saved_sp >= kGuestAddrLimit) return 0u;
+
+    PpuVolSave saved{};
+    save_ppu_volatiles(ctx, &saved);
+    const uint64_t new_sp = (saved_sp - 0x140ull) & ~0xFull;
+    if (!guest_range(new_sp, 0x140u)) {
+        restore_ppu_volatiles(ctx, saved);
+        return 0u;
+    }
+    const uint32_t lookup_ea = static_cast<uint32_t>(new_sp + 0x80ull);
+    vm_write64(new_sp, saved_sp);
+    vm_write32(lookup_ea + 0x00u, 0u);
+    vm_write32(lookup_ea + 0x04u, 0u);
+    vm_write32(lookup_ea + 0x08u, 0u);
+    vm_write32(lookup_ea + 0x0Cu, 0u);
+    vm_write32(lookup_ea + 0x10u, static_cast<uint32_t>(bul_id));
+
+    ctx->gpr[1] = new_sp;
+    ctx->gpr[3] = lookup_ea;
+    ctx->lr     = 0x00010000ull;
+    ACV_LIFTED_FN(00CD9AA8)(ctx);
+    drain_trampoline(ctx);
+    const uint32_t res_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    restore_ppu_volatiles(ctx, saved);
+    return guest_range(res_ea, kBulletParamSize) ? res_ea : 0u;
+}
+
+uint32_t lookup_guest_explode_param(ppu_context* ctx, int32_t exp_id)
+{
+    if (exp_id <= 0) return 0u;
+    const uint64_t saved_sp = ctx->gpr[1];
+    if (saved_sp < 0x00020000ull + 0x140ull || saved_sp >= kGuestAddrLimit) return 0u;
+
+    PpuVolSave saved{};
+    save_ppu_volatiles(ctx, &saved);
+    const uint64_t new_sp = (saved_sp - 0x140ull) & ~0xFull;
+    if (!guest_range(new_sp, 0x140u)) {
+        restore_ppu_volatiles(ctx, saved);
+        return 0u;
+    }
+    const uint32_t lookup_ea = static_cast<uint32_t>(new_sp + 0x80ull);
+    vm_write64(new_sp, saved_sp);
+    vm_write32(lookup_ea + 0x00u, static_cast<uint32_t>(exp_id));
+    vm_write32(lookup_ea + 0x04u, 0u);
+
+    ctx->gpr[1] = new_sp;
+    ctx->gpr[3] = lookup_ea;
+    ctx->lr     = 0x00010000ull;
+    ACV_LIFTED_FN(00CD8B38)(ctx);
+    drain_trampoline(ctx);
+    const uint32_t res_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    restore_ppu_volatiles(ctx, saved);
+    return guest_range(res_ea, kExplodeParamSize) ? res_ea : 0u;
+}
+
+bool lookup_part_weapon_ids_from_db(ppu_context* ctx,
+                                    uint8_t category,
+                                    uint16_t parts_id,
+                                    int32_t* bul_id_out,
+                                    int32_t* exp_id_out)
+{
+    *bul_id_out = 0;
+    *exp_id_out = 0;
+    const uint32_t weapon_off = weapon_param_offset_for_category(category);
+    if (weapon_off == 0u || category > 13u) return false;
+
+    const uint64_t saved_sp = ctx->gpr[1];
+    if (saved_sp < 0x00020000ull + 0x140ull || saved_sp >= kGuestAddrLimit) return false;
+
+    PpuVolSave saved{};
+    save_ppu_volatiles(ctx, &saved);
+    const uint64_t new_sp = (saved_sp - 0x140ull) & ~0xFull;
+    if (!guest_range(new_sp, 0x140u)) {
+        restore_ppu_volatiles(ctx, saved);
+        return false;
+    }
+    vm_write64(new_sp, saved_sp);
+    ctx->gpr[1] = new_sp;
+    ctx->lr     = 0x00010000ull;
+    ACV_LIFTED_FN(0044D220)(ctx);
+    drain_trampoline(ctx);
+    const uint32_t db_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    restore_ppu_volatiles(ctx, saved);
+
+    if (!guest_range(db_ea, 0x28Cu + 14u * 12u)) return false;
+    const uint32_t dir_ea = db_ea + 0x28Cu + static_cast<uint32_t>(category) * 12u;
+    const uint32_t base   = vm_read32(dir_ea + 0x00u);
+    const uint32_t stride = vm_read32(dir_ea + 0x04u);
+    const uint32_t count  = vm_read32(dir_ea + 0x08u);
+    if (stride < weapon_off + 0x14u || stride > 0x400u ||
+        count == 0u || count > 1024u ||
+        !guest_range(base, static_cast<uint64_t>(stride) * count)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t rec_ea = base + i * stride;
+        if (vm_read16(rec_ea) == parts_id) {
+            *bul_id_out = static_cast<int32_t>(vm_read32(rec_ea + weapon_off + 0x08u));
+            *exp_id_out = static_cast<int32_t>(vm_read32(rec_ea + weapon_off + 0x10u));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool resolve_holder_part_key(ppu_context* ctx,
+                             uint32_t holder_ea,
+                             uint8_t* category_out,
+                             uint16_t* parts_id_out)
+{
+    *category_out = 0xFFu;
+    *parts_id_out = 0u;
+    if (!guest_range(holder_ea, 0x28u)) return false;
+    const uint32_t vt = vm_read32(holder_ea);
+    if (vt == kVtblPartHolderShop) {
+        *parts_id_out = vm_read16(holder_ea + 0x14u);
+        *category_out = vm_read8(holder_ea + 0x16u);
+        return *category_out <= 13u;
+    }
+    if (vt != kVtblPartHolderOwned) return false;
+
+    const uint64_t saved_sp = ctx->gpr[1];
+    if (saved_sp < 0x00020000ull + 0x140ull || saved_sp >= kGuestAddrLimit) return false;
+
+    PpuVolSave saved{};
+    save_ppu_volatiles(ctx, &saved);
+    const uint64_t new_sp = (saved_sp - 0x140ull) & ~0xFull;
+    if (!guest_range(new_sp, 0x140u)) {
+        restore_ppu_volatiles(ctx, saved);
+        return false;
+    }
+    const uint32_t out_cat_ea = static_cast<uint32_t>(new_sp + 0x80ull);
+    vm_write64(new_sp, saved_sp);
+    vm_write8(out_cat_ea, 0xFFu);
+
+    ctx->gpr[1] = new_sp;
+    ctx->gpr[3] = out_cat_ea;
+    ctx->gpr[4] = holder_ea + 0x10u;
+    ctx->lr     = 0x00010000ull;
+    ACV_LIFTED_FN(00442C6C)(ctx);
+    drain_trampoline(ctx);
+    const uint8_t cat = vm_read8(out_cat_ea);
+    restore_ppu_volatiles(ctx, saved);
+
+    *parts_id_out = vm_read16(holder_ea + 0x12u);
+    *category_out = cat;
+    return cat <= 13u;
+}
+
+void backfill_unpacked_server_item(ppu_context* ctx,
+                                   uint32_t out_ea,
+                                   uint32_t bp_off,
+                                   uint32_t exp_off,
+                                   const char* site)
+{
+    if (g_in_weapon_param_backfill) return;
+    if (!guest_range(out_ea, exp_off + static_cast<uint32_t>(kExplodeParamSize))) return;
+
+    const uint8_t  category   = vm_read8(out_ea + 0x0Cu);
+    const uint32_t weapon_off = weapon_param_offset_for_category(category);
+    if (weapon_off == 0u || !guest_range(out_ea, weapon_off + 0x14u)) return;
+
+    uint8_t* const dst_bp  = vm_base + out_ea + bp_off;
+    uint8_t* const dst_exp = vm_base + out_ea + exp_off;
+    const bool need_bp  = is_all_zero_bytes(dst_bp,  kBulletParamSize);
+    const bool need_exp = is_all_zero_bytes(dst_exp, kExplodeParamSize);
+    if (!need_bp && !need_exp) return;
+
+    g_in_weapon_param_backfill = true;
+    struct Guard {
+        ~Guard() { g_in_weapon_param_backfill = false; }
+    } guard;
+
+    const int32_t bul_id = static_cast<int32_t>(vm_read32(out_ea + weapon_off + 0x08u));
+    const int32_t exp_id = static_cast<int32_t>(vm_read32(out_ea + weapon_off + 0x10u));
+    const uint32_t src_bp_ea  = (need_bp  && bul_id > 0) ? lookup_guest_bullet_param(ctx, bul_id)  : 0u;
+    const uint32_t src_exp_ea = (need_exp && exp_id > 0) ? lookup_guest_explode_param(ctx, exp_id) : 0u;
+    if (src_bp_ea == 0u && src_exp_ea == 0u) return;
+
+    const bool did_bp  = (src_bp_ea  != 0u);
+    const bool did_exp = (src_exp_ea != 0u);
+    backfill_missing_weapon_params(
+        did_bp  ? dst_bp  : nullptr,
+        did_exp ? dst_exp : nullptr,
+        did_bp  ? (vm_base + src_bp_ea)  : nullptr,
+        did_exp ? (vm_base + src_exp_ea) : nullptr);
+
+    const uint32_t bp_n  = did_bp  ? (g_server_bp_backfill_count.fetch_add(1u, std::memory_order_relaxed) + 1u)
+                                   : g_server_bp_backfill_count.load(std::memory_order_relaxed);
+    const uint32_t exp_n = did_exp ? (g_server_exp_backfill_count.fetch_add(1u, std::memory_order_relaxed) + 1u)
+                                   : g_server_exp_backfill_count.load(std::memory_order_relaxed);
+    if (g_world_cfg.trace || (did_bp && bp_n == 1u) || (did_exp && exp_n == 1u)) {
+        const uint16_t parts_id = vm_read16(out_ea);
+        const uint32_t btype = did_bp ? vm_read32(out_ea + bp_off) : 0u;
+        std::fprintf(stderr,
+                     "[acv-world] %s: backfilled omitted server weapon params "
+                     "(cat=%u pid=%u bul_id=%d type=%u exp_id=%d; totals bp=%u exp=%u)\n",
+                     site, static_cast<unsigned>(category), static_cast<unsigned>(parts_id),
+                     bul_id, btype, exp_id, bp_n, exp_n);
+    }
+}
+
+void hook_world_get_item_data(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[5]);
+    ACV_LIFTED_FN(016F3730)(ctx);
+    drain_trampoline(ctx);
+    if ((ctx->gpr[3] & 0xFFull) != 0ull) {
+        backfill_unpacked_server_item(ctx, out_ea, 0x1D4u, 0x270u, "GetItemData(0x016F3730)");
+    }
+}
+
+void hook_world_get_single_item_data(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[4]);
+    ACV_LIFTED_FN(016F6FC8)(ctx);
+    drain_trampoline(ctx);
+    if ((ctx->gpr[3] & 0xFFull) != 0ull) {
+        backfill_unpacked_server_item(ctx, out_ea, 0x1D4u, 0x270u, "GetSingleItemData(0x016F6FC8)");
+    }
+}
+
+void hook_world_get_junk_shop_item(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[5]);
+    ACV_LIFTED_FN(016F7020)(ctx);
+    drain_trampoline(ctx);
+    if ((ctx->gpr[3] & 0xFFull) != 0ull) {
+        backfill_unpacked_server_item(ctx, out_ea, 0x354u, 0x3F0u, "GetJunkShopItem(0x016F7020)");
+    }
+}
+
+void hook_world_get_parts_shop_item(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[5]);
+    ACV_LIFTED_FN(016F704C)(ctx);
+    drain_trampoline(ctx);
+    if ((ctx->gpr[3] & 0xFFull) != 0ull) {
+        backfill_unpacked_server_item(ctx, out_ea, 0x354u, 0x3F0u, "GetPartsShopItem(0x016F704C)");
+    }
+}
+
+void hook_world_get_shop_single_item(ppu_context* ctx)
+{
+    const uint32_t out_ea = static_cast<uint32_t>(ctx->gpr[4]);
+    ACV_LIFTED_FN(016F7078)(ctx);
+    drain_trampoline(ctx);
+    if ((ctx->gpr[3] & 0xFFull) != 0ull) {
+        backfill_unpacked_server_item(ctx, out_ea, 0x354u, 0x3F0u, "GetShopSingleItem(0x016F7078)");
+    }
+}
+
+/* Virtual PartHolder::SetServerPartsParam (0x01000440, direct_callers=0).
+ * Mode-independent guard (active in Offline, Independent, and World Mode):
+ * heals ServerPartsParamImpl objects whose embedded BulletParam (+0x70) or
+ * ExplodeParam (+0x10C) was zeroed by an older online session (either still
+ * all-zero, or poisoned in GPROG.DAT where func_00448148 / func_00448234
+ * overwrote blade length/width or explosion radii with 0.0f). */
+void hook_part_holder_set_server_param(ppu_context* ctx)
+{
+    const uint32_t holder_ea = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t spp_ea    = static_cast<uint32_t>(ctx->gpr[4]);
+
+    if (!g_in_weapon_param_backfill &&
+        guest_range(holder_ea, 0x28u) &&
+        guest_range(spp_ea, 0x134u) &&
+        vm_read32(spp_ea) == kVtblServerPartsParamImpl) {
+        uint8_t* const bp  = vm_base + spp_ea + 0x70u;
+        uint8_t* const exp = vm_base + spp_ea + 0x10Cu;
+
+        const bool bp_all_zero  = is_all_zero_bytes(bp, kBulletParamSize);
+        const bool blade_zero   = !bp_all_zero &&
+                                  (read_be32_buf(bp) == 5u) &&
+                                  (!(read_be_f32_buf(bp + 0x08u) > 0.0f) ||
+                                   !(read_be_f32_buf(bp + 0x24u) > 0.0f));
+        const bool exp_all_zero = is_all_zero_bytes(exp, kExplodeParamSize);
+        const bool exp_zero_rad = !exp_all_zero &&
+                                  !(read_be_f32_buf(exp + 0x14u) > 0.0f) &&
+                                  !(read_be_f32_buf(exp + 0x18u) > 0.0f);
+
+        if (bp_all_zero || blade_zero || exp_all_zero || exp_zero_rad) {
+            g_in_weapon_param_backfill = true;
+            struct Guard {
+                ~Guard() { g_in_weapon_param_backfill = false; }
+            } guard;
+
+            uint8_t  category = 0xFFu;
+            uint16_t parts_id = 0u;
+            int32_t  bul_id   = 0;
+            int32_t  exp_id   = 0;
+            if (resolve_holder_part_key(ctx, holder_ea, &category, &parts_id) &&
+                lookup_part_weapon_ids_from_db(ctx, category, parts_id, &bul_id, &exp_id)) {
+                bool healed = false;
+                if (bul_id > 0 && (bp_all_zero || blade_zero)) {
+                    const uint32_t src_bp_ea = lookup_guest_bullet_param(ctx, bul_id);
+                    if (src_bp_ea != 0u) {
+                        if (bp_all_zero) {
+                            healed |= backfill_missing_weapon_params(bp, nullptr, vm_base + src_bp_ea, nullptr);
+                        } else if (blade_zero) {
+                            healed |= heal_poisoned_blade_bullet_param(bp, vm_base + src_bp_ea);
+                        }
+                    }
+                }
+                if (exp_id > 0 && (exp_all_zero || exp_zero_rad)) {
+                    const uint32_t src_exp_ea = lookup_guest_explode_param(ctx, exp_id);
+                    if (src_exp_ea != 0u) {
+                        if (exp_all_zero) {
+                            healed |= backfill_missing_weapon_params(nullptr, exp, nullptr, vm_base + src_exp_ea);
+                        } else if (exp_zero_rad) {
+                            healed |= heal_poisoned_explode_param(exp, vm_base + src_exp_ea);
+                        }
+                    }
+                }
+                if (healed) {
+                    const uint32_t n = g_save_heal_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (g_world_cfg.trace || n <= 3u) {
+                        std::fprintf(stderr,
+                                     "[acv-world] SetServerPartsParam(0x01000440): healed weapon params "
+                                     "(cat=%u pid=%u bul_id=%d exp_id=%d bp0=%d blade0=%d exp0=%d exp_rad0=%d; total=%u)\n",
+                                     static_cast<unsigned>(category), static_cast<unsigned>(parts_id),
+                                     bul_id, exp_id, bp_all_zero ? 1 : 0, blade_zero ? 1 : 0,
+                                     exp_all_zero ? 1 : 0, exp_zero_rad ? 1 : 0, n);
+                    }
+                }
+            }
+        }
+    }
+
+    ACV_LIFTED_FN(01000440)(ctx);
+    drain_trampoline(ctx);
+}
+
 } // namespace
 
 void world_install_hooks()
 {
     ensure_loaded();
     /* Mode-independent EBOOT bug fixes (active in Offline, Independent, and World Mode). */
-    ppu_register_function(kAddrSaveDlcValidate,      hook_world_sync_validate);
-    ppu_register_function(kAddrVersusBriefingAction, hook_versus_briefing_action);
+    ppu_register_function(kAddrSaveDlcValidate,          hook_world_sync_validate);
+    ppu_register_function(kAddrVersusBriefingAction,     hook_versus_briefing_action);
+    ppu_register_function(kAddrPartHolderSetServerParam, hook_part_holder_set_server_param);
     if (!g_world_cfg.enabled) {
         return;
     }
@@ -1416,8 +1887,13 @@ void world_install_hooks()
     ppu_register_function(kAddrWorldSortieEnter,  hook_world_sortie_enter);
     ppu_register_function(kAddrLobbyManagerEnter, hook_world_lobby_enter);
     ppu_register_function(kAddrSetupJobBuilder,   hook_world_setup_job);
-    ppu_register_function(kAddrServerIfaceInit,   hook_world_interface_init);
-    ppu_register_function(kAddrServerClientInit,  hook_world_client_init);
+    ppu_register_function(kAddrServerIfaceInit,         hook_world_interface_init);
+    ppu_register_function(kAddrServerClientInit,        hook_world_client_init);
+    ppu_register_function(kAddrServerGetItemData,       hook_world_get_item_data);
+    ppu_register_function(kAddrServerGetSingleItemData, hook_world_get_single_item_data);
+    ppu_register_function(kAddrServerGetJunkShopItem,   hook_world_get_junk_shop_item);
+    ppu_register_function(kAddrServerGetPartsShopItem,  hook_world_get_parts_shop_item);
+    ppu_register_function(kAddrServerGetShopSingleItem, hook_world_get_shop_single_item);
     if (g_world_cfg.trace) {
         ppu_register_function(kAddrLoginTick, hook_world_login_tick);
     }

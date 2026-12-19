@@ -39,6 +39,8 @@
     X(001FDD08) /* OveredWeapon param vt[+0xC] charge-rate getter (60 FPS OW charge parity) */ \
     X(00212EE0) /* DLFrustum::BuildPerspective (projection + 6 frustum planes + VP) */ \
     X(00442598) /* DesDoc::Reset (clears stale DesDoc+0x08 before Versus Briefing AC Data) */ \
+    X(00442C6C) /* PartKey::GetCategory (maps slot category to param category 0..13) */ \
+    X(0044D220) /* PartsDB::Instance (regulation.bnd acvparts.bin table directory) */ \
     X(0046B6A8) /* DecalPartSelect helper Update */ \
     X(004987A0) /* CMenuSliderCtrl::SetPos */ \
     X(0049F978) /* CMenuGridCtrl::GetCursorRect */ \
@@ -87,12 +89,15 @@
     X(00BE3134) /* Enemy/Weapon 2-frame trigger Update virtual (60 FPS +0x10 countdown pacer) */ \
     X(00C5CF18) /* Enemy/Blade behavior Update virtual (60 FPS +0xC countdown pacer) */ \
     X(00C895E0) /* DamageObj::Update virtual (60 FPS 2-frame hitshape activation delay fix) */ \
+    X(00CD8B38) /* ExplodeParamLookup::Get (regulation.bnd ExplodeParam table 0x34 lookup) */ \
+    X(00CD9AA8) /* BulletParamLookup::Get (regulation.bnd Bullet*.bin table lookup) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
     X(00DC3BF8) /* CamDesc::GetViewMatrix (camera aspect & FOV hook) */ \
     X(00DC9EC8) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
     X(00DCA0AC) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
     X(00DCA2FC) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
     X(00FCF1E8) /* AcvServerInterface::Initialize */ \
+    X(01000440) /* PartHolder::SetServerPartsParam virtual (heals empty/poisoned weapon params) */ \
     X(0102BA48) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BADBE8 -> 00BAD7D8, +0x4EC) */ \
     X(0102BAC4) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BADBE8 -> 00BAD7D8, +0x4EC) */ \
     X(0102BD74) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BAD7D8, +0x4EC) */ \
@@ -105,7 +110,12 @@
     X(011ABD60) /* DLFrameSkipFlipController_Ps3Gcm::Flip */ \
     X(011AC518) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */ \
     X(011C6BC4) /* CMenuManager::Update per-frame virtual */ \
+    X(016F3730) /* AcvServerClient::GetItemData virtual (backfills omitted F6/F7 weapon params) */ \
     X(016F4F2C) /* AcvServerClient::Initialize (ACVSV config override) */ \
+    X(016F6FC8) /* AcvServerClient::GetSingleItemData virtual (backfills omitted F6/F7 weapon params) */ \
+    X(016F7020) /* AcvServerClient::GetJunkShopItemData virtual (backfills omitted F6/F7 weapon params) */ \
+    X(016F704C) /* AcvServerClient::GetPartsShopItemData virtual (backfills omitted F6/F7 weapon params) */ \
+    X(016F7078) /* AcvServerClient::GetShopSingleItemData virtual (backfills omitted F6/F7 weapon params) */ \
     X(018B3730) /* AcvServerLogin::Tick */
 
 #define ACV_ALL_GAME_CALLS(X) \
@@ -150,6 +160,8 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_001FDD08 acv_game_calls::f_001FDD08
 #define func_00212EE0 acv_game_calls::f_00212EE0
 #define func_00442598 acv_game_calls::f_00442598
+#define func_00442C6C acv_game_calls::f_00442C6C
+#define func_0044D220 acv_game_calls::f_0044D220
 #define func_0046B6A8 acv_game_calls::f_0046B6A8
 #define func_004987A0 acv_game_calls::f_004987A0
 #define func_0049F978 acv_game_calls::f_0049F978
@@ -198,12 +210,15 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00BE3134 acv_game_calls::f_00BE3134
 #define func_00C5CF18 acv_game_calls::f_00C5CF18
 #define func_00C895E0 acv_game_calls::f_00C895E0
+#define func_00CD8B38 acv_game_calls::f_00CD8B38
+#define func_00CD9AA8 acv_game_calls::f_00CD9AA8
 #define func_00CF16D0 acv_game_calls::f_00CF16D0
 #define func_00DC3BF8 acv_game_calls::f_00DC3BF8
 #define func_00DC9EC8 acv_game_calls::f_00DC9EC8
 #define func_00DCA0AC acv_game_calls::f_00DCA0AC
 #define func_00DCA2FC acv_game_calls::f_00DCA2FC
 #define func_00FCF1E8 acv_game_calls::f_00FCF1E8
+#define func_01000440 acv_game_calls::f_01000440
 #define func_0102BA48 acv_game_calls::f_0102BA48
 #define func_0102BAC4 acv_game_calls::f_0102BAC4
 #define func_0102BD74 acv_game_calls::f_0102BD74
@@ -216,7 +231,12 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_011ABD60 acv_game_calls::f_011ABD60
 #define func_011AC518 acv_game_calls::f_011AC518
 #define func_011C6BC4 acv_game_calls::f_011C6BC4
+#define func_016F3730 acv_game_calls::f_016F3730
 #define func_016F4F2C acv_game_calls::f_016F4F2C
+#define func_016F6FC8 acv_game_calls::f_016F6FC8
+#define func_016F7020 acv_game_calls::f_016F7020
+#define func_016F704C acv_game_calls::f_016F704C
+#define func_016F7078 acv_game_calls::f_016F7078
 #define func_018B3730 acv_game_calls::f_018B3730
 #endif /* PS3_GAME_SPLIT */
 #endif /* __cplusplus */

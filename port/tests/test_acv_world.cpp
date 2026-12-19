@@ -418,6 +418,121 @@ static void test_restore_clobbered_settings_preserve_voice()
     assert(cur_opt[6] == 2u);
 }
 
+static void put_be32(uint8_t* p, uint32_t v)
+{
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 8)  & 0xFFu);
+    p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+static void put_be_f32(uint8_t* p, float f)
+{
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    put_be32(p, bits);
+}
+
+static void test_weapon_param_fallback_and_heal()
+{
+    /* is_all_zero_bytes */
+    uint8_t zbuf[0x9C]{};
+    assert(acv::is_all_zero_bytes(nullptr, 0));
+    assert(acv::is_all_zero_bytes(zbuf, 0));
+    assert(acv::is_all_zero_bytes(zbuf, sizeof(zbuf)));
+    zbuf[0] = 1u;
+    assert(!acv::is_all_zero_bytes(zbuf, sizeof(zbuf)));
+    zbuf[0] = 0u;
+    zbuf[sizeof(zbuf) - 1u] = 0x80u;
+    assert(!acv::is_all_zero_bytes(zbuf, sizeof(zbuf)));
+
+    /* weapon_param_offset_for_category */
+    for (uint8_t c = 0; c <= 9u; ++c) {
+        assert(acv::weapon_param_offset_for_category(c) == 0u);
+    }
+    assert(acv::weapon_param_offset_for_category(10u) == 0x134u);
+    assert(acv::weapon_param_offset_for_category(11u) == 0x134u);
+    assert(acv::weapon_param_offset_for_category(12u) == 0x15Cu);
+    assert(acv::weapon_param_offset_for_category(13u) == 0u);
+    assert(acv::weapon_param_offset_for_category(255u) == 0u);
+
+    /* backfill_missing_weapon_params: all-zero dst gets populated from regulation src */
+    uint8_t src_bp[0x9C]{}, dst_bp[0x9C]{};
+    uint8_t src_exp[0x24]{}, dst_exp[0x24]{};
+    put_be32(src_bp + 0x00u, 5u);       /* BulletBlade */
+    put_be_f32(src_bp + 0x08u, 12.0f);  /* length */
+    put_be_f32(src_bp + 0x24u, 2.0f);   /* width */
+    put_be32(src_exp + 0x00u, 0x1234u);
+    put_be_f32(src_exp + 0x14u, 15.0f);
+    put_be_f32(src_exp + 0x18u, 30.0f);
+
+    assert(acv::backfill_missing_weapon_params(dst_bp, dst_exp, src_bp, src_exp));
+    assert(std::memcmp(dst_bp, src_bp, sizeof(src_bp)) == 0);
+    assert(std::memcmp(dst_exp, src_exp, sizeof(src_exp)) == 0);
+
+    /* Non-zero server-provided F6/F7 (including type==0 BulletRigid) MUST stay untouched */
+    uint8_t srv_bp[0x9C]{}, srv_exp[0x24]{};
+    put_be32(srv_bp + 0x00u, 0u);       /* type 0 = BulletRigid */
+    put_be_f32(srv_bp + 0x08u, 450.0f); /* muzzle speed */
+    put_be_f32(srv_exp + 0x14u, 8.0f);
+    uint8_t srv_bp_orig[0x9C], srv_exp_orig[0x24];
+    std::memcpy(srv_bp_orig, srv_bp, sizeof(srv_bp));
+    std::memcpy(srv_exp_orig, srv_exp, sizeof(srv_exp));
+    assert(!acv::backfill_missing_weapon_params(srv_bp, srv_exp, src_bp, src_exp));
+    assert(std::memcmp(srv_bp, srv_bp_orig, sizeof(srv_bp)) == 0);
+    assert(std::memcmp(srv_exp, srv_exp_orig, sizeof(srv_exp)) == 0);
+
+    /* heal_poisoned_blade_bullet_param: heals poisoned 0.0f length & width */
+    uint8_t blade_bp[0x9C];
+    std::memcpy(blade_bp, src_bp, sizeof(src_bp));
+    blade_bp[0x10u] = 0x5Au; /* distinct byte preserved */
+    put_be_f32(blade_bp + 0x08u, 0.0f);
+    put_be_f32(blade_bp + 0x24u, 0.0f);
+    assert(acv::heal_poisoned_blade_bullet_param(blade_bp, src_bp));
+    assert(std::memcmp(blade_bp + 0x08u, src_bp + 0x08u, 4u) == 0);
+    assert(std::memcmp(blade_bp + 0x24u, src_bp + 0x24u, 4u) == 0);
+    assert(blade_bp[0x10u] == 0x5Au);
+
+    /* Valid tuned blade stays untouched */
+    put_be_f32(blade_bp + 0x08u, 13.5f);
+    put_be_f32(blade_bp + 0x24u, 2.25f);
+    assert(!acv::heal_poisoned_blade_bullet_param(blade_bp, src_bp));
+
+    /* Partial heal (only length poisoned to -0.0f/NaN) preserves tuned width */
+    put_be32(blade_bp + 0x08u, 0x80000000u); /* -0.0f */
+    assert(acv::heal_poisoned_blade_bullet_param(blade_bp, src_bp));
+    assert(std::memcmp(blade_bp + 0x08u, src_bp + 0x08u, 4u) == 0);
+    uint8_t expected_wid[4];
+    put_be_f32(expected_wid, 2.25f);
+    assert(std::memcmp(blade_bp + 0x24u, expected_wid, 4u) == 0);
+
+    /* Non-blade (type=3 BulletMissile with legitimate 0.0f at +0x08) MUST stay untouched */
+    uint8_t mis_bp[0x9C]{}, mis_base[0x9C]{};
+    put_be32(mis_bp + 0x00u, 3u);
+    put_be32(mis_base + 0x00u, 3u);
+    put_be_f32(mis_base + 0x08u, 5.0f);
+    assert(!acv::heal_poisoned_blade_bullet_param(mis_bp, mis_base));
+    assert(acv::is_all_zero_bytes(mis_bp + 0x08u, 4u));
+
+    /* heal_poisoned_explode_param: heals poisoned 0.0f/0.0f radii */
+    uint8_t exp_p[0x24];
+    std::memcpy(exp_p, src_exp, sizeof(src_exp));
+    put_be_f32(exp_p + 0x14u, 0.0f);
+    put_be_f32(exp_p + 0x18u, 0.0f);
+    assert(acv::heal_poisoned_explode_param(exp_p, src_exp));
+    assert(std::memcmp(exp_p + 0x14u, src_exp + 0x14u, 4u) == 0);
+    assert(std::memcmp(exp_p + 0x18u, src_exp + 0x18u, 4u) == 0);
+
+    /* Already positive or single-radius ExplodeParam stays untouched */
+    assert(!acv::heal_poisoned_explode_param(exp_p, src_exp));
+    put_be_f32(exp_p + 0x18u, 0.0f);
+    assert(!acv::heal_poisoned_explode_param(exp_p, src_exp));
+
+    /* All-zero ExplodeParam is handled by backfill, not partial heal */
+    uint8_t exp_zero[0x24]{};
+    assert(!acv::heal_poisoned_explode_param(exp_zero, src_exp));
+}
+
 int main()
 {
     test_parse_endpoint();
@@ -426,6 +541,7 @@ int main()
     test_save_backup();
     test_save_backup_companions_and_dedup();
     test_restore_clobbered_settings_preserve_voice();
+    test_weapon_param_fallback_and_heal();
     std::printf("[test_acv_world] all tests passed\n");
     return 0;
 }

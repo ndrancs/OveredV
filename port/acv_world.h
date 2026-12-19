@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -69,6 +70,19 @@ bool restore_clobbered_settings_preserve_voice(
     uint8_t cur_ctrl[0x44],
     uint8_t cur_opt[0x0C],
     uint8_t cur_ext[0x0C]);
+
+/* Pure helpers for server-item BulletParam (0x9C) / ExplodeParam (0x24) fallback
+ * and poisoned-save healing when a World server omits ACVItemData.F6 / F7. */
+bool     is_all_zero_bytes(const uint8_t* buf, size_t len);
+uint32_t weapon_param_offset_for_category(uint8_t category);
+bool     backfill_missing_weapon_params(uint8_t* dst_bp,
+                                        uint8_t* dst_exp,
+                                        const uint8_t* src_bp,
+                                        const uint8_t* src_exp);
+bool     heal_poisoned_blade_bullet_param(uint8_t bp[0x9C],
+                                          const uint8_t base_bp[0x9C]);
+bool     heal_poisoned_explode_param(uint8_t exp[0x24],
+                                     const uint8_t base_exp[0x24]);
 
 #ifndef ACV_WORLD_UNIT_TEST
 void world_install_hooks();
