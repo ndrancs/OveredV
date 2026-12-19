@@ -65,9 +65,9 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.6.4-beta` & Remaining Follow-Ups
+## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.6.5-beta` & Remaining Follow-Ups
 
-1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.6.4-beta`):**
+1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.6.5-beta`):**
    - Hardened Windows atomic `GPROG.DAT` writes (`MoveFileExW`), Force Upload pre-flight validation, unified `LaunchPlan` save routing, HTTPS enforcement, `RSX_AA`/tpg-bank/ultrawide polish, 4-quadrant FCS reticle fix, `VP_GPU_FETCH` bounds guards, Steam Deck 16:10 frustum fix, Decal depth/projection & `NV3089` emblem/AC Data/CORE bake fixes, damage screen distortion (`#9`), Launcher emblem layer order, `64×64` sub-rect emblem refresh, Matching2 bin-attr stride & World backup hardening, and torn 128B/256B MFC PUT DMA ordering.
 2. **Inline Overed Hub Setup & Decoration/Shop/Chat KB+M Overhaul — SHIPPED (`v0.5.0-beta` .. `v0.6.0-beta`):**
    - Replaced the external first-run setup handoff with an inline 4-box setup flow directly inside the Overed Hub (`ISO / Disc`, `Update 01.03`, `RPCS3 / Save Import`, `Firmware`) → live build progress → `Sign In to OVERED` / `Play Independent`, plus unified Backups & Restore, Emblem/Decal KB+M canvas & native top-bar `ShortKeyGuide`, snappy Shop/Assembly `GridCtrlEx` jumps, customizable-part `< Type >` stepper, and Team Chat mouse navigation.

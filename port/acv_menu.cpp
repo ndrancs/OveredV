@@ -8003,16 +8003,16 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- GPU Adapter picker (Windows DXGI & Linux Vulkan/vkd3d) & live Windowed Size selector",
-        "- Live Master Volume slider, Audio Output Device picker (SDL2 + WASAPI) & UI Text Scale",
-        "- Live Preferred Controller picker, Controller Rumble toggle & Analog Stick Deadzone",
-        "- 10s Display Change Auto-Revert modal on Monitor / Exclusive Fullscreen switch",
-        "- --safe-mode recovery boot, Reset All Settings, Verify Install & 1-click Update Rollback",
-        "- OS Shortcuts (Linux .desktop + Windows Start Menu .lnk) & sanitized .ini Export/Import",
-        "- Built-in OveredLink Connection Self-Test (TLS API, RPCN TCP, UDP Relay) & F12 PNG shots",
+        "- 3D Launcher AC Preview: accurate ACV Hard Light paint job & Head extra zone mapping",
+        "- 3D Launcher AC Preview: equipped AC decals rendered directly onto the 3D AC mesh",
+        "- 3D Launcher AC Preview: warmer front-lit Garage Workshop lighting & bay backdrop",
+        "- Fixed online / Mercenary Registration laser blades missing beam VFX and melee hitbox",
+        "- Auto-heals older online GPROG.DAT saves with zeroed blade/explosion weapon params",
+        "- GPU Adapter picker, live Master Volume, Audio Output Device, Controller & Deadzone",
+        "- Windowed Size, UI Text Scale, 10s Display Auto-Revert, --safe-mode & Reset Settings",
+        "- Verify Install, OS Shortcuts, Update Rollback, Settings .ini Export & F12 PNG shots",
         "- Custom Install/Data Folder picker, Safe Uninstaller (--uninstall) & Support Bundle .zip",
         "- 7-Wave 60 FPS overhaul (offline & online), 4-cascade shadows & 30,720-entry SRV cache",
-        "- Fixed Windows Setup [WinError 6] (#11), P-core scheduling (#10) & damage distortion (#9)",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {

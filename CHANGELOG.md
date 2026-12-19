@@ -3,6 +3,20 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.6.5-beta] - 2026-12-19
+
+### 3D Launcher AC Preview Polish & Online / Mercenary Laser Blade Fix
+- **3D Launcher AC Preview Overhaul (`port/acv_ac_preview_d3d12.{h,c}`, `port/acv_flver_loader.{h,cpp}`, `port/acv_ac_loadout.{h,cpp}`, `port/acv_emblem_tex.{h,cpp}`):**
+  - **Accurate AC Paint Mapping:** Aligned `GPROG.DAT` paint slot ordering (`Main / Sub / Support / Joint / Optional / Glow` + Head zone 0 extra) with ACV's RSX shader (`func_01059D60`) and implemented ACV's Hard Light (`step(pcol, 0.5)`) tint compositing so the Hub preview matches your in-game Garage AC.
+  - **Equipped AC Decals on 3D Preview:** Loaded and composited equipped `GPROG.DAT` / `PAINT` decal layers onto per-part decal atlases rendered directly onto the 3D AC mesh via `UV1` / SRV slot 4.
+  - **Warmer Front-Lit Garage Lighting:** Rebalanced key/fill/rim light directions, temperatures, and hangar bay backdrop tones for warmer three-quarter front illumination instead of cool backlighting.
+- **Online & Mercenary Registration Laser Blade Fix (`port/acv_world.{h,cpp}`, `port/acv_game_calls.h`):**
+  - **Missing Blade Beam & Hitbox Fix:** Backfills omitted server `ACVItemData.F6` (`BulletItem`) and `F7` (`ExplodeData`) payloads across all 5 `AcvServerClient` item/shop unpackers from live `regulation.bnd` (`BulletParam` / `ExplodeParam`) while preserving server-provided fields verbatim — restoring full laser blade beams, thermal plasma waves, and melee hitboxes at 30 FPS and 60 FPS in Online Workshop and Mercenary Registration standby.
+  - **Automatic Poisoned-Save Healing:** Mode-independent `PartHolder::SetServerPartsParam` healing automatically repairs already-zeroed `BulletBlade` (`len`/`width <= 0`) and `ExplodeParam` radii loaded from earlier online `GPROG.DAT` saves across Offline, Independent, and World Mode.
+- **No game module rebuild required for `v0.6.0`–`v0.6.4` users (`spu_schema=5`, `abi=4` unchanged).**
+
+---
+
 ## [v0.6.4-beta] - 2026-12-19
 
 ### Hardware, Audio, Input, Recovery, OS Integration & Screenshot Pack (Linux + Windows)

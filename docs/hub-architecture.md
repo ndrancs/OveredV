@@ -2,7 +2,7 @@
 
 Overed's launcher and runtime are designed so **Armored Core V (`OveredV`)** stays 100% clean-room and public while future sibling titles (such as **Armored Core: Verdict Day**) can plug into the same **Overed Hub** without duplicating launcher UI or leaking unpublished title code.
 
-## Current State (`v0.6.4-beta`)
+## Current State (`v0.6.5-beta`)
 
 Today, `OveredV` compiles a single host binary (`OveredV` / `OveredV.exe`) paired with its split lifted game module (`overedv_game.so/.dll`), with deferred `ps3_game_load()` allowing the **Overed Hub** and inline 4-box Setup to run before any game module is built, organized into two source groups inside `port/CMakeLists.txt`:
 
