@@ -2,6 +2,7 @@
 #ifdef PS3_GAME_SPLIT
 #include "ps3emu/ppu_lift.h"
 #include "acv_game_calls.h"
+#include "overed_title.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -36,14 +37,9 @@ void (*find_lifted(const LiftEntry* t, uint64_t n, uint64_t addr))(ppu_context*)
     }
     return nullptr;
 }
-} // namespace
 
-extern "C" int ps3_game_title_loaded(const void* func_table, uint64_t count)
+int resolve_acv_lifted(const void* func_table, uint64_t count)
 {
-    if (!func_table && count > 0) {
-        std::fprintf(stderr, "[overedv-host] invalid null function table from game module; re-run Setup (--setup).\n");
-        return 1;
-    }
     const auto* t = static_cast<const LiftEntry*>(func_table);
     int missing = 0;
 #define ACV_GAME_CALL_RESOLVE_(HEX)                                              \
@@ -62,5 +58,27 @@ extern "C" int ps3_game_title_loaded(const void* func_table, uint64_t count)
             missing);
     }
     return missing;
+}
+} // namespace
+
+extern "C" int ps3_game_title_loaded(const void* func_table, uint64_t count)
+{
+    if (!func_table && count > 0) {
+        std::fprintf(stderr, "[overedv-host] invalid null function table from game module; re-run Setup (--setup).\n");
+        return 1;
+    }
+    if (!overed::find_title_hooks(overed::TitleId::Acv)) {
+        overed::register_title_hooks({overed::TitleId::Acv, resolve_acv_lifted, nullptr});
+    }
+    const overed::TitleId tid = overed::active_title_from_env();
+    const overed::TitleHooks* hooks = overed::find_title_hooks(tid);
+    if (!hooks || !hooks->resolve_lifted) {
+        const auto& desc = overed::title_descriptor(tid);
+        std::fprintf(stderr,
+            "[overedv-host] %s (%s v%s, %s) runtime hooks are not enabled in this build yet.\n",
+            desc.display_name, desc.title_id, desc.update_version, desc.maturity_badge);
+        return 1;
+    }
+    return hooks->resolve_lifted(func_table, count);
 }
 #endif /* PS3_GAME_SPLIT */

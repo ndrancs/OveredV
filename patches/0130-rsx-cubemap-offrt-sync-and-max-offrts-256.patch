@@ -1,0 +1,353 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 5fb75c25..0419a111 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -334,6 +334,8 @@ typedef struct {
+     u16   fp_used_units;     /* pre-pass/FIFO bitmask of texture units actually sampled by active FP */
+     u16   tex_rt_mask;       /* pre-pass bitmask of units with tex_rt[u] >= 0 */
+     u16   tex_z_mask;        /* pre-pass bitmask of units with tex_z[u] >= 0 */
++    u16   tex_cube_mask;     /* pre-pass bitmask of units bound to a VPTexSlot cube */
++    short tex_cube_slot[RSX_FP_UNITS]; /* VPTexSlot index for cube units, -1 = none */
+     u8    fp_meta_valid;     /* 1 = fp_code_hash & fp_used_units captured in vp_record_cb */
+ } D3D12DrawRecord;
+ 
+@@ -368,8 +370,8 @@ typedef struct {
+     u64                   color_write_gen; /* monotonic seq of last GPU color write/clear (c2d sync) */
+     uint8_t               is_nv3089_tex;   /* 1 when populated by NV3089 GPU blit (e.g. baked emblem) */
+ } OffRT;
+-#define MAX_OFF_RTS  128 /* titles reuse VRAM offsets + NV3089 GPU-blitted targets */
+-#define RT_SRV_BASE  5   /* SRV heap slots 5..132 hold offscreen-RT SRVs */
++#define MAX_OFF_RTS  256 /* titles reuse VRAM offsets + dynamic cubemap faces + NV3089 GPU-blitted targets */
++#define RT_SRV_BASE  5   /* SRV heap slots 5..260 hold offscreen-RT SRVs */
+ /* Per-draw SRV windows: each VP draw gets RSX_FP_UNITS consecutive descriptors
+  * (t0-t15) so multi-unit fragment programs see all their textures. Reserves 32
+  * slots after RT_SRV_BASE+MAX_OFF_RTS for per-parity AA/SMAA descriptors. */
+@@ -455,6 +457,10 @@ typedef struct {
+     uint8_t cpu_dirty;  /* 1 = CPU NV3089/NV309E wrote into [off, +csum_bytes) */
+     u32 srv_dxfmt;      /* cached rsx_texfmt_dxgi(tl.fmt) for draw-prepass fast path */
+     uint8_t srv_x8;     /* 1 = 8-bit/compressed class supporting rsx_remap_to_d3d */
++    u32 raw;            /* raw RSX offset (for matching live OffRT cube faces) */
++    u32 cube_mip_off[RSX_MAX_TEXTURE_LEVELS];     /* guest byte offset of each mip level within a cube face */
++    u64 cube_checked_gen;                         /* last s_c2d_seq checked against live OffRT faces */
++    u64 cube_face_gen[6 * RSX_MAX_TEXTURE_LEVELS]; /* per-(face,mip) OffRT color_write_gen synced on GPU */
+ } VPTexSlot;
+ /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
+  * frame but not for a scene: this title binds ~20 distinct textures per frame,
+@@ -9432,6 +9438,26 @@ static int tex_mip_span_ok(u32 off, u64 bytes)
+     return 0;
+ }
+ 
++static u32 rsx_cube_lin_mip_chain(u32 fmt, u32 w, u32 h, u32 levels, u32 lin_pitch,
++                                  rsx_tex_level* out)
++{
++    if (!out || !w || !h) return 0;
++    if (levels == 0) levels = 1;
++    if (levels > RSX_MAX_TEXTURE_LEVELS) levels = RSX_MAX_TEXTURE_LEVELS;
++    u32 mw = w, mh = h, off = 0, n = 0;
++    while (n < levels) {
++        rsx_tex_level* lv = &out[n];
++        lv->w = mw; lv->h = mh; lv->offset = off;
++        rsx_texture_layout_pitched(fmt, mw, mh, lin_pitch, &lv->tl);
++        off += lv->tl.face_bytes;
++        n++;
++        if (mw == 1 && mh == 1) break;
++        if (mw > 1) mw >>= 1;
++        if (mh > 1) mh >>= 1;
++    }
++    return n;
++}
++
+ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, u32 pitch_in)
+ {
+     extern uint8_t* vm_base;
+@@ -9477,13 +9503,25 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * float. rsx_texture_layout.h says which class each format byte lands in. */
+     DXGI_FORMAT dxfmt = rsx_texfmt_dxgi(tl.fmt);
+     /* Determine safe RSX mipmap level count (power-of-two packed/swizzled 2D
+-     * and cube textures with LN=0). Falls back to 1 mip for linear, NPOT, or
++     * and cube textures, plus linear LN=1 cubemaps whose mip levels share
++     * level 0's row pitch). Falls back to 1 mip for linear 2D, NPOT, or
+      * out-of-window textures, or when RSX_MIPS=0. */
+     rsx_tex_level mip_lv[RSX_MAX_TEXTURE_LEVELS];
+     mip_lv[0].w = w; mip_lv[0].h = h; mip_lv[0].offset = 0; mip_lv[0].tl = tl;
+     u32 want_mips = 1u;
+     const int is_pot = (w >= 1u && h >= 1u && (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u);
+-    if (rsx_mips_on() && mips > 1u && !(fmt & 0x20u) && is_pot &&
++    const int cube_lin_mips = (cube && (fmt & 0x20u) && !dxt && mips > 1u && is_pot);
++    const u32 cube_lin_pitch = cube_lin_mips ? (pitch_in ? pitch_in : tl.row_bytes) : 0u;
++    if (cube_lin_mips) {
++        const u32 cand = rsx_cube_lin_mip_chain(fmt, w, h, mips, cube_lin_pitch, mip_lv);
++        if (cand > 1u) {
++            const u32 chain_bytes = mip_lv[cand - 1u].offset + mip_lv[cand - 1u].tl.face_bytes;
++            const u32 fstride = (chain_bytes + 127u) & ~127u;
++            const u64 need_bytes = (u64)fstride * 6ull;
++            if (tex_mip_span_ok(off, need_bytes))
++                want_mips = cand;
++        }
++    } else if (rsx_mips_on() && mips > 1u && !(fmt & 0x20u) && is_pot &&
+         (!dxt || (w >= 4u && h >= 4u))) {
+         const u32 cand = rsx_texture_mip_chain(fmt, w, h, mips, 0, mip_lv);
+         if (cand > 1u) {
+@@ -9830,9 +9868,15 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * buffer -- which crashes. */
+     /* Re-validate guest mip span against final resolved `off` (in case
+      * TEX_OFF_BIAS or TEX_REMAP shifted `off`), including all 6 cubemap faces. */
+-    const u32 cube_fstride = cube
+-        ? rsx_texture_cube_face_stride(fmt, w, h, mips ? mips : 1u, pitch_in)
+-        : 0u;
++    u32 cube_fstride = 0u;
++    if (cube) {
++        if (cube_lin_mips && want_mips > 1u) {
++            const u32 chain_bytes = mip_lv[want_mips - 1u].offset + mip_lv[want_mips - 1u].tl.face_bytes;
++            cube_fstride = (chain_bytes + 127u) & ~127u;
++        } else {
++            cube_fstride = rsx_texture_cube_face_stride(fmt, w, h, mips ? mips : 1u, pitch_in);
++        }
++    }
+     if (want_mips > 1u) {
+         const u32 chain_bytes = mip_lv[want_mips - 1u].offset + mip_lv[want_mips - 1u].tl.face_bytes;
+         const u64 need_span = cube
+@@ -10287,6 +10331,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+         s_vp_tex_index_dirty = 1;
+     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt; t->pitch = pitch_in;
+     t->cube = cube; t->mips = want_mips; t->used = 1; t->face_bytes = _face_bytes;
++    if (cube) {
++        memset(t->cube_mip_off, 0, sizeof t->cube_mip_off);
++        for (u32 l = 0; l < want_mips && l < RSX_MAX_TEXTURE_LEVELS; l++)
++            t->cube_mip_off[l] = mip_lv[l].offset;
++        t->cube_checked_gen = 0;
++        memset(t->cube_face_gen, 0, sizeof t->cube_face_gen);
++    }
+     t->csum_bytes = _csum_nb;
+     t->ov_active = 0; t->ov_w = 0; t->ov_h = 0;
+     t->ov_mips = 0; t->ov_trilinear = 0; t->ov_gen = 0;
+@@ -15324,6 +15375,106 @@ static int c2d_sync_if_needed(int wz)
+     return 1;
+ }
+ 
++/* Sync a dynamic TextureCube directly on the GPU from any live OffRT faces
++ * rendered into its guest VRAM layout earlier in this frame (or prior frames).
++ * Without this, multi-pass dynamic cubemaps (e.g. HDR FP16 envmap -> prefilter
++ * into RGBE8 envmap -> sample on AC armor in the same frame) sample stale/zero
++ * guest RAM because RSX_WRITE_COLOR is deferred to end-of-frame.
++ * Returns: 0 = no-op, 1 = copied (cur_rt invalidated if needed),
++ *          2 = copied via off_rt_downscale (full VP pipeline rebind needed). */
++static int cube_sync_from_offrt(int ts, int* p_cur_rt, const int cur_m[3])
++{
++    if (ts < 0 || ts >= VP_TEX_SLOTS) return 0;
++    VPTexSlot* t = &s_d3d.vp_tex[ts];
++    if (!t->res || !t->cube || !t->raw || t->cube_checked_gen == s_c2d_seq)
++        return 0;
++    t->cube_checked_gen = s_c2d_seq;
++
++    rsx_tex_layout tl;
++    rsx_texture_layout(t->fmt, t->w, t->h, &tl);
++    if (tl.compressed) return 0;
++    const DXGI_FORMAT dxfmt = rsx_texfmt_dxgi(tl.fmt);
++    const u32 n_mips = (t->mips >= 1u && t->mips <= RSX_MAX_TEXTURE_LEVELS) ? t->mips : 1u;
++
++    ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
++    int copied = 0;
++    int used_down = 0;
++    int t_in_copy_dest = 0;
++
++    for (u32 f = 0; f < 6u; f++) {
++        for (u32 m = 0; m < n_mips; m++) {
++            const u32 mw = (t->w >> m) ? (t->w >> m) : 1u;
++            const u32 mh = (t->h >> m) ? (t->h >> m) : 1u;
++            const u32 face_raw = t->raw + f * t->face_bytes + t->cube_mip_off[m];
++            if (!(s_off_rt_bloom & off_rt_bloom_bit(face_raw))) continue;
++            const int ort = off_rt_find_for_tex(face_raw, mw, mh, t->fmt);
++            if (ort < 0) continue;
++            OffRT* r = &s_d3d.off_rt[ort];
++            if (!r->res || r->color_write_gen <= t->cube_face_gen[f * RSX_MAX_TEXTURE_LEVELS + m])
++                continue;
++            if ((DXGI_FORMAT)r->gdxgi != dxfmt || r->w < mw || r->h < mh)
++                continue;
++
++            ID3D12Resource* src_res = r->res;
++            const int need_down = (r->hw != r->w || r->hh != r->h || (DXGI_FORMAT)r->dxgi != dxfmt);
++            if (need_down) {
++                src_res = off_rt_downscale(ort, 0);
++                if (!src_res) continue;
++                used_down = 1;
++            } else {
++                off_rt_transition(ort, D3D12_RESOURCE_STATE_COPY_SOURCE);
++            }
++
++            if (!t_in_copy_dest) {
++                D3D12_RESOURCE_BARRIER b = {0};
++                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++                b.Transition.pResource = t->res;
++                b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++                b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
++                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++                cl->lpVtbl->ResourceBarrier(cl, 1, &b);
++                t_in_copy_dest = 1;
++            }
++
++            D3D12_TEXTURE_COPY_LOCATION dst_loc = {0}, src_loc = {0};
++            dst_loc.pResource = t->res;
++            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++            dst_loc.SubresourceIndex = f * n_mips + m;
++            src_loc.pResource = src_res;
++            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++            src_loc.SubresourceIndex = 0;
++            D3D12_BOX box = { 0, 0, 0, mw, mh, 1 };
++            cl->lpVtbl->CopyTextureRegion(cl, &dst_loc, 0, 0, 0, &src_loc, &box);
++
++            if (!need_down) {
++                off_rt_transition(ort, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++                if (p_cur_rt && (*p_cur_rt == ort || cur_m[0] == ort || cur_m[1] == ort || cur_m[2] == ort))
++                    *p_cur_rt = -2;
++            }
++            t->cube_face_gen[f * RSX_MAX_TEXTURE_LEVELS + m] = r->color_write_gen;
++            copied++;
++        }
++    }
++
++    if (t_in_copy_dest) {
++        D3D12_RESOURCE_BARRIER b = {0};
++        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b.Transition.pResource = t->res;
++        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        cl->lpVtbl->ResourceBarrier(cl, 1, &b);
++    }
++
++    if (copied && getenv("CUBEDBG")) {
++        static int _cn = 0;
++        if (_cn < 24 && ++_cn)
++            fprintf(stderr, "[CUBESYNC] raw=0x%08X %ux%u mips=%u fmt=0x%02X synced %d face-mips on GPU%s\n",
++                    t->raw, t->w, t->h, n_mips, t->fmt, copied, used_down ? " (downscaled)" : "");
++    }
++    return used_down ? 2 : (copied ? 1 : 0);
++}
++
+ /* Where this batch's pass goes (see the top of this section): returns T's
+  * off_rt slot and sets *before to the op the pass runs before, or returns -1
+  * and sets *why. Needs the pre-pass's tex_rt / tex_z. */
+@@ -16703,17 +16854,20 @@ rtt_dump_done:;
+                      _rp, (r_fmt), (r_map), (r_cube));                  \
+     }                                                                   \
+ } while (0)
++        dr->tex_cube_mask = 0;
+         for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
+             dr->tex_rt[_u] = -1;
+             dr->tex_z[_u] = -1;
++            dr->tex_cube_slot[_u] = -1;
+             if (!(_used & (1u << _u))) {
+                 SET_UNIT_SRV(_u, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                              (int)((_cmask >> _u) & 1u));
+                 continue;
+             }
+-            if (dr->tex[_u].set && ((dr->tex[_u].fmt & 0x9F) == 0x85 ||
+-                                    (dr->tex[_u].fmt & 0x9F) == 0x9E)) {
++            const int _cube = dr->tex[_u].set && dr->tex[_u].cube && (_cmask & (1u << _u));
++            if (!_cube && dr->tex[_u].set && ((dr->tex[_u].fmt & 0x9F) == 0x85 ||
++                                              (dr->tex[_u].fmt & 0x9F) == 0x9E)) {
+                 int zs = s_dp_d2c ? zeta_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h) : -1;
+                 if (zs >= 0) {
+                     u32 z_seq = 0, r_seq = 0;
+@@ -16773,7 +16927,7 @@ rtt_dump_done:;
+                     continue;
+                 }
+             }
+-            if (dr->tex[_u].set && rsx_fmt_is_depth(dr->tex[_u].fmt & 0x9F)) {
++            if (!_cube && dr->tex[_u].set && rsx_fmt_is_depth(dr->tex[_u].fmt & 0x9F)) {
+                 int zs = zeta_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h);
+                 if (zs >= 0) {
+                     dr->tex_z[_u] = zs;
+@@ -16800,7 +16954,7 @@ rtt_dump_done:;
+                                  D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+                 continue;
+             }
+-            if (dr->tex[_u].set && s_screen_copy &&
++            if (!_cube && dr->tex[_u].set && s_screen_copy &&
+                 dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height &&
+                 off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].fmt) < 0 &&
+                 !tex_guest_written(dr->tex[_u].off, dr->tex[_u].w * dr->tex[_u].h * 4u)) {
+@@ -16814,7 +16968,7 @@ rtt_dump_done:;
+                     continue;
+                 }
+             }
+-            if (dr->tex[_u].set && dr->tex[_u].off && s_subvp_n) {
++            if (!_cube && dr->tex[_u].set && dr->tex[_u].off && s_subvp_n) {
+                 int hit = -1;
+                 for (int i = 0; i < s_subvp_n; i++)
+                     if (s_subvp[i].res && s_subvp[i].w == dr->tex[_u].w &&
+@@ -16836,7 +16990,11 @@ rtt_dump_done:;
+             }
+             if (dr->tex[_u].set) {
+                 int rt = -1;
+-                if (dr->tex[_u].raw && (s_off_rt_bloom & off_rt_bloom_bit(dr->tex[_u].raw))) {
++                /* Never bind a single-slice 2D OffRT to a TextureCube shader register:
++                 * sampling a Texture2D SRV through TextureCube returns (0,0,0,0) on
++                 * Vulkan/vkd3d (causing 0/0 NaNs in RGBE envmap shaders). Dynamic
++                 * cubemaps rendered via OffRTs sync GPU-directly via cube_sync_from_offrt(). */
++                if (!_cube && dr->tex[_u].raw && (s_off_rt_bloom & off_rt_bloom_bit(dr->tex[_u].raw))) {
+                     if (_lw_n > 0) {
+                         DXGI_FORMAT _want = rsx_tex_to_rt_dxgi(dr->tex[_u].fmt);
+                         for (int _k = 0; _k < _lw_n; _k++) {
+@@ -16882,7 +17040,6 @@ rtt_dump_done:;
+                 u32 _bf = dr->tex[_u].fmt & 0x9F;
+                 if (dr->tex[_u].off && vp_tex_fmt_ok(_bf)) {
+                     double _tt = dp_perf_en ? perf_now() : 0.0;
+-                    int _cube = dr->tex[_u].cube && (_cmask & (1u << _u));
+                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
+                                                 dr->tex[_u].h, dr->tex[_u].fmt,
+                                                 _cube, dr->tex[_u].mips,
+@@ -16892,6 +17049,11 @@ rtt_dump_done:;
+                     if (s_duck_off && dr->tex[_u].off == s_duck_off)
+                         s_duck_raw = dr->tex[_u].raw;
+                     if (ts >= 0) {
++                        s_d3d.vp_tex[ts].raw = dr->tex[_u].raw;
++                        if (_cube) {
++                            dr->tex_cube_slot[_u] = (short)ts;
++                            dr->tex_cube_mask |= (u16)(1u << _u);
++                        }
+                         tex_dump_bind(ts, dr->tex[_u].off, dr->tex[_u].fmt,
+                                       dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].ctrl1);
+                         const VPTexSlot* _vt = &s_d3d.vp_tex[ts];
+@@ -17465,6 +17627,39 @@ rtt_dump_done:;
+                     }
+                     if (_vp_prof) s_rf_vp[3] += perf_now() - _t0;
+                 }
++                if (!dr->is_clear && dr->tex_cube_mask) {
++                    int need_rebind = 0;
++                    u32 cm = dr->tex_cube_mask;
++                    while (cm) {
++                        const int _u = rsx_ctz32(cm);
++                        cm &= cm - 1u;
++                        if (cube_sync_from_offrt(dr->tex_cube_slot[_u], &cur_rt, cur_m) == 2)
++                            need_rebind = 1;
++                    }
++                    if (need_rebind) {
++                        ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
++                        ID3D12DescriptorHeap* heaps[2] = { s_d3d.srv_heap, s_d3d.samp_heap };
++                        cl->lpVtbl->SetDescriptorHeaps(cl, s_d3d.samp_heap ? 2 : 1, heaps);
++                        cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.vp_root_sig);
++                        if (s_d3d.vf_buf)
++                            cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, 4,
++                                s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
++                                + (u64)s_rf_parity * s_vf_cap);
++                        cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                        s_vp_topo_mode = 0;
++                        cur_rt = -2;
++                        cur_z = -2;
++                        cur_pso = NULL;
++                        cur_srv_win = -1;
++                        cur_samp_tbl = -1;
++                        prev_samp_dr = NULL;
++                        cur_vcb_slot = ~0u;
++                        cur_fpcb_slot = ~0u;
++                        cur_fdesc_valid = 0;
++                        cur_vp_valid = 0;
++                        cur_vp_raw_valid = 0;
++                    }
++                }
+                 if (want != cur_rt || wantm[0] != cur_m[0] ||
+                     wantm[1] != cur_m[1] || wantm[2] != cur_m[2] || wz != cur_z ||
+                     wro != cur_zro || nocol != cur_nocol) {

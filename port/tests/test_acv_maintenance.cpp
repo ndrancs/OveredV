@@ -321,6 +321,29 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
     auto v2 = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
     assert(!v2.all_ok && v2.passed == 6 && v2.total == 7);
 
+    // 2b. ACVD isolated subtree verify_installation (data_dir/acvd/)
+    const fs::path vd_sub = vdir / "acvd";
+    const fs::path vd_disc = root / "verify_vd_disc";
+    fs::create_directories(vd_sub / "work" / "game");
+    fs::create_directories(vd_sub / "work" / "libsre");
+    fs::create_directories(vd_sub / "work" / "libspurs_jq");
+    fs::create_directories(vd_sub / "gamedata");
+    fs::create_directories(vd_disc / "PS3_GAME");
+#ifdef _WIN32
+    write_text(vd_sub / "overedvd_game.dll", blob);
+#else
+    write_text(vd_sub / "overedvd_game.so", blob);
+#endif
+    write_text(vd_sub / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 5}\n");
+    write_text(vd_sub / "work" / "game" / "EBOOT.elf", blob);
+    write_text(vd_sub / "work" / "libsre" / "libsre_image.bin", blob);
+    write_text(vd_sub / "work" / "libspurs_jq" / "libspurs_jq_image.bin", blob);
+    write_text(vd_sub / "gamedata" / "acvd_paths.env",
+               "export PS3_VFS_ROOT='" + acv::maint::detail::path_to_u8(vd_disc) + "'\n");
+    write_text(vd_disc / "PS3_GAME" / "PARAM.SFO", "PSF0vd");
+    auto v_vd = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir), 4, 5, overed::TitleId::Acvd);
+    assert(v_vd.all_ok && v_vd.passed == 7 && v_vd.total == 7);
+
     // 3. OS Shortcuts install / query / remove (sandboxed via OVEREDV_SHORTCUT_DIR_TEST)
     const fs::path sc_root = root / "shortcuts_sandbox";
     const fs::path fake_exe = root / "OveredV.bin";

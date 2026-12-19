@@ -27,6 +27,7 @@
 #include "acv_visual_clarity.h"
 #include "acv_welcome.h"
 #include "acv_world.h"
+#include "overed_title.h"
 
 /* ---------------------------------------------------------------------------
  * PRX loading
@@ -62,21 +63,28 @@ int ps3_title_hub_setup_boot(char* elf_out, size_t elf_cap)
 void ps3_title_options_init(void)
 {
     acv_launcher_options_init();
-    acv::camera_install_hooks();
-    acv::decal_fix_install_hooks();
-    acv::devtools_install_hooks();
-    acv::fps_install_hooks();
-    acv::mo_sync_install_hooks();
-    acv::ui_mouse_install_hooks();
-    acv::welcome_install_hooks();
-    acv::visual_clarity_install_hooks();
-    acv::glyphs_install_hooks();
+    const overed::TitleId tid = overed::active_title_from_env();
+    if (tid == overed::TitleId::Acv) {
+        acv::camera_install_hooks();
+        acv::decal_fix_install_hooks();
+        acv::devtools_install_hooks();
+        acv::fps_install_hooks();
+        acv::mo_sync_install_hooks();
+        acv::ui_mouse_install_hooks();
+        acv::welcome_install_hooks();
+        acv::visual_clarity_install_hooks();
+        acv::glyphs_install_hooks();
+    } else if (const auto* h = overed::find_title_hooks(tid); h && h->install_hooks) {
+        h->install_hooks();
+    }
 }
 
 void ps3_title_prework(void)
 {
     acv_launcher_prework();
-    acv::world_install_hooks();
-    acv::devtools_prework();
+    if (overed::active_title_from_env() == overed::TitleId::Acv) {
+        acv::world_install_hooks();
+        acv::devtools_prework();
+    }
 }
 }

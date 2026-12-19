@@ -1,0 +1,154 @@
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+index 84f87992..90071956 100644
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -203,6 +203,27 @@ typedef struct {
+     char             names[32][17];
+ } r_pending;
+ 
++static const char* np_rpcn_default_comm_id(void)
++{
++    const char* e = getenv("PS3_NP_COMM_ID");
++    return (e && strlen(e) == 12u) ? e : "NPWR03050_00";
++}
++static const char* np_rpcn_default_service_id(void)
++{
++    const char* e = getenv("PS3_NP_SERVICE_ID");
++    return (e && e[0] && strlen(e) < 24u) ? e : "UP0700-BLUS30516_00";
++}
++static const char* np_rpcn_presence_title(void)
++{
++    const char* e = getenv("PS3_NP_PRESENCE_TITLE");
++    return (e && e[0]) ? e : "Armored Core V";
++}
++static const char* np_rpcn_presence_comment(void)
++{
++    const char* e = getenv("PS3_NP_PRESENCE_COMMENT");
++    return (e && e[0]) ? e : "Online via OveredV";
++}
++
+ static rpcn_client*      s_cli = NULL;
+ static int               s_connecting = 0;
+ static uint64_t          s_last_connect_fail_ms = 0;
+@@ -1540,7 +1561,8 @@ int np_rpcn_connect(const char* comm_id)
+         return -1;
+     }
+ 
+-    char cid[13] = "NPWR03050_00";
++    char cid[13];
++    memcpy(cid, np_rpcn_default_comm_id(), 13);
+     if (comm_id && strlen(comm_id) == 12) {
+         memcpy(cid, comm_id, 12);
+         cid[12] = '\0';
+@@ -1578,11 +1600,11 @@ int np_rpcn_connect(const char* comm_id)
+     }
+     uint32_t wid = worlds[0];
+ 
+-    /* Set RPCN presence to Armored Core V */
++    /* Set RPCN presence for active title */
+     {
+         pb_w pb; pb_w_init(&pb);
+-        pb_w_str(&pb, 1, "Armored Core V");
+-        pb_w_str(&pb, 2, "Online via OveredV");
++        pb_w_str(&pb, 1, np_rpcn_presence_title());
++        pb_w_str(&pb, 2, np_rpcn_presence_comment());
+         uint32_t blen = 0;
+         uint8_t* b = pack_com_and_pb(cid, &pb, &blen);
+         pb_w_free(&pb);
+@@ -2030,8 +2052,11 @@ uint32_t np_rpcn_request(uint8_t psnr_type, const void* body, uint32_t len,
+         pb_w_str(&md, 1, cid);
+         pb_w_uint16_msg(&md, 3, 3); /* SCE_NP_BASIC_MESSAGE_MAIN_TYPE_INVITE */
+         pb_w_uint16_msg(&md, 4, 1);
+-        pb_w_str(&md, 6, "Armored Core V Invite");
+-        pb_w_str(&md, 7, "Join my Armored Core V room");
++        char ititle[96], ibody[128];
++        snprintf(ititle, sizeof(ititle), "%s Invite", np_rpcn_presence_title());
++        snprintf(ibody, sizeof(ibody), "Join my %s room", np_rpcn_presence_title());
++        pb_w_str(&md, 6, ititle);
++        pb_w_str(&md, 7, ibody);
+         pb_w_bytes(&md, 8, pl ? (p + 26) : room_be, pl ? pl : 8);
+         pb_w req; pb_w_init(&req);
+         pb_w_bytes(&req, 1, md.data, md.len);
+@@ -2868,7 +2893,7 @@ void np_rpcn_pump(np_rpcn_push_fn push_fn, np_rpcn_push_fn invite_fn, np_rpcn_p2
+     if (rport != 0) {
+         RLOCK();
+         if (s_cli && s_ovrl_state == 0 && !ps3_net_locked_offline()) {
+-            const char* svc = "UP0700-BLUS30516_00";
++            const char* svc = np_rpcn_default_service_id();
+             size_t svc_len = strlen(svc);
+             /* Domain-separate OVRL relay tickets ("OVRL1" || 11 random bytes) so
+              * World Gate cmd 3 tickets and OVRL REG tickets can never be confused. */
+@@ -3909,10 +3934,10 @@ int np_rpcn_request_ticket(const char* service_id, const uint8_t* cookie, uint32
+             if (!busy || r_now_ms() >= wait_until) break;
+             r_sleep_ms(20);
+         }
+-        if (!np_rpcn_connected() && np_rpcn_connect("NPWR03050_00") != 0) return -1;
++        if (!np_rpcn_connected() && np_rpcn_connect(np_rpcn_default_comm_id()) != 0) return -1;
+     }
+ 
+-    const char* svc = (service_id && service_id[0]) ? service_id : "UP0700-BLUS30516_00";
++    const char* svc = (service_id && service_id[0]) ? service_id : np_rpcn_default_service_id();
+     size_t svc_len = strlen(svc);
+     if (svc_len == 0u || svc_len > 64u) return -1;
+ 
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+index 59cd78de..e4885111 100644
+--- a/libs/network/sceNp.c
++++ b/libs/network/sceNp.c
+@@ -492,10 +492,13 @@ static u32 np_build_v3_ticket(u8* out, u32 cap, const char* online_id,
+ 
+     char svc_buf[24];
+     memset(svc_buf, 0, sizeof(svc_buf));
+-    if (service_id && service_id[0])
++    if (service_id && service_id[0]) {
+         strncpy(svc_buf, service_id, sizeof(svc_buf) - 1u);
+-    else
+-        strncpy(svc_buf, "UP0700-BLUS30516_00", sizeof(svc_buf) - 1u);
++    } else {
++        const char* env_svc = getenv("PS3_NP_SERVICE_ID");
++        strncpy(svc_buf, (env_svc && env_svc[0]) ? env_svc : "UP0700-BLUS30516_00",
++                sizeof(svc_buf) - 1u);
++    }
+ 
+     /* Indices 0..10 match PSN v3.0 ticket section 0x3000 TLV ordering;
+      * index 5 (type 4) holds the NUL-terminated online ID. */
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index e9e7036f..7d8ffbc3 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -581,9 +581,13 @@ void spurs_ef_notify_taskset_round(uint32_t taskset_ea)
+             if (ef_trace_ea(ea))
+                 fprintf(stderr, "[EFTRACE] round-notify taskset=0x%08X flag=0x%08X mask=0x%04X events=0x%04X\n",
+                         taskset_ea, ea, (unsigned)mask, vm_read16(ea + EF_EVENTS));
+-            { static int _n = 0; if (_n < 12 && ++_n)
+-                fprintf(stderr, "[round-notify] taskset 0x%08X round done -> flag 0x%08X "
+-                        "bits=0x%04X (waiter mask)\n", taskset_ea, ea, (unsigned)mask); }
++            { static uint64_t _seen[32]; static int _ns = 0;
++              uint64_t _k = ((uint64_t)taskset_ea << 32) | (uint64_t)(ea | (uint32_t)is_exit);
++              int _dup = 0; for (int _j = 0; _j < _ns; _j++) if (_seen[_j] == _k) { _dup = 1; break; }
++              if (!_dup && _ns < 32) { _seen[_ns++] = _k;
++                fprintf(stderr, "[round-notify] taskset 0x%08X %s -> flag 0x%08X "
++                        "bits=0x%04X (waiter mask)\n", taskset_ea,
++                        is_exit ? "exit" : "round done", ea, (unsigned)mask); } }
+             spurs_ef_set_locked(ea, (u16)mask);
+             ef_broadcast(sync);
+         } else if (is_exit) {
+diff --git a/libs/system/cellGame.c b/libs/system/cellGame.c
+index b5f3aa63..eac2ca94 100644
+--- a/libs/system/cellGame.c
++++ b/libs/system/cellGame.c
+@@ -381,9 +381,11 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+     }
+ 
+     s_boot_checked = 1;
+-    /* Open a check session for the BOOT content (disc titles boot from
+-     * /dev_bdvd, not from the game-data dir). */
+-    s_check_is_disc = (s_game_type == CELL_GAME_GAMETYPE_DISC) && !patched;
++    /* Open a check session for the BOOT content: disc titles ALWAYS report
++     * /dev_bdvd/PS3_GAME from BootCheck -> ContentPermit even when a patch is
++     * installed (PS3 firmware / RPCS3 spec; the patch directory is queried
++     * separately via cellGamePatchCheck -> cellGameContentPermit). */
++    s_check_is_disc = (s_game_type == CELL_GAME_GAMETYPE_DISC);
+     strncpy(s_check_dir, s_title_id, sizeof(s_check_dir) - 1);
+     s_check_dir[sizeof(s_check_dir) - 1] = '\0';
+     printf("[cellGame] BootCheck: type=%u, titleId='%s'%s\n", s_game_type, s_title_id,

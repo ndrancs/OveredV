@@ -27,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include "overed_title.h"
+
 #ifdef _WIN32
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -1204,6 +1206,7 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
 
     static const char* const kManagedItems[] = {
         "gamedata", "work", "tools", "shader_cache", "setup", "support",
+        "acvd",
         "backups", "screenshots", "exports",
         "pso_blobs", "pso_manifest.bin", "d3d12_pso_cache.bin", "vkd3d_pipeline_cache.bin",
         "overedv_game.so", "overedv_game.dll", "build_manifest.json",
@@ -1255,11 +1258,12 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
                 const fs::path outp = dst / rel;
                 if (detail::is_reparse_or_symlink(cur)) {
                     it.disable_recursion_pending();
-                    // On Linux, gamedata/dev_hdd0/game/BLUS30516 may be a symlink to the v01.03 patch folder.
-                    // Materialize regular files from that known patch symlink so migrated installs keep v01.03.
+                    // On Linux, dev_hdd0/game/BLUS30516 (ACV) or acvd/gamedata/dev_hdd0/game/BLUS31194 (ACVD)
+                    // may be a symlink to the installed patch folder; materialize regular files so migrated installs keep updates.
                     std::string rel_norm = detail::path_to_u8(rel);
                     std::replace(rel_norm.begin(), rel_norm.end(), '\\', '/');
-                    if (rel_norm == "gamedata/dev_hdd0/game/BLUS30516") {
+                    if (rel_norm == "gamedata/dev_hdd0/game/BLUS30516" ||
+                        rel_norm == "acvd/gamedata/dev_hdd0/game/BLUS31194") {
                         std::error_code tec;
                         const fs::path target = fs::weakly_canonical(cur, tec);
                         if (!tec && fs::is_directory(target, tec)) {
@@ -1323,9 +1327,10 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
         }
     }
 
-    // Rewrite internal old_dir prefixes inside dst/gamedata/acv_paths.env safely
+    // Rewrite internal old_dir prefixes inside dst/gamedata/acv_paths.env and dst/acvd/gamedata/acvd_paths.env safely
     // (boundary-checked and POSIX single-quote escaped so apostrophes never break AppRun).
-    const fs::path env_file = dst / "gamedata" / "acv_paths.env";
+    for (const fs::path& env_file : {dst / "gamedata" / "acv_paths.env",
+                                     dst / "acvd" / "gamedata" / "acvd_paths.env"}) {
     if (fs::is_regular_file(env_file, ec)) {
         std::ifstream in(env_file, std::ios::binary);
         std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -1392,11 +1397,12 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
                 const std::string out_txt = oss.str();
                 std::string werr;
                 if (!detail::write_bytes_atomic(env_file, out_txt.data(), out_txt.size(), &werr)) {
-                    res.message = "Copied data, but failed to update acv_paths.env: " + werr;
+                    res.message = "Copied data, but failed to update " + env_file.filename().string() + ": " + werr;
                     return res;
                 }
             }
         }
+    }
     }
 
     if (persist_pointer) {
@@ -1457,7 +1463,9 @@ inline bool is_safe_uninstall_target(const std::string& data_dir_u8, std::string
     bool has_sentinel = false;
     for (const char* m : {"overedv_game.so", "overedv_game.dll", "build_manifest.json",
                           "overedv.log", "gamedata/acv_launcher.ini", "gamedata/acv_paths.env",
-                          "gamedata/rpcn_account.ini", "gamedata/savedata/BLUS30516GAMEDAT0C8"}) {
+                          "gamedata/rpcn_account.ini", "gamedata/savedata/BLUS30516GAMEDAT0C8",
+                          "acvd/overedvd_game.so", "acvd/overedvd_game.dll",
+                          "acvd/build_manifest.json", "acvd/gamedata/acvd_paths.env"}) {
         if (fs::exists(dd / m, ec)) {
             has_sentinel = true;
             break;
@@ -1645,6 +1653,29 @@ inline MaintenanceResult uninstall_overedv_data(const std::string& data_dir_u8,
         fs::remove(gd, ec);
     }
 
+    // 3b. Remove managed ACVD subtree artifacts (preserving acvd/gamedata/savedata, profiles & PS3_GAME)
+    const fs::path acvd_dir = dd / "acvd";
+    if (fs::is_directory(acvd_dir, ec) && !detail::is_reparse_or_symlink(acvd_dir)) {
+        for (const char* top : {"work", "shader_cache", "setup", "support",
+                                "pso_blobs", "pso_manifest.bin", "d3d12_pso_cache.bin", "vkd3d_pipeline_cache.bin",
+                                "overedvd_game.so", "overedvd_game.dll", "build_manifest.json"}) {
+            detail::remove_tree_safe(acvd_dir / top, res.files_affected, res.bytes_affected);
+        }
+        const fs::path vd_gd = acvd_dir / "gamedata";
+        if (fs::is_directory(vd_gd, ec) && !detail::is_reparse_or_symlink(vd_gd)) {
+            for (const char* gitem : {"acvd_paths.env", "dev_hdd0", "dev_hdd1", "exdata"}) {
+                detail::remove_tree_safe(vd_gd / gitem, res.files_affected, res.bytes_affected);
+            }
+            if (!opts.keep_saves) {
+                for (const char* sitem : {"savedata", "profiles"}) {
+                    detail::remove_tree_safe(vd_gd / sitem, res.files_affected, res.bytes_affected);
+                }
+            }
+            fs::remove(vd_gd, ec);
+        }
+        fs::remove(acvd_dir, ec);
+    }
+
     // 4. Remove data_dir itself only if now completely empty (never clobbers unrelated files)
     fs::remove(dd, ec);
 
@@ -1811,11 +1842,13 @@ struct VerifyInstallResult {
 
 inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
                                                int expected_abi = 4,
-                                               int expected_spu_schema = 5)
+                                               int expected_spu_schema = 5,
+                                               overed::TitleId title = overed::TitleId::Acv)
 {
     namespace fs = std::filesystem;
     VerifyInstallResult res;
-    const fs::path dd = detail::u8_to_path(data_dir_u8);
+    const auto& tdesc = overed::title_descriptor(title);
+    const fs::path dd = overed::title_root_dir(detail::u8_to_path(data_dir_u8), title);
     std::error_code ec;
 
     auto add_file_check = [&](const std::string& label, const fs::path& p, uint64_t min_bytes) {
@@ -1838,11 +1871,8 @@ inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
         res.items.push_back(std::move(item));
     };
 
-#ifdef _WIN32
-    add_file_check("Game Module (overedv_game.dll)", dd / "overedv_game.dll", 1024u);
-#else
-    add_file_check("Game Module (overedv_game.so)", dd / "overedv_game.so", 1024u);
-#endif
+    const std::string mod_fn = overed::title_module_filename(title);
+    add_file_check("Game Module (" + mod_fn + ")", dd / mod_fn, 1024u);
 
     // Check build_manifest.json + ABI/SPU schema version
     {
@@ -1891,20 +1921,21 @@ inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
     add_file_check("SPU Image (libsre_image.bin)", dd / "work" / "libsre" / "libsre_image.bin", 256u);
     add_file_check("SPU Image (libspurs_jq_image.bin)", dd / "work" / "libspurs_jq" / "libspurs_jq_image.bin", 256u);
 
-    // Check acv_paths.env + PS3_VFS_ROOT/PS3_GAME/PARAM.SFO
+    // Check <title>_paths.env + PS3_VFS_ROOT/PS3_GAME/PARAM.SFO
     {
+        const std::string env_fn = tdesc.paths_env_name;
         VerifyItem env_item;
-        env_item.name = "Disc Path Config (acv_paths.env)";
+        env_item.name = "Disc Path Config (" + env_fn + ")";
         VerifyItem sfo_item;
         sfo_item.name = "Game Disc Root (PS3_GAME/PARAM.SFO)";
-        const fs::path envp = dd / "gamedata" / "acv_paths.env";
+        const fs::path envp = dd / "gamedata" / env_fn;
         std::error_code pec;
         std::string vfs_root;
         if (!fs::is_regular_file(envp, pec) || pec) {
             env_item.ok = false;
             env_item.detail = "MISSING";
             sfo_item.ok = false;
-            sfo_item.detail = "UNKNOWN (no acv_paths.env)";
+            sfo_item.detail = "UNKNOWN (no " + env_fn + ")";
         } else {
             env_item.ok = true;
             env_item.detail = "OK";

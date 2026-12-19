@@ -28,6 +28,7 @@
 #include "acv_welcome.h"
 #include "acv_world.h"
 #include "cellOskDialog.h"
+#include "overed_title.h"
 extern "C" void cellAudioSetHostMute(int mute);
 extern "C" void cellAudioSetHostVolume(float gain);
 extern "C" int  cellAudioEnumOutputDevices(char names[][128], int max_count);
@@ -209,6 +210,7 @@ enum class ModalKind {
     BackupsRestore,
     Maintenance,
     DisplayRevertConfirm,
+    AcvdAlphaPreview,
 };
 
 struct HitRect {
@@ -283,6 +285,7 @@ struct MenuState {
     int blade = 0, launch_blade = 0, settings_tab = 0, indep_submode = 0;
     PrebootScreen preboot_screen = PrebootScreen::GameHub;
     PrebootScreen preboot_prev_screen = PrebootScreen::GameHub;
+    overed::TitleId selected_title = overed::TitleId::Acv;
     int indep_net_choice = 0; /* 0 = Official Relay, 1 = Offline, 2 = Custom / LAN */
     float indep_save_scroll = 0.0f;
     float indep_save_scroll_target = 0.0f;
@@ -841,6 +844,11 @@ void apply_resolved_game_env(const ResolvedGameFiles& r)
             }
         }
     }
+    const auto& tdesc = overed::title_descriptor(g_menu.selected_title);
+    set_default_env("OVERED_TITLE", tdesc.key);
+    set_default_env("PS3_NP_COMM_ID", tdesc.np_comm_id);
+    set_default_env("PS3_NP_SERVICE_ID", tdesc.np_service_id);
+    set_default_env("PS3_NP_PRESENCE_TITLE", tdesc.presence_title);
     set_default_env("PS3_TITLE", "OveredV - Armored Core V");
     set_default_env("SPU_INTERP_UNLIFTED", "1");
     set_default_env("YDKJ_NO_REENTRY_ISO", "1");
@@ -2003,7 +2011,8 @@ bool is_confirm_modal(ModalKind mk)
            mk == ModalKind::WorldForceUploadConfirm || mk == ModalKind::MotdDetail ||
            mk == ModalKind::RebindKey || mk == ModalKind::RebindGamepad ||
            mk == ModalKind::RpcnAuth || mk == ModalKind::BackupsRestore ||
-           mk == ModalKind::Maintenance || mk == ModalKind::DisplayRevertConfirm;
+           mk == ModalKind::Maintenance || mk == ModalKind::DisplayRevertConfirm ||
+           mk == ModalKind::AcvdAlphaPreview;
 }
 
 bool is_modal_action_id(int action)
@@ -2054,6 +2063,8 @@ bool action_allowed_for_modal(ModalKind mk, int action)
     case ModalKind::DisplayRevertConfirm:
         return action == ACT_DISPLAY_REVERT_KEEP || action == ACT_DISPLAY_REVERT_NOW ||
                action == ACT_MODAL_OK;
+    case ModalKind::AcvdAlphaPreview:
+        return action == ACT_MODAL_OK || action == ACT_MODAL_CANCEL;
     case ModalKind::DeleteConfirm:
     case ModalKind::ResetDefaultConfirm:
     case ModalKind::DeleteControlSchemeConfirm:
@@ -2258,6 +2269,7 @@ void commit_modal_locked()
     switch (g_menu.modal) {
     case ModalKind::BackupsRestore:
     case ModalKind::Maintenance:
+    case ModalKind::AcvdAlphaPreview:
         g_menu.modal = ModalKind::None;
         break;
     case ModalKind::DisplayRevertConfirm:
@@ -2979,6 +2991,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     }
     case ACT_HUB_SELECT_GAME:
         if (param == 0) {
+            g_menu.selected_title = overed::TitleId::Acv;
             const auto gf = probe_game_files_locked();
             if (!gf.ready) {
                 open_inline_setup_locked();
@@ -2999,6 +3012,14 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_OVERED : ACT_PLAY_INDEP_SAVE,
                                     g_menu.cfg.rpcn_verified ? 0 : first_indep,
                                     acv::kNavZoneContent);
+        } else if (param == 1) {
+            g_menu.selected_title = overed::TitleId::Acvd;
+            g_menu.modal = ModalKind::AcvdAlphaPreview;
+            g_menu.modal_anim_t = 0.0f;
+            g_menu.modal_return_action = ACT_HUB_SELECT_GAME;
+            g_menu.modal_return_param  = 1;
+            g_menu.modal_return_zone   = acv::kNavZoneContent;
+            g_menu.nav.focus_target(ACT_MODAL_CANCEL, 0, acv::kNavZoneContent);
         }
         break;
     case ACT_PREBOOT_SCREEN: {
@@ -8083,12 +8104,12 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
     const auto msnap = acv::tactical_map_snapshot();
     std::string sub_hdr = "OVEREDV " OVEREDV_VERSION_STR;
     if (msnap.valid && msnap.total_pilots > 0) {
-        sub_hdr += "   //   " + std::to_string(msnap.total_pilots) + " PILOTS ONLINE";
+        sub_hdr += "   //   " + std::to_string(msnap.total_pilots) + " PILOTS ONLINE   //   V [BETA]  |  VD [ALPHA]";
     } else {
-        sub_hdr += "   //   ARMORED CORE V PC PORT";
+        sub_hdr += "   //   ARMORED CORE V [BETA]  |  VERDICT DAY [ALPHA]";
     }
-    const float sh_w = acv_ui_text_width(sub_hdr.c_str(), 0.82f);
-    sd.text(640.0f - sh_w * 0.5f, 108.0f, 0.82f, kColCyanSoft, sub_hdr.c_str());
+    const float sh_w = acv_ui_text_width(sub_hdr.c_str(), 0.80f);
+    sd.text(640.0f - sh_w * 0.5f, 108.0f, 0.80f, kColCyanSoft, sub_hdr.c_str());
 
     /* Compact Safe Mode indicator top-left when booted with --safe-mode */
     if (g_menu.cfg.safe_mode_active) {
@@ -8163,6 +8184,17 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.acv_corner_ticks(x_acv, card_y, card_w, card_h, 10.0f, hov ? kColTitleOrange : 0x54D4F7B8u);
         if (pad_f) sd.draw_focus_frame(x_acv, card_y, card_w, card_h);
 
+        /* Prominent BETA maturity pill top-right */
+        {
+            const float bw = 72.0f, bh = 24.0f;
+            const float bx = x_acv + card_w - bw - 14.0f, by = card_y + 14.0f;
+            sd.rect(bx, by, bw, bh, 0x0B2434E8u);
+            sd.border(bx, by, bw, bh, 1.1f, 0x54D4F7EEu);
+            const char* b_txt = "BETA";
+            const float btw = acv_ui_text_width(b_txt, 0.80f);
+            sd.text(bx + (bw - btw) * 0.5f, by + 5.0f, 0.80f, 0x78EAFFFFu, b_txt);
+        }
+
         /* Clean bottom action prompt + OveredV version + save count */
         if (!g_menu.game_files_probed) probe_game_files_locked();
         const bool files_ok = g_menu.game_files_ready;
@@ -8186,27 +8218,74 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.text(vx - sw - 8.0f, card_y + card_h - 30.0f, 0.78f, kOlMuted, sav_lbl);
     }
 
-    /* ---- Card 2: Greyed-out inactive placeholder (no ACVD art or functionality) ---- */
+    /* ---- Card 2: ARMORED CORE: VERDICT DAY [ALPHA] ---- */
     {
-        const float card_y = card_y_base;
-        sd.grad(x_acvd, card_y, card_w, card_h, 0x181A1EE8u, 0x0E1014F2u);
-        sd.border(x_acvd, card_y, card_w, card_h, 1.0f, 0x343840CCu);
+        bool pad_f = false;
+        const bool hov = sd.add_focus_hit(x_acvd, card_y_base, card_w, card_h, ACT_HUB_SELECT_GAME, 1, 10, false, &pad_f);
+        g_menu.hub_card_anim[1] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[1]) * g_menu.ui_lerp_k;
+        const float lift = -4.0f * g_menu.hub_card_anim[1];
+        const float card_y = card_y_base + lift;
+        const uint32_t vd_ice   = 0x4CE2FFFFu;
+        const uint32_t vd_ember = 0xE88A2EFFu;
 
+        sd.grad(x_acvd, card_y, card_w, card_h, 0x0E1B26F2u, 0x060C12F6u);
+
+        /* Subtle Verdict Day tactical scan grid accent behind emblem */
+        for (int g = 1; g <= 5; ++g) {
+            const float ly = card_y + static_cast<float>(g) * 48.0f;
+            sd.rect(x_acvd + 16.0f, ly, card_w - 32.0f, 1.0f, 0x24425428u);
+        }
+
+        /* Clean-room Verdict Day emblem & centered title typography */
+        const float body_h = card_h - 46.0f;
+        const float cy_mid = card_y + body_h * 0.5f;
+        draw_v_chevron(sd, x_acvd + card_w * 0.5f, cy_mid - 66.0f, 1.65f, false,
+                       hov ? 0xFFA244FFu : vd_ember);
         const char* t_vd1 = "ARMORED CORE";
         const char* t_vd2 = "VERDICT DAY";
-        const float tw1 = acv_ui_text_width(t_vd1, 1.18f);
-        const float tw2 = acv_ui_text_width(t_vd2, 1.06f);
-        sd.text(x_acvd + (card_w - tw1) * 0.5f, card_y + 28.0f, 1.18f, 0x52565E88u, t_vd1);
-        sd.text(x_acvd + (card_w - tw2) * 0.5f, card_y + 52.0f, 1.06f, 0x464A5278u, t_vd2);
+        const char* t_vd3 = "BLUS31194 v01.02  //  SINGLEPLAYER WIP";
+        const float tw1 = acv_ui_text_width(t_vd1, 1.24f);
+        const float tw2 = acv_ui_text_width(t_vd2, 1.46f);
+        const float tw3 = acv_ui_text_width(t_vd3, 0.72f);
+        sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 16.0f, 1.24f, hov ? 0xE6F6FFFFu : 0xB8D4E4EEu, t_vd1);
+        sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 41.0f, 1.46f, 0x04070AE8u, t_vd2);
+        sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 40.0f, 1.46f, hov ? 0xFFFFFFFFu : vd_ice, t_vd2);
+        sd.text(x_acvd + (card_w - tw3) * 0.5f,        cy_mid + 74.0f, 0.72f, 0x8BA6B8CCu, t_vd3);
 
-        /* Large crisp 1px thick red X across the greyed-out card */
-        const float x0 = sd.px(x_acvd + 1.0f);
-        const float y0 = sd.py(card_y + 1.0f);
-        const float x1 = sd.px(x_acvd + card_w - 1.0f);
-        const float y1 = sd.py(card_y + card_h - 1.0f);
-        const uint32_t red_x = sd.color(0xDC242CEEu);
-        acv_ui_line(sd.ui, x0, y0, x1, y1, 1.0f, red_x);
-        acv_ui_line(sd.ui, x1, y0, x0, y1, 1.0f, red_x);
+        /* Bottom dark scrim */
+        sd.grad(x_acvd + 2, card_y + card_h - 58.0f, card_w - 4, 56.0f, 0x05080D00u, 0x05080DF4u);
+        /* Top accent bar + border + corner brackets */
+        sd.rect(x_acvd + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, hov ? vd_ember : 0x4CE2FF99u);
+        sd.border(x_acvd, card_y, card_w, card_h, hov ? 1.6f : 1.0f, hov ? vd_ember : 0x35586EFFu);
+        sd.acv_corner_ticks(x_acvd, card_y, card_w, card_h, 10.0f, hov ? vd_ember : 0x4CE2FF88u);
+        if (pad_f) sd.draw_focus_frame(x_acvd, card_y, card_w, card_h);
+
+        /* Top-left SINGLEPLAYER pill + prominent ALPHA badge top-right */
+        {
+            const float sw = 120.0f, sh = 24.0f;
+            sd.rect(x_acvd + 14.0f, card_y + 14.0f, sw, sh, 0x081822D8u);
+            sd.border(x_acvd + 14.0f, card_y + 14.0f, sw, sh, 1.0f, 0x2E5066CCu);
+            const char* sp_txt = "SINGLEPLAYER";
+            const float sptw = acv_ui_text_width(sp_txt, 0.72f);
+            sd.text(x_acvd + 14.0f + (sw - sptw) * 0.5f, card_y + 19.0f, 0.72f, 0x9AD8EEFFu, sp_txt);
+
+            const float bw = 82.0f, bh = 24.0f;
+            const float bx = x_acvd + card_w - bw - 14.0f, by = card_y + 14.0f;
+            sd.rect(bx, by, bw, bh, 0x3D1C0AE8u);
+            sd.border(bx, by, bw, bh, 1.2f, vd_ember);
+            const char* a_txt = "ALPHA";
+            const float atw = acv_ui_text_width(a_txt, 0.80f);
+            sd.text(bx + (bw - atw) * 0.5f, by + 5.0f, 0.80f, 0xFFB85CFFu, a_txt);
+        }
+
+        /* Bottom action prompt + phase status */
+        const char* vd_prompt = hov ? "VIEW ALPHA STATUS  >" : "EARLY ALPHA  (PHASE M0)";
+        sd.text(x_acvd + 18.0f, card_y + card_h - 32.0f, 0.88f,
+                hov ? 0xFFB85CFFu : vd_ember, vd_prompt, 240.0f);
+        const char* vd_tag = "M1 SETUP NEXT";
+        const float vtw = acv_ui_text_width(vd_tag, 0.76f);
+        sd.text(x_acvd + card_w - vtw - 18.0f, card_y + card_h - 30.0f, 0.76f,
+                hov ? 0xFFFFFFFFu : 0x8BA6B8CCu, vd_tag);
     }
 
     /* Secondary Row Directly Below Cards: OPTIONS (~34%) | NEWS & PATCH NOTES (~66%) */
@@ -8512,7 +8591,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                   static_cast<int>(PrebootScreen::GameHub), 0, 0.82f, 1);
     sd.acv_button(224.0f, 16.0f, 172.0f, 34.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
                   static_cast<int>(PrebootScreen::InlineSetup), 0, 0.80f, 2);
-    const char* hdr = "ARMORED CORE V  //  PLAY MODES";
+    const char* hdr = "ARMORED CORE V  [BETA]  //  PLAY MODES";
     const float hw = acv_ui_text_width(hdr, 1.04f);
     sd.text(640.0f - hw * 0.5f, 24.0f, 1.04f, 0xF2FAFFFFu, hdr);
 
@@ -9471,6 +9550,53 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
                      ACT_DISPLAY_REVERT_KEEP, 0, 1, 0.88f, 10);
         d.acv_button(mx + mw - 260.0f, my + mh - 58.0f, 236.0f, 38.0f, "REVERT NOW (ESC)",
                      ACT_DISPLAY_REVERT_NOW, 0, 0, 0.88f, 10);
+        return;
+    }
+    if (g_menu.modal == ModalKind::AcvdAlphaPreview)
+    {
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        const auto& vd = overed::title_descriptor(overed::TitleId::Acvd);
+        const auto vd_root = overed::title_root_dir(acv::maint::detail::u8_to_path(paths.data_dir),
+                                                    overed::TitleId::Acvd);
+        const std::string vd_root_u8 = acv::maint::detail::path_to_u8(vd_root);
+
+        const float mw = 680.0f, mh = 340.0f;
+        const float mx = (1280.0f - mw) * 0.5f;
+        const float my = (720.0f - mh) * 0.5f;
+        const uint32_t vd_ice   = 0x4CE2FFFFu;
+        const uint32_t vd_ember = 0xE88A2EFFu;
+
+        d.add_hit(mx, my, mw, mh, ACT_NONE, 0);
+        d.grad(mx, my, mw, mh, 0x0F1C27F8u, 0x060C12FAu);
+        d.acv_chamfer_frame(mx, my, mw, mh, 14.0f, vd_ember);
+        d.acv_section_header(mx + 20.0f, my + 16.0f, mw - 40.0f, 32.0f,
+                             "ARMORED CORE: VERDICT DAY  [ALPHA]", vd_ember, 0.94f);
+
+        /* Alpha notice strip */
+        const float bx = mx + 24.0f, bw = mw - 48.0f;
+        d.rect(bx, my + 58.0f, bw, 46.0f, 0x2B1508E0u);
+        d.border(bx, my + 58.0f, bw, 46.0f, 1.0f, vd_ember);
+        d.rect(bx + 1.0f, my + 59.0f, 4.0f, 44.0f, vd_ember);
+        d.text(bx + 14.0f, my + 65.0f, 0.80f, 0xFFB85CFFu,
+               "EARLY ALPHA (SINGLEPLAYER FOCUS)  //  ARMORED CORE V IS PLAYABLE BETA", bw - 24.0f);
+        d.text(bx + 14.0f, my + 84.0f, 0.74f, kColText,
+               "ACVD shares this unified OveredV runtime with zero changes to your ACV saves.", bw - 24.0f);
+
+        /* Status rows */
+        float ry = my + 120.0f;
+        auto row = [&](const char* k, const std::string& v, uint32_t vc) {
+            d.text(bx, ry, 0.80f, vd_ice, k, 210.0f);
+            d.text(bx + 216.0f, ry, 0.80f, vc, v.c_str(), bw - 216.0f);
+            ry += 26.0f;
+        };
+        row("TARGET DISC / UPDATE:", std::string(vd.title_id) + " v" + vd.update_version + " (US Retail)", kColText);
+        row("RUNTIME FOUNDATION:", "READY (patches 0001..0130, SDK 4.50, cubemap sync)", 0x5EE8A0FFu);
+        row("ISOLATED DATA PATH:", vd_root_u8 + " (shares tools/)", kOlMuted);
+        row("NEXT MILESTONE:", "Phase M1 - Inline ACVD Setup, Build & First Boot", 0xFFB85CFFu);
+        row("ONLINE / VERDICT WAR:", "ON HOLD (Singleplayer first; coordinating w/ PCVD)", kOlMuted);
+
+        d.acv_button(mx + (mw - 220.0f) * 0.5f, my + mh - 56.0f, 220.0f, 38.0f, "BACK TO HUB (ESC)",
+                     ACT_MODAL_CANCEL, 0, 1, 0.88f, 10);
         return;
     }
     if (g_menu.modal == ModalKind::Maintenance)

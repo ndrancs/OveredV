@@ -50,6 +50,8 @@
 #include <thread>
 #include <vector>
 
+#include "overed_title.h"
+
 namespace acv::setup {
 
 inline void append_utf8_cp(std::string& out, uint32_t cp)
@@ -698,6 +700,7 @@ struct SetupApp {
     std::string src_root;
     std::string ps3recomp_dir;
     std::string data_dir;
+    overed::TitleId title_id = overed::TitleId::Acv;
 
     /* User overrides */
     std::string override_disc;

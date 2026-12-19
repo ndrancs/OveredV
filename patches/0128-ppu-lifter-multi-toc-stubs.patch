@@ -1,0 +1,32 @@
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -4760,6 +4760,28 @@
+                         break
+                     _ent -= 4
+                 _func_entries.add(_ent)
++        elif _ins.raw == 0xF8410028:
++            # PS3 multi-TOC linker call stub (e.g. BLUS31194 has 11,754 back-to-back
++            # cross-TOC trampolines: `std r2, 0x28(r1); [addis/addi r2, r2, imm]; b dst`).
++            # Splitting each stub into its own 12..16-byte function keeps them from
++            # merging into one giant container and prevents O(N^2) blowup in the
++            # mid-function tail-entry pass.
++            _prev = _by_addr.get(_a - 4)
++            if _prev is not None and _prev.mnemonic in ("b", "ba", "blr", "bctr"):
++                _p1 = _by_addr.get(_a + 4)
++                _p2 = _by_addr.get(_a + 8)
++                _p3 = _by_addr.get(_a + 12)
++                _stub_end = None
++                if (_p1 is not None and (_p1.raw & 0xFFFF0000) in (0x3C420000, 0x38420000)):
++                    if _p2 is not None and _p2.mnemonic == "b":
++                        _stub_end = _a + 12
++                    elif (_p2 is not None and (_p2.raw & 0xFFFF0000) == 0x38420000
++                          and _p3 is not None and _p3.mnemonic == "b"):
++                        _stub_end = _a + 16
++                if _stub_end is not None:
++                    _func_entries.add(_a)
++                    if _stub_end in _by_addr:
++                        _func_entries.add(_stub_end)
+ 
+     _recovered = []
+     _ncuts = 0

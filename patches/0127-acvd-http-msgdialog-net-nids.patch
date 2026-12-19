@@ -1,0 +1,181 @@
+diff --git a/libs/network/cellHttp.h b/libs/network/cellHttp.h
+--- a/libs/network/cellHttp.h
++++ b/libs/network/cellHttp.h
+@@ -146,6 +146,13 @@
+ s32 cellHttpClientPollConnections(CellHttpClientId clientId, CellHttpTransId* transId, s64 usec);
+ s32 cellHttpTransactionAbortConnection(CellHttpTransId transId);
+ s32 cellHttpRequestSetContentLength(CellHttpTransId transId, u64 totalSize);
++s32 cellHttpClientSetProxy(CellHttpClientId clientId, const CellHttpUri* proxy);
++s32 cellHttpClientSetSslCallback(CellHttpClientId clientId, void* cb, void* arg);
++s32 cellHttpClientSetAutoRedirect(CellHttpClientId clientId, u32 enable);
++s32 cellHttpClientSetPipeline(CellHttpClientId clientId, u32 enable);
++s32 cellHttpClientSetAuthenticationCallback(CellHttpClientId clientId, void* cb, void* arg);
++s32 cellHttpClientSetAutoAuthentication(CellHttpClientId clientId, u32 enable);
++s32 cellHttpClientSetTransactionStateCallback(CellHttpClientId clientId, void* cb, void* arg);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/network/cellHttp.c b/libs/network/cellHttp.c
+--- a/libs/network/cellHttp.c
++++ b/libs/network/cellHttp.c
+@@ -1438,3 +1438,73 @@
+ {
+     return cellHttpSetRequestContentLength(transId, totalSize);
+ }
++
++s32 cellHttpClientSetProxy(CellHttpClientId clientId, const CellHttpUri* proxy)
++{
++    (void)proxy;
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (!http_client_ok(clientId))
++        return CELL_HTTP_ERROR_BAD_CLIENT;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetSslCallback(CellHttpClientId clientId, void* cb, void* arg)
++{
++    (void)cb; (void)arg;
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (!http_client_ok(clientId))
++        return CELL_HTTP_ERROR_BAD_CLIENT;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetAutoRedirect(CellHttpClientId clientId, u32 enable)
++{
++    (void)enable;
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (!http_client_ok(clientId))
++        return CELL_HTTP_ERROR_BAD_CLIENT;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetPipeline(CellHttpClientId clientId, u32 enable)
++{
++    (void)enable;
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (!http_client_ok(clientId))
++        return CELL_HTTP_ERROR_BAD_CLIENT;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetAuthenticationCallback(CellHttpClientId clientId, void* cb, void* arg)
++{
++    (void)cb; (void)arg;
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (!http_client_ok(clientId))
++        return CELL_HTTP_ERROR_BAD_CLIENT;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetAutoAuthentication(CellHttpClientId clientId, u32 enable)
++{
++    (void)enable;
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (!http_client_ok(clientId))
++        return CELL_HTTP_ERROR_BAD_CLIENT;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetTransactionStateCallback(CellHttpClientId clientId, void* cb, void* arg)
++{
++    (void)cb; (void)arg;
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (!http_client_ok(clientId))
++        return CELL_HTTP_ERROR_BAD_CLIENT;
++    return CELL_OK;
++}
+diff --git a/libs/network/cellHttpUtil.h b/libs/network/cellHttpUtil.h
+--- a/libs/network/cellHttpUtil.h
++++ b/libs/network/cellHttpUtil.h
+@@ -55,6 +55,8 @@
+ struct CellHttpUri;
+ s32 cellHttpUtilParseUri(struct CellHttpUri* uri, const char* str,
+                           void* pool, u32 size, u32* required);
++s32 cellHttpUtilParseProxy(struct CellHttpUri* uri, const char* str,
++                            void* pool, u32 size, u32* required);
+ s32 cellHttpUtilBuildUri(char* urlBuf, u32 urlBufSize,
+                           const CellHttpUtilUri* uri, u32* written);
+ 
+diff --git a/libs/network/cellHttpUtil.c b/libs/network/cellHttpUtil.c
+--- a/libs/network/cellHttpUtil.c
++++ b/libs/network/cellHttpUtil.c
+@@ -478,3 +478,9 @@
+     }
+     return (s32)pos;
+ }
++
++s32 cellHttpUtilParseProxy(struct CellHttpUri* uri, const char* str,
++                            void* pool, u32 size, u32* required)
++{
++    return cellHttpUtilParseUri(uri, str, pool, size, required);
++}
+diff --git a/libs/network/sysNet.h b/libs/network/sysNet.h
+--- a/libs/network/sysNet.h
++++ b/libs/network/sysNet.h
+@@ -182,6 +182,7 @@
+  * model registers -- the first registration of a NID wins. guest_alloc gives
+  * the scratch the guest must read (errno, hostent, inet_ntoa's string). */
+ void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int size, unsigned int align));
++int32_t sys_net_abort_socket(int32_t sockfd, uint32_t flags);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -1447,6 +1447,7 @@
+         { "sys_net_finalize_network", h_finalize },
+         { "sys_net_free_thread_context", h_ok },
+         { "sys_net_abort_resolver", h_ok },
++        { "sys_net_abort_socket", h_ok },
+     };
+     s_alloc = guest_alloc;
+     net_startup();
+@@ -1462,3 +1463,9 @@
+     printf("[sys_net] sys_net_free_thread_context() (stub)\n");
+     return CELL_OK;
+ }
++
++int32_t sys_net_abort_socket(int32_t sockfd, uint32_t flags)
++{
++    (void)sockfd; (void)flags;
++    return CELL_OK;
++}
+diff --git a/libs/system/cellMsgDialog.h b/libs/system/cellMsgDialog.h
+--- a/libs/system/cellMsgDialog.h
++++ b/libs/system/cellMsgDialog.h
+@@ -66,6 +66,8 @@
+ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
+                         CellMsgDialogCallback callback, void* userdata,
+                         void* extParam);
++s32 cellMsgDialogOpenErrorCode(u32 errorCode, CellMsgDialogCallback callback,
++                               void* userdata, void* extParam);
+ 
+ s32 cellMsgDialogClose(float delayMs);
+ 
+diff --git a/libs/system/cellMsgDialog.c b/libs/system/cellMsgDialog.c
+--- a/libs/system/cellMsgDialog.c
++++ b/libs/system/cellMsgDialog.c
+@@ -263,6 +263,14 @@
+     return cellMsgDialogOpen2(type, msgString, callback, userdata, extParam);
+ }
+ 
++s32 cellMsgDialogOpenErrorCode(u32 errorCode, CellMsgDialogCallback callback,
++                               void* userdata, void* extParam)
++{
++    printf("[cellMsgDialog] OpenErrorCode(errorCode=0x%08X)\n", errorCode);
++    return cellMsgDialogOpen2(CELL_MSGDIALOG_TYPE_SE_TYPE_ERROR | CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK,
++                              NULL, callback, userdata, extParam);
++}
++
+ s32 cellMsgDialogClose(float delayMs)
+ {
+     printf("[cellMsgDialog] Close(delay=%.1f ms)\n", delayMs);

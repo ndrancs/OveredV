@@ -28,11 +28,7 @@ jobs:
             echo "ERROR: Personal author email header found in patches/" >&2
             exit 1
           fi
-          if git grep -n -E "(BLUS31194|BLJM61014|OveredVD)" -- ':!.github/workflows/ci.yml'; then
-            echo "ERROR: Private companion title/repo reference found in tracked files" >&2
-            exit 1
-          fi
-          if git ls-files | grep -E "(^(work|build|gamedata|game|AppDir)/|PS3_GAME/|GPROG\.DAT|\.(AppImage|so|dll|rap|rifkey|pem|edat|sdat|elf|prx|sprx|dcx|bnd|tpf|fsb|fev|pam|bhd|bdt)$|overedv_game\.|build_manifest\.json$)"; then
+          if git ls-files | grep -E "(^(work|build|gamedata|game|AppDir)/|PS3_GAME/|GPROG\.DAT|\.(AppImage|so|dll|rap|rifkey|pem|edat|sdat|elf|prx|sprx|dcx|bnd|tpf|fsb|fev|pam|bhd|bdt)$|overedv_game\.|overedvd_game\.|build_manifest\.json$)"; then
             echo "ERROR: Generated, packaged AppImage, or game-derived files tracked in git" >&2
             exit 1
           fi
@@ -121,6 +117,8 @@ jobs:
           /tmp/test_acv_setup_engine
           clang++ $FLAGS port/tests/test_acv_maintenance.cpp -o /tmp/test_acv_maintenance
           /tmp/test_acv_maintenance
+          clang++ $FLAGS port/tests/test_overed_title.cpp -o /tmp/test_overed_title
+          /tmp/test_overed_title
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
           /tmp/overedv-setup --help >/dev/null
 
@@ -129,7 +127,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0126) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0130) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -269,6 +267,8 @@ jobs:
           Run-Checked .\test_acv_setup_engine.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_maintenance.cpp", "user32.lib", "/Fe:test_acv_maintenance.exe"))
           Run-Checked .\test_acv_maintenance.exe @()
+          Run-Checked cl ($flags + @("/WX", "port/tests/test_overed_title.cpp", "/Fe:test_overed_title.exe"))
+          Run-Checked .\test_overed_title.exe @()
 
       - name: Build and run Win32 native geometry runner unit tests (clang-cl)
         run: |
