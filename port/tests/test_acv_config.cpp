@@ -2328,6 +2328,142 @@ static void test_hw_audio_pad_reset_and_safe_mode(const fs::path& tmp)
     std::printf("  [PASS] test_hw_audio_pad_reset_and_safe_mode\n");
 }
 
+static void test_acvd_title_save_scope_and_carryover(const fs::path& tmp)
+{
+    const fs::path root = tmp / "acvd_scope";
+    const fs::path acv_gd = root / "gamedata";
+    const fs::path acvd_gd = root / "acvd" / "gamedata";
+    fs::create_directories(acv_gd / "savedata" / "BLUS30516GAMEDAT0C8");
+    fs::create_directories(acv_gd / "savedata" / "BLUS30516PAINT014");
+    fs::create_directories(acv_gd / "savedata" / "BLUS30516DESDOC064");
+    fs::create_directories(acvd_gd / "savedata" / "BLUS31194GAME20C8");
+    fs::create_directories(acvd_gd / "savedata" / "BLUS31194UNAC064");
+
+    /* Write synthetic ACV GPROG.DAT (0x38510) + PAINT + DESDOC */
+    {
+        std::vector<uint8_t> gp(0x38510u, 0u);
+        const char* nm = "Vespucci";
+        for (size_t i = 0; nm[i]; ++i) gp[0x27728u + i * 2u + 1u] = static_cast<uint8_t>(nm[i]);
+        gp[0x27768u + 3u] = 0x50u; /* 80 Au */
+        std::ofstream out(acv_gd / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(gp.data()), static_cast<std::streamsize>(gp.size()));
+    }
+    {
+        std::ofstream out(acv_gd / "savedata" / "BLUS30516PAINT014" / "PAINT.DAT", std::ios::binary);
+        out << "acv_paint";
+    }
+    {
+        std::ofstream out(acv_gd / "savedata" / "BLUS30516DESDOC064" / "DESDOC.DAT", std::ios::binary);
+        out << "acv_desdoc";
+    }
+
+    /* Write synthetic ACVD GPROG.DAT (0x16B38) + SETTING.DAT (pilot name) + UNAC */
+    std::vector<uint8_t> vd_gp(0x16B38u, 0u);
+    vd_gp[0x14u + 3u] = 100u; /* online Au */
+    vd_gp[0x18u + 2u] = 0x10u; /* offline Au = 4096 */
+    {
+        std::ofstream out(acvd_gd / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(vd_gp.data()), static_cast<std::streamsize>(vd_gp.size()));
+    }
+    {
+        std::vector<uint8_t> st(0x2110u, 0u);
+        const char* nm = "Reaper";
+        for (size_t i = 0; nm[i]; ++i) st[i * 2u + 1u] = static_cast<uint8_t>(nm[i]);
+        std::ofstream out(acvd_gd / "savedata" / "BLUS31194GAME20C8" / "SETTING.DAT", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(st.data()), static_cast<std::streamsize>(st.size()));
+    }
+    {
+        std::ofstream out(acvd_gd / "savedata" / "BLUS31194UNAC064" / "UNAC.DAT", std::ios::binary);
+        out << "vd_unac_sentinel";
+    }
+
+    acv::LauncherConfig cfg{};
+    cfg.ini_path = (acv_gd / "acv_launcher.ini").string();
+    cfg.gamedata_root = acv_gd.string();
+    cfg.default_savedata_dir = (acv_gd / "savedata").string();
+    cfg.profiles_root = (acv_gd / "profiles").string();
+    acv::profiles_refresh(cfg);
+    assert(!cfg.save_title_is_acvd);
+    assert(cfg.profiles.size() == 1);
+    assert(cfg.profiles[0].pilot_name == "Vespucci");
+
+    /* Switch to ACVD save scope -> reads ACVD GPROG + SETTING.DAT pilot name */
+    acv::config_set_save_title(cfg, true);
+    assert(cfg.save_title_is_acvd);
+    assert(cfg.profiles.size() == 1);
+    assert(cfg.profiles[0].has_save);
+    assert(cfg.profiles[0].pilot_name == "Reaper");
+    assert(cfg.profiles[0].money_au == 4096u);
+
+    /* Create an ACVD profile and verify acvd_active_profile persists without clobbering ACV active_profile */
+    std::string err;
+    assert(acv::profile_create(cfg, "vd_alt", &err));
+    cfg.acvd_active_profile = cfg.active_profile;
+    assert(cfg.active_profile == "vd_alt");
+    assert(acv::config_save(cfg));
+
+    acv::LauncherConfig reloaded{};
+    reloaded.ini_path = cfg.ini_path;
+    reloaded.gamedata_root = acv_gd.string();
+    reloaded.default_savedata_dir = (acv_gd / "savedata").string();
+    reloaded.profiles_root = (acv_gd / "profiles").string();
+    assert(acv::config_load(reloaded));
+    assert(reloaded.active_profile == "default");      /* ACV active_profile preserved! */
+    assert(reloaded.acvd_active_profile == "vd_alt");  /* ACVD active profile persisted! */
+
+    /* 1-Click ACV -> ACVD carryover copies BLUS30516* only and NEVER touches BLUS31194* */
+    const auto acv_list = acv::list_acv_carryover_profiles(cfg);
+    assert(acv_list.size() == 1);
+    assert(acv_list[0].pilot_name == "Vespucci");
+
+    acv::AcvToAcvdImportSummary sum{};
+    assert(acv::import_acv_save_into_acvd_profile(acv_list[0].path, (acvd_gd / "savedata").string(), &sum, &err));
+    assert(sum.folders_copied == 3);
+    assert(sum.files_copied == 3);
+    assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
+    assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS30516PAINT014" / "PAINT.DAT"));
+    assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS30516DESDOC064" / "DESDOC.DAT"));
+    /* Verify ACVD GPROG.DAT & UNAC.DAT untouched */
+    {
+        std::ifstream in(acvd_gd / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT", std::ios::binary);
+        std::vector<uint8_t> after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(after == vd_gp);
+    }
+    assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS31194UNAC064" / "UNAC.DAT"));
+
+    /* RPCS3 7-folder ACVD import */
+    const fs::path rpcs3_sd = root / "rpcs3_sd";
+    fs::create_directories(rpcs3_sd / "BLUS31194GAME20C8");
+    fs::create_directories(rpcs3_sd / "BLUS31194UNAC064");
+    fs::create_directories(rpcs3_sd / "BLUS31194PAINT2014");
+    {
+        std::ofstream out(rpcs3_sd / "BLUS31194GAME20C8" / "GPROG.DAT", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(vd_gp.data()), static_cast<std::streamsize>(vd_gp.size()));
+    }
+    {
+        std::ofstream out(rpcs3_sd / "BLUS31194UNAC064" / "UNAC.DAT", std::ios::binary);
+        out << "rpcs3_unac";
+    }
+    {
+        std::ofstream out(rpcs3_sd / "BLUS31194PAINT2014" / "PAINT.DAT", std::ios::binary);
+        out << "rpcs3_paint";
+    }
+    std::string created_id;
+    assert(acv::import_rpcs3_save_profile(cfg, rpcs3_sd.string(), "vd_from_rpcs3", &created_id, &err));
+    assert(created_id == "vd_from_rpcs3");
+    assert(fs::is_regular_file(acvd_gd / "profiles" / "vd_from_rpcs3" / "BLUS31194GAME20C8" / "GPROG.DAT"));
+    assert(fs::is_regular_file(acvd_gd / "profiles" / "vd_from_rpcs3" / "BLUS31194UNAC064" / "UNAC.DAT"));
+    assert(fs::is_regular_file(acvd_gd / "profiles" / "vd_from_rpcs3" / "BLUS31194PAINT2014" / "PAINT.DAT"));
+
+    /* Switch back to ACV save scope cleanly */
+    acv::config_set_save_title(cfg, false);
+    assert(!cfg.save_title_is_acvd);
+    assert(cfg.profiles.size() == 1);
+    assert(cfg.profiles[0].pilot_name == "Vespucci");
+
+    std::printf("  [PASS] test_acvd_title_save_scope_and_carryover\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2352,6 +2488,7 @@ int main()
     test_world_force_upload_and_gprog_online_summary(tmp);
     test_s4_world_binding_and_s5_recoverable_trash(tmp);
     test_hw_audio_pad_reset_and_safe_mode(tmp);
+    test_acvd_title_save_scope_and_carryover(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

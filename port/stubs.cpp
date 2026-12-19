@@ -28,6 +28,7 @@
 #include "acv_welcome.h"
 #include "acv_world.h"
 #include "overed_title.h"
+#include "titles/acvd/acvd_devtools.h"
 #include "titles/acvd/acvd_game_host.h"
 
 /* ---------------------------------------------------------------------------
@@ -84,9 +85,12 @@ void ps3_title_options_init(void)
 void ps3_title_prework(void)
 {
     acv_launcher_prework();
-    if (overed::active_title_from_env() == overed::TitleId::Acv) {
+    const overed::TitleId tid = overed::active_title_from_env();
+    if (tid == overed::TitleId::Acv) {
         acv::world_install_hooks();
         acv::devtools_prework();
+    } else if (tid == overed::TitleId::Acvd) {
+        acvd::devtools_prework();
     }
 }
 }

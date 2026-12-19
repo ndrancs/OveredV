@@ -165,6 +165,14 @@ struct LauncherConfig {
     std::string ini_path;
     std::string rpcn_ini_path;
 
+    // Dual-title save scope (ACV vs ACVD; shared acv_launcher.ini)
+    bool        save_title_is_acvd = false;
+    std::string acv_gamedata_root;
+    std::string acv_default_savedata_dir;
+    std::string acv_profiles_root;
+    std::string acv_active_profile = "default";
+    std::string acvd_active_profile = "default";
+
     // Active selections (persisted in acv_launcher.ini)
     std::string    active_profile = "default";
     int            active_server_idx = 0; // 0=Offline, 1=OVERED, 2=INDEPENDENT, 3=CUSTOM/LAN
@@ -448,6 +456,31 @@ int effective_reticle_opacity(const LauncherConfig& cfg);
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
 // Loads acv_launcher.ini if present and scans save profiles.
 void config_init(LauncherConfig& cfg, const char* base_savedata_dir);
+
+// Switch active save/profile/backup roots between ACV (<data>/gamedata) and ACVD (<data>/acvd/gamedata)
+// while keeping the shared acv_launcher.ini and per-title active_profile selections intact.
+void config_set_save_title(LauncherConfig& cfg, bool is_acvd);
+
+// Return the resolved filesystem path for the currently active profile (default or custom).
+std::string active_profile_savedata_dir(const LauncherConfig& cfg);
+
+struct AcvToAcvdImportSummary {
+    int         folders_copied = 0;
+    int         files_copied = 0;
+    std::string pilot_name;
+};
+
+// Enumerate ACV profiles (<data>/gamedata) that hold a valid BLUS30516GAMEDAT0C8/GPROG.DAT
+// suitable for ACVD's native Save Transfer / Carryover.
+std::vector<SaveProfileInfo> list_acv_carryover_profiles(const LauncherConfig& cfg);
+
+// Copy BLUS30516GAMEDAT0C8 (+ sibling BLUS30516PAINT014 / BLUS30516DESDOC*) from an ACV
+// profile directory into an ACVD save profile directory without touching any BLUS31194*
+// folders so ACVD's in-game Transfer/Carryover immediately detects it.
+bool import_acv_save_into_acvd_profile(const std::string& acv_profile_dir,
+                                       const std::string& acvd_profile_dir,
+                                       AcvToAcvdImportSummary* out_summary = nullptr,
+                                       std::string* err = nullptr);
 
 struct GprogSaveSummary {
     bool        valid = false;

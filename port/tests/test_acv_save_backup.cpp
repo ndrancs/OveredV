@@ -252,5 +252,35 @@ int main() {
     assert(!acv::export_save_profile_zip(profile, t.root / "out-link", {}, nullptr, &err));
     assert(fs::is_symlink(t.root / "out-link"));
 #endif
+    /* ACVD 7-folder profile backup & restore round-trip (GPROG.DAT = 0x16B38 + UNAC/DESIGN/PAINT) */
+    {
+        auto vd_prof = t.root / "vd_profile";
+        Bytes vd_gprog(0x16B38u, 0u);
+        put_be(vd_gprog.data() + 0x14u, 100000u, 4);
+        put_be(vd_gprog.data() + 0x18u, 500000u, 4);
+        put_be(vd_gprog.data() + 0x4A38u, 800u, 4);
+        Bytes vd_design(0xA698u, 0u);
+        Bytes vd_unac(0xD338u, 0x2Au);
+        write(vd_prof / "BLUS31194GAME20C8/GPROG.DAT", vd_gprog);
+        write(vd_prof / "BLUS31194GAME20C8/DESIGN.DAT", vd_design);
+        write(vd_prof / "BLUS31194GAME20C8/AI000.DAT", vd_unac);
+        write(vd_prof / "BLUS31194PAINT2014/PAINT.DAT", "paint");
+        write(vd_prof / "BLUS31194DESIGN2064/DESDOC.DAT", "desdoc");
+        write(vd_prof / "BLUS31194UNAC064/UNAC.DAT", "unac");
+        write(vd_prof / "BLUS31194CUSMAP064/CUSMAP.DAT", "cusmap");
+        write(vd_prof / "BLUS31194VSLOG064/VSLOG.DAT", "vslog");
+        write(vd_prof / "BLUS31194SSIMAGE064/SS000.DAT", "ss");
+        auto vd_zip = t.root / "vd_backup.zip";
+        acv::BackupSummary vd_sum;
+        acv::BackupManifest vd_man;
+        assert(acv::export_save_profile_zip(vd_prof, vd_zip, {"acvd_pilot"}, &vd_sum, &err));
+        assert(vd_sum.file_count == 9u);
+        assert(acv::inspect_save_backup_zip(vd_zip, &vd_man, &err));
+        assert(vd_man.files.size() == 9u);
+        assert(acv::import_save_backup_zip(vd_zip, root, "vd-restored", false, nullptr, nullptr, &err));
+        assert(read_file(root / "vd-restored/BLUS31194GAME20C8/GPROG.DAT", 0x16B38u) == vd_gprog);
+        assert(read_file(root / "vd-restored/BLUS31194GAME20C8/AI000.DAT", 0xD338u) == vd_unac);
+        assert(fs::is_regular_file(root / "vd-restored/BLUS31194UNAC064/UNAC.DAT"));
+    }
     std::cout << "Save backup tests passed\n";
 }

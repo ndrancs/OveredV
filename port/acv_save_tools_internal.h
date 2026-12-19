@@ -291,9 +291,49 @@ inline bool utf16_name(const uint8_t *p, size_t units) {
     return false;
 }
 // Same structural bounds as verify_gprog_bytes, kept independent of launcher
-// linkage.
+// linkage. Supports both Armored Core: Verdict Day (BLUS31194, 0x16B38) and
+// Armored Core V (BLUS30516, 0x38510).
+inline void check_acvd_gprog_bytes(const Bytes &b) {
+    require(b.size() == 0x16B38u, "Invalid Verdict Day GPROG size");
+    bool any_nonzero = false;
+    for (uint8_t c : b) {
+        if (c != 0u) {
+            any_nonzero = true;
+            break;
+        }
+    }
+    require(any_nonzero, "Empty Verdict Day GPROG.DAT");
+    require(b[0x0003u] <= 2u, "Invalid Verdict Day save mode");
+    require(be32(b.data() + 0x0014u) <= 999999999u && be32(b.data() + 0x0018u) <= 999999999u,
+            "Invalid Verdict Day money");
+    require(be32(b.data() + 0x0950u) <= 3000u && be32(b.data() + 0xC4ECu) <= 3000u,
+            "Invalid Verdict Day inventory count");
+    require(be32(b.data() + 0x122B0u) <= 2048u && be32(b.data() + 0x142B4u) <= 32u &&
+                be32(b.data() + 0x142B8u) <= 2048u,
+            "Invalid Verdict Day unlock counts");
+}
+inline void check_acvd_design_bytes(const Bytes &b) {
+    require(b.size() == 0xA698u, "Invalid Verdict Day DESIGN.DAT size");
+    require(utf16_name(b.data() + 0x0008u, 48) && utf16_name(b.data() + 0x0068u, 48),
+            "Invalid Verdict Day AC UTF-16BE names");
+}
+inline void check_acvd_unac_bytes(const Bytes &b) {
+    require(b.size() == 0xD338u, "Invalid Verdict Day UNAC (AI00x.DAT) size");
+    bool any_nonzero = false;
+    for (uint8_t c : b) {
+        if (c != 0u) {
+            any_nonzero = true;
+            break;
+        }
+    }
+    require(any_nonzero, "Empty Verdict Day UNAC file");
+}
 inline void check_gprog_bytes(const Bytes &b) {
-    require(b.size() == 0x38510, "Invalid GPROG size");
+    if (b.size() == 0x16B38u) {
+        check_acvd_gprog_bytes(b);
+        return;
+    }
+    require(b.size() == 0x38510u, "Invalid GPROG size");
     require(std::memcmp(b.data() + 0x7500, "WORG", 4) == 0 && be32(b.data() + 0x7504) == 0x9000 &&
                 be32(b.data() + 0x7508) <= 999,
             "Invalid WORG");
@@ -394,5 +434,10 @@ namespace acv::save_detail {
 inline void require_valid_gprog(const Bytes &bytes) {
     const std::string error = acv::validate_gprog_bytes(bytes);
     require(error.empty(), error);
+}
+// Backup import validator: accepts structurally valid Verdict Day (BLUS31194,
+// 92984-byte GPROG.DAT) and Armored Core V (BLUS30516, 230672-byte GPROG.DAT).
+inline void require_valid_backup_gprog(const Bytes &bytes) {
+    require_valid_gprog(bytes);
 }
 } // namespace acv::save_detail

@@ -354,6 +354,8 @@ struct MenuState {
     int                 acv_logo_w     = 0;
     int                 acv_logo_h     = 0;
     int                 tex_acv_full   = 0;
+    int                 tex_acvd_head  = 0;
+    int                 tex_acvd_full  = 0;
     int                 tex_v_chevron  = 0;
     int                 v_chevron_w    = 0;
     int                 v_chevron_h    = 0;
@@ -374,12 +376,34 @@ struct MenuState {
     std::string         ac_preview_pending_key;
     std::unique_ptr<acv::AcRenderScene> ac_preview_pending_scene;
     std::thread         ac_preview_thread;
+
+    /* Parallel 3D equipped AC preview for Armored Core: Verdict Day (slots 6=head, 8=full) */
+    AcvAcPreviewD3D12*  acvd_preview = nullptr;
+    bool                acvd_preview_3d_bound = false;
+    bool                acvd_preview_usrdir_probed = false;
+    std::string         acvd_preview_usrdir;
+    std::string         acvd_preview_loaded_key;
+    std::string         acvd_preview_inflight_key;
+    std::string         acvd_preview_ac_name;
+    uint64_t            acvd_preview_start_ms = 0;
+    std::mutex          acvd_preview_mtx;
+    bool                acvd_preview_worker_busy = false;
+    bool                acvd_preview_pending_done = false;
+    std::string         acvd_preview_pending_key;
+    std::unique_ptr<acv::AcRenderScene> acvd_preview_pending_scene;
+    std::thread         acvd_preview_thread;
+
+    /* ACVD Save Manager state (UNAC share slot 0..8, ACV->ACVD carryover picker) */
+    int                 unac_share_slot = 0;
+    int                 acv_carryover_idx = 0;
+    std::vector<acv::SaveProfileInfo> acv_carryover_cache;
+
     struct EmblemTexEntry {
         std::string key;
         int         slot = 0;
     };
     std::vector<EmblemTexEntry> emblem_tex_cache;
-    int                 next_emblem_slot = 8;
+    int                 next_emblem_slot = 10;
 
     /* In-game Online & Friends (Mini-XMB) state */
     int                 social_subtab = 0; /* 0 = Friends, 1 = Recent / Room */
@@ -847,10 +871,15 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
         std::error_code ec;
         std::filesystem::create_directories(gd / "dev_hdd0", ec);
         std::filesystem::create_directories(gd / "dev_hdd1", ec);
-        std::filesystem::create_directories(gd / "savedata", ec);
+        std::filesystem::path save_root = gd / "savedata";
+        if (is_acvd && g_menu.cfg.save_title_is_acvd) {
+            const std::string prof_dir = acv::active_profile_savedata_dir(g_menu.cfg);
+            if (!prof_dir.empty()) save_root = acv::setup::u8_path(prof_dir);
+        }
+        std::filesystem::create_directories(save_root, ec);
         if (is_acvd || !std::getenv("PS3_HDD0_ROOT"))     ps3_setenv("PS3_HDD0_ROOT", acv::setup::path_u8(gd / "dev_hdd0").c_str());
         if (is_acvd || !std::getenv("PS3_HDD1_ROOT"))     ps3_setenv("PS3_HDD1_ROOT", acv::setup::path_u8(gd / "dev_hdd1").c_str());
-        if (is_acvd || !std::getenv("PS3_SAVEDATA_ROOT")) ps3_setenv("PS3_SAVEDATA_ROOT", acv::setup::path_u8(gd / "savedata").c_str());
+        if (is_acvd || !std::getenv("PS3_SAVEDATA_ROOT")) ps3_setenv("PS3_SAVEDATA_ROOT", acv::setup::path_u8(save_root).c_str());
     }
     if (!r.data_dir.empty() && (is_acvd || !std::getenv("PS3_SHADER_CACHE"))) {
         const auto sc = acv::setup::u8_path(r.data_dir) / "shader_cache";
@@ -1331,8 +1360,10 @@ void apply_live_settings_locked()
             ps3_setenv("ACV_LAUNCHER_PAD_MAP", "1");
         }
     }
-    const bool online_lock = acv::is_competitive_online(cur);
-    const bool prev_online_lock = acv::is_competitive_online(prev);
+    const bool live_is_acvd = (g_menu.selected_title == overed::TitleId::Acvd) ||
+                              (overed::active_title_from_env() == overed::TitleId::Acvd);
+    const bool online_lock = !live_is_acvd && acv::is_competitive_online(cur);
+    const bool prev_online_lock = !live_is_acvd && acv::is_competitive_online(prev);
     if (first || online_lock != prev_online_lock) {
         acv::fps_set_online_locked(online_lock);
         acv::camera_set_online_locked(online_lock);
@@ -2381,7 +2412,8 @@ void commit_modal_locked()
             g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
             save_config_locked();
             std::string msg = "Created PvP-Ready profile '" + g_menu.cfg.active_profile +
-                              "' (99,999,999 Au, Team Lv 50";
+                              (g_menu.cfg.save_title_is_acvd ? "' (99,999,999 Au, Rank Bonus 9,999,999"
+                                                             : "' (99,999,999 Au, Team Lv 50");
             if (sum.used_param_dir) {
                 msg += ", " + std::to_string(sum.parts_total) + " parts, " +
                        std::to_string(sum.missions_cleared) + " missions";
@@ -3071,7 +3103,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                 open_inline_setup_locked();
                 break;
             }
-            acv::profiles_refresh(g_menu.cfg);
+            acv::config_set_save_title(g_menu.cfg, false);
             g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
             g_menu.preboot_prev_screen = PrebootScreen::GameHub;
             g_menu.preboot_screen = PrebootScreen::PlaySelect;
@@ -3092,6 +3124,12 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             if (!gf.ready) {
                 open_inline_setup_locked();
                 break;
+            }
+            acv::config_set_save_title(g_menu.cfg, true);
+            g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+            g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
+            if (g_menu.acv_carryover_idx >= static_cast<int>(g_menu.acv_carryover_cache.size())) {
+                g_menu.acv_carryover_idx = 0;
             }
             g_menu.preboot_prev_screen = PrebootScreen::GameHub;
             g_menu.preboot_screen = PrebootScreen::PlaySelect;
@@ -3130,11 +3168,22 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             } else if (target == PrebootScreen::Friends) {
                 acv::social_request_presence_now();
                 start_tactical_map_fetch_for_host(map_host_for_cfg(g_menu.cfg));
-            } else if (target == PrebootScreen::SaveManager || target == PrebootScreen::PlaySelect) {
-                if (g_menu.selected_title == overed::TitleId::Acv) {
-                    acv::profiles_refresh(g_menu.cfg);
+            } else if (target == PrebootScreen::GameHub) {
+                if (g_menu.cfg.save_title_is_acvd) {
+                    acv::config_set_save_title(g_menu.cfg, false);
                     g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
-                    if (g_menu.cfg.rpcn_verified) start_world_pilot_probe_locked(false);
+                }
+            } else if (target == PrebootScreen::SaveManager || target == PrebootScreen::PlaySelect) {
+                const bool is_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+                acv::config_set_save_title(g_menu.cfg, is_vd);
+                g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+                if (is_vd) {
+                    g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
+                    if (g_menu.acv_carryover_idx >= static_cast<int>(g_menu.acv_carryover_cache.size())) {
+                        g_menu.acv_carryover_idx = 0;
+                    }
+                } else if (g_menu.cfg.rpcn_verified) {
+                    start_world_pilot_probe_locked(false);
                 }
             } else if (target == PrebootScreen::News) {
                 start_announcement_fetch_for_host(map_host_for_cfg(g_menu.cfg));
@@ -3205,6 +3254,16 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     }
     case ACT_PLAY_INDEP_SAVE: {
+        if (g_menu.selected_title == overed::TitleId::Acvd) {
+            if (!g_menu.cfg.save_title_is_acvd) acv::config_set_save_title(g_menu.cfg, true);
+            if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size())) {
+                g_menu.cfg.active_profile = g_menu.cfg.profiles[static_cast<size_t>(param)].id;
+                g_menu.cfg.acvd_active_profile = g_menu.cfg.active_profile;
+                g_menu.selected_profile_row = param;
+            }
+            execute_action_locked(ACT_PLAY_ACVD_SINGLEPLAYER, 0, osk_finish_req, osk_finish_gen, resume_req);
+            break;
+        }
         std::string req_id = g_menu.cfg.active_profile;
         if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size())) {
             req_id = g_menu.cfg.profiles[static_cast<size_t>(param)].id;
@@ -3221,6 +3280,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     }
     case ACT_PLAY_ACVD_SINGLEPLAYER: {
         g_menu.selected_title = overed::TitleId::Acvd;
+        if (!g_menu.cfg.save_title_is_acvd) acv::config_set_save_title(g_menu.cfg, true);
         const auto gf = probe_game_files_locked(overed::TitleId::Acvd);
         if (!gf.ready) {
             open_inline_setup_locked();
@@ -3791,7 +3851,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_IMPORT_RPCS3_SAVE: {
         const auto cands = acv::discover_rpcs3_saves(g_menu.cfg);
         if (cands.empty()) {
-            set_status_locked("No RPCS3 Armored Core V (BLUS30516) save found automatically.", true);
+            set_status_locked(g_menu.cfg.save_title_is_acvd
+                ? "No RPCS3 Armored Core: Verdict Day (BLUS31194) save found automatically."
+                : "No RPCS3 Armored Core V (BLUS30516) save found automatically.", true);
             break;
         }
         const auto& src = cands.front();
@@ -3918,6 +3980,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         if (param >= 0 && param < static_cast<int>(g_menu.cfg.profiles.size())) {
             g_menu.selected_profile_row = param;
             g_menu.cfg.active_profile = g_menu.cfg.profiles[static_cast<size_t>(param)].id;
+            if (g_menu.cfg.save_title_is_acvd) g_menu.cfg.acvd_active_profile = g_menu.cfg.active_profile;
+            else g_menu.cfg.acv_active_profile = g_menu.cfg.active_profile;
             save_config_locked();
             set_status_locked("Active profile: " + g_menu.cfg.profiles[static_cast<size_t>(param)].display_name);
         }
@@ -3927,6 +3991,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.selected_profile_row < static_cast<int>(g_menu.cfg.profiles.size())) {
             const auto& p = g_menu.cfg.profiles[static_cast<size_t>(g_menu.selected_profile_row)];
             g_menu.cfg.active_profile = p.id;
+            if (g_menu.cfg.save_title_is_acvd) g_menu.cfg.acvd_active_profile = g_menu.cfg.active_profile;
+            else g_menu.cfg.acv_active_profile = g_menu.cfg.active_profile;
             save_config_locked();
             set_status_locked("Active profile: " + p.display_name);
         }
@@ -4378,12 +4444,63 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         }
         break;
     }
+    case ACT_CYCLE_UNAC_SLOT: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.unac_share_slot = (g_menu.unac_share_slot + 9 + dir) % 9;
+        set_status_locked("Selected UNAC share slot " + std::to_string(g_menu.unac_share_slot + 1) +
+                          " (AI00" + std::to_string(g_menu.unac_share_slot) + ".DAT)");
+        break;
+    }
+    case ACT_IMPORT_ACV_TO_ACVD: {
+        if (g_menu.mode != Mode::PrebootMenu || !g_menu.cfg.save_title_is_acvd) {
+            set_status_locked("ACV -> ACVD transfer is available in Verdict Day Save Manager.", true);
+            break;
+        }
+        g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
+        if (g_menu.acv_carryover_cache.empty()) {
+            set_status_locked("No Armored Core V (BLUS30516) save found to import into Verdict Day.", true);
+            break;
+        }
+        if (param == 1) {
+            const int n = static_cast<int>(g_menu.acv_carryover_cache.size());
+            g_menu.acv_carryover_idx = (g_menu.acv_carryover_idx + 1) % n;
+            const auto& src = g_menu.acv_carryover_cache[static_cast<size_t>(g_menu.acv_carryover_idx)];
+            set_status_locked("Carryover source ACV save: " + src.display_name +
+                              " (" + std::to_string(src.money_au) + " Au)");
+            break;
+        }
+        const int ci = std::clamp(g_menu.acv_carryover_idx, 0,
+                                  static_cast<int>(g_menu.acv_carryover_cache.size()) - 1);
+        const auto& src_acv = g_menu.acv_carryover_cache[static_cast<size_t>(ci)];
+        int pidx = g_menu.selected_profile_row;
+        if (pidx < 0 || pidx >= static_cast<int>(g_menu.cfg.profiles.size())) {
+            pidx = acv::active_profile_index(g_menu.cfg);
+        }
+        const std::string dst_dir = (pidx >= 0 && pidx < static_cast<int>(g_menu.cfg.profiles.size()))
+            ? g_menu.cfg.profiles[static_cast<size_t>(pidx)].path
+            : acv::active_profile_savedata_dir(g_menu.cfg);
+        acv::AcvToAcvdImportSummary sum{};
+        std::string err;
+        if (acv::import_acv_save_into_acvd_profile(src_acv.path, dst_dir, &sum, &err)) {
+            acv::profiles_refresh(g_menu.cfg);
+            set_status_locked("Staged ACV save '" + src_acv.display_name + "' (" +
+                              std::to_string(sum.folders_copied) + " folder" +
+                              (sum.folders_copied == 1 ? "" : "s") + ", " +
+                              std::to_string(sum.files_copied) +
+                              " files) -> launch Verdict Day to trigger in-game ACV carryover!");
+        } else {
+            set_status_locked("ACV -> ACVD transfer failed: " + err, true);
+        }
+        break;
+    }
     case ACT_EXPORT_SAVE_ZIP:
     case ACT_IMPORT_SAVE_ZIP:
     case ACT_COPY_AC_CODE:
     case ACT_PASTE_AC_CODE:
     case ACT_COPY_EMBLEM_CODE:
-    case ACT_PASTE_EMBLEM_CODE: {
+    case ACT_PASTE_EMBLEM_CODE:
+    case ACT_COPY_UNAC_CODE:
+    case ACT_PASTE_UNAC_CODE: {
         if (g_menu.mode != Mode::PrebootMenu) {
             set_status_locked("Backup & Share Codes are available from the Pre-Boot Launcher -> SAVES tab", true);
             break;
@@ -4431,7 +4548,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             }
             if (zip_path.empty()) {
                 const auto paths = acv::resolve_active_paths(g_menu.cfg);
-                std::filesystem::path bdir = std::filesystem::path(paths.data_dir) / "backups";
+                std::filesystem::path bdir = g_menu.cfg.save_title_is_acvd
+                    ? (std::filesystem::path(paths.data_dir) / "acvd" / "backups")
+                    : (std::filesystem::path(paths.data_dir) / "backups");
                 std::filesystem::file_time_type newest_t{};
                 bool found = false;
                 for (std::filesystem::directory_iterator it(bdir, ec), end; !ec && it != end; it.increment(ec)) {
@@ -4493,7 +4612,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         std::string err;
         if (action == ACT_EXPORT_SAVE_ZIP) {
             const auto paths = acv::resolve_active_paths(g_menu.cfg);
-            std::filesystem::path bdir = std::filesystem::path(paths.data_dir) / "backups";
+            std::filesystem::path bdir = g_menu.cfg.save_title_is_acvd
+                ? (std::filesystem::path(paths.data_dir) / "acvd" / "backups")
+                : (std::filesystem::path(paths.data_dir) / "backups");
             std::error_code ec;
             std::filesystem::create_directories(bdir, ec);
             auto now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
@@ -4546,7 +4667,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             }
             clip = trim_ws(clip);
             if (clip.empty()) {
-                set_status_locked("Clipboard is empty - copy an OVAC1-... AC Build code first", true);
+                set_status_locked(g_menu.cfg.save_title_is_acvd
+                    ? "Clipboard is empty - copy an OVAC2-... ACVD Build code first"
+                    : "Clipboard is empty - copy an OVAC1-... AC Build code first", true);
                 break;
             }
             if (!acv::import_ac_build(prof_dir, clip, &err)) {
@@ -4555,6 +4678,39 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             }
             acv::profiles_refresh(g_menu.cfg);
             set_status_locked("Imported AC Build into '" + prof.display_name + "' (.bak saved)");
+        } else if (action == ACT_COPY_UNAC_CODE) {
+            std::string code;
+            if (!acv::export_unac_slot(prof_dir, g_menu.unac_share_slot, &code, &err)) {
+                set_status_locked("UNAC export failed: " + err, true);
+                break;
+            }
+            bool copied = false;
+            {
+                ScopedMutexUnlock unlock(g_menu.mtx);
+                copied = acv::input_set_clipboard_text(code.c_str());
+            }
+            set_status_locked(copied
+                ? ("Copied UNAC " + std::to_string(g_menu.unac_share_slot + 1) +
+                   " code (" + std::to_string(code.size()) + " chars) from '" + prof.display_name + "'")
+                : "Clipboard unavailable for UNAC code", !copied);
+        } else if (action == ACT_PASTE_UNAC_CODE) {
+            std::string clip;
+            {
+                ScopedMutexUnlock unlock(g_menu.mtx);
+                clip = acv::input_get_clipboard_text();
+            }
+            clip = trim_ws(clip);
+            if (clip.empty()) {
+                set_status_locked("Clipboard is empty - copy an OVUN1-... UNAC code first", true);
+                break;
+            }
+            if (!acv::import_unac_slot(prof_dir, g_menu.unac_share_slot, clip, &err)) {
+                set_status_locked("UNAC import failed: " + err, true);
+                break;
+            }
+            acv::profiles_refresh(g_menu.cfg);
+            set_status_locked("Imported UNAC into slot " + std::to_string(g_menu.unac_share_slot + 1) +
+                              " of '" + prof.display_name + "' (.bak saved)");
         } else if (action == ACT_COPY_EMBLEM_CODE) {
             std::string code;
             std::string src_label;
@@ -7421,23 +7577,33 @@ bool read_gprog_emblem_blob(const std::string& profile_dir, std::vector<uint8_t>
     if (profile_dir.empty()) return false;
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path gprog = fs::path(profile_dir) / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
-    if (fs::is_symlink(gprog, ec) || ec) return false;
-    if (!fs::is_regular_file(gprog, ec) || ec) return false;
-    constexpr size_t kEmblemOff  = 0x1D170u + 0x5E98u; /* 0x23008 */
+    auto read_at = [&](const fs::path& fp, size_t off, size_t len) -> bool {
+        std::error_code fec;
+        if (fs::is_symlink(fp, fec) || fec) return false;
+        if (!fs::is_regular_file(fp, fec) || fec) return false;
+        const auto fsz = fs::file_size(fp, fec);
+        if (fec || fsz < off + len) return false;
+        std::ifstream in(fp, std::ios::binary);
+        if (!in.is_open()) return false;
+        in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+        out_blob.resize(len);
+        in.read(reinterpret_cast<char*>(out_blob.data()), static_cast<std::streamsize>(len));
+        if (in.gcount() != static_cast<std::streamsize>(len)) {
+            out_blob.clear();
+            return false;
+        }
+        return true;
+    };
     constexpr size_t kEmblemSize = 0x70Cu;
-    const auto fsz = fs::file_size(gprog, ec);
-    if (ec || fsz < kEmblemOff + kEmblemSize) return false;
-    std::ifstream in(gprog, std::ios::binary);
-    if (!in.is_open()) return false;
-    in.seekg(static_cast<std::streamoff>(kEmblemOff), std::ios::beg);
-    out_blob.resize(kEmblemSize);
-    in.read(reinterpret_cast<char*>(out_blob.data()), static_cast<std::streamsize>(kEmblemSize));
-    if (in.gcount() != static_cast<std::streamsize>(kEmblemSize)) {
-        out_blob.clear();
-        return false;
+    /* ACV: BLUS30516GAMEDAT0C8/GPROG.DAT @ 0x1D170 + 0x5E98 = 0x23008 */
+    if (read_at(fs::path(profile_dir) / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", 0x23008u, kEmblemSize)) {
+        return true;
     }
-    return true;
+    /* ACVD: BLUS31194GAME20C8/DESIGN.DAT @ 0x00E0 + 0x5E98 = 0x5F78 */
+    if (read_at(fs::path(profile_dir) / "BLUS31194GAME20C8" / "DESIGN.DAT", 0x5F78u, kEmblemSize)) {
+        return true;
+    }
+    return false;
 }
 
 void ensure_launcher_art_locked(AcvUiDraw* ui)
@@ -7450,15 +7616,17 @@ void ensure_launcher_art_locked(AcvUiDraw* ui)
     if (acv::tactical_map_rasterize_grey_earth(1600, 900, rgba) && rgba.size() == 1600u * 900u * 4u) {
         g_menu.tex_grey_earth = acv_ui_tex_upload_rgba8(ui, 1, 1600, 900, rgba.data());
     }
+    const std::string& acv_gd = !g_menu.cfg.acv_gamedata_root.empty()
+        ? g_menu.cfg.acv_gamedata_root : g_menu.cfg.gamedata_root;
     int lw = 0, lh = 0;
-    if (acv::load_official_acv_logo_rgba8(false, lw, lh, rgba, g_menu.cfg.gamedata_root, paths.app_dir) &&
+    if (acv::load_official_acv_logo_rgba8(false, lw, lh, rgba, acv_gd, paths.app_dir) &&
         lw > 0 && lh > 0 && rgba.size() == static_cast<size_t>(lw) * static_cast<size_t>(lh) * 4u) {
         g_menu.tex_acv_logo = acv_ui_tex_upload_rgba8(ui, 3, static_cast<unsigned>(lw), static_cast<unsigned>(lh), rgba.data());
         g_menu.acv_logo_w = lw;
         g_menu.acv_logo_h = lh;
     }
     int vw = 0, vh = 0;
-    if (acv::load_official_acv_logo_rgba8(true, vw, vh, rgba, g_menu.cfg.gamedata_root, paths.app_dir) &&
+    if (acv::load_official_acv_logo_rgba8(true, vw, vh, rgba, acv_gd, paths.app_dir) &&
         vw > 0 && vh > 0 && rgba.size() == static_cast<size_t>(vw) * static_cast<size_t>(vh) * 4u) {
         g_menu.tex_v_chevron = acv_ui_tex_upload_rgba8(ui, 5, static_cast<unsigned>(vw), static_cast<unsigned>(vh), rgba.data());
         g_menu.v_chevron_w = vw;
@@ -7556,7 +7724,9 @@ void tick_ac_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
     if (!g_menu.ac_preview_usrdir_probed) {
         g_menu.ac_preview_usrdir_probed = true;
         const auto paths = acv::resolve_active_paths(g_menu.cfg);
-        const auto found = acv::discover_acv_usrdir(g_menu.cfg.gamedata_root, paths.app_dir);
+        const std::string& acv_gd = !g_menu.cfg.acv_gamedata_root.empty()
+            ? g_menu.cfg.acv_gamedata_root : g_menu.cfg.gamedata_root;
+        const auto found = acv::discover_acv_usrdir(acv_gd, paths.app_dir);
         if (!found.empty()) {
             const auto u8 = found.u8string();
             g_menu.ac_preview_usrdir.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -7751,10 +7921,277 @@ void tick_ac_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
     }
 }
 
+void clear_acvd_3d_preview_pending_state()
+{
+    std::lock_guard<std::mutex> plk(g_menu.acvd_preview_mtx);
+    g_menu.acvd_preview_pending_scene.reset();
+    g_menu.acvd_preview_pending_key.clear();
+    g_menu.acvd_preview_pending_done = false;
+    g_menu.acvd_preview_worker_busy  = false;
+}
+
+void release_acvd_3d_preview_render_thread_locked()
+{
+    clear_acvd_3d_preview_pending_state();
+    g_menu.acvd_preview_inflight_key.clear();
+    if (!g_menu.acvd_preview) return;
+    if (g_menu.ui && g_menu.acvd_preview_3d_bound) {
+        if (!acv_ui_wait_idle(g_menu.ui)) {
+            return;
+        }
+        acv_ui_tex_free(g_menu.ui, 6);
+        acv_ui_tex_free(g_menu.ui, 8);
+        g_menu.tex_acvd_head = 0;
+        g_menu.tex_acvd_full = 0;
+    }
+    g_menu.acvd_preview_3d_bound = false;
+    acv_ac_preview_destroy(g_menu.acvd_preview);
+    g_menu.acvd_preview = nullptr;
+    g_menu.acvd_preview_loaded_key.clear();
+}
+
+void pick_acvd_preview_design_locked(std::string* out_path, std::string* out_key)
+{
+    out_path->clear();
+    out_key->clear();
+    namespace fs = std::filesystem;
+    auto try_dir = [&](const fs::path& dir) -> bool {
+        if (dir.empty()) return false;
+        const fs::path dp = dir / "BLUS31194GAME20C8" / "DESIGN.DAT";
+        std::error_code ec;
+        if (fs::is_symlink(dp, ec) || ec) return false;
+        if (!fs::is_regular_file(dp, ec) || ec) return false;
+        const auto fsz = fs::file_size(dp, ec);
+        if (ec || fsz < 0xA698u) return false;
+        const auto mt = fs::last_write_time(dp, ec);
+        const auto mt_ticks = ec ? 0ll : static_cast<long long>(mt.time_since_epoch().count());
+        const auto u8 = dp.u8string();
+        out_path->assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+        *out_key = *out_path + "|" + std::to_string(mt_ticks) + "|" + std::to_string(fsz);
+        return true;
+    };
+
+    const auto paths = acv::resolve_active_paths(g_menu.cfg);
+    const fs::path vd_gd = overed::title_root_dir(acv::setup::u8_path(paths.data_dir), overed::TitleId::Acvd) / "gamedata";
+    const std::string active_id = g_menu.cfg.save_title_is_acvd
+        ? g_menu.cfg.active_profile : g_menu.cfg.acvd_active_profile;
+    if (!active_id.empty() && active_id != "default") {
+        if (try_dir(vd_gd / "profiles" / acv::setup::u8_path(active_id))) return;
+    }
+    if (try_dir(vd_gd / "savedata")) return;
+    if (g_menu.cfg.save_title_is_acvd) {
+        for (const auto& p : g_menu.cfg.profiles) {
+            if (!p.path.empty() && try_dir(acv::setup::u8_path(p.path))) return;
+        }
+    }
+}
+
+void tick_acvd_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
+{
+    if (!g_menu.ui || g_menu.mode != Mode::PrebootMenu) return;
+    const bool want_head = (g_menu.preboot_screen == PrebootScreen::GameHub);
+    const bool want_full = (g_menu.preboot_screen == PrebootScreen::PlaySelect &&
+                            g_menu.selected_title == overed::TitleId::Acvd);
+    if (!want_head && !want_full) return;
+
+    if (!g_menu.acvd_preview_usrdir_probed) {
+        g_menu.acvd_preview_usrdir_probed = true;
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        const std::string vd_gd = acv::setup::path_u8(
+            overed::title_root_dir(acv::setup::u8_path(paths.data_dir), overed::TitleId::Acvd) / "gamedata");
+        const auto found = acv::discover_acvd_usrdir(vd_gd, paths.app_dir);
+        if (!found.empty()) {
+            const auto u8 = found.u8string();
+            g_menu.acvd_preview_usrdir.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+        }
+    }
+    if (g_menu.acvd_preview_usrdir.empty()) return;
+
+    std::unique_ptr<acv::AcRenderScene> ready_scene;
+    std::string ready_key;
+    bool worker_busy = false;
+    bool finished_ok = false;
+    {
+        std::lock_guard<std::mutex> plk(g_menu.acvd_preview_mtx);
+        worker_busy = g_menu.acvd_preview_worker_busy;
+        if (g_menu.acvd_preview_pending_done) {
+            ready_scene = std::move(g_menu.acvd_preview_pending_scene);
+            ready_key   = std::move(g_menu.acvd_preview_pending_key);
+            g_menu.acvd_preview_pending_done = false;
+            finished_ok = true;
+        }
+    }
+    if (finished_ok) {
+        g_menu.acvd_preview_inflight_key.clear();
+        g_menu.acvd_preview_loaded_key = ready_key;
+        if (ready_scene && ready_scene->valid()) {
+            if (!g_menu.acvd_preview) {
+                g_menu.acvd_preview = acv_ac_preview_create(
+                    rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
+            }
+            if (g_menu.acvd_preview) {
+                std::vector<AcvAcPreviewSubmesh> sms;
+                sms.reserve(ready_scene->submeshes.size());
+                for (const auto& s : ready_scene->submeshes) {
+                    AcvAcPreviewSubmesh gs{};
+                    gs.vertex_offset  = s.vertex_offset;
+                    gs.vertex_count   = s.vertex_count;
+                    gs.index_offset   = s.index_offset;
+                    gs.index_count    = s.index_count;
+                    gs.material_index = s.material_index;
+                    sms.push_back(gs);
+                }
+                std::vector<AcvAcPreviewMaterial> mats;
+                mats.reserve(ready_scene->materials.size());
+                for (const auto& m : ready_scene->materials) {
+                    AcvAcPreviewMaterial gm{};
+                    gm.diffuse_tex = m.diffuse_tex;
+                    gm.mask_tex    = m.mask_tex;
+                    gm.normal_tex  = m.normal_tex;
+                    gm.spec_tex    = m.spec_tex;
+                    gm.decal_tex   = m.decal_tex;
+                    for (int k = 0; k < 6; ++k) gm.paint_rgba[k] = m.paint_rgba[k];
+                    gm.extra_rgba  = m.extra_rgba;
+                    gm.is_emissive = m.is_emissive ? 1 : 0;
+                    mats.push_back(gm);
+                }
+                std::vector<AcvAcPreviewTexture> texs;
+                texs.reserve(ready_scene->textures.size());
+                for (const auto& t : ready_scene->textures) {
+                    AcvAcPreviewTexture gt{};
+                    gt.width  = t.width;
+                    gt.height = t.height;
+                    gt.rgba   = t.rgba.data();
+                    texs.push_back(gt);
+                }
+                AcvAcPreviewSceneDesc desc{};
+                desc.vertices       = reinterpret_cast<const AcvAcPreviewVertex*>(ready_scene->vertices.data());
+                desc.vertex_count   = static_cast<uint32_t>(ready_scene->vertices.size());
+                desc.indices        = ready_scene->indices.data();
+                desc.index_count    = static_cast<uint32_t>(ready_scene->indices.size());
+                desc.submeshes      = sms.data();
+                desc.submesh_count  = static_cast<uint32_t>(sms.size());
+                desc.materials      = mats.data();
+                desc.material_count = static_cast<uint32_t>(mats.size());
+                desc.textures       = texs.data();
+                desc.texture_count  = static_cast<uint32_t>(texs.size());
+                std::memcpy(desc.full_bb_min, ready_scene->full_bb_min, sizeof(desc.full_bb_min));
+                std::memcpy(desc.full_bb_max, ready_scene->full_bb_max, sizeof(desc.full_bb_max));
+                std::memcpy(desc.bust_bb_min, ready_scene->bust_bb_min, sizeof(desc.bust_bb_min));
+                std::memcpy(desc.bust_bb_max, ready_scene->bust_bb_max, sizeof(desc.bust_bb_max));
+                std::memcpy(desc.head_center, ready_scene->head_center, sizeof(desc.head_center));
+                desc.head_radius    = ready_scene->head_radius;
+
+                bool bound_ok = false;
+                if (acv_ac_preview_upload_scene(g_menu.acvd_preview, &desc)) {
+                    unsigned hw = 0, hh = 0, fw = 0, fh = 0;
+                    void* hres = acv_ac_preview_head_resource(g_menu.acvd_preview, &hw, &hh);
+                    void* fres = acv_ac_preview_full_resource(g_menu.acvd_preview, &fw, &fh);
+                    if (hres && fres) {
+                        if (acv_ui_tex_bind_external_srv(g_menu.ui, 6, hres, hw, hh) == 6 &&
+                            acv_ui_tex_bind_external_srv(g_menu.ui, 8, fres, fw, fh) == 8) {
+                            g_menu.tex_acvd_head = 6;
+                            g_menu.tex_acvd_full = 8;
+                            g_menu.acvd_preview_3d_bound = true;
+                            g_menu.acvd_preview_ac_name = ready_scene->ac_name;
+                            if (g_menu.acvd_preview_start_ms == 0) g_menu.acvd_preview_start_ms = anim_now;
+                            std::printf("[ACVD-3D] Live 3D AC ready: %s (%zu verts, %zu tris, %zu tex)\n",
+                                        ready_scene->ac_name.c_str(), ready_scene->vertices.size(),
+                                        ready_scene->indices.size() / 3, ready_scene->textures.size());
+                            std::fflush(stdout);
+                            bound_ok = true;
+                        }
+                    }
+                }
+                if (!bound_ok && g_menu.acvd_preview_3d_bound) {
+                    acv_ui_tex_free(g_menu.ui, 6);
+                    acv_ui_tex_free(g_menu.ui, 8);
+                    g_menu.tex_acvd_head = 0;
+                    g_menu.tex_acvd_full = 0;
+                    g_menu.acvd_preview_3d_bound = false;
+                    g_menu.acvd_preview_ac_name.clear();
+                }
+            }
+        } else {
+            if (g_menu.ui && g_menu.acvd_preview_3d_bound) {
+                acv_ui_tex_free(g_menu.ui, 6);
+                acv_ui_tex_free(g_menu.ui, 8);
+                g_menu.tex_acvd_head = 0;
+                g_menu.tex_acvd_full = 0;
+            }
+            g_menu.acvd_preview_3d_bound = false;
+            g_menu.acvd_preview_ac_name.clear();
+        }
+    }
+
+    std::string design_path, want_key;
+    pick_acvd_preview_design_locked(&design_path, &want_key);
+    if (design_path.empty() || want_key.empty()) {
+        if (!worker_busy && (g_menu.acvd_preview_3d_bound || !g_menu.acvd_preview_loaded_key.empty())) {
+            if (g_menu.ui && g_menu.acvd_preview_3d_bound) {
+                acv_ui_tex_free(g_menu.ui, 6);
+                acv_ui_tex_free(g_menu.ui, 8);
+                g_menu.tex_acvd_head = 0;
+                g_menu.tex_acvd_full = 0;
+            }
+            g_menu.acvd_preview_3d_bound = false;
+            g_menu.acvd_preview_loaded_key.clear();
+            g_menu.acvd_preview_ac_name.clear();
+        }
+        return;
+    }
+    if (!worker_busy && want_key != g_menu.acvd_preview_loaded_key &&
+        want_key != g_menu.acvd_preview_inflight_key) {
+        if (g_menu.acvd_preview_thread.joinable()) {
+            g_menu.acvd_preview_thread.join();
+        }
+        g_menu.acvd_preview_inflight_key = want_key;
+        {
+            std::lock_guard<std::mutex> plk(g_menu.acvd_preview_mtx);
+            g_menu.acvd_preview_worker_busy = true;
+        }
+        const std::string usrdir_copy = g_menu.acvd_preview_usrdir;
+        try {
+            g_menu.acvd_preview_thread = std::thread([usrdir_copy, design_path, want_key]() {
+                std::unique_ptr<acv::AcRenderScene> scene;
+                try {
+                    acv::AcEquippedLoadout parsed;
+                    const std::filesystem::path dp(reinterpret_cast<const char8_t*>(design_path.c_str()));
+                    if (acv::load_acvd_design_ac_loadout_file(dp, &parsed, nullptr)) {
+                        auto built = std::make_unique<acv::AcRenderScene>();
+                        const std::filesystem::path ud(reinterpret_cast<const char8_t*>(usrdir_copy.c_str()));
+                        if (acv::assemble_ac_render_scene(ud, parsed, built.get(), nullptr)) {
+                            scene = std::move(built);
+                        }
+                    }
+                } catch (...) {
+                    scene.reset();
+                }
+                std::lock_guard<std::mutex> plk(g_menu.acvd_preview_mtx);
+                g_menu.acvd_preview_pending_scene = std::move(scene);
+                g_menu.acvd_preview_pending_key   = want_key;
+                g_menu.acvd_preview_pending_done  = true;
+                g_menu.acvd_preview_worker_busy   = false;
+            });
+        } catch (...) {
+            g_menu.acvd_preview_inflight_key.clear();
+            std::lock_guard<std::mutex> plk(g_menu.acvd_preview_mtx);
+            g_menu.acvd_preview_worker_busy = false;
+        }
+    }
+
+    if (g_menu.acvd_preview && g_menu.acvd_preview_3d_bound && acv_ac_preview_has_scene(g_menu.acvd_preview)) {
+        const float t_sec = (g_menu.acvd_preview_start_ms > 0 && anim_now >= g_menu.acvd_preview_start_ms)
+            ? static_cast<float>(anim_now - g_menu.acvd_preview_start_ms) * 0.001f : 0.0f;
+        acv_ac_preview_render(g_menu.acvd_preview, frame_index, t_sec, want_head ? 1 : 0, want_full ? 1 : 0);
+    }
+}
+
 int get_profile_emblem_tex_locked(AcvUiDraw* ui, const acv::SaveProfileInfo& p)
 {
     if (!ui) return 0;
-    const std::string key = p.id + "|" + std::to_string(static_cast<long long>(p.mtime)) + "|" +
+    const std::string key = std::string(g_menu.cfg.save_title_is_acvd ? "vd|" : "v|") +
+                            p.id + "|" + std::to_string(static_cast<long long>(p.mtime)) + "|" +
                             std::to_string(p.total_bytes) + "|" + p.pilot_name;
     for (const auto& e : g_menu.emblem_tex_cache) {
         if (e.key == key && e.slot > 0) return e.slot;
@@ -7766,7 +8203,7 @@ int get_profile_emblem_tex_locked(AcvUiDraw* ui, const acv::SaveProfileInfo& p)
         slot = g_menu.emblem_tex_cache.front().slot;
         g_menu.emblem_tex_cache.erase(g_menu.emblem_tex_cache.begin());
     } else {
-        slot = 8;
+        slot = 10;
     }
     std::vector<uint8_t> blob;
     const bool has_blob = p.has_save && read_gprog_emblem_blob(p.path, blob);
@@ -7938,30 +8375,70 @@ void draw_preboot_save_manager_body_locked(const DrawCtx& d, float px, float pw,
                      ACT_DELETE_PROFILE, 0, 2, 0.82f, 13);
 
         const float b2y = b1y + 46.0f;
-        d.text(cx, b2y, 0.78f, kColTitleOrange, "BACKUPS (.ZIP / SNAPSHOTS) & SHARE CODES", cw);
+        const bool is_vd = c.save_title_is_acvd;
+        d.text(cx, b2y, 0.78f, kColTitleOrange,
+               is_vd ? "BACKUPS (.ZIP / SNAPSHOTS) & SHARE CODES (ACVD / UNAC)"
+                     : "BACKUPS (.ZIP / SNAPSHOTS) & SHARE CODES", cw);
         const float bw2 = (cw - 8.0f) * 0.5f;
         d.acv_button(cx,                b2y + 20.0f, bw3, 30.0f, "BACKUP .ZIP",       ACT_EXPORT_SAVE_ZIP,    0, 0, 0.78f, 14);
         d.acv_button(cx + bw3 + 8.0f,   b2y + 20.0f, bw3, 30.0f, "IMPORT .ZIP",       ACT_IMPORT_SAVE_ZIP,    0, 0, 0.78f, 14);
         d.acv_button(cx + (bw3 + 8)*2,  b2y + 20.0f, bw3, 30.0f, "BACKUPS & RESTORE", ACT_OPEN_BACKUPS_MODAL, 0, 1, 0.74f, 14);
-        d.acv_button(cx,            b2y + 56.0f, bw2, 30.0f, "COPY AC CODE",  ACT_COPY_AC_CODE,      0, 0, 0.80f, 15);
-        d.acv_button(cx + bw2 + 8,  b2y + 56.0f, bw2, 30.0f, "PASTE AC CODE", ACT_PASTE_AC_CODE,     0, 0, 0.80f, 15);
-        d.acv_button(cx,            b2y + 92.0f, bw2, 30.0f, "COPY EMBLEM",   ACT_COPY_EMBLEM_CODE,  0, 0, 0.80f, 16);
-        d.acv_button(cx + bw2 + 8,  b2y + 92.0f, bw2, 30.0f, "PASTE EMBLEM",  ACT_PASTE_EMBLEM_CODE, 0, 0, 0.80f, 16);
+        d.acv_button(cx,            b2y + 54.0f, bw2, 28.0f, is_vd ? "COPY AC (OVAC2)" : "COPY AC CODE",  ACT_COPY_AC_CODE,      0, 0, 0.78f, 15);
+        d.acv_button(cx + bw2 + 8,  b2y + 54.0f, bw2, 28.0f, is_vd ? "PASTE AC (OVAC2)" : "PASTE AC CODE", ACT_PASTE_AC_CODE,     0, 0, 0.78f, 15);
+        d.acv_button(cx,            b2y + 86.0f, bw2, 28.0f, "COPY EMBLEM",   ACT_COPY_EMBLEM_CODE,  0, 0, 0.78f, 16);
+        d.acv_button(cx + bw2 + 8,  b2y + 86.0f, bw2, 28.0f, "PASTE EMBLEM",  ACT_PASTE_EMBLEM_CODE, 0, 0, 0.78f, 16);
 
-        const float b3y = b2y + 132.0f;
-        d.text(cx, b3y, 0.78f, kColTitleOrange, "OVEREDV WORLD MODE SYNC", cw);
-        if (selp.has_save && c.rpcn_verified) {
-            d.acv_button(cx, b3y + 20.0f, cw, 34.0f,
-                         "FORCE UPLOAD THIS SAVE -> REPLACE WORLD SERVER...",
-                         ACT_SAVE_FORCE_UPLOAD_WORLD, 0, 2, 0.82f, 17);
+        if (is_vd) {
+            /* UNAC AI share code row (AI000.DAT .. AI008.DAT) */
+            char unac_lbl[32];
+            std::snprintf(unac_lbl, sizeof(unac_lbl), "< UNAC %d / 9 >", g_menu.unac_share_slot + 1);
+            d.acv_button(cx,                b2y + 118.0f, bw3, 28.0f, unac_lbl,      ACT_CYCLE_UNAC_SLOT, +1, 0, 0.76f, 17);
+            d.acv_button(cx + bw3 + 8.0f,   b2y + 118.0f, bw3, 28.0f, "COPY UNAC",   ACT_COPY_UNAC_CODE,   0, 0, 0.78f, 17);
+            d.acv_button(cx + (bw3 + 8)*2,  b2y + 118.0f, bw3, 28.0f, "PASTE UNAC",  ACT_PASTE_UNAC_CODE,  0, 0, 0.78f, 17);
+
+            /* 1-Click ACV -> ACVD Save Transfer */
+            const float b3y = b2y + 152.0f;
+            d.text(cx, b3y, 0.76f, kColTitleOrange, "ARMORED CORE V -> VERDICT DAY SAVE TRANSFER", cw);
+            if (!g_menu.acv_carryover_cache.empty()) {
+                const int ci = std::clamp(g_menu.acv_carryover_idx, 0,
+                                          static_cast<int>(g_menu.acv_carryover_cache.size()) - 1);
+                const auto& src_acv = g_menu.acv_carryover_cache[static_cast<size_t>(ci)];
+                if (g_menu.acv_carryover_cache.size() > 1) {
+                    const float pick_w = 186.0f;
+                    const std::string pick_lbl = "< ACV: " + src_acv.display_name + " >";
+                    d.acv_button(cx, b3y + 18.0f, pick_w, 30.0f, pick_lbl.c_str(),
+                                 ACT_IMPORT_ACV_TO_ACVD, 1, 0, 0.74f, 18);
+                    d.acv_button(cx + pick_w + 8.0f, b3y + 18.0f, cw - pick_w - 8.0f, 30.0f,
+                                 "IMPORT ACV SAVE -> ACVD",
+                                 ACT_IMPORT_ACV_TO_ACVD, 0, 1, 0.80f, 18);
+                } else {
+                    const std::string btn_lbl = "IMPORT ACV SAVE (" + src_acv.display_name + ") -> ACVD";
+                    d.acv_button(cx, b3y + 18.0f, cw, 30.0f, btn_lbl.c_str(),
+                                 ACT_IMPORT_ACV_TO_ACVD, 0, 1, 0.80f, 18);
+                }
+            } else {
+                d.rect(cx, b3y + 18.0f, cw, 30.0f, 0x090F16CCu);
+                d.border(cx, b3y + 18.0f, cw, 30.0f, 1.0f, 0x263848CCu);
+                d.text(cx + 12.0f, b3y + 26.0f, 0.76f, kOlDim,
+                       "No Armored Core V (BLUS30516) save found locally to transfer.",
+                       cw - 24.0f);
+            }
         } else {
-            d.rect(cx, b3y + 20.0f, cw, 34.0f, 0x090F16CCu);
-            d.border(cx, b3y + 20.0f, cw, 34.0f, 1.0f, 0x263848CCu);
-            d.text(cx + 12.0f, b3y + 30.0f, 0.78f, kOlDim,
-                   !c.rpcn_verified
-                       ? "Sign in to OveredLink to force-upload a local save to World Mode."
-                       : "Select a profile with GPROG.DAT to force-upload to World Mode.",
-                   cw - 24.0f);
+            const float b3y = b2y + 132.0f;
+            d.text(cx, b3y, 0.78f, kColTitleOrange, "OVEREDV WORLD MODE SYNC", cw);
+            if (selp.has_save && c.rpcn_verified) {
+                d.acv_button(cx, b3y + 20.0f, cw, 34.0f,
+                             "FORCE UPLOAD THIS SAVE -> REPLACE WORLD SERVER...",
+                             ACT_SAVE_FORCE_UPLOAD_WORLD, 0, 2, 0.82f, 17);
+            } else {
+                d.rect(cx, b3y + 20.0f, cw, 34.0f, 0x090F16CCu);
+                d.border(cx, b3y + 20.0f, cw, 34.0f, 1.0f, 0x263848CCu);
+                d.text(cx + 12.0f, b3y + 30.0f, 0.78f, kOlDim,
+                       !c.rpcn_verified
+                           ? "Sign in to OveredLink to force-upload a local save to World Mode."
+                           : "Select a profile with GPROG.DAT to force-upload to World Mode.",
+                       cw - 24.0f);
+            }
         }
     }
 }
@@ -8381,24 +8858,39 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
             sd.rect(x_acvd + 16.0f, ly, card_w - 32.0f, 1.0f, 0x24425428u);
         }
 
-        /* Clean-room Verdict Day emblem & centered title typography */
+        /* Clean-room Verdict Day emblem & centered title typography (dimmed behind live 3D AC when loaded) */
         const float body_h = card_h - 46.0f;
         const float cy_mid = card_y + body_h * 0.5f;
+        const bool  has_vd_3d_head = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_head > 0;
         draw_v_chevron(sd, x_acvd + card_w * 0.5f, cy_mid - 66.0f, 1.65f, false,
-                       hov ? 0xFFA244FFu : vd_ember);
+                       has_vd_3d_head ? (hov ? 0xFFA244A8u : 0xE88A2E88u)
+                                      : (hov ? 0xFFA244FFu : vd_ember));
         const char* t_vd1 = "ARMORED CORE";
         const char* t_vd2 = "VERDICT DAY";
         const char* t_vd3 = "BLUS31194 v01.02  //  SINGLEPLAYER ALPHA";
         const float tw1 = acv_ui_text_width(t_vd1, 1.24f);
         const float tw2 = acv_ui_text_width(t_vd2, 1.46f);
         const float tw3 = acv_ui_text_width(t_vd3, 0.72f);
-        sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 16.0f, 1.24f, hov ? 0xE6F6FFFFu : 0xB8D4E4EEu, t_vd1);
-        sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 41.0f, 1.46f, 0x04070AE8u, t_vd2);
-        sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 40.0f, 1.46f, hov ? 0xFFFFFFFFu : vd_ice, t_vd2);
-        sd.text(x_acvd + (card_w - tw3) * 0.5f,        cy_mid + 74.0f, 0.72f, 0x8BA6B8CCu, t_vd3);
+        sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 16.0f, 1.24f,
+                has_vd_3d_head ? 0xB8D4E498u : (hov ? 0xE6F6FFFFu : 0xB8D4E4EEu), t_vd1);
+        sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 41.0f, 1.46f, 0x04070AB0u, t_vd2);
+        sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 40.0f, 1.46f,
+                has_vd_3d_head ? 0x4CE2FFB8u : (hov ? 0xFFFFFFFFu : vd_ice), t_vd2);
+        if (!has_vd_3d_head) {
+            sd.text(x_acvd + (card_w - tw3) * 0.5f, cy_mid + 74.0f, 0.72f, 0x8BA6B8CCu, t_vd3);
+        }
+        /* Composite player's live 3D ACVD AC bust centered over the card body */
+        if (has_vd_3d_head) {
+            sd.image(g_menu.tex_acvd_head, x_acvd + 2, card_y + 2, card_w - 4, card_h - 4,
+                     hov ? 0xFFFFFFFFu : 0xF0F6FCFAu);
+        }
 
         /* Bottom dark scrim */
-        sd.grad(x_acvd + 2, card_y + card_h - 58.0f, card_w - 4, 56.0f, 0x05080D00u, 0x05080DF4u);
+        sd.grad(x_acvd + 2, card_y + card_h - 68.0f, card_w - 4, 66.0f, 0x05080D00u, 0x05080DF4u);
+        if (has_vd_3d_head && !g_menu.acvd_preview_ac_name.empty()) {
+            const std::string vd_ac_tag = "AC // " + g_menu.acvd_preview_ac_name;
+            sd.text(x_acvd + 18.0f, card_y + card_h - 52.0f, 0.74f, 0x9AD8EEE0u, vd_ac_tag.c_str(), card_w - 36.0f);
+        }
         /* Top accent bar + border + corner brackets */
         sd.rect(x_acvd + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, hov ? vd_ember : 0x4CE2FF99u);
         sd.border(x_acvd, card_y, card_w, card_h, hov ? 1.6f : 1.0f, hov ? vd_ember : 0x35586EFFu);
@@ -8770,10 +9262,17 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         const uint32_t vd_ember = 0xE88A2EFFu;
         const auto paths = acv::resolve_active_paths(g_menu.cfg);
         const fs::path vd_root = overed::title_root_dir(acv::setup::u8_path(paths.data_dir), overed::TitleId::Acvd);
-        const fs::path vd_save = vd_root / "gamedata" / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT";
+        const std::string active_vd_dir = acv::active_profile_savedata_dir(g_menu.cfg);
+        const fs::path vd_save = (!active_vd_dir.empty() ? acv::setup::u8_path(active_vd_dir) : (vd_root / "gamedata" / "savedata")) / "BLUS31194GAME20C8" / "GPROG.DAT";
         const fs::path vd_dlc  = vd_root / "gamedata" / "dev_hdd0" / "game" / "BLUS31194_DLC" / "USRDIR";
         const bool has_vd_save = fs::is_regular_file(vd_save, ec);
         const bool has_vd_dlc  = fs::is_directory(vd_dlc, ec);
+        const int vd_pidx = acv::active_profile_index(g_menu.cfg);
+        std::string active_prof_label = has_vd_save ? "Default (BLUS31194)" : "Fresh save (created on launch)";
+        if (vd_pidx >= 0 && vd_pidx < static_cast<int>(g_menu.cfg.profiles.size())) {
+            const auto& vp = g_menu.cfg.profiles[static_cast<size_t>(vd_pidx)];
+            active_prof_label = vp.display_name + (vp.has_save ? ("  (" + format_au_short(vp.money_au) + ")") : "  (Fresh)");
+        }
 
         sd.focus_zone = acv::kNavZoneTopBar;
         sd.acv_button(36.0f, 16.0f, 180.0f, 34.0f, "< BACK TO GAMES", ACT_PREBOOT_SCREEN,
@@ -8790,27 +9289,38 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         sd.focus_zone = acv::kNavZoneContent;
         const float xL = 176.0f, xR = 648.0f, col_w = 456.0f;
 
-        /* Left Column: Singleplayer Launch Card */
+        /* Left Column: Singleplayer Launch Card with live 3D ACVD AC Preview */
         {
             const float cy = 72.0f, ch = 478.0f;
             sd.grad(xL, cy, col_w, ch, 0x0E1B26F4u, 0x060C12F8u);
+            const bool has_vd_3d_full = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_full > 0;
+            if (has_vd_3d_full) {
+                sd.image(g_menu.tex_acvd_full, xL + 2, cy + 2, col_w - 4, 276.0f, 0xFFFFFFFFu);
+                sd.grad(xL + 2, cy + 2, col_w - 4, 58.0f, 0x05080DE4u, 0x05080D00u);
+                sd.grad(xL + 2, cy + 210.0f, col_w - 4, 70.0f, 0x060A1000u, 0x080D14FAu);
+            } else {
+                draw_v_chevron(sd, xL + col_w * 0.5f, cy + 114.0f, 1.55f, false, vd_ember);
+                const char* t1 = "ARMORED CORE";
+                const char* t2 = "VERDICT DAY";
+                const float w1 = acv_ui_text_width(t1, 1.18f);
+                const float w2 = acv_ui_text_width(t2, 1.44f);
+                sd.text(xL + (col_w - w1) * 0.5f, cy + 190.0f, 1.18f, 0xD6EAF6FFu, t1);
+                sd.text(xL + (col_w - w2) * 0.5f, cy + 214.0f, 1.44f, vd_ice, t2);
+            }
             sd.border(xL, cy, col_w, ch, 1.2f, vd_ember);
             sd.rect(xL + 1.0f, cy + 1.0f, col_w - 2.0f, 3.0f, vd_ember);
             sd.acv_corner_ticks(xL, cy, col_w, ch, 9.0f, vd_ember);
 
             /* Prominent ALPHA · SINGLEPLAYER ONLY banner */
-            sd.rect(xL + 16.0f, cy + 16.0f, col_w - 32.0f, 30.0f, 0x3D1C0AE8u);
-            sd.border(xL + 16.0f, cy + 16.0f, col_w - 32.0f, 30.0f, 1.0f, vd_ember);
-            sd.text(xL + 26.0f, cy + 23.0f, 0.78f, 0xFFB85CFFu,
+            sd.rect(xL + 16.0f, cy + 14.0f, col_w - 32.0f, 28.0f, 0x3D1C0AE0u);
+            sd.border(xL + 16.0f, cy + 14.0f, col_w - 32.0f, 28.0f, 1.0f, vd_ember);
+            sd.text(xL + 26.0f, cy + 20.0f, 0.76f, 0xFFB85CFFu,
                     "ALPHA  //  SINGLEPLAYER ONLY  (OFFLINE)", col_w - 52.0f);
 
-            draw_v_chevron(sd, xL + col_w * 0.5f, cy + 114.0f, 1.55f, false, vd_ember);
-            const char* t1 = "ARMORED CORE";
-            const char* t2 = "VERDICT DAY";
-            const float w1 = acv_ui_text_width(t1, 1.18f);
-            const float w2 = acv_ui_text_width(t2, 1.44f);
-            sd.text(xL + (col_w - w1) * 0.5f, cy + 190.0f, 1.18f, 0xD6EAF6FFu, t1);
-            sd.text(xL + (col_w - w2) * 0.5f, cy + 214.0f, 1.44f, vd_ice, t2);
+            if (has_vd_3d_full && !g_menu.acvd_preview_ac_name.empty()) {
+                const std::string tag = "AC // " + g_menu.acvd_preview_ac_name;
+                sd.text(xL + 18.0f, cy + 236.0f, 0.74f, 0xA8C6DCE0u, tag.c_str(), col_w - 36.0f);
+            }
 
             /* Isolated ACVD status readout box */
             const float bx = xL + 18.0f, by = cy + 260.0f, bw = col_w - 36.0f, bh = 114.0f;
@@ -8818,9 +9328,9 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.border(bx, by, bw, bh, 1.0f, 0x2F4F66FFu);
             sd.text(bx + 14.0f, by + 12.0f, 0.78f, kColCyanSoft, "BUILD TARGET:", 130.0f);
             sd.text(bx + 148.0f, by + 12.0f, 0.78f, kColText, "BLUS31194 v01.02 (overedvd_game)", bw - 160.0f);
-            sd.text(bx + 14.0f, by + 38.0f, 0.78f, kColCyanSoft, "LOCAL SAVE:", 130.0f);
+            sd.text(bx + 14.0f, by + 38.0f, 0.78f, kColCyanSoft, "ACTIVE SAVE:", 130.0f);
             sd.text(bx + 148.0f, by + 38.0f, 0.78f, has_vd_save ? kOlOk : kColTitleOrange,
-                    has_vd_save ? "BLUS31194GAME20C8 detected" : "Fresh save (created on launch)", bw - 160.0f);
+                    active_prof_label.c_str(), bw - 160.0f);
             sd.text(bx + 14.0f, by + 64.0f, 0.78f, kColCyanSoft, "DLC OVERLAY:", 130.0f);
             sd.text(bx + 148.0f, by + 64.0f, 0.78f, has_vd_dlc ? kOlOk : kOlMuted,
                     has_vd_dlc ? "BLUS31194_DLC staged" : "Not installed (optional)", bw - 160.0f);
@@ -8836,7 +9346,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                           static_cast<int>(PrebootScreen::Options), 0, 0.96f, 20);
         }
 
-        /* Right Column: Online ON HOLD & Alpha Roadmap Card */
+        /* Right Column: Save Management, Online ON HOLD & Alpha 2 Status Card */
         {
             const float cy = 72.0f, ch = 478.0f;
             sd.grad(xR, cy, col_w, ch, 0x0F1722F2u, 0x060A10F6u);
@@ -8846,35 +9356,42 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
 
             sd.acv_section_header(xR + 16.0f, cy + 16.0f, col_w - 32.0f, 30.0f,
                                   "ONLINE & VERDICT WAR  [ON HOLD]", vd_ember, 0.86f);
-            sd.text(xR + 18.0f, cy + 58.0f, 0.78f, kColText,
+            sd.text(xR + 18.0f, cy + 56.0f, 0.76f, kColText,
                     "Multiplayer (Free Battle & Verdict War) is intentionally", col_w - 36.0f);
-            sd.text(xR + 18.0f, cy + 78.0f, 0.78f, kColText,
-                    "paused while we stabilize singleplayer and coordinate", col_w - 36.0f);
-            sd.text(xR + 18.0f, cy + 98.0f, 0.78f, kColText,
-                    "with the PCVD community server developer.", col_w - 36.0f);
+            sd.text(xR + 18.0f, cy + 75.0f, 0.76f, kColText,
+                    "paused while singleplayer stabilizes and PCVD community", col_w - 36.0f);
+            sd.text(xR + 18.0f, cy + 94.0f, 0.76f, kColText,
+                    "server support is coordinated.", col_w - 36.0f);
 
-            sd.rect(xR + 18.0f, cy + 132.0f, col_w - 36.0f, 1.0f, 0x263C4EFFu);
-            sd.text(xR + 18.0f, cy + 144.0f, 0.82f, kOlOk, "ALPHA 1 ACTIVE (M1):", col_w - 36.0f);
-            sd.text(xR + 24.0f, cy + 168.0f, 0.75f, kColCyanSoft, "- Unified OveredV build & offline singleplayer boot", col_w - 42.0f);
-            sd.text(xR + 24.0f, cy + 188.0f, 0.75f, kColCyanSoft, "- SPU / EdgeGeometry SIMD + native JQ geometry pool", col_w - 42.0f);
-            sd.text(xR + 24.0f, cy + 208.0f, 0.75f, kColCyanSoft, "- SDK 4.50 HLE, cubemap sync & offline boot-nag skip", col_w - 42.0f);
+            sd.rect(xR + 18.0f, cy + 122.0f, col_w - 36.0f, 1.0f, 0x263C4EFFu);
+            sd.text(xR + 18.0f, cy + 132.0f, 0.80f, kOlOk, "ALPHA 2 ACTIVE (M2):", col_w - 36.0f);
+            sd.text(xR + 24.0f, cy + 154.0f, 0.74f, kColCyanSoft, "- 60 FPS pacing, Ultrawide/FOV, UI Mouse & Visual Clarity", col_w - 42.0f);
+            sd.text(xR + 24.0f, cy + 174.0f, 0.74f, kColCyanSoft, "- Save Profiles, PvP Clone, .ZIP Backup & AC/UNAC Codes", col_w - 42.0f);
+            sd.text(xR + 24.0f, cy + 194.0f, 0.74f, kColCyanSoft, "- 1-Click ACV -> ACVD Save Transfer & 3D Hub AC Preview", col_w - 42.0f);
+            sd.text(xR + 24.0f, cy + 214.0f, 0.74f, kColCyanSoft, "- Auto-derived DLC .rifkey sidecars & offline boot skip", col_w - 42.0f);
 
             sd.rect(xR + 18.0f, cy + 242.0f, col_w - 36.0f, 1.0f, 0x263C4EFFu);
-            sd.text(xR + 18.0f, cy + 254.0f, 0.82f, 0xFFB85CFFu, "NEXT IN ALPHA 2 (M2):", col_w - 36.0f);
-            sd.text(xR + 24.0f, cy + 278.0f, 0.75f, kOlMuted, "- 60 FPS pacing, Ultrawide/FOV, UI Mouse & Clarity", col_w - 42.0f);
-            sd.text(xR + 24.0f, cy + 298.0f, 0.75f, kOlMuted, "- UNAC editor mouse/AI audit, Hardcore & ACV transfer", col_w - 42.0f);
-            sd.text(xR + 24.0f, cy + 318.0f, 0.75f, kOlMuted, "- Verdict Day 3D Workshop AC preview in Launcher", col_w - 42.0f);
+            sd.text(xR + 18.0f, cy + 252.0f, 0.80f, 0xFFB85CFFu, "ACVD SAVE TOOLS:", col_w - 36.0f);
+            sd.acv_button(xR + 18.0f, cy + 276.0f, col_w - 36.0f, 44.0f,
+                          "MANAGE SAVES, UNAC CODES & ACV TRANSFER",
+                          ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::SaveManager), 1, 0.82f, 13);
+            const float half_r = (col_w - 44.0f) * 0.5f;
+            sd.acv_button(xR + 18.0f, cy + 328.0f, half_r, 38.0f,
+                          "BACKUPS & RESTORE",
+                          ACT_OPEN_BACKUPS_MODAL, 0, 0, 0.78f, 14);
+            sd.acv_button(xR + 26.0f + half_r, cy + 328.0f, half_r, 38.0f,
+                          "VERIFY / SETUP FILES",
+                          ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::InlineSetup), 0, 0.78f, 14);
 
-            sd.rect(xR + 18.0f, cy + 356.0f, col_w - 36.0f, 44.0f, 0x091A26E0u);
-            sd.border(xR + 18.0f, cy + 356.0f, col_w - 36.0f, 44.0f, 1.0f, 0x2F5970FFu);
-            sd.text(xR + 28.0f, cy + 364.0f, 0.74f, vd_ice,
+            sd.rect(xR + 18.0f, cy + 382.0f, col_w - 36.0f, 76.0f, 0x091A26E0u);
+            sd.border(xR + 18.0f, cy + 382.0f, col_w - 36.0f, 76.0f, 1.0f, 0x2F5970FFu);
+            sd.text(xR + 28.0f, cy + 394.0f, 0.76f, vd_ice,
                     "Want live World Mode & Free Battle right now?", col_w - 56.0f);
-            sd.text(xR + 28.0f, cy + 382.0f, 0.74f, kColText,
-                    "Select Armored Core V [BETA] from the Hub (v.overed.link).", col_w - 56.0f);
+            sd.text(xR + 28.0f, cy + 416.0f, 0.74f, kColText,
+                    "Select Armored Core V [BETA] on v.overed.link.", col_w - 56.0f);
+            sd.text(xR + 28.0f, cy + 436.0f, 0.72f, kOlMuted,
+                    "Your ACV and ACVD saves & configs stay isolated.", col_w - 56.0f);
 
-            sd.acv_button(xR + 18.0f, cy + 414.0f, col_w - 36.0f, 44.0f,
-                          "RE-RUN ACVD SETUP / VERIFY FILES",
-                          ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::InlineSetup), 0, 0.86f, 14);
             sd.acv_button(xR, 560.0f, col_w, 46.0f, "< SWITCH TO ARMORED CORE V [BETA]",
                           ACT_HUB_SELECT_GAME, 0, 0, 0.90f, 20);
         }
@@ -9288,6 +9805,7 @@ void draw_preboot_menu_locked(const DrawCtx &d, unsigned win_w, unsigned win_h)
     const char* sub_title = (g_menu.preboot_screen == PrebootScreen::Options)     ? "OVEREDV  //  OPTIONS"
                           : (g_menu.preboot_screen == PrebootScreen::News)        ? "OVEREDV  //  NEWS & PATCH NOTES"
                           : (g_menu.preboot_screen == PrebootScreen::Friends)     ? "OVEREDV  //  FRIENDS & ONLINE HUB"
+                          : g_menu.cfg.save_title_is_acvd                         ? "ARMORED CORE: VERDICT DAY  //  MANAGE SAVES"
                                                                                   : "OVEREDV  //  MANAGE SAVES";
     sd.text(px + 234.0f, 41.0f, 1.12f, kColTitleOrange, sub_title, 560.0f);
     sd.text(px + pw - 160.0f, 44.0f, 0.82f, kColCyanSoft, OVEREDV_VERSION_STR, 160.0f);
@@ -11786,15 +12304,17 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         if (!ret.visible && !(hov.active && hov.has_hit) && !show_welcome_bar &&
             !show_toast && !show_pip && !show_shader_toast && !show_shot_toast && !show_perf &&
             !show_top_back && !show_decor && !s_has_shot_trig) {
-            if (g_menu.ac_preview) {
+            if (g_menu.ac_preview || g_menu.acvd_preview) {
                 std::lock_guard<std::mutex> lk(g_menu.mtx);
                 release_ac_3d_preview_render_thread_locked();
+                release_acvd_3d_preview_render_thread_locked();
             }
             return;
         }
-        if (g_menu.ac_preview) {
+        if (g_menu.ac_preview || g_menu.acvd_preview) {
             std::lock_guard<std::mutex> lk(g_menu.mtx);
             release_ac_3d_preview_render_thread_locked();
+            release_acvd_3d_preview_render_thread_locked();
         }
         if (!g_menu.ui) {
             g_menu.ui = acv_ui_create(rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
@@ -12083,6 +12603,7 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
         if (g_menu.mode == Mode::PrebootMenu) {
             ensure_launcher_art_locked(g_menu.ui);
             tick_ac_3d_preview_locked(index, anim_now);
+            tick_acvd_3d_preview_locked(index, anim_now);
             draw_preboot_menu_locked(d, width, height);
         } else if (g_menu.mode == Mode::InGameOverlay) {
             draw_ingame_overlay_locked(d, width, height);
@@ -12147,15 +12668,18 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
 
 void overlay_release(void* /*user*/)
 {
-    std::thread join_preview;
+    std::thread join_preview, join_vd_preview;
     {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
-        join_preview = std::move(g_menu.ac_preview_thread);
+        join_preview    = std::move(g_menu.ac_preview_thread);
+        join_vd_preview = std::move(g_menu.acvd_preview_thread);
     }
     if (join_preview.joinable()) join_preview.join();
+    if (join_vd_preview.joinable()) join_vd_preview.join();
     {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
         release_ac_3d_preview_render_thread_locked();
+        release_acvd_3d_preview_render_thread_locked();
     }
     g_menu.launcher_art_loaded = false;
     g_menu.tex_grey_earth = 0;
@@ -12164,12 +12688,14 @@ void overlay_release(void* /*user*/)
     g_menu.acv_logo_w = 0;
     g_menu.acv_logo_h = 0;
     g_menu.tex_acv_full = 0;
+    g_menu.tex_acvd_head = 0;
+    g_menu.tex_acvd_full = 0;
     g_menu.tex_v_chevron = 0;
     g_menu.v_chevron_w = 0;
     g_menu.v_chevron_h = 0;
     g_menu.tex_rmb_icon = 0;
     g_menu.emblem_tex_cache.clear();
-    g_menu.next_emblem_slot = 8;
+    g_menu.next_emblem_slot = 10;
     if (g_menu.ui) {
         acv_ui_destroy(g_menu.ui);
         g_menu.ui = nullptr;
@@ -12204,6 +12730,10 @@ extern "C" void acv_launcher_options_init(void)
     g_menu.selected_title = env_tid;
 
     acv::config_init(g_menu.cfg, std::getenv("PS3_SAVEDATA_ROOT"));
+    if (env_tid == overed::TitleId::Acvd) {
+        acv::config_set_save_title(g_menu.cfg, true);
+        g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
+    }
     {
         std::string gamedata_dir;
         const size_t sep = g_menu.cfg.ini_path.find_last_of("/\\");
@@ -12407,24 +12937,27 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         }
     }
     {
-        std::thread join_auth, join_reset, join_preview, join_browse, join_net;
+        std::thread join_auth, join_reset, join_preview, join_vd_preview, join_browse, join_net;
         std::unique_ptr<acv::setup::SetupApp> kill_setup;
         {
             std::lock_guard<std::mutex> lk(g_menu.mtx);
-            join_auth    = std::move(g_menu.rpcn_auth_thread);
-            join_reset   = std::move(g_menu.world_reset_thread);
-            join_preview = std::move(g_menu.ac_preview_thread);
-            join_browse  = std::move(g_menu.setup_browse_thread);
-            join_net     = std::move(g_menu.net_test_thread);
-            kill_setup   = std::move(g_menu.setup_app);
+            join_auth       = std::move(g_menu.rpcn_auth_thread);
+            join_reset      = std::move(g_menu.world_reset_thread);
+            join_preview    = std::move(g_menu.ac_preview_thread);
+            join_vd_preview = std::move(g_menu.acvd_preview_thread);
+            join_browse     = std::move(g_menu.setup_browse_thread);
+            join_net        = std::move(g_menu.net_test_thread);
+            kill_setup      = std::move(g_menu.setup_app);
         }
         if (kill_setup) kill_setup->shutdown();
         if (join_browse.joinable()) join_browse.join();
         if (join_auth.joinable()) join_auth.join();
         if (join_reset.joinable()) join_reset.join();
         if (join_preview.joinable()) join_preview.join();
+        if (join_vd_preview.joinable()) join_vd_preview.join();
         if (join_net.joinable()) join_net.join();
         clear_ac_3d_preview_pending_state();
+        clear_acvd_3d_preview_pending_state();
     }
     acv::input_set_preboot_gamepad_active(false);
     rsx_d3d12_overlay_repaint(0);
@@ -12754,25 +13287,29 @@ extern "C" void acv_launcher_prework(void)
         std::thread join_auth;
         std::thread join_reset;
         std::thread join_preview;
+        std::thread join_vd_preview;
         std::thread join_browse;
         std::thread join_net;
         std::unique_ptr<acv::setup::SetupApp> kill_setup;
         {
             std::lock_guard<std::mutex> lk(g_menu.mtx);
-            join_auth    = std::move(g_menu.rpcn_auth_thread);
-            join_reset   = std::move(g_menu.world_reset_thread);
-            join_preview = std::move(g_menu.ac_preview_thread);
-            join_browse  = std::move(g_menu.setup_browse_thread);
-            join_net     = std::move(g_menu.net_test_thread);
-            kill_setup   = std::move(g_menu.setup_app);
+            join_auth       = std::move(g_menu.rpcn_auth_thread);
+            join_reset      = std::move(g_menu.world_reset_thread);
+            join_preview    = std::move(g_menu.ac_preview_thread);
+            join_vd_preview = std::move(g_menu.acvd_preview_thread);
+            join_browse     = std::move(g_menu.setup_browse_thread);
+            join_net        = std::move(g_menu.net_test_thread);
+            kill_setup      = std::move(g_menu.setup_app);
         }
         if (kill_setup) kill_setup->shutdown();
         if (join_browse.joinable()) join_browse.join();
         if (join_auth.joinable()) join_auth.join();
         if (join_reset.joinable()) join_reset.join();
         if (join_preview.joinable()) join_preview.join();
+        if (join_vd_preview.joinable()) join_vd_preview.join();
         if (join_net.joinable()) join_net.join();
         clear_ac_3d_preview_pending_state();
+        clear_acvd_3d_preview_pending_state();
     }
     acv::input_set_preboot_gamepad_active(false);
     rsx_d3d12_overlay_repaint(0);

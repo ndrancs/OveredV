@@ -5378,6 +5378,10 @@ bool ui_mouse_on_wheel(int notches)
 
 void ui_mouse_on_decoration_drag(DecorDragKind kind, float win_dx, float win_dy, unsigned mods)
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->on_decoration_drag) {
+        ops->on_decoration_drag(kind, win_dx, win_dy, mods);
+        return;
+    }
     if (kind == DecorDragKind::None || !ui_mouse_is_active()) return;
     if (ui_mouse_get_decoration_mode() != DecorationEditMode::EmblemEdit) return;
     if (!std::isfinite(win_dx) || !std::isfinite(win_dy)) return;
@@ -5428,6 +5432,9 @@ void ui_mouse_on_decoration_drag(DecorDragKind kind, float win_dx, float win_dy,
 
 bool ui_mouse_on_decoration_nudge(DecorActionId action, unsigned mods)
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->on_decoration_nudge) {
+        return ops->on_decoration_nudge(action, mods);
+    }
     if (action == DecorActionId::None || !ui_mouse_is_active()) return false;
     const DecorationEditMode dmode = ui_mouse_get_decoration_mode();
     if (dmode != DecorationEditMode::DecalPaste && dmode != DecorationEditMode::DecalPreview) {
@@ -5504,6 +5511,9 @@ UiHoverOverlay ui_mouse_get_hover_overlay()
 
 DecorationEditMode ui_mouse_get_decoration_mode()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->get_decoration_mode) {
+        return ops->get_decoration_mode();
+    }
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return DecorationEditMode::None;
     const auto mode = static_cast<DecorationEditMode>(g_ui_mouse.decor_mode.load(std::memory_order_acquire));
     if (mode == DecorationEditMode::None) return DecorationEditMode::None;
@@ -5521,6 +5531,9 @@ DecorationEditMode ui_mouse_get_decoration_mode()
 
 DecorationOverlayState ui_mouse_get_decoration_overlay()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->get_decoration_overlay) {
+        return ops->get_decoration_overlay();
+    }
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return DecorationOverlayState{};
     const uint64_t t_now = now_us();
     const uint64_t d_us  = g_ui_mouse.last_decor_us.load(std::memory_order_acquire);
@@ -5533,6 +5546,9 @@ DecorationOverlayState ui_mouse_get_decoration_overlay()
 
 TopBarGuideState ui_mouse_get_top_bar_guide()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->get_top_bar_guide) {
+        return ops->get_top_bar_guide();
+    }
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return TopBarGuideState{};
     if (acv::welcome_is_active_now()) return TopBarGuideState{};
     const uint64_t t_now = now_us();

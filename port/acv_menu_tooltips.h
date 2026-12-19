@@ -178,6 +178,10 @@ enum MenuActionId : int {
     ACT_PASTE_AC_CODE,
     ACT_COPY_EMBLEM_CODE,
     ACT_PASTE_EMBLEM_CODE,
+    ACT_CYCLE_UNAC_SLOT,
+    ACT_COPY_UNAC_CODE,
+    ACT_PASTE_UNAC_CODE,
+    ACT_IMPORT_ACV_TO_ACVD,
     ACT_HUB_SELECT_GAME,
     ACT_PREBOOT_SCREEN,
     ACT_PLAY_OVERED,
@@ -866,6 +870,22 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "PLAY", "PLAY VERDICT DAY SINGLEPLAYER",
                  "Launch Armored Core: Verdict Day (BLUS31194 v01.02) in offline singleplayer.",
                  "Early Alpha - saves stay isolated under acvd/gamedata/savedata (ACV untouched).", false, false };
+    case ACT_CYCLE_UNAC_SLOT:
+        return { "UNAC", "SELECT UNAC SLOT (1 - 9)",
+                 "Choose which Verdict Day UNAC slot (AI000.DAT - AI008.DAT) to export or import.",
+                 "Cycles across all 9 UNAC slots in the selected Verdict Day profile.", false, true };
+    case ACT_COPY_UNAC_CODE:
+        return { "UNAC", "COPY UNAC SHARE CODE (OVUN1-)",
+                 "Exports the selected Verdict Day UNAC (assembly, paint & AI chip tree) to clipboard.",
+                 "Share OVUN1-... codes with friends or back up tuned UNACs in plain text.", false, false };
+    case ACT_PASTE_UNAC_CODE:
+        return { "UNAC", "PASTE UNAC SHARE CODE (OVUN1-)",
+                 "Imports an OVUN1-... UNAC share code from clipboard into the selected slot.",
+                 "Automatically saves an AI00X.DAT.bak backup before overwriting.", false, false };
+    case ACT_IMPORT_ACV_TO_ACVD:
+        return { "TRANSFER", "IMPORT ACV SAVE -> VERDICT DAY",
+                 "Copies your Armored Core V save (BLUS30516*) into this Verdict Day save profile.",
+                 "Never modifies existing BLUS31194* files - enables ACVD's in-game Transfer Data.", false, false };
     case ACT_CYCLE_INDEP_NET:
         return { "MODE", "INDEPENDENT NETWORK MODE",
                  "Switch between Official Relay (no login), Offline (zero network), or Custom/LAN.",

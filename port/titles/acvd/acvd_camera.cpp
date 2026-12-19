@@ -2,11 +2,13 @@
 
 #ifdef PS3_GAME_SPLIT
 #include "acv_camera.h"
+#include "acvd_devtools.h"
 #include "acvd_game_calls.h"
 #include "ps3emu/ppu_lift.h"
 #include "rsx_d3d12_backend.h"
 #include "vm.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -52,6 +54,7 @@ constexpr uint32_t kAddrCombatCsmSplit   = 0x00A3A580u; /* pure virtual: combat 
 constexpr uint32_t kVtblSniperModeHud    = 0x01C9ACA0u; /* ACV_SniperMode: full-screen black scope mask */
 constexpr uint32_t kAddrAuxOccRebuild    = 0x011E4F20u; /* pure virtual: auxiliary caller of func_011840E4 */
 constexpr uint32_t kLrSetNearFarCaller   = 0x00F69264u; /* SetNearFar (0x00F69214) -> SetCamera (0x00F68C04) */
+constexpr uint32_t kLrSetViewportCaller  = 0x010CD21Cu; /* Viewport/Scissor pass (func_00F696C8 -> SetCamera) */
 constexpr uint32_t kTocFrustumBuild      = 0x01DDCDF0u; /* TOC (r2) of func_00F91088 (DLFrustum::BuildPerspective) */
 constexpr uint32_t kRctxFrustumOff       = 0x3D0u;
 constexpr uint32_t kRctxFovOff           = 0x410u;
@@ -67,6 +70,8 @@ constexpr uint32_t kCamScratchSlotBytes  = 128u;        /* 32 * 128 = 4096 bytes
 std::mutex             g_cache_mtx;
 acv::CameraFloatCache  g_aspect_cache{};
 acv::RenderCtxFovCache g_rctx_fov_cache{};
+std::once_flag         g_scratch_once;
+uint32_t               g_scratch_base = 0u;
 std::atomic<uint32_t>  g_scratch_slot{0u};
 
 inline void drain_trampoline(ppu_context* ctx)
@@ -109,8 +114,15 @@ bool camera_trace_enabled()
 
 uint32_t ensure_cam_scratch_base()
 {
-    if (!vm_base) return 0u;
-    return VM_HLE_INJECT_BASE + kCamScratchOffset;
+    std::call_once(g_scratch_once, []() {
+        const uint32_t ea = VM_HLE_INJECT_BASE + kCamScratchOffset;
+        const uint32_t sz = kCamScratchSlotCount * kCamScratchSlotBytes;
+        if (vm_commit(ea, sz) == CELL_OK) {
+            std::memset(vm_base + ea, 0, sz);
+            g_scratch_base = ea;
+        }
+    });
+    return g_scratch_base;
 }
 
 inline float effective_target_aspect()
@@ -169,7 +181,18 @@ void hook_cam_desc_get_view(ppu_context* ctx)
     ACVD_LIFTED_FN(01141F18)(ctx);
     drain_trampoline(ctx);
 
-    if (!from_set_camera) return;
+    if (!from_set_camera) {
+        if (camera_trace_enabled()) {
+            static std::atomic<int> s_miss{0};
+            const int m = s_miss.fetch_add(1, std::memory_order_relaxed);
+            if (m < 8) {
+                std::fprintf(stderr,
+                    "[ACVD-Camera] miss #%d r4=0x%08X r31=0x%08X r21=0x%08X r28=0x%08X r3=0x%08X exp_r3=0x%08X\n",
+                    m, cam_desc, r31, render_ctx, r28, r3, expected_r3);
+            }
+        }
+        return;
+    }
 
     const uint32_t is_ortho    = vm_read32(cam_desc + 0x48u);
     const uint32_t cur_fv_bits = vm_read32(cam_desc + 0x40u);
@@ -190,7 +213,7 @@ void hook_cam_desc_get_view(ppu_context* ctx)
     {
         std::lock_guard<std::mutex> lk(g_cache_mtx);
         orig_ar = g_aspect_cache.resolve_original(aspect_ea, cur_ar_bits, cur_ar);
-        if (caller_lr == kLrSetNearFarCaller) {
+        if (caller_lr == kLrSetNearFarCaller || caller_lr == kLrSetViewportCaller) {
             orig_fv = g_rctx_fov_cache.resolve_from_render_ctx(render_ctx, cur_fv);
         }
     }
@@ -232,6 +255,46 @@ void hook_cam_desc_get_view(ppu_context* ctx)
         if (res.modified || new_ar_bits != cur_ar_bits) {
             g_aspect_cache.record_write(aspect_ea, new_ar_bits, orig_ar);
         }
+    }
+
+    if (caller_lr == 0x00A134FCu || caller_lr == 0x00A17EF0u) {
+        acvd::devtools_record_camera(
+            bits_to_float(vm_read32(cam_desc + 0x10u)),
+            bits_to_float(vm_read32(cam_desc + 0x14u)),
+            bits_to_float(vm_read32(cam_desc + 0x18u)),
+            recorded_written_fv,
+            res.aspect);
+    }
+
+    if (camera_trace_enabled()) {
+        static std::mutex s_trace_mtx;
+        static int s_log_count = 0;
+        static uint32_t s_seen_lrs[32]{};
+        static int s_seen_cnt[32]{};
+        static int s_num_lrs = 0;
+        std::lock_guard<std::mutex> tlk(s_trace_mtx);
+        int slot = -1;
+        for (int i = 0; i < s_num_lrs; ++i) {
+            if (s_seen_lrs[i] == caller_lr) { slot = i; break; }
+        }
+        if (slot < 0 && s_num_lrs < 32) {
+            slot = s_num_lrs++;
+            s_seen_lrs[slot] = caller_lr;
+            s_seen_cnt[slot] = 0;
+        }
+        const bool print_it = (slot >= 0 && s_seen_cnt[slot] < 6) || (s_log_count % 500 == 0);
+        if (slot >= 0) s_seen_cnt[slot]++;
+        if (print_it) {
+            std::fprintf(stderr,
+                "[ACVD-Camera] #%06d lr=0x%08X rctx=0x%08X ar=%.4f->%.4f target=%.4f lb=%d(m=%d,rsx=%d) cur_fv=%.2f->%.2f off=%+d\n",
+                s_log_count, caller_lr, render_ctx,
+                static_cast<double>(orig_ar), static_cast<double>(res.aspect),
+                static_cast<double>(target_ar), lock_16x9 ? 1 : 0,
+                acv::camera_any_16x9_lock_active() ? 1 : 0,
+                rsx_d3d12_ui_letterbox_active(),
+                static_cast<double>(cur_fv), static_cast<double>(recorded_written_fv), fov_off);
+        }
+        s_log_count++;
     }
 }
 
@@ -290,8 +353,9 @@ void run_scene_cull_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(
 
     const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
     {
-        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
-                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        /* Keep occ_mgr+0x30C at its hardware occlusion target width (512 for 512x288):
+         * mutating +0x30C to 461 on 16:10 misaligns the 512-wide Z-buffer stride and
+         * causes massive occlusion holes + a vertical seam at x=90% (461/512). */
         ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
                                        occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
@@ -336,8 +400,6 @@ void hook_aux_occ_11e4f20(ppu_context* ctx)
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
     const uint32_t occ_mgr    = valid_guest_ptr(this_obj) ? vm_read32(this_obj + 0xB40u) : 0u;
     {
-        ScopedGuestCullWidth sc_occ30c(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x30Cu : 0u,
-                                       valid_guest_ptr(occ_mgr) ? occ_mgr + 0x310u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ230(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x230u : 0u,
                                        valid_guest_ptr(occ_mgr) ? occ_mgr + 0x234u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ2d0(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x2D0u : 0u,
@@ -357,8 +419,6 @@ void run_occ_update_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(
     const uint32_t occ_mgr    = resolve_occ_mgr_entry(slot_idx);
     const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
     {
-        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
-                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
                                        occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
@@ -535,46 +595,71 @@ void hook_friend_emblem_vs_6a2408(ppu_context* ctx)
     run_hud_marker_with_native_aspect(ctx, "6A2408", ACVD_LIFTED_FN(006A2408));
 }
 
+/* BLUS31194 invokes scene->vtable[+0x20] (GetClearColor: 0x00A06B40 combat / 0x0065CCB0 garage)
+ * from TWO main scene render entry points right after func_00A31FB4 / scene setup clobbers
+ * render_ctx+0x3D0 (DLFrustum) back to hardcoded 1280x720 (16:9):
+ *   1) func_00A059B8 (main GPU scene camera upload — twin of ACV's func_00A273E0):
+ *        r29 == r16 == render_ctx, r27 == render_ctx + 0x4A0 (P matrix),
+ *        r3 == r1 + 0x70, r23 == queue_holder (from func_01A534B4).
+ *   2) func_00A31C50 (secondary scene pass after func_00A31FB4):
+ *        r30 == render_ctx, r31 == queue_holder (from func_01A534B4),
+ *        r4 == r25 == r26 == scene, r3 == r1 + 0x80, r29 == r1 + 0x70.
+ * Rebuilding DLFrustum + P + invP + VP + invVP at render_ctx+0x3D0 (and patching the
+ * SPU culling camera packet pushed into [queue_holder+0x18]) before func_00A059B8 copies
+ * render_ctx+0x3D0..+0x62F into the GPU constant buffer aligns 3D projection & culling with
+ * the RSX display aspect across 16:9, 16:10, 21:9, and 32:9 (including live F10 switches). */
 void run_scene_clear_color_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(ppu_context*))
 {
-    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[30]);
-    const uint32_t r27_obj    = static_cast<uint32_t>(ctx->gpr[27]);
-    const uint32_t scene      = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t r29_ctx   = static_cast<uint32_t>(ctx->gpr[29]);
+    const bool from_a059b8 =
+        (valid_guest_ptr(r29_ctx) &&
+         static_cast<uint32_t>(ctx->gpr[16]) == r29_ctx &&
+         static_cast<uint32_t>(ctx->gpr[27]) == static_cast<uint32_t>(r29_ctx + 0x4A0u) &&
+         static_cast<uint32_t>(ctx->gpr[3])  == static_cast<uint32_t>(ctx->gpr[1] + 0x70u));
+
+    const uint32_t r30_ctx   = static_cast<uint32_t>(ctx->gpr[30]);
+    const uint32_t scene     = static_cast<uint32_t>(ctx->gpr[4]);
     const bool from_a31c50 =
-        (valid_guest_ptr(render_ctx) &&
-         valid_guest_ptr(r27_obj) &&
+        (!from_a059b8 &&
+         valid_guest_ptr(r30_ctx) &&
          scene == static_cast<uint32_t>(ctx->gpr[25]) &&
          scene == static_cast<uint32_t>(ctx->gpr[26]) &&
          static_cast<uint32_t>(ctx->gpr[3])  == static_cast<uint32_t>(ctx->gpr[1] + 0x80u) &&
          static_cast<uint32_t>(ctx->gpr[29]) == static_cast<uint32_t>(ctx->gpr[1] + 0x70u));
 
+    const uint32_t render_ctx   = from_a059b8 ? r29_ctx : r30_ctx;
+    const uint32_t queue_holder = from_a059b8
+        ? static_cast<uint32_t>(ctx->gpr[23])
+        : static_cast<uint32_t>(ctx->gpr[31]);
+
     orig(ctx);
     drain_trampoline(ctx);
 
-    if (!from_a31c50) return;
+    if (!from_a059b8 && !from_a31c50) return;
 
     const float target_ar = effective_target_aspect();
-    if (std::fabs(target_ar - kNativeAspect) <= 0.01f) return;
+    const uint32_t cur_w  = vm_read32(render_ctx + kRctxWidthOff);
+    const uint32_t cur_h  = vm_read32(render_ctx + kRctxHeightOff);
+    if (cur_w < 160u || cur_w > 16384u || cur_h < 120u || cur_h > 4320u) return;
 
-    const uint32_t cur_w = vm_read32(render_ctx + kRctxWidthOff);
-    const uint32_t cur_h = vm_read32(render_ctx + kRctxHeightOff);
-    const uint32_t new_w = acv::camera_compute_cull_width(cur_w, cur_h, target_ar);
-    if (new_w == cur_w) return;
+    const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
+    /* Only touch viewport-shaped camera frustums (16:10..32:9), never 1:1 shadow/cubemap passes. */
+    if (buf_ar < 1.15f || buf_ar > 3.70f) return;
 
-    const float ar_before   = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
-    const uint32_t fov_bits = vm_read32(render_ctx + kRctxFovOff);
-
-    const uint32_t queue  = vm_read32(r27_obj + 0x18u);
-    const uint32_t qwords = valid_guest_ptr(queue) ? vm_read32(queue) : 0u;
-    if (qwords >= 6u && qwords < 0x10000u) {
-        const uint32_t pkt = queue + 0x10u + ((qwords - 6u) << 4);
-        if (valid_guest_ptr(pkt) &&
-            vm_read32(pkt + 0x4Cu) == cur_w &&
-            vm_read32(pkt + 0x50u) == cur_h &&
-            vm_read32(pkt + 0x40u) == fov_bits) {
-            vm_write32(pkt + 0x4Cu, new_w);
-        }
+    const float ar_before = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
+    const uint32_t new_w  = static_cast<uint32_t>(
+        std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
+                   16.0, 16384.0));
+    if (std::isfinite(ar_before) && std::fabs(ar_before - target_ar) <= 0.01f) {
+        return;
     }
+
+    const uint32_t fov_bits = vm_read32(render_ctx + kRctxFovOff);
+    /* NOTE: Do NOT mutate pkt+0x4C inside queue_holder->+0x18 (func_00A31FB4's deferred
+     * render command packet): BLUS31194 uses pkt+0x4C as the RSX hardware viewport width
+     * for the main opaque color pass (rt=0x01EE0000). Changing it from 1280 to 1152 on
+     * 16:10 forces vp=0,0,1152x720 against the 1280x720 Z-prepass! */
+    (void)queue_holder;
 
     ppu_context sub = *ctx;
     sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
@@ -591,13 +676,19 @@ void run_scene_clear_color_with_aspect(ppu_context* ctx, const char* tag, void (
     ACVD_LIFTED_FN(00F91088)(&sub);
     drain_trampoline(&sub);
 
+    /* Preserve the real framebuffer pixel width (1280) at render_ctx+0x41C while keeping
+     * the rebuilt target-aspect P/invP/VP/invVP/frustum planes and +0x490 aspect intact.
+     * func_00A059B8 copies +0x41C into SceneCameraParam+0x6C (screen_w); leaving 1152 there
+     * on 16:10 clips depth/screen-space passes at x=1152 (90% of the 1280 framebuffer). */
+    vm_write32(render_ctx + kRctxWidthOff, cur_w);
+
     const uint32_t written_ar_bits = vm_read32(render_ctx + kRctxAspectOff);
     const float ar_after = bits_to_float(written_ar_bits);
     {
         std::lock_guard<std::mutex> lk(g_cache_mtx);
         g_aspect_cache.record_write(render_ctx + kRctxAspectOff, written_ar_bits, kNativeAspect);
     }
-    trace_cull_hook(tag, 0u, render_ctx, target_ar, ar_before, ar_after, cur_w, new_w);
+    trace_cull_hook(from_a059b8 ? "A059B8" : tag, 0u, render_ctx, target_ar, ar_before, ar_after, cur_w, new_w);
 }
 
 void hook_scene_clear_combat(ppu_context* ctx)

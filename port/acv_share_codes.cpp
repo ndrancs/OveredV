@@ -7,6 +7,12 @@ using namespace save_detail;
 constexpr size_t design_off = 0x1d170, emblem_off = design_off + 0x5e98;
 constexpr size_t secondary_names_off = 0x2d550, secondary_design_off = 0x2d628,
                  secondary_emblem_off = secondary_design_off + 0x5e98;
+/* ACVD BLUS31194 DESIGN.DAT (0xA698 = 42,648 bytes) & AI00x.DAT (0xD338 = 54,072 bytes). */
+constexpr size_t acvd_design_file_size = 0xA698u;
+constexpr size_t acvd_names_off        = 0x0008u;
+constexpr size_t acvd_design_off       = 0x00E0u;
+constexpr size_t acvd_emblem_off       = acvd_design_off + 0x5e98u; /* 0x5F78 */
+constexpr int    acvd_unac_slot_count  = 9; /* AI000.DAT .. AI008.DAT */
 constexpr size_t build_base = 192 + kShareDesignBytes + 1,
                  build_max = build_base + 4 * (1 + kShareWorgBytes);
 constexpr std::array<size_t, 4> weapon_parts = {11, 10, 16, 15};
@@ -77,12 +83,12 @@ Bytes rle(std::span<const uint8_t> p) {
     }
     return out;
 }
-std::string encode(const char *magic, const Bytes &payload) {
+std::string encode(const char *magic, const Bytes &payload, uint8_t ver = 1) {
     auto packed = rle(payload);
     bool compressed = packed.size() < payload.size();
     const auto &stored = compressed ? packed : payload;
     Bytes b(magic, magic + 4);
-    b.push_back(1);
+    b.push_back(ver);
     b.push_back(compressed ? 1 : 0);
     append_le(b, 1, 2);
     append_le(b, payload.size(), 4);
@@ -90,14 +96,17 @@ std::string encode(const char *magic, const Bytes &payload) {
     uint32_t crc = crc32(payload, crc32(b));
     b.insert(b.end(), stored.begin(), stored.end());
     append_le(b, crc, 4);
-    return std::string(magic) + "1-" + base64(b);
+    return std::string(magic) + std::to_string(ver) + "-" + base64(b);
 }
-Bytes decode(const std::string &code, const char *magic, size_t minimum, size_t maximum) {
-    require(code.starts_with(std::string(magic) + "1-"), "Invalid share-code prefix");
-    require(code.size() <= 6 + ((maximum + 22) / 3) * 4, "Share code exceeds size limit");
-    Bytes b = unbase64(code.substr(6), maximum + 20);
+Bytes decode(const std::string &code, const char *magic, size_t minimum, size_t maximum,
+             uint8_t ver = 1) {
+    const std::string prefix = std::string(magic) + std::to_string(ver) + "-";
+    require(code.starts_with(prefix), "Invalid share-code prefix");
+    require(code.size() <= prefix.size() + ((maximum + 22) / 3) * 4,
+            "Share code exceeds size limit");
+    Bytes b = unbase64(code.substr(prefix.size()), maximum + 20);
     require(b.size() >= 20, "Truncated envelope");
-    require(std::memcmp(b.data(), magic, 4) == 0 && b[4] == 1 && le16(b.data() + 6) == 1,
+    require(std::memcmp(b.data(), magic, 4) == 0 && b[4] == ver && le16(b.data() + 6) == 1,
             "Invalid magic/version/schema");
     size_t decoded = le32(b.data() + 8), stored = le32(b.data() + 12);
     require(decoded >= minimum && decoded <= maximum && stored == b.size() - 20,
@@ -261,7 +270,48 @@ void backup_write(const fs::path &file, const Bytes &original, const Bytes &modi
     write_exclusive(bak, original);
     atomic_write(file, modified);
 }
+fs::path find_build_container(const fs::path &profile, size_t *out_max_bytes = nullptr) {
+    auto gprog = find_gprog(profile);
+    std::error_code ec;
+    const auto gsz = fs::file_size(gprog, ec);
+    if (!ec && gsz == 0x16B38u) {
+        fs::path design = gprog.parent_path() / "DESIGN.DAT";
+        auto st = fs::symlink_status(design, ec);
+        require(!ec && fs::exists(st) && !fs::is_symlink(st) && fs::is_regular_file(st),
+                "DESIGN.DAT not found alongside Verdict Day GPROG.DAT");
+        if (out_max_bytes) *out_max_bytes = acvd_design_file_size;
+        return design;
+    }
+    if (out_max_bytes) *out_max_bytes = 0x38510u;
+    return gprog;
+}
+fs::path find_unac_file(const fs::path &profile, int slot) {
+    require(slot >= 0 && slot < acvd_unac_slot_count, "UNAC slot out of range (expected 0..8)");
+    auto gprog = find_gprog(profile);
+    std::error_code ec;
+    const auto gsz = fs::file_size(gprog, ec);
+    require(!ec && gsz == 0x16B38u, "UNAC share codes require a Verdict Day save profile");
+    char fname[16];
+    std::snprintf(fname, sizeof(fname), "AI%03d.DAT", slot);
+    fs::path unac = gprog.parent_path() / fname;
+    auto st = fs::symlink_status(unac, ec);
+    require(!ec && fs::exists(st) && !fs::is_symlink(st) && fs::is_regular_file(st),
+            std::string(fname) + " not found alongside Verdict Day GPROG.DAT");
+    return unac;
+}
 AcBuild extract_build(const Bytes &g) {
+    if (g.size() == acvd_design_file_size) {
+        check_acvd_design_bytes(g);
+        AcBuild b;
+        std::copy_n(g.begin() + acvd_names_off, 192, b.names.begin());
+        std::copy_n(g.begin() + acvd_design_off, kShareDesignBytes, b.design.begin());
+        /* ACVD stores 3-axis weapon growth inline at design+0x6C..0x75; zero donor
+         * weapon UIDs at +0x78..0x9F so the build imports cleanly without WORG tables. */
+        std::fill_n(b.design.begin() + 0x78, 5 * 8, uint8_t(0));
+        validate_build(b);
+        clean_design(b);
+        return b;
+    }
     require_valid_gprog(g);
     AcBuild b;
     std::copy_n(g.begin() + 0x1d098, 192, b.names.begin());
@@ -294,6 +344,20 @@ AcBuild extract_build(const Bytes &g) {
     return b;
 }
 void apply_build(Bytes &g, const AcBuild &b) {
+    if (g.size() == acvd_design_file_size) {
+        check_acvd_design_bytes(g);
+        validate_build(b);
+        require(b.tuning.empty(),
+                "Legacy ACV WORG weapon tuning records cannot be imported into Verdict Day DESIGN.DAT");
+        Bytes work = g;
+        auto design = b.design;
+        std::fill_n(design.begin() + 0x78, 5 * 8, uint8_t(0));
+        std::copy(b.names.begin(), b.names.end(), work.begin() + acvd_names_off);
+        std::copy(design.begin(), design.end(), work.begin() + acvd_design_off);
+        check_acvd_design_bytes(work);
+        g.swap(work);
+        return;
+    }
     require_valid_gprog(g);
     validate_build(b);
     Bytes work = g;
@@ -410,53 +474,132 @@ bool write_paint_emblem(Bytes &b, int slot, const ShareEmblem &e, std::string *e
         std::copy(v.begin(), v.end(), b.begin() + static_cast<ptrdiff_t>(off));
     });
 }
+bool encode_acvd_build_share_code(const AcBuild &build, std::string *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        require(build.tuning.empty(), "Verdict Day AC builds do not carry ACV WORG tuning records");
+        AcBuild clean = build;
+        validate_build(clean);
+        clean_design(clean);
+        *out = encode("OVAC", serialize(clean), 2);
+    });
+}
+bool decode_acvd_build_share_code(const std::string &code, AcBuild *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        const uint8_t ver = code.starts_with("OVAC2-") ? 2 : 1;
+        auto b = parse_build(decode(code, "OVAC", build_base, build_max, ver));
+        require(b.tuning.empty(),
+                "Legacy ACV WORG weapon tuning records cannot be imported into Verdict Day");
+        *out = std::move(b);
+    });
+}
+bool encode_unac_share_code(const ShareUnac &unac, std::string *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        check_acvd_unac_bytes(unac);
+        *out = encode("OVUN", unac, 1);
+    });
+}
+bool decode_unac_share_code(const std::string &code, ShareUnac *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        Bytes raw = decode(code, "OVUN", kShareUnacBytes, kShareUnacBytes, 1);
+        check_acvd_unac_bytes(raw);
+        *out = std::move(raw);
+    });
+}
 bool read_equipped_emblem(const Bytes &b, ShareEmblem *out, std::string *err) {
     return save_detail::attempt(err, [&] {
         require(out != nullptr, "Missing output");
-        require_valid_gprog(b);
         ShareEmblem e;
-        std::copy_n(b.begin() + emblem_off, e.size(), e.begin());
+        if (b.size() == acvd_design_file_size) {
+            check_acvd_design_bytes(b);
+            std::copy_n(b.begin() + acvd_emblem_off, e.size(), e.begin());
+        } else {
+            require_valid_gprog(b);
+            std::copy_n(b.begin() + emblem_off, e.size(), e.begin());
+        }
         *out = local_emblem(e);
     });
 }
 bool write_equipped_emblem(Bytes &b, const ShareEmblem &e, std::string *err) {
     return save_detail::attempt(err, [&] {
-        require_valid_gprog(b);
         auto v = local_emblem(e);
         Bytes copy = b;
-        std::copy(v.begin(), v.end(), copy.begin() + emblem_off);
-        std::copy(v.begin(), v.end(), copy.begin() + secondary_emblem_off);
-        require_valid_gprog(copy);
+        if (b.size() == acvd_design_file_size) {
+            check_acvd_design_bytes(b);
+            std::copy(v.begin(), v.end(), copy.begin() + acvd_emblem_off);
+            check_acvd_design_bytes(copy);
+        } else {
+            require_valid_gprog(b);
+            std::copy(v.begin(), v.end(), copy.begin() + emblem_off);
+            std::copy(v.begin(), v.end(), copy.begin() + secondary_emblem_off);
+            require_valid_gprog(copy);
+        }
         b.swap(copy);
     });
 }
 bool export_ac_build(const Bytes &b, std::string *out, std::string *err) {
     return save_detail::attempt(err, [&] {
         require(out != nullptr, "Missing output");
-        *out = encode("OVAC", serialize(extract_build(b)));
+        const uint8_t ver = (b.size() == acvd_design_file_size) ? 2 : 1;
+        *out = encode("OVAC", serialize(extract_build(b)), ver);
     });
 }
 bool import_ac_build(Bytes &b, const std::string &s, std::string *err) {
     return save_detail::attempt(err, [&] {
-        auto build = parse_build(decode(s, "OVAC", build_base, build_max));
+        const bool is_acvd = (b.size() == acvd_design_file_size);
+        if (!is_acvd && s.starts_with("OVAC2-")) {
+            require(false, "Verdict Day OVAC2 share codes cannot be imported into Armored Core V");
+        }
+        const uint8_t ver = (is_acvd && s.starts_with("OVAC2-")) ? 2 : 1;
+        auto build = parse_build(decode(s, "OVAC", build_base, build_max, ver));
         apply_build(b, build);
     });
 }
 bool export_ac_build(const fs::path &dir, std::string *out, std::string *err) {
     return save_detail::attempt(err, [&] {
         require(out != nullptr, "Missing output");
-        auto b = read_file(find_gprog(dir), 0x38510);
-        *out = encode("OVAC", serialize(extract_build(b)));
+        size_t max_bytes = 0;
+        auto p = find_build_container(dir, &max_bytes);
+        auto b = read_file(p, max_bytes);
+        const uint8_t ver = (b.size() == acvd_design_file_size) ? 2 : 1;
+        *out = encode("OVAC", serialize(extract_build(b)), ver);
     });
 }
 bool import_ac_build(const fs::path &dir, const std::string &s, std::string *err) {
     return save_detail::attempt(err, [&] {
-        auto build = parse_build(decode(s, "OVAC", build_base, build_max));
-        auto p = find_gprog(dir);
-        auto original = read_file(p, 0x38510);
+        size_t max_bytes = 0;
+        auto p = find_build_container(dir, &max_bytes);
+        auto original = read_file(p, max_bytes);
+        const bool is_acvd = (original.size() == acvd_design_file_size);
+        if (!is_acvd && s.starts_with("OVAC2-")) {
+            require(false, "Verdict Day OVAC2 share codes cannot be imported into Armored Core V");
+        }
+        const uint8_t ver = (is_acvd && s.starts_with("OVAC2-")) ? 2 : 1;
+        auto build = parse_build(decode(s, "OVAC", build_base, build_max, ver));
         auto b = original;
         apply_build(b, build);
         backup_write(p, original, b);
+    });
+}
+bool export_unac_slot(const fs::path &dir, int slot, std::string *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        auto p = find_unac_file(dir, slot);
+        auto raw = read_file(p, kShareUnacBytes);
+        check_acvd_unac_bytes(raw);
+        *out = encode("OVUN", raw, 1);
+    });
+}
+bool import_unac_slot(const fs::path &dir, int slot, const std::string &code, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        Bytes decoded = decode(code, "OVUN", kShareUnacBytes, kShareUnacBytes, 1);
+        check_acvd_unac_bytes(decoded);
+        auto p = find_unac_file(dir, slot);
+        auto original = read_file(p, kShareUnacBytes);
+        backup_write(p, original, decoded);
     });
 }
 bool export_paint_emblem(const fs::path &path, int slot, std::string *out, std::string *err) {
@@ -485,7 +628,9 @@ bool import_paint_emblem(const fs::path &path, int slot, const std::string &code
 bool export_equipped_emblem(const fs::path &dir, std::string *out, std::string *err) {
     return save_detail::attempt(err, [&] {
         require(out != nullptr, "Missing output");
-        auto b = read_file(find_gprog(dir), 0x38510);
+        size_t max_bytes = 0;
+        auto p = find_build_container(dir, &max_bytes);
+        auto b = read_file(p, max_bytes);
         ShareEmblem e;
         std::string failure;
         require(read_equipped_emblem(b, &e, &failure), failure);
@@ -497,8 +642,9 @@ bool import_equipped_emblem(const fs::path &dir, const std::string &code, std::s
         ShareEmblem e;
         std::string failure;
         require(decode_emblem_share_code(code, &e, &failure), failure);
-        auto p = find_gprog(dir);
-        auto original = read_file(p, 0x38510);
+        size_t max_bytes = 0;
+        auto p = find_build_container(dir, &max_bytes);
+        auto original = read_file(p, max_bytes);
         auto b = original;
         require(write_equipped_emblem(b, e, &failure), failure);
         backup_write(p, original, b);

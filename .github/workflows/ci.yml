@@ -73,6 +73,8 @@ jobs:
           /tmp/test_acv_decal_fix
           clang++ $FLAGS -DACV_DEVTOOLS_UNIT_TEST port/tests/test_acv_devtools.cpp port/acv_devtools.cpp -o /tmp/test_acv_devtools
           /tmp/test_acv_devtools
+          clang++ $FLAGS -DACVD_DEVTOOLS_UNIT_TEST port/tests/test_acvd_devtools.cpp port/titles/acvd/acvd_devtools.cpp -o /tmp/test_acvd_devtools
+          /tmp/test_acvd_devtools
           clang++ $FLAGS port/tests/test_acv_save_pvp.cpp port/acv_save_pvp.cpp port/acv_config.cpp -o /tmp/test_acv_save_pvp
           /tmp/test_acv_save_pvp
           clang++ $FLAGS port/tests/test_acv_save_backup.cpp port/acv_save_backup.cpp -o /tmp/test_acv_save_backup
@@ -225,6 +227,8 @@ jobs:
           Run-Checked .\test_acv_decal_fix.exe @()
           Run-Checked cl ($flags + @("/DACV_DEVTOOLS_UNIT_TEST", "port/tests/test_acv_devtools.cpp", "port/acv_devtools.cpp", "/Fe:test_acv_devtools.exe"))
           Run-Checked .\test_acv_devtools.exe @()
+          Run-Checked cl ($flags + @("/DACVD_DEVTOOLS_UNIT_TEST", "port/tests/test_acvd_devtools.cpp", "port/titles/acvd/acvd_devtools.cpp", "/Fe:test_acvd_devtools.exe"))
+          Run-Checked .\test_acvd_devtools.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_save_pvp.cpp", "port/acv_save_pvp.cpp", "port/acv_config.cpp", "/Fe:test_acv_save_pvp.exe"))
           Run-Checked .\test_acv_save_pvp.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_save_backup.cpp", "port/acv_save_backup.cpp", "/Fe:test_acv_save_backup.exe"))

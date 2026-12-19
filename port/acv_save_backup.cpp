@@ -519,7 +519,7 @@ bool import_save_backup_zip(const fs::path &zip, const fs::path &root, const std
         auto a = inspect(zip);
         for (const auto &e : a.entries)
             if (lower(fs::path(e.name).filename().string()) == "gprog.dat")
-                require_valid_gprog(e.data);
+                require_valid_backup_gprog(e.data);
         check_ancestors(root);
         fs::path lock = root / ".acv-profile-operation.lock";
         require(fs::create_directory(lock), "Another profile operation is running");

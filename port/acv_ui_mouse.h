@@ -441,10 +441,15 @@ struct UiMouseTitleOps {
     void           (*on_lbutton_up)() = nullptr;
     bool           (*on_rclick)() = nullptr;
     bool           (*on_wheel_ex)(int notches, unsigned mods) = nullptr;
+    void           (*on_decoration_drag)(DecorDragKind kind, float win_dx, float win_dy, unsigned mods) = nullptr;
+    bool           (*on_decoration_nudge)(DecorActionId action, unsigned mods) = nullptr;
     unsigned       (*poll_pad_bits)() = nullptr;
     void           (*reset_pulses)() = nullptr;
     bool           (*get_virtual_pos)(float* out_vx, float* out_vy) = nullptr;
     UiHoverOverlay (*get_hover_overlay)() = nullptr;
+    DecorationEditMode     (*get_decoration_mode)() = nullptr;
+    DecorationOverlayState (*get_decoration_overlay)() = nullptr;
+    TopBarGuideState       (*get_top_bar_guide)() = nullptr;
     LockSightState (*get_lock_sight_state)() = nullptr;
 };
 void ui_mouse_register_title_ops(const UiMouseTitleOps* ops);

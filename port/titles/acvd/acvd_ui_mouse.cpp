@@ -4,6 +4,7 @@
 #include "acv_ui_mouse.h"
 #include "acv_camera.h"
 #include "acv_fps.h"
+#include "acv_glyphs.h"
 #include "acv_visual_clarity.h"
 #include "acvd_game_calls.h"
 #include "acvd_welcome.h"
@@ -70,18 +71,33 @@ constexpr uint32_t kMgrModalDlgOffset    = 0x2B4u;
 constexpr uint32_t kMgrModalPrioOffset   = 0x1ED8u;
 constexpr uint32_t kList2DYAxisOffset    = 0x6Cu;
 
-constexpr uint32_t kVtMessageBoxDialog     = 0x01C914A8u;
-constexpr uint32_t kVtOptionDialog         = 0x01CF1B68u; /* BLUS31194 v01.02 OptionDialog (Screen Settings) */
+constexpr uint32_t kVtMessageBoxDialog      = 0x01C914A8u;
+constexpr uint32_t kVtOptionDialog          = 0x01CF1B68u; /* BLUS31194 v01.02 OptionDialog (Screen Settings) */
 constexpr uint32_t kVtWorldMissionMapDialog = 0x01C94510u; /* BLUS31194 v01.02 WorldMissionMapDialog */
-constexpr uint32_t kVtSliderCtrl           = 0x01C8CEC8u;
-constexpr uint32_t kVtSubDialogContainer   = 0x01C8CFB0u;
-constexpr uint32_t kVtSubButton            = 0x01C8D028u;
-constexpr uint32_t kFnList2DGetCursorRect  = 0x004CBFC0u;
-constexpr uint32_t kFnList1DGetCursorRect  = 0x004CC380u;
-constexpr uint32_t kAddrLockSightMgrUpdate = 0x00CF8868u;
+constexpr uint32_t kVtShortKeyGuide         = 0x01C90958u; /* BLUS31194 v01.02 ShortKeyGuide top/bottom bar */
+constexpr uint32_t kVtPaintBaseDialog       = 0x01C923E8u; /* BLUS31194 v01.02 Lua base dialog (dlg+0x174->scene) */
+constexpr uint32_t kVtGridCtrlEx            = 0x01C8C7E0u; /* BLUS31194 v01.02 GridCtrlEx */
+constexpr uint32_t kVtSceneScriptMessageMap = 0x01CA9620u; /* BLUS31194 v01.02 SceneScriptMessageMap */
+constexpr uint32_t kVtEmblemEditScene       = 0x01CB9240u; /* BLUS31194 v01.02 EmblemEditScene */
+constexpr uint32_t kVtDecalPasteScene       = 0x01CB7F98u; /* BLUS31194 v01.02 DecalPasteScene */
+constexpr uint32_t kVtSliderCtrl            = 0x01C8CEC8u;
+constexpr uint32_t kVtSubDialogContainer    = 0x01C8CFB0u;
+constexpr uint32_t kVtSubButton             = 0x01C8D028u;
+constexpr uint32_t kFnList2DGetCursorRect   = 0x004CBFC0u;
+constexpr uint32_t kFnList1DGetCursorRect   = 0x004CC380u;
+constexpr uint32_t kFnShortKeyGuideDraw     = 0x00519968u;
+constexpr uint32_t kFnEmblemEditUpdate      = 0x008D4918u;
+constexpr uint32_t kFnDecalPasteUpdate      = 0x008BF5B8u;
+constexpr uint32_t kTocMenuText             = 0x01DDCDF0u; /* BLUS31194 v01.02 CMenuText::GetText (0x00FDEFF4) TOC */
+constexpr uint32_t kAddrLockSightMgrUpdate  = 0x00CF8868u;
 
+constexpr unsigned kPadSquare = 0x8000u;
 constexpr unsigned kPadCross  = 0x4000u;
 constexpr unsigned kPadCircle = 0x2000u;
+constexpr unsigned kPadL2     = 0x0100u;
+constexpr unsigned kPadR2     = 0x0200u;
+constexpr unsigned kPadL3     = 0x0002u;
+constexpr unsigned kPadR3     = 0x0004u;
 constexpr unsigned kPadUp     = 0x0010u;
 constexpr unsigned kPadRight  = 0x0020u;
 constexpr unsigned kPadDown   = 0x0040u;
@@ -494,8 +510,166 @@ void call_guest_notify_scrollbar(ppu_context* ctx, uint32_t obj_va,
     restore_volatiles(ctx, saved);
 }
 
-bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
-                             ListCtrlKind kind, int32_t target_col, int32_t target_row)
+uint32_t read_obj_toc(uint32_t obj_va, uint32_t vt_off, uint64_t fallback_toc)
+{
+    if (!valid_guest_ptr(obj_va)) return static_cast<uint32_t>(fallback_toc);
+    const uint32_t vt = vm_read32(obj_va);
+    if (!valid_vtable_ptr(vt)) return static_cast<uint32_t>(fallback_toc);
+    const uint32_t opd = vm_read32(vt + vt_off);
+    if (!valid_opd_ptr(opd)) return static_cast<uint32_t>(fallback_toc);
+    const uint32_t toc = vm_read32(opd + 4u);
+    return valid_toc_ptr(toc) ? toc : static_cast<uint32_t>(fallback_toc);
+}
+
+uint32_t call_skg_get_slot_obj(ppu_context* ctx, uint32_t dlg_va, int32_t slot_idx, bool is_icon)
+{
+    if (!valid_guest_ptr(dlg_va) || slot_idx < 0 || slot_idx >= 5) return 0u;
+    const uint64_t old_sp = ctx->gpr[1];
+    if (old_sp < 0x00020000ull || old_sp > 0xE0000000ull) return 0u;
+    const uint32_t toc = read_obj_toc(dlg_va, 0x1Cu, ctx->gpr[2]);
+
+    PpuCallSave saved{};
+    save_volatiles(ctx, &saved);
+
+    const uint64_t new_sp = (old_sp - 0x140ull) & ~0xFull;
+    vm_write64(new_sp, old_sp);
+    ctx->gpr[1] = new_sp;
+    ctx->gpr[2] = toc;
+    ctx->gpr[3] = dlg_va + 0x164u;
+    ctx->gpr[4] = static_cast<int64_t>(slot_idx);
+    ctx->lr     = 0x00010000ull;
+    if (is_icon) ACVD_LIFTED_FN(005198B8)(ctx);
+    else         ACVD_LIFTED_FN(00519808)(ctx);
+    acv_drain_trampoline(ctx);
+
+    const uint32_t obj = static_cast<uint32_t>(ctx->gpr[3]);
+    restore_volatiles(ctx, saved);
+    return valid_guest_ptr(obj) ? obj : 0u;
+}
+
+bool call_skg_set_obj_text(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va, const char16_t* str)
+{
+    if (!valid_guest_ptr(dlg_va) || !valid_guest_ptr(obj_va) || !str) return false;
+    const uint64_t old_sp = ctx->gpr[1];
+    if (old_sp < 0x00020000ull || old_sp > 0xE0000000ull) return false;
+    const uint32_t toc = read_obj_toc(dlg_va, 0x1Cu, ctx->gpr[2]);
+
+    PpuCallSave saved{};
+    save_volatiles(ctx, &saved);
+
+    const uint64_t new_sp = (old_sp - 0x180ull) & ~0xFull;
+    const uint32_t str_ea = static_cast<uint32_t>(new_sp + 0x80ull);
+    vm_write64(new_sp, old_sp);
+    size_t i = 0;
+    for (; i < 31u && str[i] != 0; ++i) {
+        vm_write16(str_ea + static_cast<uint32_t>(i) * 2u, static_cast<uint16_t>(str[i]));
+    }
+    vm_write16(str_ea + static_cast<uint32_t>(i) * 2u, 0u);
+
+    ctx->gpr[1] = new_sp;
+    ctx->gpr[2] = toc;
+    ctx->gpr[3] = dlg_va + 0x164u;
+    ctx->gpr[4] = obj_va;
+    ctx->gpr[5] = str_ea;
+    ctx->lr     = 0x00010000ull;
+    ACVD_LIFTED_FN(005196F8)(ctx);
+    acv_drain_trampoline(ctx);
+
+    const uint32_t ok = static_cast<uint32_t>(ctx->gpr[3]);
+    restore_volatiles(ctx, saved);
+    return ok != 0u;
+}
+
+size_t call_menu_text_get_text(ppu_context* ctx, uint32_t obj_va,
+                               uint16_t* out_buf, size_t max_chars)
+{
+    if (!valid_guest_ptr(obj_va) || !out_buf || max_chars < 2u) return 0u;
+    const uint64_t old_sp = ctx->gpr[1];
+    if (old_sp < 0x00020000ull || old_sp > 0xE0000000ull) return 0u;
+    const size_t cap = std::min<size_t>(max_chars, 48u);
+
+    PpuCallSave saved{};
+    save_volatiles(ctx, &saved);
+
+    const uint64_t new_sp = (old_sp - 0x180ull) & ~0xFull;
+    const uint32_t buf_ea = static_cast<uint32_t>(new_sp + 0x80ull);
+    vm_write64(new_sp, old_sp);
+    for (size_t i = 0; i < cap; ++i) {
+        vm_write16(buf_ea + static_cast<uint32_t>(i) * 2u, 0u);
+    }
+
+    ctx->gpr[1] = new_sp;
+    ctx->gpr[2] = kTocMenuText;
+    ctx->gpr[3] = obj_va;
+    ctx->gpr[4] = buf_ea;
+    ctx->gpr[5] = static_cast<uint64_t>(cap);
+    ctx->lr     = 0x00010000ull;
+    ACVD_LIFTED_FN(00FDEFF4)(ctx);
+    acv_drain_trampoline(ctx);
+
+    size_t len = 0u;
+    for (size_t i = 0; i < cap - 1u; ++i) {
+        const uint16_t ch = vm_read16(buf_ea + static_cast<uint32_t>(i) * 2u);
+        if (ch == 0u) break;
+        out_buf[len++] = ch;
+    }
+    out_buf[len] = 0u;
+
+    restore_volatiles(ctx, saved);
+    return len;
+}
+
+bool trace_enabled();
+
+bool list_allows_direct_set_cur(uint32_t dlg_va, uint32_t obj_va)
+{
+    if (!valid_guest_ptr(obj_va)) return false;
+    const uint32_t ovt = vm_read32(obj_va);
+    if (ovt != kVtGridCtrlEx) return true;
+
+    const uint32_t parent_dlg = dlg_va ? dlg_va : vm_read32(obj_va + 0x0Cu);
+    if (!valid_guest_ptr(parent_dlg)) return false;
+    const uint32_t pvt      = vm_read32(parent_dlg);
+    const uint32_t obj_id   = vm_read32(obj_va + 0x04u);
+    const uint32_t scene_va = vm_read32(parent_dlg + 0x174u);
+    const bool is_lua_dlg   = (pvt == kVtPaintBaseDialog) || valid_guest_ptr(scene_va);
+    if (!is_lua_dlg) return true;
+
+    bool has_selchange = false;
+    uint32_t msg_map = 0u;
+    if (valid_guest_ptr(scene_va)) {
+        msg_map = vm_read32(scene_va + 0x38u);
+        if (valid_guest_ptr(msg_map) && vm_read32(msg_map) == kVtSceneScriptMessageMap) {
+            const uint32_t begin = vm_read32(msg_map + 0x18u);
+            const uint32_t end   = vm_read32(msg_map + 0x1Cu);
+            if (begin <= end && (end - begin) <= 512u * 0xC4u) {
+                for (uint32_t p = begin; p + 0xC4u <= end; p += 0xC4u) {
+                    if (!valid_guest_ptr(p)) break;
+                    const uint32_t mid = vm_read32(p + 0x00u);
+                    if ((mid == 0u || mid == obj_id) && vm_read32(p + 0x04u) == 0x0104u) {
+                        has_selchange = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const bool allow = (has_selchange && obj_id != 0u);
+    if (trace_enabled()) {
+        static uint32_t s_last_obj = 0u;
+        if (s_last_obj != obj_va) {
+            s_last_obj = obj_va;
+            std::printf("[ACVD-UiMouse] grid_policy dlg=0x%08X pvt=0x%08X obj=0x%08X id=%u scene=0x%08X map=0x%08X has104=%d -> allow=%d\n",
+                        parent_dlg, pvt, obj_va, obj_id, scene_va, msg_map,
+                        has_selchange ? 1 : 0, allow ? 1 : 0);
+            std::fflush(stdout);
+        }
+    }
+    return allow;
+}
+
+bool call_guest_list_set_cur_unchecked(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
+                                       ListCtrlKind kind, int32_t target_col, int32_t target_row)
 {
     if (!valid_guest_ptr(obj_va)) return false;
     if (dlg_va != 0u && vm_read32(obj_va + 0x0Cu) != dlg_va) return false;
@@ -597,6 +771,13 @@ bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
     return false;
 }
 
+bool call_guest_list_set_cur(ppu_context* ctx, uint32_t dlg_va, uint32_t obj_va,
+                             ListCtrlKind kind, int32_t target_col, int32_t target_row)
+{
+    if (!list_allows_direct_set_cur(dlg_va, obj_va)) return false;
+    return call_guest_list_set_cur_unchecked(ctx, dlg_va, obj_va, kind, target_col, target_row);
+}
+
 struct UiMouseState {
     std::mutex mtx;
 
@@ -624,6 +805,7 @@ struct UiMouseState {
     uint64_t last_rclick_seq = 0;
 
     int      wheel_pending  = 0;
+    unsigned wheel_mods     = 0u;
 
     MenuPulseQueue pulses;
     unsigned       held_pad_bits   = 0;
@@ -653,6 +835,41 @@ struct UiMouseState {
         int          stall_count        = 0;
     };
     LuaListNav nav{};
+
+    /* Tracks an unchecked GridCtrlEx pre-step whose synthetic D-Pad tick has not yet
+     * landed in Lua's OnBtnAccel handler. Restores orig_col/orig_row if hover nav
+     * cancels, wheel scrolls, or LMB targets the pre-stepped row before sync lands. */
+    struct PrestepGuard {
+        bool         active   = false;
+        uint32_t     dlg_va   = 0u;
+        uint32_t     obj_va   = 0u;
+        ListCtrlKind kind     = ListCtrlKind::None;
+        int32_t      orig_col = 0;
+        int32_t      orig_row = 0;
+        int32_t      pre_col  = 0;
+        int32_t      pre_row  = 0;
+    };
+    PrestepGuard prestep{};
+
+    /* Active decoration canvas (Emblem Piece Edit / Decal Paste) state */
+    std::atomic<uint8_t>  decor_mode{0};
+    std::atomic<uint64_t> last_decor_us{0};
+    uint32_t              decor_scene_va = 0;
+    DecorationOverlayState decor_overlay{};
+    float                 decor_accum_dx  = 0.0f;
+    float                 decor_accum_dy  = 0.0f;
+    float                 decor_accum_sx  = 0.0f;
+    float                 decor_accum_sy  = 0.0f;
+    float                 decor_accum_ang = 0.0f;
+    bool                  decor_snap_15deg = false;
+    DecorActionId         pending_decor_action = DecorActionId::None;
+    unsigned              pending_decor_mods   = 0u;
+
+    /* Live clickable native ShortKeyGuide top bar (vt=0x01C90958) */
+    std::atomic<uint64_t> last_top_bar_us{0};
+    TopBarGuideState      top_bar{};
+    int                   last_top_bar_trace_slots = -1;
+    uint32_t              last_top_bar_trace_bits  = 0u;
 
     /* In-flight left-click confirmation target (prevents wheel pulses or subsequent
      * mouse hover from moving focus to a different widget before Cross reaches ACV). */
@@ -728,6 +945,9 @@ void update_menu_letterbox(uint64_t t_now)
     if (s_auto < 0) {
         const char* e = std::getenv("ACV_MENU_LETTERBOX");
         s_auto = (e && e[0] == '0') ? 0 : 1;
+        if (!s_auto) {
+            acv::camera_set_menu_letterbox(false);
+        }
     }
     if (!s_auto) return;
     const bool active = g_ui_mouse.menu_active.load(std::memory_order_acquire);
@@ -820,7 +1040,9 @@ void clear_pulses_locked()
     g_ui_mouse.held_pad_bits  = 0u;
     g_ui_mouse.last_pulse_us  = 0;
     g_ui_mouse.wheel_pending  = 0;
+    g_ui_mouse.wheel_mods     = 0u;
     g_ui_mouse.nav = UiMouseState::LuaListNav{};
+    g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
     g_ui_mouse.confirm_active    = false;
     g_ui_mouse.confirm_dlg       = 0u;
     g_ui_mouse.confirm_obj       = 0u;
@@ -1412,15 +1634,31 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 new_nav.steps_left         = std::clamp(target.vis_col + 2, 3, 10);
             }
         } else if (clicked_list_kind != ListCtrlKind::None) {
-            /* Direct single-frame jump (func_004A0CD0 / vt[+0x5C]) preserving the current visual
-             * viewport anchor so clicking any visible row confirms immediately with zero D-Pad
-             * stepping delay. Falls back to closed-loop LuaListNav if a subclass rejects multi-step. */
+            /* Direct single-frame jump preserving the visual viewport anchor; for Lua
+             * GridCtrlEx lists (Shop/Assembly/UNAC Chip, allow==0), pre-step to 1 step
+             * before target and let one native D-Pad step fire OnBtnAccel before confirm. */
             if (vm_read32(clicked_dlg_va + 0x74u) != clicked_obj_va) {
                 call_guest_set_focus(ctx, clicked_dlg_va, clicked_obj_va);
             }
             int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
             read_live_list_pos(clicked_obj_va, clicked_list_kind,
                                &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
+            {
+                UiMouseState::PrestepGuard ps{};
+                {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    ps = g_ui_mouse.prestep;
+                }
+                if (ps.active && ps.obj_va == clicked_obj_va &&
+                    cur_c == ps.pre_col && cur_r == ps.pre_row) {
+                    call_guest_list_set_cur_unchecked(ctx, ps.dlg_va, ps.obj_va, ps.kind,
+                                                      ps.orig_col, ps.orig_row);
+                    cur_c = ps.orig_col;
+                    cur_r = ps.orig_row;
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
+                }
+            }
             int32_t anchor_c = disp_c;
             int32_t anchor_r = disp_r;
             has_active_view_lock(clicked_obj_va, &anchor_c, &anchor_r);
@@ -1437,6 +1675,29 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 apply_guest_list_disp_cur(clicked_obj_va, clicked_list_kind, anchor_c, anchor_r);
                 direct_pad_bit = kPadCross;
             } else {
+                int pre_c = cur_c, pre_r = cur_r;
+                if (!list_allows_direct_set_cur(clicked_dlg_va, clicked_obj_va)) {
+                    const int32_t orig_c = cur_c;
+                    const int32_t orig_r = cur_r;
+                    if (compute_list_prestep_pos(cur_c, cur_r, clicked_col, clicked_row,
+                                                 tot_c, target.circular_x, tot_r, target.circular_y,
+                                                 &pre_c, &pre_r) &&
+                        call_guest_list_set_cur_unchecked(ctx, clicked_dlg_va, clicked_obj_va,
+                                                          clicked_list_kind, pre_c, pre_r)) {
+                        cur_c = pre_c;
+                        cur_r = pre_r;
+                        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                        g_ui_mouse.prestep = { true, clicked_dlg_va, clicked_obj_va, clicked_list_kind,
+                                               orig_c, orig_r, pre_c, pre_r };
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                        set_view_lock_locked(clicked_dlg_va, clicked_obj_va, clicked_list_kind,
+                                             anchor_c, anchor_r, cur_c, cur_r,
+                                             tot_c, tot_r, t_now);
+                    }
+                    apply_guest_list_disp_cur(clicked_obj_va, clicked_list_kind, anchor_c, anchor_r);
+                }
                 start_nav                  = true;
                 new_nav.active             = true;
                 new_nav.dlg_va             = active_dlg;
@@ -1508,16 +1769,31 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                 int32_t cur_c = 0, cur_r = 0, tot_c = 1, tot_r = 1, disp_c = 0, disp_r = 0;
                 read_live_list_pos(target.obj_va, target.list_kind,
                                    &cur_c, &cur_r, &tot_c, &tot_r, &disp_c, &disp_r);
+                int32_t synced_c = cur_c;
+                int32_t synced_r = cur_r;
+                bool had_unsynced_prestep = false;
+                UiMouseState::PrestepGuard ps_hover{};
+                {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    ps_hover = g_ui_mouse.prestep;
+                }
+                if (ps_hover.active && ps_hover.obj_va == target.obj_va &&
+                    cur_c == ps_hover.pre_col && cur_r == ps_hover.pre_row) {
+                    synced_c = ps_hover.orig_col;
+                    synced_r = ps_hover.orig_row;
+                    had_unsynced_prestep = true;
+                }
                 int32_t anchor_c = disp_c;
                 int32_t anchor_r = disp_r;
                 has_active_view_lock(target.obj_va, &anchor_c, &anchor_r);
 
-                if (cur_c != target.cell_col || cur_r != target.cell_row) {
+                if (synced_c != target.cell_col || synced_r != target.cell_row) {
                     if (!target.list_scrolling &&
                         call_guest_list_set_cur(ctx, target_dlg, target.obj_va,
                                                 target.list_kind, target.cell_col, target.cell_row)) {
                         {
                             std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                            g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
                             set_view_lock_locked(target_dlg, target.obj_va, target.list_kind,
                                                  anchor_c, anchor_r,
                                                  target.cell_col, target.cell_row,
@@ -1525,7 +1801,37 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                         }
                         apply_guest_list_disp_cur(target.obj_va, target.list_kind, anchor_c, anchor_r);
                         cancel_hover_nav = true;
-                    } else if (should_hover_select_list_cell(target.shifts_view, target.list_scrolling)) {
+                    } else if (!target.list_scrolling &&
+                               (!list_allows_direct_set_cur(target_dlg, target.obj_va) ||
+                                should_hover_select_list_cell(target.shifts_view, target.list_scrolling))) {
+                        if (!list_allows_direct_set_cur(target_dlg, target.obj_va)) {
+                            int pre_c = synced_c, pre_r = synced_r;
+                            if (compute_list_prestep_pos(synced_c, synced_r, target.cell_col, target.cell_row,
+                                                         tot_c, target.circular_x, tot_r, target.circular_y,
+                                                         &pre_c, &pre_r) &&
+                                call_guest_list_set_cur_unchecked(ctx, target_dlg, target.obj_va,
+                                                                  target.list_kind, pre_c, pre_r)) {
+                                cur_c = pre_c;
+                                cur_r = pre_r;
+                                std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                                g_ui_mouse.prestep = { true, target_dlg, target.obj_va, target.list_kind,
+                                                       synced_c, synced_r, pre_c, pre_r };
+                            } else if (had_unsynced_prestep) {
+                                call_guest_list_set_cur_unchecked(ctx, target_dlg, target.obj_va,
+                                                                  target.list_kind, synced_c, synced_r);
+                                cur_c = synced_c;
+                                cur_r = synced_r;
+                                std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                                g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                                set_view_lock_locked(target_dlg, target.obj_va, target.list_kind,
+                                                     anchor_c, anchor_r, cur_c, cur_r,
+                                                     tot_c, tot_r, t_now);
+                            }
+                            apply_guest_list_disp_cur(target.obj_va, target.list_kind, anchor_c, anchor_r);
+                        }
                         start_nav                  = true;
                         new_nav.active             = true;
                         new_nav.dlg_va             = active_dlg;
@@ -1651,7 +1957,28 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                         y_ax.anchor_slot);
                     call_guest_notify_scrollbar(ctx, scroll_obj, y_ax.total, y_ax.vis, new_top);
                 }
-                wheel_consumed = true;
+                wheel_consumed   = true;
+                cancel_hover_nav = true;
+            }
+        }
+    }
+
+    if ((cancel_hover_nav || did_rclick || wheel_consumed) && !start_nav) {
+        UiMouseState::PrestepGuard ps_restore{};
+        {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            if (g_ui_mouse.prestep.active &&
+                !(g_ui_mouse.nav.active && g_ui_mouse.nav.then_cross)) {
+                ps_restore = g_ui_mouse.prestep;
+                g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
+            }
+        }
+        if (ps_restore.active && valid_guest_ptr(ps_restore.obj_va)) {
+            int32_t lc = 0, lr = 0, tc = 1, tr = 1, dc = 0, dr = 0;
+            read_live_list_pos(ps_restore.obj_va, ps_restore.kind, &lc, &lr, &tc, &tr, &dc, &dr);
+            if (lc == ps_restore.pre_col && lr == ps_restore.pre_row) {
+                call_guest_list_set_cur_unchecked(ctx, ps_restore.dlg_va, ps_restore.obj_va,
+                                                  ps_restore.kind, ps_restore.orig_col, ps_restore.orig_row);
             }
         }
     }
@@ -1788,6 +2115,9 @@ void process_active_dialog(ppu_context* ctx, uint32_t tag, uint32_t active_dlg,
                     const uint32_t c_dlg  = g_ui_mouse.nav.focus_dlg_va;
                     const uint32_t c_obj  = g_ui_mouse.nav.obj_va;
                     g_ui_mouse.nav = UiMouseState::LuaListNav{};
+                    if (g_ui_mouse.prestep.active && g_ui_mouse.prestep.obj_va == c_obj) {
+                        g_ui_mouse.prestep = UiMouseState::PrestepGuard{};
+                    }
                     if (fire_cross) {
                         g_ui_mouse.confirm_active = true;
                         g_ui_mouse.confirm_dlg    = c_dlg;
@@ -2244,13 +2574,23 @@ void maintain_list_view_lock_after_update(uint32_t obj_va)
         tot_y = static_cast<int32_t>(vm_read32(obj_va + 0x40u));
     }
 
-    /* If logical selection changed outside our mouse hook (e.g. D-Pad/stick) or list size
-     * changed, release the mouse viewport lock immediately so native scrolling resumes. */
-    if (cur_x != snap.expected_cur_x || cur_y != snap.expected_cur_y ||
-        tot_x != snap.total_x || tot_y != snap.total_y) {
+    if (tot_x != snap.total_x || tot_y != snap.total_y) {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         if (auto* l = find_view_lock_locked(obj_va)) *l = UiMouseState::ListViewLock{};
         return;
+    }
+    if (cur_x != snap.expected_cur_x || cur_y != snap.expected_cur_y) {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        const bool nav_driving = g_ui_mouse.nav.active &&
+                                 g_ui_mouse.nav.obj_va == obj_va;
+        if (!nav_driving) {
+            if (auto* l = find_view_lock_locked(obj_va)) *l = UiMouseState::ListViewLock{};
+            return;
+        }
+        if (auto* l = find_view_lock_locked(obj_va)) {
+            l->expected_cur_x = cur_x;
+            l->expected_cur_y = cur_y;
+        }
     }
 
     apply_guest_list_disp_cur(obj_va, snap.kind, snap.disp_x, snap.disp_y);
@@ -2312,6 +2652,638 @@ void acv_list1d_get_cursor_rect_hook(ppu_context* ctx)
     vm_write_f32(out_ea + 12u, b);
 }
 
+struct ShortKeyGuideInjectState {
+    uint32_t dlg_va        = 0u;
+    int32_t  injected_slot = -1;
+    uint32_t icon_obj_va   = 0u;
+    uint32_t text_obj_va   = 0u;
+};
+
+ShortKeyGuideInjectState g_skg_inject;
+
+void clear_top_bar_state()
+{
+    g_ui_mouse.last_top_bar_us.store(0u, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    g_ui_mouse.top_bar = TopBarGuideState{};
+}
+
+void acvd_short_key_guide_draw_hook(ppu_context* ctx)
+{
+    const uint32_t dlg_va   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint64_t draw_ctx = ctx->gpr[4];
+
+    if (!vm_base || !valid_guest_ptr(dlg_va) || vm_read32(dlg_va) != kVtShortKeyGuide) {
+        ACVD_LIFTED_FN(00519968)(ctx);
+        acv_drain_trampoline(ctx);
+        return;
+    }
+
+    ReentryGuard guard;
+    if (!guard.entered) {
+        ACVD_LIFTED_FN(00519968)(ctx);
+        acv_drain_trampoline(ctx);
+        return;
+    }
+
+    const uint64_t t_now       = now_us();
+    const bool     visible     = (vm_read32(dlg_va + 0x9Cu) != 0u);
+    const uint32_t layout_done = vm_read32(dlg_va + 0x160u);
+    const int32_t  raw_slots   = std::clamp<int32_t>(static_cast<int32_t>(vm_read32(dlg_va + 0x164u)), 0, 5);
+    const DialogAffine xf      = dialog_local_to_parent(dlg_va);
+
+    bool is_top_bar_dlg = false;
+    bool geom_known     = false;
+    if (raw_slots > 0) {
+        const uint32_t probe_obj = call_skg_get_slot_obj(ctx, dlg_va, 0, false);
+        const uint32_t probe_ic  = probe_obj ? probe_obj : call_skg_get_slot_obj(ctx, dlg_va, 0, true);
+        float pl = 0.0f, pt = 0.0f, pr = 0.0f, pb = 0.0f;
+        if (probe_ic != 0u && call_guest_get_rect(ctx, probe_ic, &pl, &pt, &pr, &pb)) {
+            const float st = xf.ty + pt * xf.sy;
+            const float sb = xf.ty + pb * xf.sy;
+            if (sb > st + 4.0f) {
+                geom_known     = true;
+                is_top_bar_dlg = (st >= 16.0f && sb <= 120.0f);
+            }
+        }
+    }
+    if (!geom_known) {
+        const float dt = xf.ty + vm_read_f32(dlg_va + 0x80u) * xf.sy;
+        const float db = xf.ty + vm_read_f32(dlg_va + 0x88u) * xf.sy;
+        if (db > dt + 4.0f && dt >= 16.0f && db <= 160.0f) {
+            is_top_bar_dlg = true;
+        }
+    }
+
+    ShortKeyGuideInjectState skg{};
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        skg = g_skg_inject;
+    }
+
+    if (!is_top_bar_dlg && dlg_va != skg.dlg_va) {
+        ctx->gpr[3] = dlg_va;
+        ctx->gpr[4] = draw_ctx;
+        ACVD_LIFTED_FN(00519968)(ctx);
+        acv_drain_trampoline(ctx);
+        return;
+    }
+
+    int32_t base_slots = raw_slots;
+    if (dlg_va != skg.dlg_va) {
+        skg        = ShortKeyGuideInjectState{};
+        skg.dlg_va = dlg_va;
+        base_slots = raw_slots;
+    } else if (skg.injected_slot >= 0 && raw_slots == skg.injected_slot + 1) {
+        bool still_ours = (layout_done != 0u);
+        if (!still_ours && valid_guest_ptr(skg.icon_obj_va) && valid_guest_ptr(skg.text_obj_va) &&
+            call_skg_get_slot_obj(ctx, dlg_va, skg.injected_slot, true) == skg.icon_obj_va &&
+            call_skg_get_slot_obj(ctx, dlg_va, skg.injected_slot, false) == skg.text_obj_va &&
+            (vm_read32(skg.icon_obj_va + 0x14u) & 0x40000000u) == 0u) {
+            uint16_t check_buf[16]{};
+            const size_t cn = call_menu_text_get_text(ctx, skg.text_obj_va, check_buf, 16u);
+            still_ours = short_key_guide_text_is_back_label(check_buf, cn);
+        }
+        if (still_ours) {
+            base_slots = skg.injected_slot;
+        } else {
+            skg.injected_slot = -1;
+            skg.icon_obj_va   = 0u;
+            skg.text_obj_va   = 0u;
+            base_slots        = raw_slots;
+        }
+    } else {
+        skg.injected_slot = -1;
+        skg.icon_obj_va   = 0u;
+        skg.text_obj_va   = 0u;
+        base_slots        = raw_slots;
+    }
+
+    const bool welcome_now = acvd::welcome_is_active_now();
+    const bool kbm_scheme  = (acv::glyphs_active_scheme() == acv::GlyphScheme::Kbm);
+
+    bool already_has_back = false;
+    if (visible && !welcome_now && base_slots > 0) {
+        uint16_t ubuf[32]{};
+        for (int32_t i = 0; i < base_slots; ++i) {
+            const uint32_t icon_obj = call_skg_get_slot_obj(ctx, dlg_va, i, true);
+            const uint32_t text_obj = call_skg_get_slot_obj(ctx, dlg_va, i, false);
+            if (icon_obj != 0u) {
+                const size_t n = call_menu_text_get_text(ctx, icon_obj, ubuf, 32u);
+                for (size_t j = 0; j < n; ++j) {
+                    if (short_key_guide_icon_char_to_pad_bit(ubuf[j]) == kPadCircle) {
+                        already_has_back = true;
+                        break;
+                    }
+                }
+            }
+            if (!already_has_back && text_obj != 0u) {
+                const size_t n = call_menu_text_get_text(ctx, text_obj, ubuf, 32u);
+                if (short_key_guide_text_is_back_label(ubuf, n)) {
+                    already_has_back = true;
+                }
+            }
+            if (already_has_back) break;
+        }
+    }
+
+    const bool want_inject = is_top_bar_dlg && visible && !welcome_now && kbm_scheme &&
+                             base_slots > 0 && base_slots < 5 && !already_has_back;
+
+    if (want_inject) {
+        if (skg.injected_slot != base_slots || layout_done == 0u) {
+            const uint32_t icon_obj = call_skg_get_slot_obj(ctx, dlg_va, base_slots, true);
+            const uint32_t text_obj = call_skg_get_slot_obj(ctx, dlg_va, base_slots, false);
+            if (icon_obj != 0u && text_obj != 0u) {
+                call_skg_set_obj_text(ctx, dlg_va, icon_obj, u"a");
+                vm_write32(icon_obj + 0x14u, vm_read32(icon_obj + 0x14u) & ~0x40000000u);
+                call_skg_set_obj_text(ctx, dlg_va, text_obj, u"Back");
+                vm_write32(dlg_va + 0x164u, static_cast<uint32_t>(base_slots + 1));
+                vm_write32(dlg_va + 0x160u, 0u);
+                skg.injected_slot = base_slots;
+                skg.icon_obj_va   = icon_obj;
+                skg.text_obj_va   = text_obj;
+            }
+        } else if (valid_guest_ptr(skg.icon_obj_va)) {
+            vm_write32(skg.icon_obj_va + 0x14u,
+                       vm_read32(skg.icon_obj_va + 0x14u) & ~0x40000000u);
+        }
+    } else if (skg.injected_slot >= 0) {
+        if (valid_guest_ptr(skg.icon_obj_va)) {
+            call_skg_set_obj_text(ctx, dlg_va, skg.icon_obj_va, u"");
+            vm_write32(skg.icon_obj_va + 0x14u,
+                       vm_read32(skg.icon_obj_va + 0x14u) & ~0x40000000u);
+        }
+        if (valid_guest_ptr(skg.text_obj_va)) {
+            call_skg_set_obj_text(ctx, dlg_va, skg.text_obj_va, u"");
+            vm_write32(skg.text_obj_va + 0x14u,
+                       vm_read32(skg.text_obj_va + 0x14u) & ~0x40000000u);
+        }
+        vm_write32(dlg_va + 0x164u, static_cast<uint32_t>(base_slots));
+        vm_write32(dlg_va + 0x160u, 0u);
+        skg.injected_slot = -1;
+        skg.icon_obj_va   = 0u;
+        skg.text_obj_va   = 0u;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        g_skg_inject = skg;
+    }
+
+    ctx->gpr[3] = dlg_va;
+    ctx->gpr[4] = draw_ctx;
+    ACVD_LIFTED_FN(00519968)(ctx);
+    acv_drain_trampoline(ctx);
+
+    const int32_t  final_slots = std::clamp<int32_t>(static_cast<int32_t>(vm_read32(dlg_va + 0x164u)), 0, 5);
+    const uint64_t modal_us    = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+    const bool     modal_now   = (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull);
+
+    if (!visible || welcome_now || final_slots <= 0) {
+        clear_top_bar_state();
+        return;
+    }
+
+    TopBarGuideState tb{};
+    tb.visible      = true;
+    tb.modal_active = modal_now;
+
+    uint16_t ubuf[32]{};
+    uint32_t bits_sig = 0u;
+    for (int32_t i = 0; i < final_slots && tb.slot_count < TopBarGuideState::kMaxSlots; ++i) {
+        const uint32_t icon_obj = call_skg_get_slot_obj(ctx, dlg_va, i, true);
+        const uint32_t text_obj = call_skg_get_slot_obj(ctx, dlg_va, i, false);
+        if (icon_obj == 0u || text_obj == 0u) continue;
+
+        float il = 0.0f, it = 0.0f, ir = 0.0f, ib = 0.0f;
+        float tl = 0.0f, tt = 0.0f, tr = 0.0f, tb_b = 0.0f;
+        if (!call_guest_get_rect(ctx, icon_obj, &il, &it, &ir, &ib)) continue;
+        if (!call_guest_get_rect(ctx, text_obj, &tl, &tt, &tr, &tb_b)) continue;
+
+        UiSubRect irc{
+            xf.tx + il * xf.sx, xf.ty + it * xf.sy,
+            xf.tx + ir * xf.sx, xf.ty + ib * xf.sy
+        };
+        UiSubRect trc{
+            xf.tx + tl * xf.sx, xf.ty + tt * xf.sy,
+            xf.tx + tr * xf.sx, xf.ty + tb_b * xf.sy
+        };
+        UiSubRect urc{
+            std::min(irc.left, trc.left), std::min(irc.top, trc.top),
+            std::max(irc.right, trc.right), std::max(irc.bottom, trc.bottom)
+        };
+        if (urc.right <= urc.left + 8.0f || urc.bottom <= urc.top + 6.0f) continue;
+        if (urc.left < 360.0f || urc.right > 1250.0f || urc.top < 16.0f || urc.bottom > 120.0f) continue;
+
+        const bool is_back = (i == skg.injected_slot);
+        unsigned pad_bit = 0u;
+        if (is_back) {
+            pad_bit = kPadCircle;
+        } else {
+            const size_t n = call_menu_text_get_text(ctx, icon_obj, ubuf, 32u);
+            for (size_t j = 0; j < n; ++j) {
+                pad_bit = short_key_guide_icon_char_to_pad_bit(ubuf[j]);
+                if (pad_bit != 0u) break;
+            }
+        }
+
+        TopBarSlot& s = tb.slots[tb.slot_count++];
+        s.rect      = urc;
+        s.icon_rect = irc;
+        s.pad_bit   = pad_bit;
+        s.is_back   = is_back;
+        s.hovered   = false;
+        bits_sig = (bits_sig * 131u) ^ (pad_bit + (is_back ? 0x10000u : 0u));
+    }
+
+    if (tb.slot_count <= 0) {
+        clear_top_bar_state();
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        if (!modal_now && g_ui_mouse.mouse_valid) {
+            const int h = hit_test_top_bar_slots(tb, g_ui_mouse.mouse_vx, g_ui_mouse.mouse_vy);
+            if (h >= 0 && h < tb.slot_count) {
+                tb.slots[h].hovered = true;
+            }
+        }
+        g_ui_mouse.top_bar = tb;
+        g_ui_mouse.last_top_bar_trace_slots = tb.slot_count;
+        g_ui_mouse.last_top_bar_trace_bits  = bits_sig;
+    }
+    g_ui_mouse.last_top_bar_us.store(t_now, std::memory_order_release);
+}
+
+void acvd_emblem_edit_update_hook(ppu_context* ctx)
+{
+    const uint32_t scene_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint64_t t_now    = now_us();
+
+    bool active_canvas = false;
+    if (vm_base && valid_guest_ptr(scene_va) && vm_read32(scene_va) == kVtEmblemEditScene) {
+        const int32_t mode = static_cast<int32_t>(vm_read32(scene_va + 0xF28u));
+        if (mode == 1 || mode == 2) {
+            active_canvas = true;
+            const DecorationEditMode dm = (mode == 1)
+                ? DecorationEditMode::EmblemEdit
+                : DecorationEditMode::EmblemPreview;
+            const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+            const bool modal_active = (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull);
+
+            g_ui_mouse.decor_mode.store(static_cast<uint8_t>(dm), std::memory_order_release);
+            g_ui_mouse.last_decor_us.store(t_now, std::memory_order_release);
+            g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
+            g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
+            g_ui_mouse.menu_active.store(true, std::memory_order_release);
+
+            if (g_ui_mouse.enabled.load(std::memory_order_acquire) && !modal_active) {
+                int32_t d_px = 0, d_py = 0, d_sx = 0, d_sy = 0, d_ang = 0, d_op = 0;
+                bool snap15 = false;
+                bool did_rclick = false;
+                int  wheel = 0;
+                unsigned wmods = 0u;
+                DecorActionId act = DecorActionId::None;
+                {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    g_ui_mouse.decor_scene_va = scene_va;
+                    if (g_ui_mouse.rclick_seq != g_ui_mouse.last_rclick_seq) {
+                        g_ui_mouse.last_rclick_seq = g_ui_mouse.rclick_seq;
+                        did_rclick = true;
+                    }
+                    act = g_ui_mouse.pending_decor_action;
+                    g_ui_mouse.pending_decor_action = DecorActionId::None;
+                    wheel = g_ui_mouse.wheel_pending;
+                    wmods = g_ui_mouse.wheel_mods;
+                    g_ui_mouse.wheel_pending = 0;
+                    g_ui_mouse.wheel_mods    = 0u;
+
+                    if (mode == 1) {
+                        d_px  = static_cast<int32_t>(std::trunc(g_ui_mouse.decor_accum_dx));
+                        d_py  = static_cast<int32_t>(std::trunc(g_ui_mouse.decor_accum_dy));
+                        d_sx  = static_cast<int32_t>(std::trunc(g_ui_mouse.decor_accum_sx));
+                        d_sy  = static_cast<int32_t>(std::trunc(g_ui_mouse.decor_accum_sy));
+                        snap15 = g_ui_mouse.decor_snap_15deg;
+                        if (snap15) {
+                            d_ang = static_cast<int32_t>(std::trunc(g_ui_mouse.decor_accum_ang / 240.0f)) * 240;
+                            if (d_ang != 0) g_ui_mouse.decor_snap_15deg = false;
+                        } else {
+                            d_ang = static_cast<int32_t>(std::trunc(g_ui_mouse.decor_accum_ang / 16.0f)) * 16;
+                        }
+                        g_ui_mouse.decor_accum_dx  -= static_cast<float>(d_px);
+                        g_ui_mouse.decor_accum_dy  -= static_cast<float>(d_py);
+                        g_ui_mouse.decor_accum_sx  -= static_cast<float>(d_sx);
+                        g_ui_mouse.decor_accum_sy  -= static_cast<float>(d_sy);
+                        g_ui_mouse.decor_accum_ang -= static_cast<float>(d_ang);
+                    } else {
+                        g_ui_mouse.decor_accum_dx = g_ui_mouse.decor_accum_dy = 0.0f;
+                        g_ui_mouse.decor_accum_sx = g_ui_mouse.decor_accum_sy = 0.0f;
+                        g_ui_mouse.decor_accum_ang = 0.0f;
+                        g_ui_mouse.decor_snap_15deg = false;
+                    }
+                }
+
+                if (did_rclick) {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadCircle, 2, 2);
+                } else if (act == DecorActionId::EmblemColor && mode == 1) {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadSquare, 2, 2);
+                } else if (act == DecorActionId::EmblemConfirm) {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+                } else if (mode == 1) {
+                    EmblemPieceTransform tr{};
+                    tr.pos_x        = static_cast<int32_t>(vm_read32(scene_va + 0x1654u));
+                    tr.pos_y        = static_cast<int32_t>(vm_read32(scene_va + 0x1658u));
+                    tr.scale_x      = static_cast<int32_t>(vm_read32(scene_va + 0x165Cu));
+                    tr.scale_y      = static_cast<int32_t>(vm_read32(scene_va + 0x1660u));
+                    tr.angle_fixed4 = static_cast<int32_t>(vm_read32(scene_va + 0x1664u));
+                    tr.opacity      = static_cast<int32_t>(vm_read32(scene_va + 0x1668u));
+                    tr.flip_flags   = vm_read32(scene_va + 0x167Cu);
+
+                    bool dirty = false;
+                    if (act == DecorActionId::EmblemFlipH) {
+                        tr.flip_flags ^= 1u;
+                        dirty = true;
+                    } else if (act == DecorActionId::EmblemFlipV) {
+                        tr.flip_flags ^= 2u;
+                        dirty = true;
+                    } else if (act == DecorActionId::EmblemRot90) {
+                        d_ang += 1440;
+                        dirty = true;
+                    } else if (act == DecorActionId::EmblemResetPos) {
+                        tr.pos_x = 0;
+                        tr.pos_y = 0;
+                        dirty = true;
+                    } else if (act == DecorActionId::EmblemResetRot) {
+                        tr.angle_fixed4 = 0;
+                        dirty = true;
+                    }
+
+                    if (wheel != 0) {
+                        const bool fine = (wmods & kModAlt) != 0u;
+                        if ((wmods & kModCtrl) != 0u) {
+                            d_op += wheel * (fine ? 1 : 5);
+                        } else if ((wmods & kModShift) != 0u) {
+                            d_ang += wheel * (fine ? 16 : 80);
+                        } else {
+                            const int32_t sstep = wheel * (fine ? 1 : 2);
+                            d_sx += sstep;
+                            d_sy += sstep;
+                        }
+                    }
+
+                    if (d_px != 0 || d_py != 0 || d_sx != 0 || d_sy != 0 ||
+                        d_ang != 0 || d_op != 0) {
+                        apply_emblem_transform_deltas(&tr, d_px, d_py, d_sx, d_sy, d_ang, d_op,
+                                                      snap15 && d_ang != 0);
+                        dirty = true;
+                    }
+                    if (dirty) {
+                        vm_write32(scene_va + 0x1654u, static_cast<uint32_t>(tr.pos_x));
+                        vm_write32(scene_va + 0x1658u, static_cast<uint32_t>(tr.pos_y));
+                        vm_write32(scene_va + 0x165Cu, static_cast<uint32_t>(tr.scale_x));
+                        vm_write32(scene_va + 0x1660u, static_cast<uint32_t>(tr.scale_y));
+                        vm_write32(scene_va + 0x1664u, static_cast<uint32_t>(tr.angle_fixed4));
+                        vm_write32(scene_va + 0x1668u, static_cast<uint32_t>(tr.opacity));
+                        vm_write32(scene_va + 0x167Cu, tr.flip_flags);
+                    }
+                }
+            }
+        } else if (g_ui_mouse.decor_mode.load(std::memory_order_acquire) != 0u) {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            if (g_ui_mouse.decor_scene_va == scene_va) {
+                g_ui_mouse.decor_mode.store(0u, std::memory_order_release);
+                g_ui_mouse.decor_scene_va       = 0u;
+                g_ui_mouse.decor_overlay        = DecorationOverlayState{};
+                g_ui_mouse.decor_accum_dx       = g_ui_mouse.decor_accum_dy = 0.0f;
+                g_ui_mouse.decor_accum_sx       = g_ui_mouse.decor_accum_sy = 0.0f;
+                g_ui_mouse.decor_accum_ang      = 0.0f;
+                g_ui_mouse.pending_decor_action = DecorActionId::None;
+            }
+        }
+    }
+
+    ACVD_LIFTED_FN(008D4918)(ctx);
+    acv_drain_trampoline(ctx);
+
+    if (active_canvas && vm_base && valid_guest_ptr(scene_va)) {
+        const int32_t mode = static_cast<int32_t>(vm_read32(scene_va + 0xF28u));
+        const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+        const bool modal_active = (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull);
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        g_ui_mouse.decor_overlay.mode                = (mode == 1) ? DecorationEditMode::EmblemEdit
+                                                     : (mode == 2) ? DecorationEditMode::EmblemPreview
+                                                                   : DecorationEditMode::None;
+        g_ui_mouse.decor_overlay.modal_active        = modal_active;
+        g_ui_mouse.decor_overlay.emblem.pos_x        = static_cast<int32_t>(vm_read32(scene_va + 0x1654u));
+        g_ui_mouse.decor_overlay.emblem.pos_y        = static_cast<int32_t>(vm_read32(scene_va + 0x1658u));
+        g_ui_mouse.decor_overlay.emblem.scale_x      = static_cast<int32_t>(vm_read32(scene_va + 0x165Cu));
+        g_ui_mouse.decor_overlay.emblem.scale_y      = static_cast<int32_t>(vm_read32(scene_va + 0x1660u));
+        g_ui_mouse.decor_overlay.emblem.angle_fixed4 = static_cast<int32_t>(vm_read32(scene_va + 0x1664u));
+        g_ui_mouse.decor_overlay.emblem.opacity      = static_cast<int32_t>(vm_read32(scene_va + 0x1668u));
+        g_ui_mouse.decor_overlay.emblem.flip_flags   = vm_read32(scene_va + 0x167Cu);
+        g_ui_mouse.decor_overlay.hovered_btn         = (!modal_active && g_ui_mouse.mouse_valid)
+            ? hit_test_decoration_toolbar(g_ui_mouse.decor_overlay.mode,
+                                          g_ui_mouse.decor_overlay.emblem.flip_flags,
+                                          g_ui_mouse.mouse_vx, g_ui_mouse.mouse_vy)
+            : DecorActionId::None;
+    }
+}
+
+void acvd_decal_paste_update_hook(ppu_context* ctx)
+{
+    const uint32_t scene_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint64_t t_now    = now_us();
+
+    bool active_canvas = false;
+    if (vm_base && valid_guest_ptr(scene_va) && vm_read32(scene_va) == kVtDecalPasteScene) {
+        const int32_t state = static_cast<int32_t>(vm_read32(scene_va + 0x634u));
+        if (state == 1 || state == 2) {
+            active_canvas = true;
+            const DecorationEditMode dm = (state == 1)
+                ? DecorationEditMode::DecalPaste
+                : DecorationEditMode::DecalPreview;
+            const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+            const bool modal_active = (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull);
+
+            g_ui_mouse.decor_mode.store(static_cast<uint8_t>(dm), std::memory_order_release);
+            g_ui_mouse.last_decor_us.store(t_now, std::memory_order_release);
+            g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
+            g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
+            g_ui_mouse.menu_active.store(true, std::memory_order_release);
+
+            if (g_ui_mouse.enabled.load(std::memory_order_acquire) && !modal_active) {
+                bool did_rclick = false;
+                int  wheel = 0;
+                unsigned wmods = 0u;
+                DecorActionId act = DecorActionId::None;
+                unsigned act_mods = 0u;
+                {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    g_ui_mouse.decor_scene_va = scene_va;
+                    if (g_ui_mouse.rclick_seq != g_ui_mouse.last_rclick_seq) {
+                        g_ui_mouse.last_rclick_seq = g_ui_mouse.rclick_seq;
+                        did_rclick = true;
+                    }
+                    act = g_ui_mouse.pending_decor_action;
+                    act_mods = g_ui_mouse.pending_decor_mods;
+                    g_ui_mouse.pending_decor_action = DecorActionId::None;
+                    g_ui_mouse.pending_decor_mods   = 0u;
+                    wheel = g_ui_mouse.wheel_pending;
+                    wmods = g_ui_mouse.wheel_mods;
+                    g_ui_mouse.wheel_pending = 0;
+                    g_ui_mouse.wheel_mods    = 0u;
+                }
+
+                if (did_rclick) {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadCircle, 2, 2);
+                } else if (act == DecorActionId::DecalConfirm) {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadCross, 2, 2);
+                } else if (act == DecorActionId::DecalResetPos) {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadL3, 3, 2);
+                } else if (act == DecorActionId::DecalResetRot) {
+                    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(kPadR3, 3, 2);
+                } else if (act >= DecorActionId::DecalPanL && act <= DecorActionId::DecalZoomOut) {
+                    const uint32_t vmgr = vm_read32(scene_va + 0x58u);
+                    const uint32_t view = valid_guest_ptr(vmgr) ? vm_read32(vmgr + 0x18u) : 0u;
+                    if (valid_guest_ptr(view) && valid_guest_ptr(vm_read32(view + 0x90u))) {
+                        const bool fine = (act_mods & kModShift) != 0u;
+                        if (act >= DecorActionId::DecalPanL && act <= DecorActionId::DecalPanD) {
+                            const float zoom = vm_read_f32(view + 0x100u);
+                            const float step = std::clamp(std::isfinite(zoom) ? zoom * 0.03f : 0.15f,
+                                                          0.04f, 1.5f) * (fine ? 0.25f : 1.0f);
+                            float px = vm_read_f32(view + 0xF0u);
+                            float py = vm_read_f32(view + 0xF4u);
+                            if (std::isfinite(px) && std::isfinite(py)) {
+                                if (act == DecorActionId::DecalPanL) px -= step;
+                                else if (act == DecorActionId::DecalPanR) px += step;
+                                else if (act == DecorActionId::DecalPanU) py += step;
+                                else if (act == DecorActionId::DecalPanD) py -= step;
+                                vm_write_f32(view + 0xF0u, px);
+                                vm_write_f32(view + 0xF4u, py);
+                            }
+                        } else if (act >= DecorActionId::DecalYawL && act <= DecorActionId::DecalRollR) {
+                            float mat[16]{};
+                            bool ok = true;
+                            for (int i = 0; i < 16; ++i) {
+                                mat[i] = vm_read_f32(view + 0xB0u + static_cast<uint32_t>(i) * 4u);
+                                if (!std::isfinite(mat[i])) { ok = false; break; }
+                            }
+                            if (ok) {
+                                const float deg = fine ? 1.0f : 5.0f;
+                                if (act == DecorActionId::DecalYawL)        apply_decal_rot_step(mat, 1, -deg);
+                                else if (act == DecorActionId::DecalYawR)   apply_decal_rot_step(mat, 1, +deg);
+                                else if (act == DecorActionId::DecalPitchU) apply_decal_rot_step(mat, 0, +deg);
+                                else if (act == DecorActionId::DecalPitchD) apply_decal_rot_step(mat, 0, -deg);
+                                else if (act == DecorActionId::DecalRollL)  apply_decal_rot_step(mat, 2, -deg);
+                                else if (act == DecorActionId::DecalRollR)  apply_decal_rot_step(mat, 2, +deg);
+                                for (int i = 0; i < 16; ++i) {
+                                    vm_write_f32(view + 0xB0u + static_cast<uint32_t>(i) * 4u, mat[i]);
+                                }
+                            }
+                        } else if (act == DecorActionId::DecalZoomIn || act == DecorActionId::DecalZoomOut) {
+                            const float zoom = vm_read_f32(view + 0x100u);
+                            if (std::isfinite(zoom) && zoom > 0.1f) {
+                                const float mult = (act == DecorActionId::DecalZoomIn)
+                                    ? (fine ? 0.96f : 0.88f)
+                                    : (fine ? 1.04f : 1.14f);
+                                vm_write_f32(view + 0x100u, std::clamp(zoom * mult, 1.7f, 50.0f));
+                            }
+                        }
+                    }
+                } else {
+                    int32_t sx = static_cast<int32_t>(vm_read32(scene_va + 0x62Cu));
+                    int32_t sy = static_cast<int32_t>(vm_read32(scene_va + 0x630u));
+                    bool size_dirty = false;
+                    if (state == 1) {
+                        if (act == DecorActionId::DecalSizeDown) {
+                            apply_decal_size_deltas(&sx, &sy, -8, -8, true);
+                            size_dirty = true;
+                        } else if (act == DecorActionId::DecalSizeUp) {
+                            apply_decal_size_deltas(&sx, &sy, +8, +8, true);
+                            size_dirty = true;
+                        } else if (act == DecorActionId::DecalResetAspect) {
+                            const int32_t m = std::clamp<int32_t>(((std::max(sx, sy) + 2) / 4) * 4, 4, 256);
+                            sx = m;
+                            sy = m;
+                            size_dirty = true;
+                        }
+                    }
+
+                    if (wheel != 0) {
+                        if (state == 1 && (wmods & (kModShift | kModCtrl | kModAlt)) != 0u) {
+                            const int32_t step = wheel * 8;
+                            if ((wmods & kModShift) != 0u) {
+                                apply_decal_size_deltas(&sx, &sy, step, step, true);
+                            } else if ((wmods & kModCtrl) != 0u) {
+                                apply_decal_size_deltas(&sx, &sy, step, 0, false);
+                            } else {
+                                apply_decal_size_deltas(&sx, &sy, 0, step, false);
+                            }
+                            size_dirty = true;
+                        } else {
+                            const unsigned zbit = (wheel > 0) ? kPadL2 : kPadR2;
+                            const int bursts = std::min(3, std::abs(wheel));
+                            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+                            for (int b = 0; b < bursts; b++) {
+                                g_ui_mouse.pulses.enqueue(zbit, 5, 1);
+                            }
+                        }
+                    }
+
+                    if (size_dirty) {
+                        vm_write32(scene_va + 0x62Cu, static_cast<uint32_t>(sx));
+                        vm_write32(scene_va + 0x630u, static_cast<uint32_t>(sy));
+                    }
+                }
+            }
+        } else if (g_ui_mouse.decor_mode.load(std::memory_order_acquire) != 0u) {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            if (g_ui_mouse.decor_scene_va == scene_va) {
+                g_ui_mouse.decor_mode.store(0u, std::memory_order_release);
+                g_ui_mouse.decor_scene_va       = 0u;
+                g_ui_mouse.decor_overlay        = DecorationOverlayState{};
+                g_ui_mouse.pending_decor_action = DecorActionId::None;
+            }
+        }
+    }
+
+    ACVD_LIFTED_FN(008BF5B8)(ctx);
+    acv_drain_trampoline(ctx);
+
+    if (active_canvas && vm_base && valid_guest_ptr(scene_va)) {
+        const int32_t state = static_cast<int32_t>(vm_read32(scene_va + 0x634u));
+        const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+        const bool modal_active = (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull);
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        g_ui_mouse.decor_overlay.mode         = (state == 1) ? DecorationEditMode::DecalPaste
+                                              : (state == 2) ? DecorationEditMode::DecalPreview
+                                                             : DecorationEditMode::None;
+        g_ui_mouse.decor_overlay.modal_active = modal_active;
+        g_ui_mouse.decor_overlay.decal_size_x = static_cast<int32_t>(vm_read32(scene_va + 0x62Cu));
+        g_ui_mouse.decor_overlay.decal_size_y = static_cast<int32_t>(vm_read32(scene_va + 0x630u));
+        g_ui_mouse.decor_overlay.hovered_btn  = (!modal_active && g_ui_mouse.mouse_valid)
+            ? hit_test_decoration_toolbar(g_ui_mouse.decor_overlay.mode, 0u,
+                                          g_ui_mouse.mouse_vx, g_ui_mouse.mouse_vy)
+            : DecorActionId::None;
+    }
+}
+
 template <void (*OrigFn)(ppu_context*)>
 void acv_dlg_update_hook(ppu_context* ctx)
 {
@@ -2338,6 +3310,9 @@ void acv_dlg_update_hook(ppu_context* ctx)
     if (is_same_super || !vm_base || !valid_guest_ptr(dlg_va)) return;
     ReentryGuard guard;
     if (!guard.entered) return;
+    if (vm_read32(dlg_va) == kVtShortKeyGuide) {
+        return;
+    }
     on_scene_dialog_seen(ctx, dlg_va);
 }
 
@@ -2450,6 +3425,9 @@ static void vd_ui_mouse_install_ppu_hooks()
     ppu_register_function(kAddrLockSightMgrUpdate, acv_locksight_mgr_update_hook);
     ppu_register_function(kFnList2DGetCursorRect, acv_list2d_get_cursor_rect_hook);
     ppu_register_function(kFnList1DGetCursorRect, acv_list1d_get_cursor_rect_hook);
+    ppu_register_function(kFnShortKeyGuideDraw, acvd_short_key_guide_draw_hook);
+    ppu_register_function(kFnEmblemEditUpdate, acvd_emblem_edit_update_hook);
+    ppu_register_function(kFnDecalPasteUpdate, acvd_decal_paste_update_hook);
 #define ACV_REG_DLG_UPDATE(HEX) ppu_register_function(0x##HEX##u, acv_dlg_update_hook<ACVD_LIFTED_FN(HEX)>);
     ACVD_CMENUDIALOG_UPDATES(ACV_REG_DLG_UPDATE)
 #undef ACV_REG_DLG_UPDATE
@@ -2467,6 +3445,12 @@ static void vd_ui_mouse_set_enabled(bool enabled)
         g_ui_mouse.lbutton_up_seq++;
         g_ui_mouse.last_mission_map_us.store(0u, std::memory_order_release);
         g_ui_mouse.mission_map_dlg = 0u;
+        g_ui_mouse.decor_mode.store(0u, std::memory_order_release);
+        g_ui_mouse.last_decor_us.store(0u, std::memory_order_release);
+        g_ui_mouse.decor_scene_va = 0u;
+        g_ui_mouse.decor_overlay  = DecorationOverlayState{};
+        g_ui_mouse.last_top_bar_us.store(0u, std::memory_order_release);
+        g_ui_mouse.top_bar        = TopBarGuideState{};
         clear_pulses_locked();
         clear_all_view_locks_locked();
         g_ui_mouse.hover.active = false;
@@ -2479,9 +3463,14 @@ static bool vd_ui_mouse_is_active()
 {
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return false;
     if (acvd::welcome_is_active_now()) return true;
+    const uint64_t now = now_us();
+    const uint64_t tb_us = g_ui_mouse.last_top_bar_us.load(std::memory_order_acquire);
+    if (tb_us != 0u && now >= tb_us && (now - tb_us) <= 180000ull) return true;
+    const uint64_t decor_us = g_ui_mouse.last_decor_us.load(std::memory_order_acquire);
+    if (g_ui_mouse.decor_mode.load(std::memory_order_acquire) != 0u &&
+        decor_us != 0u && now >= decor_us && (now - decor_us) <= kActiveTimeoutUs) return true;
     if (!g_ui_mouse.menu_active.load(std::memory_order_acquire)) return false;
     const uint64_t last = g_ui_mouse.last_widget_us.load(std::memory_order_acquire);
-    const uint64_t now  = now_us();
     return (last != 0 && now >= last && (now - last) <= kActiveTimeoutUs);
 }
 
@@ -2506,8 +3495,23 @@ static void vd_ui_mouse_on_move(float wx, float wy)
         g_ui_mouse.mouse_vy    = vy;
         g_ui_mouse.mouse_valid = true;
         g_ui_mouse.move_seq++;
+        const int tb_hit = hit_test_top_bar_slots(g_ui_mouse.top_bar, vx, vy);
+        for (int i = 0; i < TopBarGuideState::kMaxSlots; ++i) {
+            g_ui_mouse.top_bar.slots[i].hovered = (i == tb_hit);
+        }
+        if (g_ui_mouse.decor_overlay.mode != DecorationEditMode::None &&
+            !g_ui_mouse.decor_overlay.modal_active) {
+            g_ui_mouse.decor_overlay.hovered_btn = hit_test_decoration_toolbar(
+                g_ui_mouse.decor_overlay.mode, g_ui_mouse.decor_overlay.emblem.flip_flags, vx, vy);
+        } else {
+            g_ui_mouse.decor_overlay.hovered_btn = DecorActionId::None;
+        }
     } else {
         g_ui_mouse.mouse_valid = false;
+        for (int i = 0; i < TopBarGuideState::kMaxSlots; ++i) {
+            g_ui_mouse.top_bar.slots[i].hovered = false;
+        }
+        g_ui_mouse.decor_overlay.hovered_btn = DecorActionId::None;
     }
 }
 
@@ -2526,6 +3530,46 @@ static bool vd_ui_mouse_on_lclick(float wx, float wy)
         g_ui_mouse.mouse_vx    = vx;
         g_ui_mouse.mouse_vy    = vy;
         g_ui_mouse.mouse_valid = true;
+
+        const uint64_t now_clk  = now_us();
+        const uint64_t tb_us    = g_ui_mouse.last_top_bar_us.load(std::memory_order_acquire);
+        const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+        const bool modal_now    = (modal_us != 0u && now_clk >= modal_us && (now_clk - modal_us) < 80000ull);
+        const bool kbm_prompts  = (acv::glyphs_active_scheme() == acv::GlyphScheme::Kbm);
+        const bool tb_fresh     = (!acvd::welcome_is_active_now() &&
+                                   tb_us != 0u && now_clk >= tb_us && (now_clk - tb_us) <= 180000ull);
+        if (tb_fresh && g_ui_mouse.top_bar.visible &&
+            !g_ui_mouse.top_bar.modal_active && !modal_now) {
+            const int tb_hit = hit_test_top_bar_slots(g_ui_mouse.top_bar, vx, vy);
+            if (tb_hit >= 0 && tb_hit < g_ui_mouse.top_bar.slot_count) {
+                const unsigned pad = g_ui_mouse.top_bar.slots[tb_hit].pad_bit;
+                if (pad != 0u) {
+                    clear_pulses_locked();
+                    g_ui_mouse.pulses.enqueue(pad, 3, 2);
+                    return true;
+                }
+            }
+        }
+
+        const uint64_t d_us = g_ui_mouse.last_decor_us.load(std::memory_order_acquire);
+        const auto dmode = static_cast<DecorationEditMode>(g_ui_mouse.decor_mode.load(std::memory_order_acquire));
+        const bool decor_fresh = (dmode != DecorationEditMode::None &&
+                                  d_us != 0u && now_clk >= d_us && (now_clk - d_us) <= kActiveTimeoutUs);
+        if (decor_fresh && !modal_now) {
+            if (kbm_prompts) {
+                const DecorActionId act = hit_test_decoration_toolbar(
+                    dmode, g_ui_mouse.decor_overlay.emblem.flip_flags, vx, vy);
+                if (act != DecorActionId::None) {
+                    g_ui_mouse.pending_decor_action = act;
+                    g_ui_mouse.pending_decor_mods   = 0u;
+                    return true;
+                }
+            }
+            if (dmode == DecorationEditMode::EmblemPreview) {
+                return true;
+            }
+            return false;
+        }
 
         /* Click anywhere on Welcome enqueues a debounced Cross pulse. */
         if (acvd::welcome_is_active_now() &&
@@ -2581,14 +3625,6 @@ static bool vd_ui_mouse_on_rclick()
     if (!vd_ui_mouse_is_active()) return false;
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     g_ui_mouse.rclick_seq++;
-    return true;
-}
-
-static bool vd_ui_mouse_on_wheel(int notches)
-{
-    if (!vd_ui_mouse_is_active() || notches == 0) return false;
-    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
-    g_ui_mouse.wheel_pending = std::clamp(g_ui_mouse.wheel_pending + notches, -8, 8);
     return true;
 }
 
@@ -2658,9 +3694,122 @@ static LockSightState vd_ui_get_lock_sight_state()
 }
 
 
-static bool vd_ui_mouse_on_wheel_ex(int notches, unsigned /*mods*/)
+static bool vd_ui_mouse_on_wheel_ex(int notches, unsigned mods)
 {
-    return vd_ui_mouse_on_wheel(notches);
+    if (!vd_ui_mouse_is_active() || notches == 0) return false;
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    g_ui_mouse.wheel_pending = std::clamp(g_ui_mouse.wheel_pending + notches, -8, 8);
+    g_ui_mouse.wheel_mods    = mods;
+    return true;
+}
+
+static DecorationEditMode vd_ui_mouse_get_decoration_mode()
+{
+    if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return DecorationEditMode::None;
+    const auto mode = static_cast<DecorationEditMode>(g_ui_mouse.decor_mode.load(std::memory_order_acquire));
+    if (mode == DecorationEditMode::None) return DecorationEditMode::None;
+    const uint64_t t_now = now_us();
+    const uint64_t d_us  = g_ui_mouse.last_decor_us.load(std::memory_order_acquire);
+    if (d_us == 0u || t_now < d_us || (t_now - d_us) > kActiveTimeoutUs) {
+        return DecorationEditMode::None;
+    }
+    const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+    if (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull) {
+        return DecorationEditMode::None;
+    }
+    return mode;
+}
+
+static DecorationOverlayState vd_ui_mouse_get_decoration_overlay()
+{
+    if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return DecorationOverlayState{};
+    const uint64_t t_now = now_us();
+    const uint64_t d_us  = g_ui_mouse.last_decor_us.load(std::memory_order_acquire);
+    if (d_us == 0u || t_now < d_us || (t_now - d_us) > kActiveTimeoutUs) {
+        return DecorationOverlayState{};
+    }
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    return g_ui_mouse.decor_overlay;
+}
+
+static TopBarGuideState vd_ui_mouse_get_top_bar_guide()
+{
+    if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return TopBarGuideState{};
+    if (acvd::welcome_is_active_now()) return TopBarGuideState{};
+    const uint64_t t_now = now_us();
+    const uint64_t tb_us = g_ui_mouse.last_top_bar_us.load(std::memory_order_acquire);
+    if (tb_us == 0u || t_now < tb_us || (t_now - tb_us) > 180000ull) {
+        return TopBarGuideState{};
+    }
+    const uint64_t modal_us = g_ui_mouse.last_modal_us.load(std::memory_order_acquire);
+    const bool modal_now = (modal_us != 0u && t_now >= modal_us && (t_now - modal_us) < 80000ull);
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    TopBarGuideState st = g_ui_mouse.top_bar;
+    st.modal_active = modal_now;
+    if (modal_now) {
+        for (int i = 0; i < TopBarGuideState::kMaxSlots; ++i) {
+            st.slots[i].hovered = false;
+        }
+    }
+    return st;
+}
+
+static void vd_ui_mouse_on_decoration_drag(DecorDragKind kind, float win_dx, float win_dy, unsigned mods)
+{
+    if (kind == DecorDragKind::None || !vd_ui_mouse_is_active()) return;
+    if (vd_ui_mouse_get_decoration_mode() != DecorationEditMode::EmblemEdit) return;
+    if (!std::isfinite(win_dx) || !std::isfinite(win_dy)) return;
+
+    const float ar = parse_rsx_aspect(std::getenv("RSX_ASPECT"));
+    const bool lb = (rsx_d3d12_ui_letterbox_active() != 0);
+    const bool un = (rsx_d3d12_ui_unstretch_active() != 0);
+
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    PresentationRect pr{};
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    if (compute_ui_presentation_rect(g_ui_mouse.win_w, g_ui_mouse.win_h, ar, &pr, lb, un) &&
+        pr.vw > 1.0f && pr.vh > 1.0f) {
+        scale_x = 1280.0f / pr.vw;
+        scale_y =  720.0f / pr.vh;
+    }
+    const float dvx = win_dx * scale_x;
+    const float dvy = win_dy * scale_y;
+    const bool shift = (mods & kModShift) != 0u;
+    const bool alt   = (mods & kModAlt)   != 0u;
+
+    if (kind == DecorDragKind::Move) {
+        const float ratio = (256.0f / 431.0f) * ((shift || alt) ? 0.25f : 1.0f);
+        g_ui_mouse.decor_accum_dx += dvx * ratio;
+        g_ui_mouse.decor_accum_dy += dvy * ratio;
+    } else if (kind == DecorDragKind::Rotate) {
+        const float gain = alt ? 3.0f : 12.0f;
+        g_ui_mouse.decor_accum_ang += dvx * gain;
+        if (shift) g_ui_mouse.decor_snap_15deg = true;
+    } else if (kind == DecorDragKind::ScaleXY) {
+        const float gain = alt ? 0.10f : 0.30f;
+        if (shift) {
+            const float avg = (dvx - dvy) * 0.5f * gain;
+            g_ui_mouse.decor_accum_sx += avg;
+            g_ui_mouse.decor_accum_sy += avg;
+        } else {
+            g_ui_mouse.decor_accum_sx +=  dvx * gain;
+            g_ui_mouse.decor_accum_sy += -dvy * gain;
+        }
+    }
+}
+
+static bool vd_ui_mouse_on_decoration_nudge(DecorActionId action, unsigned mods)
+{
+    if (action == DecorActionId::None || !vd_ui_mouse_is_active()) return false;
+    const DecorationEditMode dmode = vd_ui_mouse_get_decoration_mode();
+    if (dmode != DecorationEditMode::DecalPaste && dmode != DecorationEditMode::DecalPreview) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+    g_ui_mouse.pending_decor_action = action;
+    g_ui_mouse.pending_decor_mods   = mods;
+    return true;
 }
 
 static const acv::UiMouseTitleOps kAcvdUiMouseOps = {
@@ -2672,10 +3821,15 @@ static const acv::UiMouseTitleOps kAcvdUiMouseOps = {
     vd_ui_mouse_on_lbutton_up,
     vd_ui_mouse_on_rclick,
     vd_ui_mouse_on_wheel_ex,
+    vd_ui_mouse_on_decoration_drag,
+    vd_ui_mouse_on_decoration_nudge,
     vd_ui_mouse_poll_pad_bits,
     vd_ui_mouse_reset_pulses,
     vd_ui_mouse_get_virtual_pos,
     vd_ui_mouse_get_hover_overlay,
+    vd_ui_mouse_get_decoration_mode,
+    vd_ui_mouse_get_decoration_overlay,
+    vd_ui_mouse_get_top_bar_guide,
     vd_ui_get_lock_sight_state,
 };
 

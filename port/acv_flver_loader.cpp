@@ -992,6 +992,46 @@ bool load_part_flver_and_tpf(const AcPartAssetPaths& paths, ParsedFlver* flv_out
             decompress_dcx(tpf_dcx.data(), tpf_dcx.size(), &tpf_raw)) {
             parse_tpf_textures(tpf_raw.data(), tpf_raw.size(), kMaxTexDimGpu, tpf_out, nullptr);
         }
+        /* ACVD *_gt.tpf.dcx (and weapon *.tpf.dcx) bundles store PS3 float-header diffuse maps
+         * (fmt=0x21) alongside standard DXT1 _c/_n/_s maps. Merge any missing texture stems from
+         * sibling *.tpf.dcx / *_l.tpf.dcx (standard RGB DXT1/DXT5) so diffuse + masks all bind. */
+        auto merge_missing_tpf = [&](const fs::path& fb_path) {
+            if (fb_path.empty() || fb_path == paths.tex_tpf_dcx) return;
+            std::vector<uint8_t> fb_dcx, fb_raw;
+            std::vector<TpfNamedTexture> fb_tpfs;
+            if (read_file_bytes(fb_path, &fb_dcx) &&
+                decompress_dcx(fb_dcx.data(), fb_dcx.size(), &fb_raw) &&
+                parse_tpf_textures(fb_raw.data(), fb_raw.size(), kMaxTexDimGpu, &fb_tpfs, nullptr)) {
+                for (auto& ft : fb_tpfs) {
+                    bool have = false;
+                    for (const auto& cur : *tpf_out) {
+                        if (cur.stem_lower == ft.stem_lower) {
+                            have = true;
+                            break;
+                        }
+                    }
+                    if (!have) {
+                        tpf_out->push_back(std::move(ft));
+                    }
+                }
+            }
+        };
+        const std::string fname = paths.tex_tpf_dcx.filename().string();
+        constexpr const char kGtSuffix[]  = "_gt.tpf.dcx";
+        constexpr const char kTpfSuffix[] = ".tpf.dcx";
+        constexpr size_t kGtLen  = sizeof(kGtSuffix) - 1u;
+        constexpr size_t kTpfLen = sizeof(kTpfSuffix) - 1u;
+        std::string stem;
+        if (fname.size() > kGtLen &&
+            fname.compare(fname.size() - kGtLen, kGtLen, kGtSuffix) == 0) {
+            stem = fname.substr(0u, fname.size() - kGtLen);
+            merge_missing_tpf(paths.tex_tpf_dcx.parent_path() / (stem + ".tpf.dcx"));
+            merge_missing_tpf(paths.tex_tpf_dcx.parent_path() / (stem + "_l.tpf.dcx"));
+        } else if (fname.size() > kTpfLen &&
+                   fname.compare(fname.size() - kTpfLen, kTpfLen, kTpfSuffix) == 0) {
+            stem = fname.substr(0u, fname.size() - kTpfLen);
+            merge_missing_tpf(paths.tex_tpf_dcx.parent_path() / (stem + "_l.tpf.dcx"));
+        }
     }
     return true;
 }
@@ -1953,14 +1993,24 @@ bool parse_tpf_textures(const uint8_t* tpf, size_t tpf_len, uint32_t max_dim,
 
     out->clear();
     out->reserve(cnt);
+    size_t pos = 16u;
     for (uint32_t i = 0; i < cnt; ++i) {
-        const uint8_t* ep = tpf + 16u + static_cast<size_t>(i) * 32u;
+        if (pos + 32u > tpf_len) break;
+        const uint8_t* ep = tpf + pos;
         const uint32_t off      = be32(ep + 0u);
         const uint32_t sz       = be32(ep + 4u);
         const uint8_t  fmt      = ep[8u];
         const uint16_t w        = be16(ep + 12u);
         const uint16_t h        = be16(ep + 14u);
         const uint32_t name_off = be32(ep + 24u);
+        const uint32_t has_flt  = be32(ep + 28u);
+        pos += 32u;
+        if (has_flt == 1u) {
+            if (pos + 8u > tpf_len) break;
+            const uint32_t flt_sz = be32(tpf + pos + 4u);
+            if (flt_sz > tpf_len - (pos + 8u)) break;
+            pos += 8u + flt_sz;
+        }
         if (off > tpf_len || sz > tpf_len - off) continue;
         if (fmt != 0u && fmt != 5u) continue; /* DXT1 or DXT5 */
 

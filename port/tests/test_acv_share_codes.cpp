@@ -342,5 +342,67 @@ int main() {
         assert(acv::encode_emblem_share_code(e, &code, &err));
         assert(acv::decode_emblem_share_code(code, &decoded, &err) && decoded == expected);
     }
+    // ACVD OVAC2- build, OVEM1- equipped emblem, OVUN1- UNAC share codes + cross-title rejection
+    {
+        auto vd_prof = t.root / "vd_profile";
+        Bytes vd_gprog(0x16B38u, 0u);
+        put_be(vd_gprog.data() + 0x18u, 1000u, 4);
+        write(vd_prof / "BLUS31194GAME20C8/GPROG.DAT", vd_gprog);
+        Bytes vd_design(0xA698u, 0u);
+        put_be(vd_design.data() + 0x08u, 'V', 2);
+        put_be(vd_design.data() + 0x0Au, 'D', 2);
+        put_be(vd_design.data() + 0xE0u + 0u, 6050u, 2); /* head */
+        put_be(vd_design.data() + 0xE0u + 2u, 6010u, 2); /* core */
+        put_be(vd_design.data() + 0xE0u + 4u, 7110u, 2); /* arm */
+        put_be(vd_design.data() + 0xE0u + 6u, 6110u, 2); /* leg */
+        std::copy(e.begin(), e.end(), vd_design.begin() + 0x5F78u);
+        write(vd_prof / "BLUS31194GAME20C8/DESIGN.DAT", vd_design);
+
+        std::string vd_code;
+        assert(acv::export_ac_build(vd_prof, &vd_code, &err));
+        assert(vd_code.starts_with("OVAC2-"));
+
+        /* Cross-title rejection: OVAC1- rejected by ACVD, OVAC2- rejected by ACV */
+        assert(!acv::import_ac_build(vd_prof, build_code, &err));
+        assert(!acv::import_ac_build(profile, vd_code, &err));
+
+        /* OVAC2- round-trip into another ACVD profile */
+        auto vd_dst = t.root / "vd_dst";
+        write(vd_dst / "BLUS31194GAME20C8/GPROG.DAT", vd_gprog);
+        Bytes vd_blank(0xA698u, 0u);
+        write(vd_dst / "BLUS31194GAME20C8/DESIGN.DAT", vd_blank);
+        assert(acv::import_ac_build(vd_dst, vd_code, &err));
+        auto imported_vd = read_file(vd_dst / "BLUS31194GAME20C8/DESIGN.DAT", 0xA698u);
+        assert(be16(imported_vd.data() + 0xE0u) == 6050u);
+        assert(be16(imported_vd.data() + 0xE2u) == 6010u);
+        assert(read_file(vd_dst / "BLUS31194GAME20C8/DESIGN.DAT.bak", 0xA698u) == vd_blank);
+
+        /* ACVD equipped emblem export/import via OVEM1- */
+        std::string vd_em;
+        assert(acv::export_equipped_emblem(vd_prof, &vd_em, &err) && vd_em.starts_with("OVEM1-"));
+        assert(acv::import_equipped_emblem(vd_dst, vd_em, &err));
+        std::string vd_em2;
+        assert(acv::export_equipped_emblem(vd_dst, &vd_em2, &err));
+        assert(acv::decode_emblem_share_code(vd_em2, &decoded, &err) && decoded == expected);
+
+        /* ACVD UNAC OVUN1- export/import across AI000.DAT .. AI008.DAT */
+        Bytes unac_src(0xD338u, 0u);
+        for (size_t i = 0; i < 64u; ++i) unac_src[i] = uint8_t(0x41u + (i & 31u));
+        unac_src[0x5000u] = 0xABu;
+        unac_src[0xD337u] = 0x55u;
+        write(vd_prof / "BLUS31194GAME20C8/AI002.DAT", unac_src);
+        std::string unac_code;
+        assert(acv::export_unac_slot(vd_prof, 2, &unac_code, &err));
+        assert(unac_code.starts_with("OVUN1-"));
+        Bytes unac_old(0xD338u, 0x11u);
+        write(vd_dst / "BLUS31194GAME20C8/AI005.DAT", unac_old);
+        assert(acv::import_unac_slot(vd_dst, 5, unac_code, &err));
+        assert(read_file(vd_dst / "BLUS31194GAME20C8/AI005.DAT", 0xD338u) == unac_src);
+        assert(read_file(vd_dst / "BLUS31194GAME20C8/AI005.DAT.bak", 0xD338u) == unac_old);
+        /* Invalid slot index rejected */
+        assert(!acv::export_unac_slot(vd_prof, -1, &unac_code, &err));
+        assert(!acv::export_unac_slot(vd_prof, 9, &unac_code, &err));
+        assert(!acv::import_unac_slot(vd_dst, 5, vd_code, &err));
+    }
     std::cout << "Share code tests passed\n";
 }

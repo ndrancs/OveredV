@@ -2442,15 +2442,18 @@ def scan_environment(
 
     # 4. Optional DLC (.rap + DLC game overlay dir) and RPCS3 saves (scan ALL dev_hdd0/home/* user IDs)
     dlc_rap = None
+    dlc_raps: list[str] = []
+    seen_dlc_raps: set[str] = set()
     dlc_game_dir = None
     rpcs3_save = None
     rpcs3_saves: list[dict[str, str]] = []
     seen_rpcs3_saves: set[str] = set()
-    rap_cands: list[Path] = [
-        title_dir / "gamedata" / "exdata" / dlc_rap_name,
-        data_dir / "gamedata" / "exdata" / dlc_rap_name,
-        src_root / "gamedata" / "exdata" / dlc_rap_name,
+    exdata_dirs: list[Path] = [
+        title_dir / "gamedata" / "exdata",
+        data_dir / "gamedata" / "exdata",
+        src_root / "gamedata" / "exdata",
     ]
+    rap_cands: list[Path] = [d / dlc_rap_name for d in exdata_dirs]
     dlc_dir_cands: list[Path] = []
     if dlc_game_dir_name:
         dlc_dir_cands.append(title_dir / "gamedata" / "dev_hdd0" / "game" / dlc_game_dir_name)
@@ -2468,6 +2471,7 @@ def scan_environment(
         except OSError:
             user_dirs = []
         for udir in user_dirs:
+            exdata_dirs.append(udir / "exdata")
             rap_cands.append(udir / "exdata" / dlc_rap_name)
             sv = udir / "savedata" / save_dir_name
             if (sv / "GPROG.DAT").is_file():
@@ -2481,6 +2485,28 @@ def scan_environment(
         if c.is_file() and c.stat().st_size == 16:
             dlc_rap = str(c.resolve())
             break
+    tid_upper = exp_tid.upper()
+    for ex_dir in exdata_dirs:
+        if not ex_dir.is_dir():
+            continue
+        try:
+            entries = sorted(ex_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for p in entries:
+            if not p.is_file() or p.suffix.lower() != ".rap":
+                continue
+            if tid_upper not in p.name.upper():
+                continue
+            try:
+                if p.stat().st_size != 16:
+                    continue
+            except OSError:
+                continue
+            key_name = p.name.lower()
+            if key_name not in seen_dlc_raps:
+                seen_dlc_raps.add(key_name)
+                dlc_raps.append(str(p.resolve()))
     for dc in dlc_dir_cands:
         if (dc / "USRDIR").is_dir():
             dlc_game_dir = str(dc.resolve())
@@ -2597,6 +2623,7 @@ def scan_environment(
         },
         "extras": {
             "dlc_rap": dlc_rap,
+            "dlc_raps": dlc_raps,
             "dlc_game_dir": dlc_game_dir,
             "rpcs3_save": rpcs3_save,
             "rpcs3_saves": rpcs3_saves,
@@ -3330,6 +3357,157 @@ def compile_freestanding_game_module(
     return out_mod
 
 
+def read_edat_npd_info(edat_path: Path) -> tuple[int, str] | None:
+    """Return (license_type, content_id) for an NPD/EDAT file, or None if not NPD."""
+    try:
+        with edat_path.open("rb") as f:
+            hdr = f.read(0x34)
+    except OSError:
+        return None
+    if len(hdr) < 0x34 or hdr[:4] != b"NPD\x00":
+        return None
+    lic = int.from_bytes(hdr[8:12], "big")
+    cid = hdr[0x10:0x34].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+    return (lic, cid)
+
+
+def _stage_shadow_dlc_tree(src: Path, dst: Path, edat_rel_dirs: set[Path]) -> None:
+    """Mirror src into dst without mutating src: dirs on an .edat ancestor path become real
+    directories with symlinked children; sibling subdirs without .edat files are symlinked whole."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in sorted(src.iterdir(), key=lambda p: p.name):
+        target = dst / child.name
+        if child.is_dir():
+            rel = child.relative_to(src)
+            if rel in edat_rel_dirs:
+                if target.is_symlink():
+                    target.unlink()
+                _stage_shadow_dlc_tree(
+                    child,
+                    target,
+                    {r.relative_to(rel) for r in edat_rel_dirs if r != rel and r.parts[: len(rel.parts)] == rel.parts},
+                )
+            else:
+                if target.is_symlink():
+                    if target.resolve() == child.resolve():
+                        continue
+                    target.unlink()
+                if not target.exists():
+                    try:
+                        os.symlink(child, target)
+                    except OSError:
+                        shutil.copytree(child, target, dirs_exist_ok=True)
+        else:
+            if target.is_symlink():
+                if target.resolve() == child.resolve():
+                    continue
+                target.unlink()
+            if not target.exists():
+                try:
+                    os.symlink(child, target)
+                except OSError:
+                    shutil.copy2(child, target)
+
+
+def stage_dlc_dir_and_rifkeys(
+    dlc_src: Path,
+    dlc_dst: Path,
+    exdata_dir: Path,
+    rap_paths: list[Path],
+    *,
+    em: Emitter | None = None,
+) -> int:
+    """Stage optional DLC directory into dlc_dst and derive local <file>.edat.rifkey sidecars
+    from the player's own 16-byte .rap files (never writing into an external dlc_src folder)."""
+    import rap2rifkey
+
+    src_real = dlc_src.resolve()
+    dst_is_same_real = dlc_dst.exists() and not dlc_dst.is_symlink() and dlc_dst.resolve() == src_real
+
+    # Discover all license-type-1/2 .edat files inside dlc_src.
+    edat_entries: list[tuple[Path, str]] = []
+    edat_rel_dirs: set[Path] = set()
+    if src_real.is_dir():
+        for p in sorted(src_real.rglob("*.edat")):
+            if not p.is_file():
+                continue
+            npd = read_edat_npd_info(p)
+            if not npd:
+                continue
+            lic, cid = npd
+            if lic in (1, 2) and cid:
+                rel = p.relative_to(src_real)
+                edat_entries.append((rel, cid))
+                cur = rel.parent
+                while cur != Path(".") and cur != cur.parent:
+                    edat_rel_dirs.add(cur)
+                    cur = cur.parent
+
+    # Stage dlc_dst: if dlc_dst is a symlink to an external RPCS3 DLC dir and we have
+    # .edat files to pair with .rifkey sidecars, replace the top-level symlink with a
+    # lightweight shadow directory so we never write .rifkey files into the user's RPCS3 tree.
+    if not dst_is_same_real:
+        need_stage = (not (dlc_dst / "USRDIR").is_dir()) or (dlc_dst.is_symlink() and bool(edat_entries))
+        if need_stage:
+            if em:
+                em.emit("log", line=f"Staging optional DLC data ({dlc_dst.name}) from {dlc_src}...")
+            dlc_dst.parent.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                shutil.copytree(src_real, dlc_dst, dirs_exist_ok=True)
+            else:
+                if dlc_dst.is_symlink():
+                    dlc_dst.unlink()
+                if edat_entries:
+                    _stage_shadow_dlc_tree(src_real, dlc_dst, edat_rel_dirs)
+                elif not dlc_dst.exists():
+                    try:
+                        os.symlink(src_real, dlc_dst)
+                    except OSError:
+                        shutil.copytree(src_real, dlc_dst, dirs_exist_ok=True)
+
+    # Index available 16-byte .rap files by Content ID (filename stem, case-insensitive).
+    rap_by_cid: dict[str, Path] = {}
+    cand_raps: list[Path] = list(rap_paths)
+    if exdata_dir.is_dir():
+        for p in sorted(exdata_dir.glob("*.rap")):
+            cand_raps.append(p)
+    for rp in cand_raps:
+        try:
+            if rp.is_file() and rp.stat().st_size == 16:
+                rap_by_cid.setdefault(rp.stem.upper(), rp)
+        except OSError:
+            continue
+
+    derived_count = 0
+    for rel, cid in edat_entries:
+        rap_path = rap_by_cid.get(cid.upper())
+        if not rap_path:
+            continue
+        edat_in_dst = dlc_dst / rel
+        if not edat_in_dst.exists():
+            continue
+        rif_path = Path(str(edat_in_dst) + ".rifkey")
+        # Never write into an external directory via a directory symlink.
+        if rif_path.parent.is_symlink():
+            continue
+        try:
+            if rif_path.is_file() and rif_path.stat().st_size == 16:
+                continue
+            rap_bytes = rap_path.read_bytes()
+            if len(rap_bytes) != 16:
+                continue
+            rif_key = rap2rifkey.rap_to_rif(rap_bytes)
+            fd = os.open(str(rif_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, rif_key)
+            finally:
+                os.close(fd)
+            derived_count += 1
+        except (OSError, ValueError):
+            continue
+    return derived_count
+
+
 def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     title_key = get_title_spec(getattr(args, "title", "acv"))["key"]
     spec = get_title_spec(title_key)
@@ -3555,28 +3733,27 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 else:
                     shutil.copytree(patch_src, patch_dst, dirs_exist_ok=True)
 
-    # Stage optional DLC game directory (e.g. BLUS31194_DLC)
+    # Stage optional DLC .rap files into exdata/ and derive .rifkey sidecars for any
+    # staged license-type-1/2 .edat files inside dlc_game_dir without mutating external RPCS3 dirs.
+    exdata_dst = title_dir / "gamedata" / "exdata"
+    staged_raps: list[Path] = []
+    if info["extras"]["dlc_rap"]:
+        rap_dst = exdata_dst / dlc_rap_name
+        stage_file(Path(info["extras"]["dlc_rap"]), rap_dst)
+        staged_raps.append(rap_dst)
+    for extra_rap in info["extras"].get("dlc_raps") or []:
+        rp = Path(extra_rap)
+        rap_dst = exdata_dst / rp.name
+        stage_file(rp, rap_dst)
+        if rap_dst not in staged_raps:
+            staged_raps.append(rap_dst)
+
     if dlc_game_dir_name and info["extras"].get("dlc_game_dir"):
         dlc_src = Path(info["extras"]["dlc_game_dir"])
         dlc_dst = title_dir / "gamedata" / "dev_hdd0" / "game" / dlc_game_dir_name
-        if dlc_src.resolve() != dlc_dst.resolve() and not (dlc_dst / "USRDIR").is_dir():
-            em.emit("log", line=f"Staging optional DLC data ({dlc_game_dir_name}) from {dlc_src}...")
-            dlc_dst.parent.mkdir(parents=True, exist_ok=True)
-            if os.name == "nt":
-                shutil.copytree(dlc_src, dlc_dst, dirs_exist_ok=True)
-            else:
-                if dlc_dst.is_symlink():
-                    dlc_dst.unlink()
-                if not dlc_dst.exists():
-                    try:
-                        os.symlink(dlc_src, dlc_dst)
-                    except OSError:
-                        shutil.copytree(dlc_src, dlc_dst, dirs_exist_ok=True)
-
-    # Stage optional DLC .rap
-    if info["extras"]["dlc_rap"]:
-        rap_dst = title_dir / "gamedata" / "exdata" / dlc_rap_name
-        stage_file(Path(info["extras"]["dlc_rap"]), rap_dst)
+        derived = stage_dlc_dir_and_rifkeys(dlc_src, dlc_dst, exdata_dst, staged_raps, em=em)
+        if derived > 0:
+            em.emit("log", line=f"Derived {derived} local DLC .rifkey sidecar(s) in {dlc_game_dir_name}")
 
     # Optionally import RPCS3 save (never overwrites existing save; if default
     # already has GPROG.DAT, imports into a new named Independent profile instead of no-oping!)

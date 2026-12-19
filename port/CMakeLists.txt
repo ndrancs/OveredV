@@ -152,6 +152,7 @@ if(OVEREDV_SPLIT)
         acv_game_title.c
         acv_jq_native.c
         titles/acvd/acvd_camera.cpp
+        titles/acvd/acvd_devtools.cpp
         titles/acvd/acvd_fps.cpp
         titles/acvd/acvd_game_host.cpp
         titles/acvd/acvd_ui_mouse.cpp

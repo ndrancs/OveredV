@@ -9,7 +9,9 @@ namespace acv {
 inline constexpr size_t kShareEmblemBytes = 0x70c;
 inline constexpr size_t kShareDesignBytes = 0x65a8;
 inline constexpr size_t kShareWorgBytes = 0x58; // Hex stride, 88 decimal bytes.
+inline constexpr size_t kShareUnacBytes = 0xD338; // ACVD BLUS31194 AI000..AI008.DAT (54,072 bytes).
 using ShareEmblem = std::array<uint8_t, kShareEmblemBytes>;
+using ShareUnac   = std::vector<uint8_t>;
 // WORG records start with an inventory header: category +0, part +2, UID +8.
 struct BuildTuningRecord {
     uint8_t uid_position = 0;
@@ -27,6 +29,12 @@ bool decode_emblem_share_code(const std::string &, ShareEmblem *out_emblem,
 bool encode_ac_build_share_code(const AcBuild &, std::string *out_code, std::string *err = nullptr);
 bool decode_ac_build_share_code(const std::string &, AcBuild *out_build,
                                 std::string *err = nullptr);
+bool encode_acvd_build_share_code(const AcBuild &, std::string *out_code,
+                                  std::string *err = nullptr);
+bool decode_acvd_build_share_code(const std::string &, AcBuild *out_build,
+                                  std::string *err = nullptr);
+bool encode_unac_share_code(const ShareUnac &, std::string *out_code, std::string *err = nullptr);
+bool decode_unac_share_code(const std::string &, ShareUnac *out_unac, std::string *err = nullptr);
 // Buffers are modified only on success. Donor emblem identifiers are replaced
 // with a deterministic local content ID (or cleared when empty) in both directions.
 bool read_paint_emblem(const std::vector<uint8_t> &, int slot, ShareEmblem *,
@@ -54,6 +62,10 @@ bool export_equipped_emblem(const std::filesystem::path &profile_dir, std::strin
                             std::string *err = nullptr);
 bool import_equipped_emblem(const std::filesystem::path &profile_dir, const std::string &code,
                             std::string *err = nullptr);
+bool export_unac_slot(const std::filesystem::path &profile_dir, int slot, std::string *out_code,
+                      std::string *err = nullptr);
+bool import_unac_slot(const std::filesystem::path &profile_dir, int slot, const std::string &code,
+                      std::string *err = nullptr);
 // Error: empty list / -1 with *err set; a valid full library returns -1 with an
 // empty error.
 std::vector<int> list_paint_emblem_slots(const std::filesystem::path &paint_dat,

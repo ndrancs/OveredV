@@ -40,27 +40,57 @@
 
 /* Verified BLUS31194 v01.02 direct lifted PPU functions hooked or called by port/titles/acvd/ */
 #define ACVD_DIRECT_GAME_CALLS(X) \
+    X(0031DAE8) /* AcAiContext::Update (UNAC/AC AI +0x2C0 frame countdown) */ \
+    X(0033465C) /* AiSubCtrl::Update (UNAC/AI +0x100 frame countdown) */ \
+    X(003363F4) /* OwParamRateGetter (vtbl 0x01CCCD90 +0x0C) */ \
+    X(003E9A68) /* AiTacticalEval::Update (UNAC/AI +0x30 10-frame cooldown) */ \
+    X(003F71B0) /* UnacTargetEval::Tick (UNAC +0x34 and +0x38 frame countdowns) */ \
+    X(003FA8A0) /* UnacCustomAi::AddEntry (UNAC chip +0x10 3-frame TTL) */ \
     X(004C3484) /* CMenuSliderCtrl::SetPos */ \
     X(004CBFC0) /* CMenuGridCtrl::GetCursorRect (vt[+0x54]) */ \
     X(004CC380) /* CMenuListCtrl::GetCursorRect (vt[+0x54]) */ \
     X(004CD398) /* CMenuListCtrl::SetCur */ \
+    X(005196F8) /* ShortKeyGuide::SetObjText */ \
+    X(00519808) /* ShortKeyGuide::GetTextObj */ \
+    X(005198B8) /* ShortKeyGuide::GetIconObj */ \
+    X(00519968) /* ShortKeyGuide::Draw (vt[+0x1C]) */ \
     X(0065CCB0) /* Garage scene GetClearColor virtual (inside func_00A31C50) */ \
     X(00681440) /* MissionFrontend Co-op Friend AC Emblem/Arrow Update (vtbl 0x01C9A76C +0x08) */ \
     X(006A2408) /* VsFE_Player Versus Friend AC Emblem/Arrow Update (vtbl 0x01C9B0EC +0x08) */ \
     X(007B5EFC) /* WelcomeTips::Init (BLUS31194 v01.02) */ \
     X(007B7AF0) /* WelcomeOwner::Update (BLUS31194 v01.02) */ \
+    X(008BF5B8) /* DecalPasteScene::Update (vtbl 0x01CB7F98 +0x20) */ \
+    X(008D4918) /* EmblemEditScene::Update (vtbl 0x01CB9240 +0x20) */ \
     X(00928D9C) /* BootMsgTask::Start (BLUS31194 v01.02) */ \
     X(00A06B40) /* Combat scene GetClearColor virtual (inside func_00A31C50) */ \
     X(00A13424) /* IngameWorldImpl frustum sync virtual (world_obj + 0x1150) */ \
     X(00A17E10) /* Ingame HUD render pass pure virtual */ \
+    X(00A18408) /* CamCtrl::Update (brackets 0.20f camera lerp) */ \
     X(00A38350) /* Occlusion query buffer update virtual entrypoint */ \
     X(00A39510) /* Occlusion query buffer update #2 virtual entrypoint */ \
     X(00A3A580) /* Combat CSM shadow cascade splitter virtual */ \
     X(00A47A58) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
     X(00A5B7C0) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
+    X(00A9227C) /* AcMoveCtrl::PostUpdate (explicit-Euler vertical drag) */ \
+    X(00A943C0) /* SubMoveCtrl direct wrapper #4 (+0xC0 countdown) */ \
+    X(00A946F0) /* SubMoveCtrl direct wrapper #3 (+0xC0 countdown) */ \
+    X(00A9C0FC) /* SubMoveCtrl::Update (+0xC0 frame countdown) */ \
+    X(00B61FB0) /* AcBehaviorTimerSet (+0xDA8 = 3 frame timer) */ \
+    X(00B97610) /* EnemyBladeUpdate1 (+0x540 frame countdown) */ \
+    X(00B979C8) /* EnemyBladeWrap0 (+0x540 frame countdown) */ \
+    X(00BA1888) /* EnemyBehavUpdate (+0x4F0 frame countdown) */ \
+    X(00BECC20) /* EnemyWeaponTrig (+0x10 frame countdown) */ \
+    X(00C6F4F8) /* EnemyBladeUpdate2 (+0xC frame countdown) */ \
+    X(00C948C8) /* DamageObj::Update (+0x2AA int8 delay countdown) */ \
     X(00CF8868) /* CLockSightManager::Update */ \
+    X(00F0BB18) /* SubMoveCtrl direct wrapper #1 (+0xC0 countdown) */ \
+    X(00F0BD1C) /* SubMoveCtrl direct wrapper #2 (+0xC0 countdown) */ \
     X(00F91088) /* DLFrustum::BuildPerspective */ \
+    X(00FDEFF4) /* CMenuText::GetText (TOC 0x01DDCDF0) */ \
     X(01141F18) /* CamDesc::GetViewMatrix */ \
+    X(011487C8) /* CamFollowUpdate1 (0.20f / 0.90f lerp) */ \
+    X(011489A0) /* CamFollowUpdate2 (0.20f / 0.90f lerp) */ \
+    X(01148BE4) /* CamFollowUpdate3 (0.20f / 0.90f lerp) */ \
     X(011E4F20) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \
     X(012C55D4) /* CMenuManager::Update per-frame subobject virtual */ \
     X(014938A0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \

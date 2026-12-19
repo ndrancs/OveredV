@@ -814,9 +814,14 @@ bool find_gprog_file_in_profile(const fs::path& root, fs::path& out_gprog)
         const auto fst = fs::symlink_status(file, sec);
         if (sec || !fs::exists(fst) || fs::is_symlink(fst) || !fs::is_regular_file(fst)) return false;
         const auto sz = fs::file_size(file, sec);
-        return !sec && sz >= 0x38510u && sz <= 16u * 1024u * 1024u;
+        return !sec && (sz == 0x16B38u || (sz >= 0x38510u && sz <= 16u * 1024u * 1024u));
     };
-    fs::path gprog = root / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+    fs::path gprog = root / "BLUS31194GAME20C8" / "GPROG.DAT";
+    if (check_save_file(root / "BLUS31194GAME20C8", gprog)) {
+        out_gprog = gprog;
+        return true;
+    }
+    gprog = root / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
     if (check_save_file(root / "BLUS30516GAMEDAT0C8", gprog)) {
         out_gprog = gprog;
         return true;
@@ -1292,8 +1297,66 @@ bool read_gprog_save_summary(const std::string& profile_dir, GprogSaveSummary& o
     fs::path gprog;
     if (!find_gprog_file_in_profile(u8_to_path(profile_dir), gprog)) return false;
 
+    std::error_code sz_ec;
+    const auto gprog_sz = fs::file_size(gprog, sz_ec);
+    if (sz_ec) return false;
+
+    auto decode_utf16be = [](const unsigned char* buf, size_t max_bytes) -> std::string {
+        std::string name;
+        for (size_t i = 0; i + 1u < max_bytes; i += 2u) {
+            const uint16_t ch = static_cast<uint16_t>((static_cast<uint16_t>(buf[i]) << 8) | buf[i + 1u]);
+            if (ch == 0u) break;
+            if (ch >= 0x20u && ch <= 0x7Eu) {
+                name.push_back(static_cast<char>(ch));
+            } else if (ch >= 0xFF01u && ch <= 0xFF5Eu) {
+                name.push_back(static_cast<char>(ch - 0xFEE0u));
+            } else if (ch == 0x3000u) {
+                name.push_back(' ');
+            }
+        }
+        return trim_ascii(name);
+    };
+
     std::ifstream in(gprog, std::ios::in | std::ios::binary);
     if (!in.is_open()) return false;
+
+    /* ACVD (BLUS31194) GPROG.DAT = 0x16B38 bytes: online Au @ 0x14, offline Au @ 0x18;
+     * pilot name in sibling SETTING.DAT @ 0x00 (fallback to AC name in DESIGN.DAT @ 0x08). */
+    if (gprog_sz == 0x16B38u) {
+        unsigned char hdr[0x20] = {};
+        if (!in.read(reinterpret_cast<char*>(hdr), sizeof(hdr)) ||
+            in.gcount() != static_cast<std::streamsize>(sizeof(hdr))) {
+            return false;
+        }
+        const uint32_t on_au = (static_cast<uint32_t>(hdr[0x14]) << 24) |
+                               (static_cast<uint32_t>(hdr[0x15]) << 16) |
+                               (static_cast<uint32_t>(hdr[0x16]) << 8)  |
+                                static_cast<uint32_t>(hdr[0x17]);
+        const uint32_t off_au = (static_cast<uint32_t>(hdr[0x18]) << 24) |
+                                (static_cast<uint32_t>(hdr[0x19]) << 16) |
+                                (static_cast<uint32_t>(hdr[0x1A]) << 8)  |
+                                 static_cast<uint32_t>(hdr[0x1B]);
+        auto read_sibling_utf16 = [&](const char* fname, std::streamoff off) -> std::string {
+            const fs::path sp = gprog.parent_path() / fname;
+            std::error_code sec;
+            const auto st = fs::symlink_status(sp, sec);
+            if (sec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_regular_file(st)) return {};
+            std::ifstream sf(sp, std::ios::in | std::ios::binary);
+            if (!sf.is_open()) return {};
+            unsigned char sb[64] = {};
+            sf.seekg(off, std::ios::beg);
+            if (!sf.read(reinterpret_cast<char*>(sb), sizeof(sb))) return {};
+            return decode_utf16be(sb, sizeof(sb));
+        };
+        std::string pilot = read_sibling_utf16("SETTING.DAT", 0x00);
+        if (pilot.empty()) pilot = read_sibling_utf16("DESIGN.DAT", 0x08);
+        out.offline_pilot = pilot;
+        out.offline_au = (off_au > 0u) ? off_au : on_au;
+        out.online_au = on_au;
+        out.world_bound = false;
+        out.valid = true;
+        return true;
+    }
 
     auto read_block = [&](std::streamoff base_off, std::string& name_out,
                           uint32_t& au_out, float& pt_out) -> bool {
@@ -1305,19 +1368,7 @@ bool read_gprog_save_summary(const std::string& profile_dir, GprogSaveSummary& o
             in.gcount() != static_cast<std::streamsize>(kChunkLen)) {
             return false;
         }
-        std::string name;
-        for (size_t i = 0; i < 64u; i += 2u) {
-            const uint16_t ch = static_cast<uint16_t>((static_cast<uint16_t>(buf[i]) << 8) | buf[i + 1u]);
-            if (ch == 0u) break;
-            if (ch >= 0x20u && ch <= 0x7Eu) {
-                name.push_back(static_cast<char>(ch));
-            } else if (ch >= 0xFF01u && ch <= 0xFF5Eu) {
-                name.push_back(static_cast<char>(ch - 0xFEE0u));
-            } else if (ch == 0x3000u) {
-                name.push_back(' ');
-            }
-        }
-        name_out = trim_ascii(name);
+        name_out = decode_utf16be(buf, 64u);
         au_out = (static_cast<uint32_t>(buf[0x40]) << 24) |
                  (static_cast<uint32_t>(buf[0x41]) << 16) |
                  (static_cast<uint32_t>(buf[0x42]) << 8)  |
@@ -2284,6 +2335,10 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     cfg.default_savedata_dir = path_to_u8(save_p);
     cfg.gamedata_root = path_to_u8(gd_root);
     cfg.profiles_root = path_to_u8(gd_root / "profiles");
+    cfg.acv_gamedata_root = cfg.gamedata_root;
+    cfg.acv_default_savedata_dir = cfg.default_savedata_dir;
+    cfg.acv_profiles_root = cfg.profiles_root;
+    cfg.save_title_is_acvd = false;
     cfg.ini_path = path_to_u8(gd_root / "acv_launcher.ini");
     cfg.rpcn_ini_path = path_to_u8(gd_root / "rpcn_account.ini");
 
@@ -2509,6 +2564,206 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         std::fprintf(stderr, "[ACV-CFG] Safe Mode active (Windowed 1280x720, Primary Monitor, Balanced, 30 FPS, Default GPU/Audio)\n");
     }
     profiles_refresh(cfg);
+    if (!cfg.save_title_is_acvd) cfg.acv_active_profile = cfg.active_profile;
+}
+
+void config_set_save_title(LauncherConfig& cfg, bool is_acvd)
+{
+    if (cfg.acv_gamedata_root.empty() && !cfg.save_title_is_acvd) {
+        cfg.acv_gamedata_root = cfg.gamedata_root;
+        cfg.acv_default_savedata_dir = cfg.default_savedata_dir;
+        cfg.acv_profiles_root = cfg.profiles_root;
+    }
+    if (cfg.save_title_is_acvd) {
+        cfg.acvd_active_profile = cfg.active_profile.empty() ? "default" : cfg.active_profile;
+    } else {
+        cfg.acv_active_profile = cfg.active_profile.empty() ? "default" : cfg.active_profile;
+    }
+    cfg.save_title_is_acvd = is_acvd;
+    if (is_acvd) {
+        const fs::path acv_gd = u8_to_path(cfg.acv_gamedata_root.empty() ? cfg.gamedata_root : cfg.acv_gamedata_root);
+        const fs::path data_root = acv_gd.has_parent_path() ? acv_gd.parent_path() : u8_to_path(resolve_active_paths(cfg).data_dir);
+        const fs::path vd_gd = data_root / "acvd" / "gamedata";
+        cfg.gamedata_root = path_to_u8(vd_gd);
+        cfg.default_savedata_dir = path_to_u8(vd_gd / "savedata");
+        cfg.profiles_root = path_to_u8(vd_gd / "profiles");
+        cfg.active_profile = cfg.acvd_active_profile.empty() ? "default" : cfg.acvd_active_profile;
+    } else {
+        cfg.gamedata_root = cfg.acv_gamedata_root;
+        cfg.default_savedata_dir = cfg.acv_default_savedata_dir;
+        cfg.profiles_root = cfg.acv_profiles_root;
+        cfg.active_profile = cfg.acv_active_profile.empty() ? "default" : cfg.acv_active_profile;
+    }
+    profiles_refresh(cfg);
+    if (cfg.save_title_is_acvd) cfg.acvd_active_profile = cfg.active_profile;
+    else cfg.acv_active_profile = cfg.active_profile;
+}
+
+std::string active_profile_savedata_dir(const LauncherConfig& cfg)
+{
+    const int idx = active_profile_index(cfg);
+    if (idx >= 0 && idx < static_cast<int>(cfg.profiles.size()) &&
+        !cfg.profiles[static_cast<size_t>(idx)].path.empty()) {
+        return cfg.profiles[static_cast<size_t>(idx)].path;
+    }
+    return cfg.default_savedata_dir;
+}
+
+std::vector<SaveProfileInfo> list_acv_carryover_profiles(const LauncherConfig& cfg)
+{
+    std::vector<SaveProfileInfo> out;
+    const std::string acv_def = !cfg.acv_default_savedata_dir.empty()
+        ? cfg.acv_default_savedata_dir
+        : path_to_u8(u8_to_path(resolve_active_paths(cfg).data_dir) / "gamedata" / "savedata");
+    const std::string acv_profs = !cfg.acv_profiles_root.empty()
+        ? cfg.acv_profiles_root
+        : path_to_u8(u8_to_path(resolve_active_paths(cfg).data_dir) / "gamedata" / "profiles");
+
+    auto try_add = [&](const std::string& id, const std::string& path, bool is_default) {
+        const fs::path gp = u8_to_path(path) / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+        std::error_code ec;
+        const auto st = fs::symlink_status(gp, ec);
+        if (ec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_regular_file(st)) return;
+        const auto sz = fs::file_size(gp, ec);
+        if (ec || sz != 0x38510u) return;
+        SaveProfileInfo info;
+        info.id = id;
+        info.display_name = is_default ? "Default" : id;
+        info.path = path;
+        info.is_default = is_default;
+        inspect_profile_dir(info);
+        out.push_back(std::move(info));
+    };
+
+    try_add("default", acv_def, true);
+    std::error_code ec;
+    const fs::path proot = u8_to_path(acv_profs);
+    if (fs::is_directory(proot, ec)) {
+        std::vector<SaveProfileInfo> custom;
+        for (const auto& entry : fs::directory_iterator(proot, ec)) {
+            if (ec) break;
+            std::error_code sec;
+            const auto st = entry.symlink_status(sec);
+            if (sec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+            const std::string name = path_to_u8(entry.path().filename());
+            if (!validate_profile_name(name)) continue;
+            const fs::path gp = entry.path() / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+            const auto gst = fs::symlink_status(gp, sec);
+            if (sec || !fs::exists(gst) || fs::is_symlink(gst) || !fs::is_regular_file(gst)) continue;
+            const auto sz = fs::file_size(gp, sec);
+            if (sec || sz != 0x38510u) continue;
+            SaveProfileInfo info;
+            info.id = name;
+            info.display_name = name;
+            info.path = path_to_u8(entry.path());
+            info.is_default = false;
+            inspect_profile_dir(info);
+            custom.push_back(std::move(info));
+        }
+        std::sort(custom.begin(), custom.end(), [](const SaveProfileInfo& a, const SaveProfileInfo& b) {
+            return to_lower_ascii(a.id) < to_lower_ascii(b.id);
+        });
+        for (auto& p : custom) out.push_back(std::move(p));
+    }
+    return out;
+}
+
+bool import_acv_save_into_acvd_profile(const std::string& acv_profile_dir,
+                                       const std::string& acvd_profile_dir,
+                                       AcvToAcvdImportSummary* out_summary,
+                                       std::string* err)
+{
+    if (out_summary) *out_summary = {};
+    if (acv_profile_dir.empty() || acvd_profile_dir.empty()) {
+        if (err) *err = "Source ACV or target ACVD save directory is empty";
+        return false;
+    }
+    const fs::path src_root = u8_to_path(acv_profile_dir);
+    const fs::path dst_root = u8_to_path(acvd_profile_dir);
+    std::error_code ec;
+    const auto src_st = fs::symlink_status(src_root, ec);
+    if (ec || !fs::exists(src_st) || fs::is_symlink(src_st) || !fs::is_directory(src_st)) {
+        if (err) *err = "ACV source save profile directory not found";
+        return false;
+    }
+    const fs::path src_game = src_root / "BLUS30516GAMEDAT0C8";
+    const fs::path src_gprog = src_game / "GPROG.DAT";
+    const auto gp_st = fs::symlink_status(src_gprog, ec);
+    if (ec || !fs::exists(gp_st) || fs::is_symlink(gp_st) || !fs::is_regular_file(gp_st)) {
+        if (err) *err = "Selected ACV profile does not contain BLUS30516GAMEDAT0C8/GPROG.DAT";
+        return false;
+    }
+    const auto gp_sz = fs::file_size(src_gprog, ec);
+    if (ec || gp_sz != 0x38510u) {
+        if (err) *err = "ACV GPROG.DAT has unexpected size (expected 230672 bytes)";
+        return false;
+    }
+    const auto dst_st = fs::symlink_status(dst_root, ec);
+    if (!ec && fs::exists(dst_st) && (fs::is_symlink(dst_st) || !fs::is_directory(dst_st))) {
+        if (err) *err = "Target ACVD save directory is not a regular directory";
+        return false;
+    }
+    fs::create_directories(dst_root, ec);
+    if (ec) {
+        if (err) *err = "Failed to initialize target ACVD save directory";
+        return false;
+    }
+
+    AcvToAcvdImportSummary sum{};
+    {
+        uint32_t au = 0;
+        float pt = 0.0f;
+        read_gprog_pilot_info(acv_profile_dir, sum.pilot_name, au, pt);
+    }
+
+    auto copy_acv_slot = [&](const std::string& slot_name) -> bool {
+        /* Never touch any BLUS31194* ACVD save folder; strictly copy BLUS30516* only. */
+        if (slot_name.rfind("BLUS30516", 0) != 0) return true;
+        const fs::path sdir = src_root / slot_name;
+        std::error_code sec;
+        const auto sst = fs::symlink_status(sdir, sec);
+        if (sec || !fs::exists(sst) || fs::is_symlink(sst) || !fs::is_directory(sst)) return true;
+        const fs::path ddir = dst_root / slot_name;
+        const auto dst_slot_st = fs::symlink_status(ddir, sec);
+        if (!sec && fs::exists(dst_slot_st) && fs::is_symlink(dst_slot_st)) return false;
+        fs::create_directories(ddir, sec);
+        if (sec) return false;
+        int copied_here = 0;
+        for (fs::directory_iterator it(sdir, sec); !sec && it != fs::directory_iterator(); it.increment(sec)) {
+            std::error_code fe;
+            const auto fst = it->symlink_status(fe);
+            if (fe || fs::is_symlink(fst) || !fs::is_regular_file(fst)) continue;
+            fs::copy_file(it->path(), ddir / it->path().filename(),
+                          fs::copy_options::overwrite_existing, fe);
+            if (fe) return false;
+            copied_here++;
+        }
+        if (sec) return false;
+        if (copied_here > 0) {
+            sum.folders_copied++;
+            sum.files_copied += copied_here;
+        }
+        return true;
+    };
+
+    if (!copy_acv_slot("BLUS30516GAMEDAT0C8") || !copy_acv_slot("BLUS30516PAINT014")) {
+        if (err) *err = "Failed copying ACV save files into ACVD profile";
+        return false;
+    }
+    for (fs::directory_iterator it(src_root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code de;
+        if (!it->is_directory(de) || it->is_symlink(de)) continue;
+        const std::string nm = path_to_u8(it->path().filename());
+        if (nm == "BLUS30516GAMEDAT0C8" || nm == "BLUS30516PAINT014") continue;
+        if (nm.rfind("BLUS30516DESDOC", 0) == 0 || nm.rfind("BLUS30516PAINT014", 0) == 0) {
+            if (!copy_acv_slot(nm)) {
+                if (err) *err = "Failed copying ACV companion schematic/paint folder: " + nm;
+                return false;
+            }
+        }
+    }
+    if (out_summary) *out_summary = std::move(sum);
+    return true;
 }
 
 void profiles_refresh(LauncherConfig& cfg)
@@ -2955,34 +3210,42 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
         push_root(u8_to_path(env_r));
     }
     if (!cfg.gamedata_root.empty()) {
-        std::ifstream ef(u8_to_path(cfg.gamedata_root) / "acv_paths.env");
-        std::string line;
-        while (std::getline(ef, line)) {
-            while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
-            if (line.rfind("export ", 0) == 0) {
-                line = line.substr(7);
+        const fs::path gd = u8_to_path(cfg.gamedata_root);
+        auto scan_env = [&](const fs::path& ep) {
+            std::ifstream ef(ep);
+            std::string line;
+            while (std::getline(ef, line)) {
                 while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
-            }
-            if (line.rfind("RPCS3_DIR=", 0) == 0) {
-                std::string val = line.substr(10);
-                while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.pop_back();
-                if (val.size() >= 2 && val.front() == '\'' && val.back() == '\'') {
-                    const std::string inner = val.substr(1, val.size() - 2);
-                    std::string unq;
-                    for (size_t i = 0; i < inner.size(); ) {
-                        if (inner.compare(i, 4, "'\"'\"'") == 0) {
-                            unq.push_back('\'');
-                            i += 4;
-                        } else {
-                            unq.push_back(inner[i++]);
-                        }
-                    }
-                    val = std::move(unq);
-                } else if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
-                    val = val.substr(1, val.size() - 2);
+                if (line.rfind("export ", 0) == 0) {
+                    line = line.substr(7);
+                    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
                 }
-                if (!val.empty()) push_root(u8_to_path(val));
+                if (line.rfind("RPCS3_DIR=", 0) == 0) {
+                    std::string val = line.substr(10);
+                    while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.pop_back();
+                    if (val.size() >= 2 && val.front() == '\'' && val.back() == '\'') {
+                        const std::string inner = val.substr(1, val.size() - 2);
+                        std::string unq;
+                        for (size_t i = 0; i < inner.size(); ) {
+                            if (inner.compare(i, 4, "'\"'\"'") == 0) {
+                                unq.push_back('\'');
+                                i += 4;
+                            } else {
+                                unq.push_back(inner[i++]);
+                            }
+                        }
+                        val = std::move(unq);
+                    } else if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+                        val = val.substr(1, val.size() - 2);
+                    }
+                    if (!val.empty()) push_root(u8_to_path(val));
+                }
             }
+        };
+        if (cfg.save_title_is_acvd) scan_env(gd / "acvd_paths.env");
+        scan_env(gd / "acv_paths.env");
+        if (!cfg.acv_gamedata_root.empty() && cfg.acv_gamedata_root != cfg.gamedata_root) {
+            scan_env(u8_to_path(cfg.acv_gamedata_root) / "acv_paths.env");
         }
     }
 #ifdef _WIN32
@@ -2999,6 +3262,8 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
     }
 #endif
 
+    const char* primary_dir = cfg.save_title_is_acvd ? "BLUS31194GAME20C8" : "BLUS30516GAMEDAT0C8";
+    const char* paint_dir   = cfg.save_title_is_acvd ? "BLUS31194PAINT2014" : "BLUS30516PAINT014";
     std::vector<Rpcs3SaveCandidate> out;
     std::vector<fs::path> seen_dirs;
     for (const auto& r : rpcs3_roots) {
@@ -3008,7 +3273,7 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
         for (fs::directory_iterator it(home_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
             if (!it->is_directory(ec)) continue;
             const fs::path sv_root = it->path() / "savedata";
-            const fs::path gprog = sv_root / "BLUS30516GAMEDAT0C8" / "GPROG.DAT";
+            const fs::path gprog = sv_root / primary_dir / "GPROG.DAT";
             if (!fs::is_regular_file(gprog, ec)) continue;
             const fs::path canon = fs::weakly_canonical(sv_root, ec);
             const fs::path key = ec ? sv_root : canon;
@@ -3023,7 +3288,7 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
             cand.savedata_root = path_to_u8(sv_root);
             cand.user_id = path_to_u8(it->path().filename());
             read_gprog_pilot_info(cand.savedata_root, cand.pilot_name, cand.money_au, cand.playtime_sec);
-            cand.has_paint = fs::is_directory(sv_root / "BLUS30516PAINT014", ec);
+            cand.has_paint = fs::is_directory(sv_root / paint_dir, ec);
             out.push_back(std::move(cand));
         }
     }
@@ -3049,18 +3314,23 @@ bool import_rpcs3_save_profile(LauncherConfig& cfg,
     }
     fs::path src_root = u8_to_path(src_savedata_root);
     std::error_code ec;
-    if (src_root.filename() == "BLUS30516GAMEDAT0C8") {
+    const bool is_acvd = cfg.save_title_is_acvd;
+    const char* primary_dir = is_acvd ? "BLUS31194GAME20C8" : "BLUS30516GAMEDAT0C8";
+    const uintmax_t expect_sz = is_acvd ? 0x16B38u : 0x38510u;
+    if (src_root.filename() == primary_dir) {
         src_root = src_root.parent_path();
     }
-    const fs::path src_game = src_root / "BLUS30516GAMEDAT0C8";
+    const fs::path src_game = src_root / primary_dir;
     const fs::path src_gprog = src_game / "GPROG.DAT";
     if (!fs::is_regular_file(src_gprog, ec) || fs::is_symlink(src_gprog, ec)) {
-        if (err) *err = "Selected RPCS3 folder does not contain BLUS30516GAMEDAT0C8/GPROG.DAT";
+        if (err) *err = std::string("Selected RPCS3 folder does not contain ") + primary_dir + "/GPROG.DAT";
         return false;
     }
     const auto gprog_sz = fs::file_size(src_gprog, ec);
-    if (ec || gprog_sz != 0x38510u) {
-        if (err) *err = "RPCS3 GPROG.DAT has unexpected size (expected 230672 bytes)";
+    if (ec || gprog_sz != expect_sz) {
+        if (err) *err = is_acvd
+            ? "RPCS3 Verdict Day GPROG.DAT has unexpected size (expected 92984 bytes)"
+            : "RPCS3 GPROG.DAT has unexpected size (expected 230672 bytes)";
         return false;
     }
 
@@ -3105,23 +3375,44 @@ bool import_rpcs3_save_profile(LauncherConfig& cfg,
         return !sec;
     };
 
-    if (!copy_slot_dir("BLUS30516GAMEDAT0C8") || !copy_slot_dir("BLUS30516PAINT014")) {
-        fs::remove_all(dst_dir, ec);
-        if (err) *err = "Failed copying RPCS3 save files into new profile";
-        return false;
-    }
-    /* Copy optional companion schematic/emblem dirs (BLUS30516DESDOC*, BLUS30516PAINT014*) */
-    for (fs::directory_iterator it(src_root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        std::error_code de;
-        if (!it->is_directory(de) || it->is_symlink(de)) continue;
-        const std::string nm = path_to_u8(it->path().filename());
-        if (nm == "BLUS30516GAMEDAT0C8" || nm == "BLUS30516PAINT014") continue;
-        if (nm.rfind("BLUS30516DESDOC", 0) == 0 || nm.rfind("BLUS30516PAINT014", 0) == 0) {
-            copy_slot_dir(nm.c_str());
+    if (is_acvd) {
+        static const char* const kAcvdSlots[] = {
+            "BLUS31194GAME20C8",
+            "BLUS31194PAINT2014",
+            "BLUS31194DESIGN2064",
+            "BLUS31194UNAC064",
+            "BLUS31194CUSMAP064",
+            "BLUS31194VSLOG064",
+            "BLUS31194SSIMAGE064",
+        };
+        for (const char* s : kAcvdSlots) {
+            if (!copy_slot_dir(s)) {
+                fs::remove_all(dst_dir, ec);
+                if (err) *err = std::string("Failed copying RPCS3 ACVD save folder: ") + s;
+                return false;
+            }
+        }
+    } else {
+        if (!copy_slot_dir("BLUS30516GAMEDAT0C8") || !copy_slot_dir("BLUS30516PAINT014")) {
+            fs::remove_all(dst_dir, ec);
+            if (err) *err = "Failed copying RPCS3 save files into new profile";
+            return false;
+        }
+        /* Copy optional companion schematic/emblem dirs (BLUS30516DESDOC*, BLUS30516PAINT014*) */
+        for (fs::directory_iterator it(src_root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::error_code de;
+            if (!it->is_directory(de) || it->is_symlink(de)) continue;
+            const std::string nm = path_to_u8(it->path().filename());
+            if (nm == "BLUS30516GAMEDAT0C8" || nm == "BLUS30516PAINT014") continue;
+            if (nm.rfind("BLUS30516DESDOC", 0) == 0 || nm.rfind("BLUS30516PAINT014", 0) == 0) {
+                copy_slot_dir(nm.c_str());
+            }
         }
     }
     profiles_refresh(cfg);
     cfg.active_profile = target_name;
+    if (cfg.save_title_is_acvd) cfg.acvd_active_profile = target_name;
+    else cfg.acv_active_profile = target_name;
     if (created_id_out) *created_id_out = target_name;
     return true;
 }
@@ -3158,9 +3449,11 @@ std::vector<RestoreBackupEntry> enumerate_restore_backups(const LauncherConfig& 
     std::error_code ec;
     const auto paths = resolve_active_paths(cfg);
 
-    /* 1. Exported .zip archives in <data_dir>/backups/ */
+    /* 1. Exported .zip archives in <data_dir>/backups/ (or <data_dir>/acvd/backups/ for ACVD) */
     if (!paths.data_dir.empty()) {
-        const fs::path zdir = u8_to_path(paths.data_dir) / "backups";
+        const fs::path zdir = cfg.save_title_is_acvd
+            ? (u8_to_path(paths.data_dir) / "acvd" / "backups")
+            : (u8_to_path(paths.data_dir) / "backups");
         if (fs::is_directory(zdir, ec)) {
             for (fs::directory_iterator it(zdir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
                 std::error_code fe;
@@ -3761,7 +4054,15 @@ bool config_load(LauncherConfig& cfg)
         if (to_lower_ascii(section) != "launcher") continue;
 
         if (key == "active_profile") {
-            if (val == "default" || validate_profile_name(val)) cfg.active_profile = val;
+            if (val == "default" || validate_profile_name(val)) {
+                cfg.acv_active_profile = val;
+                if (!cfg.save_title_is_acvd) cfg.active_profile = val;
+            }
+        } else if (key == "acvd_active_profile") {
+            if (val == "default" || validate_profile_name(val)) {
+                cfg.acvd_active_profile = val;
+                if (cfg.save_title_is_acvd) cfg.active_profile = val;
+            }
         } else if (key.rfind("world_bind.", 0) == 0) {
             const std::string bkey = to_lower_ascii(key.substr(11));
             const size_t at = bkey.find('@');
@@ -4111,7 +4412,16 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss.imbue(std::locale::classic());
     oss << "# Armored Core V (ps3recomp) launcher configuration\n";
     oss << "[launcher]\n";
-    oss << "active_profile=" << cfg.active_profile << "\n";
+    const std::string acv_prof_save = cfg.save_title_is_acvd
+        ? (cfg.acv_active_profile.empty() ? std::string("default") : cfg.acv_active_profile)
+        : (cfg.active_profile.empty() ? std::string("default") : cfg.active_profile);
+    const std::string acvd_prof_save = cfg.save_title_is_acvd
+        ? (cfg.active_profile.empty() ? std::string("default") : cfg.active_profile)
+        : (cfg.acvd_active_profile.empty() ? std::string("default") : cfg.acvd_active_profile);
+    oss << "active_profile=" << acv_prof_save << "\n";
+    if (!acvd_prof_save.empty() && acvd_prof_save != "default") {
+        oss << "acvd_active_profile=" << acvd_prof_save << "\n";
+    }
     oss << "net_mode=" << to_lower_ascii(ep.mode_tag) << "\n";
     oss << "active_server_idx=" << cfg.active_server_idx << "\n";
     oss << "custom_server_host=" << cfg.custom_server_host << "\n";

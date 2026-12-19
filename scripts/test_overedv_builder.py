@@ -1208,6 +1208,53 @@ class TestOveredvBuilder(unittest.TestCase):
             self.assertEqual(vd_info["eboot"]["status"], "auto_download")
             self.assertFalse(acv_info["already_built"])
 
+    def test_stage_dlc_dir_and_rifkeys_shadows_edats_without_mutating_src(self):
+        import rap2rifkey
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dlc_src = root / "rpcs3_dlc" / "BLUS31194_DLC"
+            (dlc_src / "USRDIR" / "license").mkdir(parents=True)
+            (dlc_src / "USRDIR" / "sound").mkdir(parents=True)
+            (dlc_src / "USRDIR" / "sound" / "big.fsb").write_bytes(b"SOUND")
+
+            # Construct minimal synthetic NPD v4 license-2 EDAT header (no real keys/assets)
+            cid = b"UP0700-BLUS31194_00-TESTCONTENT00001"
+            hdr = bytearray(0x60)
+            hdr[0:4] = b"NPD\x00"
+            hdr[4:8] = (4).to_bytes(4, "big")
+            hdr[8:12] = (2).to_bytes(4, "big")
+            hdr[0x10:0x10 + len(cid)] = cid
+            edat_src = dlc_src / "USRDIR" / "license" / "test_pack.bin.edat"
+            edat_src.write_bytes(bytes(hdr))
+
+            exdata = root / "exdata"
+            exdata.mkdir()
+            synthetic_rap = bytes(range(16))
+            rap_file = exdata / (cid.decode("ascii") + ".rap")
+            rap_file.write_bytes(synthetic_rap)
+
+            dlc_dst = root / "staged" / "BLUS31194_DLC"
+            dlc_dst.parent.mkdir(parents=True)
+            if os.name != "nt":
+                # Simulate existing legacy top-level symlink to RPCS3 DLC dir
+                os.symlink(dlc_src, dlc_dst)
+
+            derived = ob.stage_dlc_dir_and_rifkeys(dlc_src, dlc_dst, exdata, [rap_file])
+            self.assertEqual(derived, 1)
+
+            # Original RPCS3 source directory must remain untouched (no .rifkey written there)
+            self.assertFalse(Path(str(edat_src) + ".rifkey").exists())
+
+            # Staged directory must contain the derived 16-byte .rifkey matching rap2rifkey
+            rif_dst = dlc_dst / "USRDIR" / "license" / "test_pack.bin.edat.rifkey"
+            self.assertTrue(rif_dst.is_file())
+            self.assertEqual(rif_dst.read_bytes(), rap2rifkey.rap_to_rif(synthetic_rap))
+            self.assertTrue((dlc_dst / "USRDIR" / "sound" / "big.fsb").is_file())
+
+            # Second run must be idempotent (0 newly derived)
+            self.assertEqual(ob.stage_dlc_dir_and_rifkeys(dlc_src, dlc_dst, exdata, [rap_file]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,9 @@ namespace acv {
 namespace {
 
 constexpr size_t kGprogMinSize          = 0x38510u;
+constexpr size_t kAcvdDesignMinSize     = 0xA698u;
+constexpr size_t kAcvdDesignNamesOff    = 0x0008u;
+constexpr size_t kAcvdDesignBlockOff    = 0x00E0u;
 constexpr size_t kPrimaryNamesOff       = 0x1D098u;
 constexpr size_t kPrimaryDesignOff      = 0x1D170u;
 constexpr size_t kSecondaryNamesOff     = 0x2D550u;
@@ -227,12 +230,23 @@ bool is_valid_acv_usrdir(const fs::path& p) {
            !is_acvd_disc_sfo(p);
 }
 
-fs::path probe_root_for_usrdir(const fs::path& root) {
+bool is_valid_acvd_usrdir(const fs::path& p) {
+    std::error_code ec;
+    return !p.empty() &&
+           fs::is_regular_file(p / "param" / "acvparts.bin", ec) &&
+           fs::is_directory(p / "model" / "ac" / "parts", ec) &&
+           is_acvd_disc_sfo(p);
+}
+
+fs::path probe_root_for_usrdir(const fs::path& root, bool want_acvd = false) {
     if (root.empty()) return {};
-    if (is_valid_acv_usrdir(root)) return root;
-    if (is_valid_acv_usrdir(root / "USRDIR")) return root / "USRDIR";
-    if (is_valid_acv_usrdir(root / "PS3_GAME" / "USRDIR")) return root / "PS3_GAME" / "USRDIR";
-    if (is_valid_acv_usrdir(root / "gamedata" / "PS3_GAME" / "USRDIR")) {
+    auto ok = [&](const fs::path& c) {
+        return want_acvd ? is_valid_acvd_usrdir(c) : is_valid_acv_usrdir(c);
+    };
+    if (ok(root)) return root;
+    if (ok(root / "USRDIR")) return root / "USRDIR";
+    if (ok(root / "PS3_GAME" / "USRDIR")) return root / "PS3_GAME" / "USRDIR";
+    if (ok(root / "gamedata" / "PS3_GAME" / "USRDIR")) {
         return root / "gamedata" / "PS3_GAME" / "USRDIR";
     }
     return {};
@@ -254,22 +268,30 @@ std::string trim_env_value(std::string val) {
     return val;
 }
 
-fs::path probe_rpcs3_games(const fs::path& rpcs3_dir) {
+fs::path probe_rpcs3_games(const fs::path& rpcs3_dir, bool want_acvd = false) {
     std::error_code ec;
     const fs::path games_dir = rpcs3_dir / "games";
     if (fs::is_directory(games_dir, ec)) {
         for (fs::directory_iterator it(games_dir, ec);
              !ec && it != fs::directory_iterator(); it.increment(ec)) {
             if (!it->is_directory(ec)) continue;
-            if (fs::path hit = probe_root_for_usrdir(it->path()); !hit.empty()) {
+            if (fs::path hit = probe_root_for_usrdir(it->path(), want_acvd); !hit.empty()) {
                 return hit;
             }
         }
     }
-    /* Also check dev_hdd0/game/BLUS30516 (patch/install data). */
-    for (const char* tid : {"BLUS30516", "BLES01440", "BLJM60378"}) {
-        if (fs::path hit = probe_root_for_usrdir(rpcs3_dir / "dev_hdd0" / "game" / tid); !hit.empty()) {
-            return hit;
+    if (want_acvd) {
+        for (const char* tid : {"BLUS31194", "BLES01898", "BLJM61014", "NPUB31245"}) {
+            if (fs::path hit = probe_root_for_usrdir(rpcs3_dir / "dev_hdd0" / "game" / tid, true); !hit.empty()) {
+                return hit;
+            }
+        }
+    } else {
+        /* Also check dev_hdd0/game/BLUS30516 (patch/install data). */
+        for (const char* tid : {"BLUS30516", "BLES01440", "BLJM60378"}) {
+            if (fs::path hit = probe_root_for_usrdir(rpcs3_dir / "dev_hdd0" / "game" / tid, false); !hit.empty()) {
+                return hit;
+            }
         }
     }
     return {};
@@ -410,6 +432,74 @@ AcEquippedLoadout default_showcase_ac_loadout() {
     return lo;
 }
 
+AcEquippedLoadout default_showcase_acvd_loadout() {
+    AcEquippedLoadout lo;
+    lo.ac_name    = "VERDICT DAY";
+    lo.from_save  = false;
+    lo.head_id    = 6050u;
+    lo.core_id    = 6010u;
+    lo.arm_id     = 7110u;
+    lo.leg_id     = 6110u;
+    lo.booster_id = 120u;
+    lo.hand_r_id  = 6710u;
+    lo.hand_l_id  = 7820u;
+
+    /* Verdict Day cool slate + tactical ice-cyan optical sensors. */
+    AcPartPaint p;
+    p.rgba = {
+        0x4A5862FFu, /* [0] Main: dark slate steel */
+        0xB8C6D0FFu, /* [1] Sub: light cool armor */
+        0x3AAAD8FFu, /* [2] Support: VD ice-cyan trim */
+        0x363E46FFu, /* [3] Joint/Frame: dark chassis */
+        0x7C8C98FFu, /* [4] Optional: mid steel */
+        0x4CE2FFFFu  /* [5] Glow: bright ice-cyan visor */
+    };
+    lo.head_paint    = p;
+    lo.core_paint    = p;
+    lo.arm_paint     = p;
+    lo.leg_paint     = p;
+    lo.booster_paint = p;
+    lo.hand_r_paint  = p;
+    lo.hand_l_paint  = p;
+    return lo;
+}
+
+bool parse_acvd_design_ac_loadout(const uint8_t* data, size_t size, AcEquippedLoadout* out,
+                                  std::string* err) {
+    if (!data || !out || size < kAcvdDesignMinSize) {
+        if (err) *err = "ACVD DESIGN.DAT too small or null";
+        return false;
+    }
+    AcEquippedLoadout parsed;
+    if (extract_design_block(data, size, kAcvdDesignNamesOff, kAcvdDesignBlockOff, &parsed)) {
+        *out = std::move(parsed);
+        return true;
+    }
+    if (err) *err = "ACVD DESIGN.DAT contains no equipped AC design";
+    return false;
+}
+
+bool load_acvd_design_ac_loadout_file(const fs::path& design_path, AcEquippedLoadout* out,
+                                      std::string* err) {
+    std::ifstream f(design_path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        if (err) *err = "Unable to open ACVD DESIGN.DAT";
+        return false;
+    }
+    const auto sz = f.tellg();
+    if (sz < static_cast<std::streamoff>(kAcvdDesignMinSize) || sz > 1024 * 1024) {
+        if (err) *err = "Unexpected ACVD DESIGN.DAT file size";
+        return false;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) {
+        if (err) *err = "Failed reading ACVD DESIGN.DAT";
+        return false;
+    }
+    return parse_acvd_design_ac_loadout(buf.data(), buf.size(), out, err);
+}
+
 bool parse_gprog_ac_loadout(const uint8_t* data, size_t size, AcEquippedLoadout* out,
                             std::string* err) {
     if (!data || !out || size < kGprogMinSize) {
@@ -520,9 +610,87 @@ fs::path discover_acv_usrdir(const std::string& gamedata_root, const std::string
     }
 #endif
     for (const auto& r : rpcs3_hints) {
-        if (fs::path hit = probe_rpcs3_games(r); !hit.empty()) return hit;
+        if (fs::path hit = probe_rpcs3_games(r, false); !hit.empty()) return hit;
     }
 
+    return {};
+}
+
+fs::path discover_acvd_usrdir(const std::string& acvd_gamedata_root, const std::string& app_dir) {
+    /* 1. acvd_gamedata_root/acvd_paths.env (written by OveredV Setup) takes top priority so
+     * an ambient ACV PS3_VFS_ROOT never shadows the Verdict Day disc path. */
+    std::vector<fs::path> env_files;
+    if (!acvd_gamedata_root.empty()) {
+        env_files.push_back(u8_path(acvd_gamedata_root) / "acvd_paths.env");
+    }
+    if (!app_dir.empty()) {
+        env_files.push_back(u8_path(app_dir) / "acvd" / "gamedata" / "acvd_paths.env");
+        env_files.push_back(u8_path(app_dir) / "gamedata" / "acvd_paths.env");
+        env_files.push_back(u8_path(app_dir) / "acvd_paths.env");
+    }
+    std::vector<fs::path> rpcs3_hints;
+    for (const auto& ef_path : env_files) {
+        std::ifstream ef(ef_path);
+        if (!ef) continue;
+        std::string line;
+        while (std::getline(ef, line)) {
+            if (line.rfind("export ", 0) == 0) line.erase(0, 7);
+            if (line.rfind("PS3_VFS_ROOT=", 0) == 0 ||
+                line.rfind("GAME_DIR=", 0) == 0 ||
+                line.rfind("ACVD_GAME_DIR=", 0) == 0) {
+                const size_t eq = line.find('=');
+                const std::string val = trim_env_value(line.substr(eq + 1));
+                if (!val.empty()) {
+                    if (fs::path hit = probe_root_for_usrdir(u8_path(val), true); !hit.empty()) {
+                        return hit;
+                    }
+                }
+            } else if (line.rfind("RPCS3_DIR=", 0) == 0) {
+                const std::string val = trim_env_value(line.substr(10));
+                if (!val.empty()) rpcs3_hints.push_back(u8_path(val));
+            }
+        }
+    }
+
+    /* 2. Direct runtime environment variables (if already pointing at an ACVD disc). */
+    for (const char* env_name : {"ACVD_GAME_DIR", "PS3_VFS_ROOT", "GAME_DIR"}) {
+        if (const char* v = std::getenv(env_name); v && v[0]) {
+            if (fs::path hit = probe_root_for_usrdir(u8_path(v), true); !hit.empty()) return hit;
+        }
+    }
+
+    /* 3. Direct acvd_gamedata_root and app_dir subtrees. */
+    if (!acvd_gamedata_root.empty()) {
+        if (fs::path hit = probe_root_for_usrdir(u8_path(acvd_gamedata_root), true); !hit.empty()) return hit;
+        if (fs::path hit = probe_root_for_usrdir(u8_path(acvd_gamedata_root).parent_path(), true); !hit.empty()) {
+            return hit;
+        }
+    }
+    if (!app_dir.empty()) {
+        if (fs::path hit = probe_root_for_usrdir(u8_path(app_dir) / "acvd", true); !hit.empty()) return hit;
+    }
+
+    /* 4. RPCS3_DIR env / acvd_paths.env hint / OS standard RPCS3 locations. */
+    if (const char* env_r = std::getenv("RPCS3_DIR"); env_r && env_r[0]) {
+        rpcs3_hints.push_back(u8_path(env_r));
+    }
+#ifdef _WIN32
+    if (const char* app = std::getenv("APPDATA"); app && app[0]) {
+        rpcs3_hints.push_back(u8_path(app) / "rpcs3");
+    }
+    if (const char* up = std::getenv("USERPROFILE"); up && up[0]) {
+        rpcs3_hints.push_back(u8_path(up) / "Documents" / "rpcs3");
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home && home[0]) {
+        const fs::path h = u8_path(home);
+        rpcs3_hints.push_back(h / ".config" / "rpcs3");
+        rpcs3_hints.push_back(h / ".var" / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3");
+    }
+#endif
+    for (const auto& r : rpcs3_hints) {
+        if (fs::path hit = probe_rpcs3_games(r, true); !hit.empty()) return hit;
+    }
     return {};
 }
 

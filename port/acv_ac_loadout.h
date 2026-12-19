@@ -96,6 +96,9 @@ struct AcPartAssetPaths {
 /* Return the default showcase ACV loadout (used when no save exists yet). */
 AcEquippedLoadout default_showcase_ac_loadout();
 
+/* Return the default showcase ACVD loadout (used when no ACVD save exists yet). */
+AcEquippedLoadout default_showcase_acvd_loadout();
+
 /* Parse equipped AC parts & paint palette from raw GPROG.DAT bytes (0x38510 bytes).
  * Reads primary active AC @ 0x1D170, falling back to secondary @ 0x2D628 if primary
  * is blank. Returns false only if bytes are truncated or contain no valid core/head/leg. */
@@ -106,11 +109,26 @@ bool parse_gprog_ac_loadout(const uint8_t* data, size_t size, AcEquippedLoadout*
 bool load_gprog_ac_loadout_file(const std::filesystem::path& gprog_path,
                                 AcEquippedLoadout* out, std::string* err = nullptr);
 
+/* Parse equipped ACVD AC parts, paint palette, and placed decals from raw
+ * BLUS31194GAME20C8/DESIGN.DAT bytes (0xA698 bytes; names @ 0x0008, design @ 0x00E0). */
+bool parse_acvd_design_ac_loadout(const uint8_t* data, size_t size, AcEquippedLoadout* out,
+                                  std::string* err = nullptr);
+
+/* Load equipped ACVD AC loadout from a DESIGN.DAT file on disk. */
+bool load_acvd_design_ac_loadout_file(const std::filesystem::path& design_path,
+                                      AcEquippedLoadout* out, std::string* err = nullptr);
+
 /* Find the local ACV disc USRDIR containing param/acvparts.bin and model/ac/parts/.
  * Checks PS3_VFS_ROOT, gamedata_root/acv_paths.env, gamedata_root/PS3_GAME/USRDIR,
  * app_dir/gamedata/..., and standard RPCS3 game locations. Returns empty path if none. */
 std::filesystem::path discover_acv_usrdir(const std::string& gamedata_root,
                                           const std::string& app_dir);
+
+/* Find the local ACVD (BLUS31194/BLES01898/BLJM61014) disc USRDIR containing
+ * param/acvparts.bin and model/ac/parts/. Checks acvd_gamedata_root/acvd_paths.env,
+ * PS3_VFS_ROOT, app_dir/acvd/gamedata/..., and standard RPCS3 game locations. */
+std::filesystem::path discover_acvd_usrdir(const std::string& acvd_gamedata_root,
+                                           const std::string& app_dir);
 
 /* Resolve the loose disc *_m.bnd.dcx and *.tpf.dcx paths for a given AC part slot.
  * Returns true if at least the mesh archive exists on disk. */

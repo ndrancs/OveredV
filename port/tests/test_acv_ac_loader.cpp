@@ -443,6 +443,111 @@ int main(int argc, char** argv) {
         assert(scene.textures.size() >= 10);
     }
 
+    /* ACVD variable-stride TPF test: entry 0 has has_flt=1 (extra 12B float struct) + fmt=0x21;
+     * entry 1 (standard DXT1 fmt=0) must still be decoded cleanly at offset 16 + 32 + 12 = 60. */
+    {
+        const uint8_t dxt1[8] = { 0xE0, 0x07, 0x00, 0x00, 0, 0, 0, 0 }; /* green 0x07E0 */
+        std::vector<uint8_t> tpf(16 + 32 + 12 + 32 + 32 + 16, 0u);
+        std::memcpy(tpf.data(), "TPF\0", 4);
+        put_be32(tpf, 4, 16);
+        put_be32(tpf, 8, 2);
+        tpf[12] = 2; /* PS3 */
+        /* Entry 0 at 16: fmt=0x21 (skipped), has_flt=1 -> +8+4 bytes float header */
+        put_be32(tpf, 16 + 0, 124);
+        put_be32(tpf, 16 + 4, 16);
+        tpf[16 + 8] = 0x21u;
+        put_be16(tpf, 16 + 12, 4);
+        put_be16(tpf, 16 + 14, 4);
+        put_be32(tpf, 16 + 24, 92);
+        put_be32(tpf, 16 + 28, 1); /* has_flt = 1 */
+        put_be32(tpf, 48 + 0, 0x3F2u);
+        put_be32(tpf, 48 + 4, 4u); /* flt_sz = 4 */
+        put_be32(tpf, 48 + 8, 0x3F800000u);
+        /* Entry 1 at 60: fmt=0 (DXT1), has_flt=0 */
+        put_be32(tpf, 60 + 0, 124);
+        put_be32(tpf, 60 + 4, 8);
+        tpf[60 + 8] = 0u;
+        put_be16(tpf, 60 + 12, 4);
+        put_be16(tpf, 60 + 14, 4);
+        put_be32(tpf, 60 + 24, 100);
+        put_be32(tpf, 60 + 28, 0);
+        std::memcpy(tpf.data() + 92, "hd6050", 7);
+        std::memcpy(tpf.data() + 100, "hd6050_c", 9);
+        std::memcpy(tpf.data() + 124, dxt1, 8);
+
+        std::vector<acv::TpfNamedTexture> out;
+        std::string err;
+        assert(acv::parse_tpf_textures(tpf.data(), tpf.size(), 512, &out, &err));
+        assert(out.size() == 1u);
+        assert(out[0].stem_lower == "hd6050_c");
+        assert(out[0].image.width == 4 && out[0].image.height == 4);
+        assert(out[0].image.rgba[1] >= 250); /* green channel */
+        std::printf("  [PASS] test_acvd_variable_stride_tpf\n");
+    }
+
+    /* ACVD DESIGN.DAT (0xA698) loadout parser + showcase defaults + discover_acvd_usrdir */
+    {
+        const auto vd_def = acv::default_showcase_acvd_loadout();
+        assert(vd_def.head_id != 0 && vd_def.core_id != 0 && vd_def.arm_id != 0 && vd_def.leg_id != 0);
+
+        std::vector<uint8_t> vd_des(0xA698u, 0u);
+        const char* nm = "Malicious";
+        for (size_t i = 0; nm[i]; ++i) vd_des[0x0008u + i * 2u + 1u] = static_cast<uint8_t>(nm[i]);
+        auto wr16 = [&](size_t off, uint16_t v) {
+            vd_des[off]     = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            vd_des[off + 1] = static_cast<uint8_t>(v & 0xFFu);
+        };
+        wr16(0x00E0u + 0u,  6050u); /* head */
+        wr16(0x00E0u + 2u,  6010u); /* core */
+        wr16(0x00E0u + 4u,  7110u); /* arm */
+        wr16(0x00E0u + 6u,  6110u); /* leg */
+        wr16(0x00E0u + 12u, 120u);  /* booster */
+        wr16(0x00E0u + 20u, 6710u); /* hand_r */
+        wr16(0x00E0u + 22u, 7820u); /* hand_l */
+        /* Paint slot 0 (head Main) RGBA = (0x40, 0x80, 0x30, 0xFF) @ 0x00E0 + 0x00A0 */
+        vd_des[0x00E0u + 0x00A0u + 0u] = 0x40u;
+        vd_des[0x00E0u + 0x00A0u + 1u] = 0x80u;
+        vd_des[0x00E0u + 0x00A0u + 2u] = 0x30u;
+        vd_des[0x00E0u + 0x00A0u + 3u] = 0xFFu;
+
+        acv::AcEquippedLoadout parsed{};
+        std::string err;
+        assert(acv::parse_acvd_design_ac_loadout(vd_des.data(), vd_des.size(), &parsed, &err));
+        assert(parsed.ac_name == "Malicious");
+        assert(parsed.head_id == 6050u && parsed.core_id == 6010u);
+        assert(parsed.arm_id == 7110u && parsed.leg_id == 6110u);
+        assert(parsed.booster_id == 120u && parsed.hand_r_id == 6710u && parsed.hand_l_id == 7820u);
+        assert(parsed.head_paint.rgba[0] == 0x408030FFu);
+
+        /* Truncated DESIGN.DAT cleanly rejected */
+        assert(!acv::parse_acvd_design_ac_loadout(vd_des.data(), 0x100u, &parsed, &err));
+
+        /* discover_acvd_usrdir reads acvd_paths.env PS3_VFS_ROOT and verifies BLUS31194 SFO */
+        const fs::path vd_tmp = fs::temp_directory_path() / "acvd_usrdir_probe_test";
+        fs::remove_all(vd_tmp);
+        fs::create_directories(vd_tmp / "disc" / "PS3_GAME" / "USRDIR" / "param");
+        fs::create_directories(vd_tmp / "disc" / "PS3_GAME" / "USRDIR" / "model" / "ac" / "parts");
+        fs::create_directories(vd_tmp / "acvd" / "gamedata");
+        {
+            std::ofstream out(vd_tmp / "disc" / "PS3_GAME" / "PARAM.SFO", std::ios::binary);
+            static const char kSfo[] = "PSF\0BLUS31194";
+            out.write(kSfo, sizeof(kSfo) - 1);
+        }
+        {
+            std::ofstream out(vd_tmp / "disc" / "PS3_GAME" / "USRDIR" / "param" / "acvparts.bin", std::ios::binary);
+            out << "parts";
+        }
+        {
+            std::ofstream out(vd_tmp / "acvd" / "gamedata" / "acvd_paths.env");
+            out << "export PS3_VFS_ROOT='" << (vd_tmp / "disc").string() << "'\n";
+        }
+        const fs::path found = acv::discover_acvd_usrdir((vd_tmp / "acvd" / "gamedata").string(), vd_tmp.string());
+        assert(!found.empty());
+        assert(fs::is_regular_file(found / "param" / "acvparts.bin"));
+        fs::remove_all(vd_tmp);
+        std::printf("  [PASS] ACVD DESIGN.DAT parser & discover_acvd_usrdir\n");
+    }
+
     std::printf("ALL AC LOADER TESTS PASSED\n");
     return 0;
 }

@@ -35,7 +35,28 @@ namespace acv {
 
 namespace {
 
-constexpr size_t   kGprogSize          = 0x38510u;
+constexpr size_t   kGprogSize          = 0x38510u; /* ACV BLUS30516 GPROG.DAT */
+constexpr size_t   kAcvdGprogSize      = 0x16B38u; /* ACVD BLUS31194 GPROG.DAT (92984 bytes) */
+
+/* ACVD BLUS31194 v01.02 GPROG.DAT offsets (verified from EBOOT.elf + live save). */
+constexpr size_t   kAcvdTimestampOff     = 0x0000Cu;
+constexpr size_t   kAcvdOnlineMoneyOff   = 0x00014u;
+constexpr size_t   kAcvdOfflineMoneyOff  = 0x00018u;
+constexpr size_t   kAcvdRankBonusPtsOff  = 0x004BCu;
+constexpr uint32_t kAcvdRankBonusMax     = 9999999u; /* maxes Player Rank -> unlocks PartsShopLineup */
+constexpr size_t   kAcvdMissionOff       = 0x004D0u;
+constexpr size_t   kAcvdMissionStride    = 0x0Cu;
+constexpr size_t   kAcvdMissionSlots     = 96u;
+constexpr size_t   kAcvdGarageCountOff   = 0x00950u;
+constexpr size_t   kAcvdGarageEntriesOff = 0x00958u;
+constexpr uint32_t kAcvdGarageMaxArray   = 3000u;
+constexpr size_t   kAcvdSecCountOff      = 0x0C4ECu;
+constexpr size_t   kAcvdEmblemCountOff   = 0x122B0u;
+constexpr size_t   kAcvdEmblemEntriesOff = 0x122B4u;
+constexpr size_t   kAcvdWorkshopC1Off    = 0x142B4u;
+constexpr size_t   kAcvdWorkshopC2Off    = 0x142B8u;
+constexpr size_t   kAcvdWorkshopT1Off    = 0x142BCu;
+constexpr size_t   kAcvdWorkshopT2Off    = 0x1433Cu;
 
 constexpr size_t   kMissionOff         = 0x01710u;
 constexpr size_t   kMissionStride      = 0x28u;
@@ -336,10 +357,16 @@ int shop_to_gprog_category(uint8_t shop_cat)
     }
 }
 
-bool load_shop_lineup(const fs::path& param_dir, std::vector<std::pair<uint8_t, uint16_t>>& out)
+bool load_shop_lineup(const fs::path& param_dir, std::vector<std::pair<uint8_t, uint16_t>>& out,
+                      bool prefer_acvd = false)
 {
     std::vector<uint8_t> data;
-    if (!read_regular_file_nosymlink(param_dir / "offlineshoplineup.bin", data)) return false;
+    const fs::path primary = param_dir / (prefer_acvd ? "partsshoplineup.bin" : "offlineshoplineup.bin");
+    const fs::path fallback = param_dir / (prefer_acvd ? "offlineshoplineup.bin" : "partsshoplineup.bin");
+    if (!read_regular_file_nosymlink(primary, data) &&
+        !read_regular_file_nosymlink(fallback, data)) {
+        return false;
+    }
     std::vector<ParamRow> rows;
     if (!parse_param_rows(data, 8u, rows)) return false;
     std::set<std::pair<uint8_t, uint16_t>> seen;
@@ -448,6 +475,10 @@ fs::path find_gprog_in_profile(const fs::path& profile_dir)
         const auto fst = fs::symlink_status(f, ec);
         return !ec && fs::exists(fst) && !fs::is_symlink(fst) && fs::is_regular_file(fst);
     };
+    const fs::path vd_dir = profile_dir / "BLUS31194GAME20C8";
+    const fs::path vd_file = vd_dir / "GPROG.DAT";
+    if (is_valid_file(vd_dir, vd_file)) return vd_file;
+
     const fs::path std_dir = profile_dir / "BLUS30516GAMEDAT0C8";
     const fs::path std_file = std_dir / "GPROG.DAT";
     if (is_valid_file(std_dir, std_file)) return std_file;
@@ -467,22 +498,96 @@ fs::path find_gprog_in_profile(const fs::path& profile_dir)
     return {};
 }
 
+bool load_acvd_playable_missions(const fs::path& param_dir, std::vector<uint16_t>& out)
+{
+    out.clear();
+    std::vector<uint8_t> data;
+    if (!read_regular_file_nosymlink(param_dir / "missionmenudataparam.bin", data)) return false;
+    std::vector<ParamRow> rows;
+    if (!parse_param_rows(data, 12u, rows)) return false;
+    std::set<uint16_t> ids;
+    for (const auto& r : rows) {
+        const uint8_t* p = data.data() + r.roff;
+        if (r.id >= kMissionEmptyId || r.id == 90u) continue; /* skip prologue tutorial ch0090 */
+        if (rd_be32(p + 8u) == 0xFFFFFFFFu) continue;
+        ids.insert(static_cast<uint16_t>(r.id));
+    }
+    out.assign(ids.begin(), ids.end());
+    return !out.empty();
+}
+
+std::string read_env_var_from_file(const fs::path& env_path, const char* key)
+{
+    std::error_code ec;
+    const auto st = fs::symlink_status(env_path, ec);
+    if (ec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_regular_file(st)) return {};
+    std::ifstream in(env_path);
+    if (!in) return {};
+    const std::string prefix_export = std::string("export ") + key + "=";
+    const std::string prefix_plain  = std::string(key) + "=";
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t pos = 0;
+        if (line.rfind(prefix_export, 0) == 0) pos = prefix_export.size();
+        else if (line.rfind(prefix_plain, 0) == 0) pos = prefix_plain.size();
+        else continue;
+        std::string val = line.substr(pos);
+        if (val.size() >= 2 &&
+            ((val.front() == '\'' && val.back() == '\'') ||
+             (val.front() == '"' && val.back() == '"'))) {
+            val = val.substr(1, val.size() - 2);
+        }
+        if (!val.empty()) return val;
+    }
+    return {};
+}
+
 bool valid_param_dir(const fs::path& p)
 {
     std::error_code ec;
     const auto st = fs::symlink_status(p, ec);
     if (ec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_directory(st)) return false;
-    const auto f = p / "offlineshoplineup.bin";
-    const auto fst = fs::symlink_status(f, ec);
-    return !ec && fs::exists(fst) && !fs::is_symlink(fst) && fs::is_regular_file(fst);
+    for (const char* name : { "partsshoplineup.bin", "offlineshoplineup.bin" }) {
+        const auto f = p / name;
+        const auto fst = fs::symlink_status(f, ec);
+        if (!ec && fs::exists(fst) && !fs::is_symlink(fst) && fs::is_regular_file(fst)) return true;
+    }
+    return false;
 }
 
 } // namespace
 
 std::string verify_gprog_bytes(const std::vector<uint8_t>& buf)
 {
+    if (buf.size() == kAcvdGprogSize) {
+        bool any_nonzero = false;
+        for (uint8_t c : buf) {
+            if (c != 0u) { any_nonzero = true; break; }
+        }
+        if (!any_nonzero) return "Empty Verdict Day GPROG.DAT";
+        if (buf[0x0003u] > 2u) return "Invalid Verdict Day save mode in GPROG.DAT";
+        if (rd_be32(buf.data() + kAcvdOnlineMoneyOff) > kMoneyMax ||
+            rd_be32(buf.data() + kAcvdOfflineMoneyOff) > kMoneyMax) {
+            return "Verdict Day money out of range";
+        }
+        if (rd_be32(buf.data() + kAcvdGarageCountOff) > kAcvdGarageMaxArray ||
+            rd_be32(buf.data() + kAcvdSecCountOff) > kAcvdGarageMaxArray) {
+            return "Verdict Day garage count exceeds buffer";
+        }
+        if (rd_be32(buf.data() + kAcvdEmblemCountOff) > kEmblemMaxEntries) {
+            return "Verdict Day emblem count out of range";
+        }
+        if (rd_be32(buf.data() + kAcvdWorkshopC1Off) > kWorkshopT1Max) {
+            return "Verdict Day workshop theme count out of range";
+        }
+        if (rd_be32(buf.data() + kAcvdWorkshopC2Off) > kWorkshopT2Max) {
+            return "Verdict Day workshop prop count out of range";
+        }
+        return {};
+    }
     if (buf.size() != kGprogSize) {
-        return "Invalid GPROG.DAT size (expected 230672 bytes)";
+        return "Invalid GPROG.DAT size (expected 92984 or 230672 bytes)";
     }
     if (std::memcmp(buf.data() + kWorgOff, "WORG", 4) != 0) {
         return "Invalid WORG header magic in GPROG.DAT";
@@ -525,23 +630,35 @@ std::string verify_gprog_bytes(const std::vector<uint8_t>& buf)
 std::string discover_acv_param_dir(const std::string& gamedata_root)
 {
     std::vector<fs::path> candidates;
-    if (const char* hdd0 = std::getenv("PS3_HDD0_ROOT"); hdd0 && hdd0[0]) {
-        const fs::path hp = u8_path(hdd0);
-        candidates.push_back(hp / "game" / "BLUS30516" / "USRDIR" / "param");
-    }
-    if (const char* vfs = std::getenv("PS3_VFS_ROOT"); vfs && vfs[0]) {
-        const fs::path vp = u8_path(vfs);
+    auto push_vfs = [&](const std::string& vfs_str) {
+        if (vfs_str.empty()) return;
+        const fs::path vp = u8_path(vfs_str);
         candidates.push_back(vp / "PS3_GAME" / "USRDIR" / "param");
         candidates.push_back(vp / "USRDIR" / "param");
         candidates.push_back(vp / "param");
-    }
+    };
     if (!gamedata_root.empty()) {
         const fs::path gp = u8_path(gamedata_root);
+        /* Title-scoped paths.env takes precedence over ambient process env so
+         * cloning an ACVD save in the monorepo Hub never picks up ACV's param/. */
+        push_vfs(read_env_var_from_file(gp / "acvd_paths.env", "PS3_VFS_ROOT"));
+        push_vfs(read_env_var_from_file(gp / "acv_paths.env",  "PS3_VFS_ROOT"));
         candidates.push_back(gp / "PS3_GAME" / "USRDIR" / "param");
+        candidates.push_back(gp / "dev_hdd0" / "game" / "BLUS31194" / "USRDIR" / "param");
+        candidates.push_back(gp / "hdd0" / "game" / "BLUS31194" / "USRDIR" / "param");
+        candidates.push_back(gp / "dev_hdd0" / "game" / "BLUS30516" / "USRDIR" / "param");
         candidates.push_back(gp / "hdd0" / "game" / "BLUS30516" / "USRDIR" / "param");
         if (gp.has_parent_path()) {
             candidates.push_back(gp.parent_path() / "game" / "PS3_GAME" / "USRDIR" / "param");
         }
+    }
+    if (const char* hdd0 = std::getenv("PS3_HDD0_ROOT"); hdd0 && hdd0[0]) {
+        const fs::path hp = u8_path(hdd0);
+        candidates.push_back(hp / "game" / "BLUS31194" / "USRDIR" / "param");
+        candidates.push_back(hp / "game" / "BLUS30516" / "USRDIR" / "param");
+    }
+    if (const char* vfs = std::getenv("PS3_VFS_ROOT"); vfs && vfs[0]) {
+        push_vfs(vfs);
     }
     for (const auto& c : candidates) {
         if (valid_param_dir(c)) return path_u8(c);
@@ -561,6 +678,152 @@ bool apply_pvp_ready_to_gprog(std::vector<uint8_t>& buf,
 
     std::vector<uint8_t> work = buf;
     PvpUnlockSummary sum{};
+
+    if (work.size() == kAcvdGprogSize) {
+        /* 1. Online & Offline Money -> 99,999,999 Au */
+        wr_be32(work.data() + kAcvdOnlineMoneyOff, kPvpMoneyAu);
+        wr_be32(work.data() + kAcvdOfflineMoneyOff, kPvpMoneyAu);
+
+        /* 2. Player Rank bonus points -> maxes Shop Rank for PartsShopLineup.bin */
+        wr_be32(work.data() + kAcvdRankBonusPtsOff, kAcvdRankBonusMax);
+
+        /* 3. Unlock all emblem pieces */
+        const uint32_t ecnt = std::min(rd_be32(work.data() + kAcvdEmblemCountOff), kEmblemMaxEntries);
+        for (uint32_t i = 0; i < ecnt; ++i) {
+            uint8_t& state = work[kAcvdEmblemEntriesOff + static_cast<size_t>(i) * 4u + 2u];
+            if (state == 2u) {
+                state = 1u;
+                sum.emblems_unlocked++;
+            }
+        }
+
+        /* 4. Unlock all workshop themes & props */
+        const uint32_t c1 = std::min(rd_be32(work.data() + kAcvdWorkshopC1Off), kWorkshopT1Max);
+        for (uint32_t i = 0; i < c1; ++i) {
+            uint8_t& state = work[kAcvdWorkshopT1Off + static_cast<size_t>(i) * 4u + 2u];
+            if (state == 2u) {
+                state = 1u;
+                sum.workshop_unlocked++;
+            }
+        }
+        const uint32_t c2 = std::min(rd_be32(work.data() + kAcvdWorkshopC2Off), kWorkshopT2Max);
+        for (uint32_t i = 0; i < c2; ++i) {
+            uint8_t& state = work[kAcvdWorkshopT2Off + static_cast<size_t>(i) * 4u + 2u];
+            if (state == 2u) {
+                state = 1u;
+                sum.workshop_unlocked++;
+            }
+        }
+
+        /* 5. If mounted param/ directory is available, pre-own all PartsShopLineup parts
+         * and mark all playable Story Missions cleared. */
+        if (!param_dir.empty()) {
+            const fs::path pdir = u8_path(param_dir);
+            std::vector<std::pair<uint8_t, uint16_t>> want_parts;
+            if (load_shop_lineup(pdir, want_parts, true)) {
+                sum.used_param_dir = true;
+                std::sort(want_parts.begin(), want_parts.end());
+                want_parts.erase(std::unique(want_parts.begin(), want_parts.end()), want_parts.end());
+
+                struct GarageEntry {
+                    uint8_t  cat = 0;
+                    uint8_t  flags = 0;
+                    uint16_t pid = 0;
+                    uint32_t u4 = 0;
+                    uint64_t uid = 0;
+                };
+                const uint32_t gcnt = rd_be32(work.data() + kAcvdGarageCountOff);
+                std::vector<GarageEntry> existing;
+                existing.reserve(kAcvdGarageMaxArray);
+                std::map<std::pair<uint8_t, uint16_t>, size_t> untuned;
+                for (uint32_t i = 0; i < gcnt; ++i) {
+                    const uint8_t* p = work.data() + kAcvdGarageEntriesOff + static_cast<size_t>(i) * kGarageStride;
+                    GarageEntry ge{ p[0], p[1], rd_be16(p + 2), rd_be32(p + 4), rd_be64(p + 8) };
+                    if (ge.uid == 0u && (ge.u4 >> 16) == 0u) untuned[{ ge.cat, ge.pid }] = existing.size();
+                    existing.push_back(ge);
+                }
+                /* ACVD flags: 0x80=owned, 0x40=untuned -> 0xC0. */
+                for (const auto& kv : want_parts) {
+                    auto it = untuned.find(kv);
+                    if (it != untuned.end()) {
+                        if (!(existing[it->second].flags & 0x80u)) {
+                            existing[it->second].flags |= 0xC0u;
+                            sum.parts_added++;
+                        }
+                    } else if (existing.size() < kAcvdGarageMaxArray) {
+                        untuned[kv] = existing.size();
+                        existing.push_back(GarageEntry{ kv.first, 0xC0u, kv.second, 0u, 0u });
+                        sum.parts_added++;
+                    }
+                }
+                std::sort(existing.begin(), existing.end(), [](const GarageEntry& a, const GarageEntry& b) {
+                    if (a.cat != b.cat) return a.cat < b.cat;
+                    if (a.pid != b.pid) return a.pid < b.pid;
+                    return a.uid < b.uid;
+                });
+                wr_be32(work.data() + kAcvdGarageCountOff, static_cast<uint32_t>(existing.size()));
+                wr_be32(work.data() + kAcvdGarageCountOff + 4u, 0u);
+                for (size_t i = 0; i < existing.size(); ++i) {
+                    uint8_t* p = work.data() + kAcvdGarageEntriesOff + i * kGarageStride;
+                    p[0] = existing[i].cat;
+                    p[1] = existing[i].flags;
+                    wr_be16(p + 2, existing[i].pid);
+                    wr_be32(p + 4, existing[i].u4);
+                    wr_be64(p + 8, existing[i].uid);
+                }
+                const size_t tail_off = kAcvdGarageEntriesOff + existing.size() * kGarageStride;
+                const size_t tail_end = kAcvdGarageEntriesOff + static_cast<size_t>(kAcvdGarageMaxArray) * kGarageStride;
+                if (tail_end > tail_off) std::memset(work.data() + tail_off, 0, tail_end - tail_off);
+                sum.parts_total = static_cast<int>(existing.size());
+            }
+
+            std::vector<uint16_t> want_missions;
+            if (load_acvd_playable_missions(pdir, want_missions)) {
+                std::map<uint16_t, size_t> existing_m;
+                std::vector<size_t> empty_slots;
+                for (size_t i = 0; i < kAcvdMissionSlots; ++i) {
+                    const uint16_t mid = rd_be16(work.data() + kAcvdMissionOff + i * kAcvdMissionStride);
+                    if (mid == 0u || mid == kMissionEmptyId) empty_slots.push_back(i);
+                    else existing_m[mid] = i;
+                }
+                size_t empty_cursor = 0;
+                for (uint16_t mid : want_missions) {
+                    auto it = existing_m.find(mid);
+                    if (it != existing_m.end()) {
+                        uint8_t* p = work.data() + kAcvdMissionOff + it->second * kAcvdMissionStride;
+                        if (!(p[0x04] & 0x01u)) {
+                            if (p[0x02] == kMissionRankUnclear) p[0x02] = kMissionRankCleared;
+                            p[0x04] |= 0x05u;
+                            if (rd_be32(p + 0x08) == 0u) wr_be32(p + 0x08, 100u);
+                            sum.missions_cleared++;
+                        }
+                    } else if (empty_cursor < empty_slots.size()) {
+                        const size_t slot = empty_slots[empty_cursor++];
+                        uint8_t* p = work.data() + kAcvdMissionOff + slot * kAcvdMissionStride;
+                        std::memset(p, 0, kAcvdMissionStride);
+                        wr_be16(p, mid);
+                        p[0x02] = kMissionRankCleared;
+                        p[0x04] = 0x05u;
+                        wr_be32(p + 0x08, 100u);
+                        existing_m[mid] = slot;
+                        sum.missions_cleared++;
+                    }
+                }
+            }
+        }
+
+        work[0x0002u] = 1u;
+        if (work[0x0003u] == 0u) work[0x0003u] = 1u;
+        write_packed_now_timestamp(work.data() + kAcvdTimestampOff);
+
+        if (std::string post_err = verify_gprog_bytes(work); !post_err.empty()) {
+            if (err) *err = "Post-edit verification failed: " + post_err;
+            return false;
+        }
+        buf = std::move(work);
+        if (out_summary) *out_summary = sum;
+        return true;
+    }
 
     /* 1. Money -> 99,999,999 Au */
     wr_be32(work.data() + kMoneyOff, kPvpMoneyAu);
