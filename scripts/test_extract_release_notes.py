@@ -74,6 +74,7 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
         for tag in (
+            "v0.7.0-beta",
             "v0.6.6-beta",
             "v0.6.5-beta",
             "v0.6.4-beta",

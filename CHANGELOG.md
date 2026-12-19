@@ -3,6 +3,24 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.7.0-beta] - 2026-12-20
+
+### Unified Multi-Title Hub: Armored Core V (`BETA`) + Armored Core: Verdict Day (`ALPHA 1` Singleplayer)
+- **Armored Core: Verdict Day (`BLUS31194` v01.02) — Singleplayer Alpha 1 (`port/titles/acvd/`, `scripts/acvd_spu_table.json`):**
+  - **One App, Two Games:** The Overed Hub now supports both **Armored Core V (`BETA`)** and **Armored Core: Verdict Day (`ALPHA`)** from a single `OveredV` binary (`OveredV-x86_64.AppImage` / `OveredV-win64.zip`). Existing ACV installs keep their exact root layout (`overedv_game.so/.dll`, `gamedata/`); ACVD builds and saves cleanly in an isolated `acvd/` subdirectory while sharing `tools/` (portable LLVM, Python, firmware) so nothing is downloaded twice.
+  - **Inline 4-Box Setup & Local Builder (`scripts/overedv_builder.py --title acvd`):** Auto-downloads and cryptographically verifies Sony CDN Update `01.02` for US `BLUS31194`, stages optional `BLUS31194_DLC` & `.rap` files, imports RPCS3 saves, and compiles `acvd/overedvd_game.so/.dll` with `JOBCRT Ver14` SPU hooks, SSE4.1/FMA EdgeGeometry hooks, and the 6-thread native geometry runner (`port/acv_jq_native.c`).
+  - **ACVD Singleplayer Alpha Play Screen & Boot Polish:** Dedicated offline launch flow (`Online & Verdict War [ON HOLD]` while singleplayer matures), automatic offline boot-nag skip (`30000`/`30023`/`30124`), Welcome screen notice patch, and full 7-folder `BLUS31194*` save/autosave support.
+  - *Known Alpha 1 Limitations (targeted for Alpha 2 / M2):* ACVD currently runs at stock 30 FPS / stock 16:9 / stock UI controls, outdoor Workshop shows excessive pink bloom on metallic ACs, and ACVD 3D Hub preview / 60 FPS / Ultrawide / UNAC KB+M / DLC `.rifkey` auto-derivation are next up in M2.
+- **Shared Runtime & Multi-Title Patches (`patches/0127..0130`, `port/overed_title.h`):**
+  - Added SDK 4.50 `cellHttp`/`cellHttpUtil`/`cellMsgDialogOpenErrorCode`/`sys_net_abort_socket` NIDs, multi-TOC PPU lifter stubs, runtime `PS3_NP_COMM_ID`/`PS3_NP_SERVICE_ID`/`PS3_NP_PRESENCE_*` parameterization, disc `cellGameBootCheck` content-permit handling, and GPU-direct dynamic cubemap OffRT synchronization (`MAX_OFF_RTS 256`).
+  - Introduced `overed::TitleDescriptor` & `overed::TitleHooks` dispatch so zero `BLUS30516` virtual addresses can activate during a `BLUS31194` session.
+- **Hub Reliability & Isolation Fixes (`port/acv_menu.cpp`, `port/acv_ac_loadout.cpp`, `port/acv_emblem_tex.cpp`):**
+  - Fixed a `g_menu.mtx` self-deadlock in `acv_launcher_prework()` during zero-restart deferred Hub-to-game launches.
+  - Isolated ACV vs ACVD disc artwork/logo scanning so ACVD disc files never contaminate ACV's Hub card or header.
+- **No ACV game module rebuild required for `v0.6.0`–`v0.6.6` users (`spu_schema=5`, `abi=4` unchanged).**
+
+---
+
 ## [v0.6.6-beta] - 2026-12-19
 
 ### Full-Stack Security, Reliability & Runtime Hardening Pass

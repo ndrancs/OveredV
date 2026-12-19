@@ -2,7 +2,7 @@
 
 # OveredV
 
-**Armored Core V, running natively on PC.**
+**Armored Core V (`BETA`) & Armored Core: Verdict Day (`ALPHA`), running natively on PC.**
 
 [Download Latest](https://github.com/shameless-vibecoder/OveredV/releases/latest) · [overed.link](https://overed.link/) · [OveredLink Server](https://github.com/shameless-vibecoder/OveredLink) · [Changelog](CHANGELOG.md)
 
@@ -11,9 +11,11 @@
 > [!NOTE]
 > Developed and tested primarily on **CachyOS** and **SteamOS (Steam Deck)**. Windows 10/11 builds are CI-compiled and lightly tested — expect rough edges.
 
-OveredV is a clean-room static recompilation of *Armored Core V* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
+OveredV is a clean-room static recompilation of *Armored Core V* and *Armored Core: Verdict Day* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.6.6-beta`** — Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, 60 FPS (offline & online), Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable. Supports **US `BLUS30516` v01.03 only** (`BLES01440` and `BLJM60378` are unsupported).
+**Current release:** **`v0.7.0-beta`**
+- **Armored Core V (`BETA`, US `BLUS30516` v01.03 only):** Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, 60 FPS (offline & online), Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable.
+- **Armored Core: Verdict Day (`ALPHA 1`, US `BLUS31194` v01.02 only):** Offline singleplayer boot, inline Hub setup, Update `01.02` + optional `BLUS31194_DLC` staging, full 7-folder save support, and native 6-thread EdgeGeometry pool. *(Online / Verdict War is on hold while singleplayer PC QoL lands in Alpha 2 / M2.)*
 
 ## Quick Start
 

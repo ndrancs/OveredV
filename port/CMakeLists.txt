@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.6.6
+    VERSION 0.7.0
     LANGUAGES C CXX
-    DESCRIPTION "OveredV - Armored Core V (BLUS30516 01.03) static recompilation"
+    DESCRIPTION "OveredV - Armored Core V (BETA) & Armored Core: Verdict Day (ALPHA) static recompilation"
 )
 
 # ---------------------------------------------------------------------------

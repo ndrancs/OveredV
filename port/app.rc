@@ -1,8 +1,8 @@
 1 ICON "overedv.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,6,6,0
-PRODUCTVERSION 0,6,6,0
+FILEVERSION 0,7,0,0
+PRODUCTVERSION 0,7,0,0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -11,10 +11,10 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "OveredV Contributors"
-      VALUE "FileDescription", "OveredV - Armored Core V Static Recompilation"
-      VALUE "FileVersion", "0.6.6"
+      VALUE "FileDescription", "OveredV - Armored Core V & Verdict Day Static Recompilation"
+      VALUE "FileVersion", "0.7.0"
       VALUE "ProductName", "OveredV"
-      VALUE "ProductVersion", "0.6.6"
+      VALUE "ProductVersion", "0.7.0"
     END
   END
   BLOCK "VarFileInfo"
