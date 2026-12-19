@@ -3,6 +3,25 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.6.3-beta] - 2026-12-19
+
+### Custom Install Folder, Built-in Safe Uninstaller, Maintenance Tools & Single-Instance Guard (Linux + Windows)
+- **Custom Install / Data Directory Picker & Migration (`port/acv_maintenance.h`, `port/acv_config.{h,cpp}`, `port/overedv_setup_gui.cpp`, `port/acv_menu.cpp`, `scripts/build_appimage.sh`):**
+  - Pick any alternate drive or folder (e.g. `D:\Games\OveredV` or a Steam Deck SD card) directly from **Hub Inline Setup (`INSTALL FOLDER...`)** or standalone Setup (`CHANGE FOLDER`), persisted cleanly in a pointer file (`%LOCALAPPDATA%\OveredV\data_dir_override.txt` / `~/.config/OveredV/data_dir_override.txt`) below `OVEREDV_DATA_DIR` and Portable Mode with automatic fallback if unavailable.
+  - Added copy-first **Move / Change Install Folder** inside **Settings → System → Maintenance & Uninstall...** (automatically rewrites `acv_paths.env` paths and preserves the original directory as a backup).
+- **Built-in Safe Uninstaller (In-Hub Modal + `--uninstall` CLI/Win32):**
+  - Uninstall OveredV's build files, tools, caches, logs, and config directly from **Settings → System → Maintenance & Uninstall...** or by running `OveredV.exe --uninstall` / `OveredV-x86_64.AppImage --uninstall [--keep-saves|--remove-saves] [--backup-saves ZIP] [--yes]`.
+  - **Safe by default:** Keeps `gamedata/savedata` and `gamedata/profiles` unless explicitly unchecked, supports fail-closed pre-uninstall `.zip` save backup outside `data_dir`, refuses root/system/home/non-OveredV paths, and never deletes unrelated sibling files.
+- **Maintenance, Storage & Support Tools (`port/acv_maintenance.h`, `port/acv_menu.cpp`, `scripts/overedv_builder.py`):**
+  - **Pre-Flight Disk Space Check:** Estimates required free disk space before downloads/lifting/compiling and surfaces a clear upfront message with a `CHANGE FOLDER` tip if the drive is too full.
+  - **1-Click Clear Shader / Pipeline Cache**, **Reclaim Build Scratch Space** (purges intermediate `.cpp`/`.obj` files while preserving compiled game module, runtime `EBOOT.elf` / firmware images, and saves), and 2-step **Force Clean Rebuild**.
+  - **1-Click Export Support Bundle (`.zip`):** Packages privacy-scrubbed `summary.txt`, `overedv.log`, `overedv.prev.log`, `build.log`, and `acv_launcher.ini` (strictly excluding `rpcn_account.ini`, passwords, tokens, and home paths) for quick GitHub bug reporting.
+- **Single-Instance Guard (Linux + Windows):**
+  - Prevents accidental double-launch conflicts on the same data directory (`CreateMutexW` + focus existing window on Windows; `flock` on Linux), while seamlessly handing off internal restarts, setup transitions, and updater relaunches (`OVEREDV_ALLOW_MULTI_INSTANCE=1` escape hatch).
+- **No game module rebuild required for `v0.6.0`–`v0.6.2` users (`spu_schema=5`, `abi=4` unchanged).**
+
+---
+
 ## [v0.6.2-beta] - 2026-12-19
 
 ### Windows In-Game Hub Setup `[WinError 6]` Fix

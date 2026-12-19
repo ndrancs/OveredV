@@ -7474,16 +7474,16 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
+        "- Custom Install/Data Folder picker & safe Move Data Folder (Linux + Windows)",
+        "- Built-in Safe Uninstaller (Hub Maintenance modal + --uninstall, keeps saves by default)",
+        "- 1-click Clear Shader Cache, Reclaim Build Scratch, Clean Rebuild & Support Bundle .zip",
+        "- Pre-flight disk space check in Setup & single-instance app guard (Linux + Windows)",
         "- Fixed Windows Hub Setup [WinError 6] invalid stdin handle during PPU lift (#11)",
         "- Fixed Linux & Windows game-module staging (acv_ppu_hooks.c) & Win64 clang-cl PPU build",
-        "- Hardened RSX SRV cache cap (6,144), async label/writeback ordering & D3D12 shutdown",
         "- 7-Wave 60 FPS overhaul (RSX/PPU/SPU/Edge AVX2/VPJ/FIFO): stable 60 FPS across scenes",
         "- Dynamic-dt 60 FPS physics unlocked both Offline & Online (competitive locks preserved)",
-        "- 4-cascade scissored shadow atlas fix: crisp near/mid/far & distant mountain shadows",
-        "- Expanded SRV window cache (30,720): fixes 4,096-draw perf cliff & Overed Boost hitches",
-        "- Fixed torn 128B/256B MFC PUT DMA ordering: 0 FIFO resyncs & flat VPVB usage",
-        "- Combat Shadow Atlas Scale & Windows hybrid P-core soft scheduling preference (#10)",
-        "- Fixed damage screen distortion (#9) & 64x64 emblem/decal refresh + Hub layer order",
+        "- 4-cascade scissored shadow atlas fix & expanded 30,720-entry SRV window cache",
+        "- Combat Shadow Atlas Scale, Windows P-core preference (#10) & damage distortion fix (#9)",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {
