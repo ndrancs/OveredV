@@ -1,0 +1,1218 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index 5f70570f..c6dfdcf8 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -94,6 +94,8 @@ extern int      ppu_thread_named(const char* name);   /* runtime/syscalls/sys_pp
+   DEFINE_AUDIO_GUID(ps3r_IID_IMMNotificationClient, 0x7991EEC9,0x7E89,0x4D85,0x83,0x90,0x6C,0x70,0x3C,0xEC,0x60,0xC0);
+   static const PROPERTYKEY ps3r_PKEY_AudioEndpoint_FormFactor =
+       { { 0x1DA5D803,0xD492,0x4EDD,{0x8C,0x23,0xE0,0xC0,0xFF,0xEE,0x7F,0x0E} }, 0 };
++  static const PROPERTYKEY ps3r_PKEY_Device_FriendlyName =
++      { { 0xA45C254E,0xDF1C,0x4EFD,{0x80,0x20,0x67,0xD1,0x46,0xA8,0x50,0xE0} }, 14 };
+ 
+   /* Map to the names used in the code */
+   #define IID_IMMDeviceEnumerator  ps3r_IID_IMMDeviceEnumerator
+@@ -181,17 +183,171 @@ static int           s_mix_thread_live = 0;
+ #endif
+ static mutex_t       s_audio_mutex;
+ 
+-/* Host-side lock-free mute flag (e.g. Mute Audio on Window Unfocus). */
++/* Host-side lock-free mute flag (e.g. Mute Audio on Window Unfocus) and
++ * master volume scalar (milli-units 0..1000, -1 = read AUDIO_MASTER_VOLUME). */
+ #ifdef _WIN32
+ static volatile LONG s_audio_host_mute = 0;
++static volatile LONG s_audio_host_vol_milli = -1;
++static volatile LONG s_audio_dev_dirty = 0;
++static SRWLOCK       s_audio_dev_lock = SRWLOCK_INIT;
+ void cellAudioSetHostMute(int mute) { InterlockedExchange(&s_audio_host_mute, mute ? 1L : 0L); }
+ int  cellAudioGetHostMute(void)     { return InterlockedCompareExchange(&s_audio_host_mute, 0L, 0L) != 0 ? 1 : 0; }
++static int audio_host_vol_milli_get(void)
++{
++    LONG v = InterlockedCompareExchange(&s_audio_host_vol_milli, -1L, -1L);
++    if (v < 0) {
++        int pct = ps3_env_int("AUDIO_MASTER_VOLUME", 100);
++        if (pct < 0) pct = 0;
++        if (pct > 100) pct = 100;
++        LONG init_v = (LONG)(pct * 10);
++        LONG prev = InterlockedCompareExchange(&s_audio_host_vol_milli, init_v, -1L);
++        v = (prev < 0) ? init_v : prev;
++    }
++    return (int)v;
++}
++void cellAudioSetHostVolume(float gain)
++{
++    if (gain < 0.0f) gain = 0.0f;
++    if (gain > 1.0f) gain = 1.0f;
++    InterlockedExchange(&s_audio_host_vol_milli, (LONG)(gain * 1000.0f + 0.5f));
++}
+ #else
+ static volatile int  s_audio_host_mute = 0;
++static volatile int  s_audio_host_vol_milli = -1;
++static volatile int  s_audio_dev_dirty = 0;
++static pthread_mutex_t s_audio_dev_lock = PTHREAD_MUTEX_INITIALIZER;
+ void cellAudioSetHostMute(int mute) { __atomic_store_n(&s_audio_host_mute, mute ? 1 : 0, __ATOMIC_RELEASE); }
+ int  cellAudioGetHostMute(void)     { return __atomic_load_n(&s_audio_host_mute, __ATOMIC_ACQUIRE) != 0 ? 1 : 0; }
++static int audio_host_vol_milli_get(void)
++{
++    int v = __atomic_load_n(&s_audio_host_vol_milli, __ATOMIC_ACQUIRE);
++    if (v < 0) {
++        int pct = ps3_env_int("AUDIO_MASTER_VOLUME", 100);
++        if (pct < 0) pct = 0;
++        if (pct > 100) pct = 100;
++        int init_v = pct * 10;
++        int expected = -1;
++        if (__atomic_compare_exchange_n(&s_audio_host_vol_milli, &expected, init_v, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++            v = init_v;
++        else
++            v = expected;
++    }
++    return v;
++}
++void cellAudioSetHostVolume(float gain)
++{
++    if (gain < 0.0f) gain = 0.0f;
++    if (gain > 1.0f) gain = 1.0f;
++    __atomic_store_n(&s_audio_host_vol_milli, (int)(gain * 1000.0f + 0.5f), __ATOMIC_RELEASE);
++}
+ #endif
+ 
++float cellAudioGetHostVolume(void)
++{
++    return (float)audio_host_vol_milli_get() / 1000.0f;
++}
++
++static char s_audio_dev_want[128] = "";
++static int  s_audio_dev_explicit = 0;
++
++static int audio_ascii_ieq(const char* a, const char* b)
++{
++    if (!a || !b) return 0;
++    while (*a && *b) {
++        unsigned char ca = (unsigned char)*a++;
++        unsigned char cb = (unsigned char)*b++;
++        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
++        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
++        if (ca != cb) return 0;
++    }
++    return *a == '\0' && *b == '\0';
++}
++
++#if AUDIO_BACKEND_WASAPI
++static int audio_ascii_icontains(const char* hay, const char* needle)
++{
++    if (!hay || !needle || !needle[0]) return 0;
++    const size_t nlen = strlen(needle);
++    for (const char* p = hay; *p; p++) {
++        size_t i = 0;
++        while (i < nlen && p[i]) {
++            unsigned char ca = (unsigned char)p[i];
++            unsigned char cb = (unsigned char)needle[i];
++            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
++            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
++            if (ca != cb) break;
++            i++;
++        }
++        if (i == nlen) return 1;
++    }
++    return 0;
++}
++#endif
++
++static void audio_dev_lock_acq(void)
++{
++#ifdef _WIN32
++    AcquireSRWLockExclusive(&s_audio_dev_lock);
++#else
++    pthread_mutex_lock(&s_audio_dev_lock);
++#endif
++}
++
++static void audio_dev_lock_rel(void)
++{
++#ifdef _WIN32
++    ReleaseSRWLockExclusive(&s_audio_dev_lock);
++#else
++    pthread_mutex_unlock(&s_audio_dev_lock);
++#endif
++}
++
++static void audio_get_desired_device(char* out, size_t cap)
++{
++    if (!out || cap == 0) return;
++    out[0] = '\0';
++    audio_dev_lock_acq();
++    if (!s_audio_dev_explicit) {
++        const char* env_dev = getenv("AUDIO_DEVICE");
++        if (env_dev && env_dev[0] && !audio_ascii_ieq(env_dev, "auto") &&
++            !audio_ascii_ieq(env_dev, "default")) {
++            snprintf(out, cap, "%s", env_dev);
++        }
++    } else if (s_audio_dev_want[0]) {
++        snprintf(out, cap, "%s", s_audio_dev_want);
++    }
++    audio_dev_lock_rel();
++}
++
++void cellAudioSetOutputDevice(const char* name)
++{
++    char clean[128];
++    clean[0] = '\0';
++    if (name && name[0] && !audio_ascii_ieq(name, "auto") && !audio_ascii_ieq(name, "default")) {
++        snprintf(clean, sizeof(clean), "%s", name);
++    }
++    audio_dev_lock_acq();
++    const int changed = (!s_audio_dev_explicit || strcmp(s_audio_dev_want, clean) != 0);
++    snprintf(s_audio_dev_want, sizeof(s_audio_dev_want), "%s", clean);
++    s_audio_dev_explicit = 1;
++    audio_dev_lock_rel();
++    if (changed) {
++#ifdef _WIN32
++        InterlockedExchange(&s_audio_dev_dirty, 1L);
++#else
++        __atomic_store_n(&s_audio_dev_dirty, 1, __ATOMIC_RELEASE);
++#endif
++    }
++}
++
++int cellAudioGetOutputDevice(char* out, int cap)
++{
++    if (!out || cap <= 0) return 0;
++    audio_get_desired_device(out, (size_t)cap);
++    return (int)strlen(out);
++}
++
+ /* AUDIO_WAKE=1 (diagnostic): how soon the title writes each block we publish.
+  * The mixer stamps each slot it publishes and the time; a watcher thread looks
+  * at the slots still pending every 0.25 ms and notes when each one's samples
+@@ -254,7 +410,16 @@ static int audio_backend_init(void)
+                               : frames > 8192 ? 8192 : frames); }
+     want.callback = NULL; /* We'll use SDL_QueueAudio */
+ 
+-    s_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
++    char want_dev[128];
++    audio_get_desired_device(want_dev, sizeof(want_dev));
++    s_sdl_audio_dev = want_dev[0] ? SDL_OpenAudioDevice(want_dev, 0, &want, &have, 0) : 0;
++    if (s_sdl_audio_dev == 0) {
++        if (want_dev[0]) {
++            fprintf(stderr, "[cellAudio] requested SDL audio device unavailable (%s); falling back to default\n",
++                    SDL_GetError());
++        }
++        s_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
++    }
+     if (s_sdl_audio_dev == 0) {
+         printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+         return -1;
+@@ -286,7 +451,8 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+      * backend does, so the audio clock and the game's pacing are unchanged. */
+     static int mute = -1;
+     PS3_KNOB(mute, getenv("AUDIO_MUTE") && getenv("AUDIO_MUTE")[0] != '0' ? 1 : 0);
+-    if (mute || cellAudioGetHostMute()) {
++    const int vol_milli = audio_host_vol_milli_get();
++    if (mute || cellAudioGetHostMute() || vol_milli <= 0) {
+         static const float silence[256 * 2];
+         for (u32 left = num_samples; left; ) {
+             const u32 n = left < 256 ? left : 256;
+@@ -295,7 +461,19 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+         }
+         return;
+     }
+-    SDL_QueueAudio(s_sdl_audio_dev, stereo_samples, num_samples * 2 * sizeof(float));
++    if (vol_milli >= 1000) {
++        SDL_QueueAudio(s_sdl_audio_dev, stereo_samples, num_samples * 2 * sizeof(float));
++        return;
++    }
++    const float gain = (float)vol_milli / 1000.0f;
++    float scaled[256 * 2];
++    u32 off = 0;
++    while (off < num_samples) {
++        const u32 n = (num_samples - off) < 256 ? (num_samples - off) : 256;
++        for (u32 i = 0; i < n * 2; i++) scaled[i] = stereo_samples[off * 2 + i] * gain;
++        SDL_QueueAudio(s_sdl_audio_dev, scaled, n * 2 * sizeof(float));
++        off += n;
++    }
+ }
+ 
+ /* SDL queues without bound: keep up to two of the device's takes and two
+@@ -341,8 +519,39 @@ static u32 audio_backend_queued_samples(void)
+ }
+ 
+ /* SDL's device opened with no name is the system's default, and SDL or the
+- * sound server moves it to a new default. */
+-static void audio_backend_follow(void) {}
++ * sound server moves it to a new default. When the user picks a different
++ * output device live via cellAudioSetOutputDevice, reopen here on the mixer
++ * thread so there is zero cross-thread contention on s_sdl_audio_dev. */
++static void audio_backend_follow(void)
++{
++#ifdef _WIN32
++    if (!InterlockedExchange(&s_audio_dev_dirty, 0L)) return;
++#else
++    if (!__atomic_exchange_n(&s_audio_dev_dirty, 0, __ATOMIC_ACQ_REL)) return;
++#endif
++    audio_backend_shutdown();
++    if (audio_backend_init() == 0) {
++        fprintf(stderr, "[cellAudio] switched SDL output device live\n");
++    }
++}
++
++int cellAudioEnumOutputDevices(char names[][128], int max_count)
++{
++    if (!names || max_count <= 0) return 0;
++    if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
++        if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) return 0;
++    }
++    const int total = SDL_GetNumAudioDevices(0);
++    if (total <= 0) return 0;
++    int out = 0;
++    for (int i = 0; i < total && out < max_count; i++) {
++        const char* nm = SDL_GetAudioDeviceName(i, 0);
++        if (!nm || !nm[0]) continue;
++        snprintf(names[out], 128, "%s", nm);
++        out++;
++    }
++    return out;
++}
+ 
+ #endif /* AUDIO_BACKEND_SDL2 */
+ 
+@@ -475,16 +684,110 @@ static void wasapi_close(void)
+     }
+ }
+ 
+-/* Opens the stream on the default output device. On failure, *step names
+- * the call that failed. */
++static int wasapi_device_friendly_name(IMMDevice* device, char* out, int cap)
++{
++    if (!device || !out || cap <= 0) return 0;
++    out[0] = '\0';
++    IPropertyStore* props = NULL;
++    if (FAILED(device->lpVtbl->OpenPropertyStore(device, STGM_READ, &props)) || !props)
++        return 0;
++    PROPVARIANT v;
++    PropVariantInit(&v);
++    int len = 0;
++    if (SUCCEEDED(props->lpVtbl->GetValue(props, &ps3r_PKEY_Device_FriendlyName, &v)) &&
++        v.vt == VT_LPWSTR && v.pwszVal && v.pwszVal[0]) {
++        int n = WideCharToMultiByte(CP_UTF8, 0, v.pwszVal, -1, out, cap, NULL, NULL);
++        if (n > 1) len = n - 1;
++        else out[0] = '\0';
++    }
++    PropVariantClear(&v);
++    props->lpVtbl->Release(props);
++    return len;
++}
++
++static IMMDevice* wasapi_find_named_device(IMMDeviceEnumerator* enumerator, const char* want)
++{
++    if (!enumerator || !want || !want[0]) return NULL;
++    IMMDeviceCollection* col = NULL;
++    if (FAILED(enumerator->lpVtbl->EnumAudioEndpoints(enumerator, eRender, DEVICE_STATE_ACTIVE, &col)) || !col)
++        return NULL;
++    UINT count = 0;
++    col->lpVtbl->GetCount(col, &count);
++    IMMDevice* exact = NULL;
++    IMMDevice* partial = NULL;
++    for (UINT i = 0; i < count; i++) {
++        IMMDevice* d = NULL;
++        if (FAILED(col->lpVtbl->Item(col, i, &d)) || !d) continue;
++        char nm[128];
++        if (wasapi_device_friendly_name(d, nm, (int)sizeof(nm)) > 0) {
++            if (!exact && audio_ascii_ieq(nm, want)) {
++                exact = d;
++                continue;
++            }
++            if (!partial && audio_ascii_icontains(nm, want)) {
++                partial = d;
++                continue;
++            }
++        }
++        d->lpVtbl->Release(d);
++    }
++    col->lpVtbl->Release(col);
++    if (exact) {
++        if (partial) partial->lpVtbl->Release(partial);
++        return exact;
++    }
++    return partial;
++}
++
++int cellAudioEnumOutputDevices(char names[][128], int max_count)
++{
++    if (!names || max_count <= 0) return 0;
++    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    const int need_uninit = SUCCEEDED(co_hr);
++    IMMDeviceEnumerator* en = NULL;
++    HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
++                                  &IID_IMMDeviceEnumerator, (void**)&en);
++    int out = 0;
++    if (SUCCEEDED(hr) && en) {
++        IMMDeviceCollection* col = NULL;
++        if (SUCCEEDED(en->lpVtbl->EnumAudioEndpoints(en, eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
++            UINT count = 0;
++            col->lpVtbl->GetCount(col, &count);
++            for (UINT i = 0; i < count && out < max_count; i++) {
++                IMMDevice* d = NULL;
++                if (SUCCEEDED(col->lpVtbl->Item(col, i, &d)) && d) {
++                    if (wasapi_device_friendly_name(d, names[out], 128) > 0) out++;
++                    d->lpVtbl->Release(d);
++                }
++            }
++            col->lpVtbl->Release(col);
++        }
++        en->lpVtbl->Release(en);
++    }
++    if (need_uninit) CoUninitialize();
++    return out;
++}
++
++/* Opens the stream on the requested or default output device. On failure, *step
++ * names the call that failed. */
+ static HRESULT wasapi_open(const char** step)
+ {
+     IMMDevice* device = NULL;
+-    HRESULT hr = s_wasapi_enum->lpVtbl->GetDefaultAudioEndpoint(s_wasapi_enum, eRender,
+-                                                                 eConsole, &device);
+-    if (FAILED(hr)) {   /* E_NOTFOUND: no output device at all */
+-        *step = "getting the default device";
+-        return hr;
++    char want_dev[128];
++    audio_get_desired_device(want_dev, sizeof(want_dev));
++    int used_selected = 0;
++    if (want_dev[0]) {
++        device = wasapi_find_named_device(s_wasapi_enum, want_dev);
++        if (device) used_selected = 1;
++    }
++    HRESULT hr = S_OK;
++    if (!device) {
++        hr = s_wasapi_enum->lpVtbl->GetDefaultAudioEndpoint(s_wasapi_enum, eRender,
++                                                            eConsole, &device);
++        if (FAILED(hr)) {   /* E_NOTFOUND: no output device at all */
++            *step = "getting the default device";
++            return hr;
++        }
+     }
+     wasapi_device_id(device, s_wasapi_id);
+     const char* kind = wasapi_device_kind(device);
+@@ -556,7 +859,7 @@ static HRESULT wasapi_open(const char** step)
+     }
+ 
+     s_wasapi_client->lpVtbl->Start(s_wasapi_client);
+-    printf("[cellAudio] output: the default device, %s\n", kind);
++    printf("[cellAudio] output: %s, %s\n", used_selected ? "selected device" : "the default device", kind);
+     return S_OK;
+ }
+ 
+@@ -617,18 +920,27 @@ static void audio_backend_shutdown(void)
+ static void audio_backend_follow(void)
+ {
+     if (!s_wasapi_enum) return;
++    if (InterlockedExchange(&s_audio_dev_dirty, 0)) {
++        printf("[cellAudio] switching output device\n");
++        wasapi_close();
++        s_wasapi_retry = 1;
++    }
+     if (InterlockedExchange(&s_wasapi_changed, 0)) {
+-        WCHAR now[128] = {0};
+-        IMMDevice* device = NULL;
+-        if (SUCCEEDED(s_wasapi_enum->lpVtbl->GetDefaultAudioEndpoint(s_wasapi_enum, eRender, eConsole, &device))) {
+-            wasapi_device_id(device, now);
+-            device->lpVtbl->Release(device);
+-        }
+-        /* (Windows also says so when the default stays the same.) */
+-        if (!s_wasapi_client || wcscmp(now, s_wasapi_id) != 0) {
+-            printf("[cellAudio] the default output device changed; moving there\n");
+-            wasapi_close();
+-            s_wasapi_retry = 1;
++        char want_dev[128];
++        audio_get_desired_device(want_dev, sizeof(want_dev));
++        if (!want_dev[0]) {
++            WCHAR now[128] = {0};
++            IMMDevice* device = NULL;
++            if (SUCCEEDED(s_wasapi_enum->lpVtbl->GetDefaultAudioEndpoint(s_wasapi_enum, eRender, eConsole, &device))) {
++                wasapi_device_id(device, now);
++                device->lpVtbl->Release(device);
++            }
++            /* (Windows also says so when the default stays the same.) */
++            if (!s_wasapi_client || wcscmp(now, s_wasapi_id) != 0) {
++                printf("[cellAudio] the default output device changed; moving there\n");
++                wasapi_close();
++                s_wasapi_retry = 1;
++            }
+         }
+     }
+     if (!s_wasapi_retry || --s_wasapi_retry) return;
+@@ -670,8 +982,16 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+          * (PS3_NO_AUDIO, by contrast, takes the title's no-audio path). */
+         static int mute = -1;
+         PS3_KNOB(mute, getenv("AUDIO_MUTE") && getenv("AUDIO_MUTE")[0] != '0' ? 1 : 0);
+-        if (mute || cellAudioGetHostMute()) memset(buf, 0, num_samples * 2 * sizeof(float));
+-        else      memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
++        const int vol_milli = audio_host_vol_milli_get();
++        if (mute || cellAudioGetHostMute() || vol_milli <= 0) {
++            memset(buf, 0, num_samples * 2 * sizeof(float));
++        } else if (vol_milli >= 1000) {
++            memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
++        } else {
++            const float gain = (float)vol_milli / 1000.0f;
++            float* dst = (float*)buf;
++            for (u32 i = 0; i < num_samples * 2; i++) dst[i] = stereo_samples[i] * gain;
++        }
+         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);
+     } else if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+         wasapi_lost(hr);
+diff --git a/libs/audio/cellAudio.h b/libs/audio/cellAudio.h
+index 2d6a2e02..42d3d07d 100644
+--- a/libs/audio/cellAudio.h
++++ b/libs/audio/cellAudio.h
+@@ -123,8 +123,21 @@ s32 cellAudioUnsetPersonalDevice(s32 iPersonalStream);
+ 
+ /* Host-side lock-free mute (e.g., mute-audio-on-unfocus). Feeds silence at the
+  * normal audio pacing rate without disturbing the mixer clock or AUDIO_MUTE. */
+-void cellAudioSetHostMute(int mute);
+-int  cellAudioGetHostMute(void);
++void  cellAudioSetHostMute(int mute);
++int   cellAudioGetHostMute(void);
++
++/* Host-side lock-free master output volume (0.0..1.0, default 1.0 or
++ * AUDIO_MASTER_VOLUME percent). Applied cleanly in the output submit path
++ * without touching guest port levels or mixer pacing. */
++void  cellAudioSetHostVolume(float gain);
++float cellAudioGetHostVolume(void);
++
++/* Host audio output device enumeration & live switching (SDL2 on Linux,
++ * WASAPI on Windows). Empty string or "auto" selects the system default and
++ * follows default-device changes. Safe to call before or during playback. */
++int   cellAudioEnumOutputDevices(char names[][128], int max_count);
++void  cellAudioSetOutputDevice(const char* name);
++int   cellAudioGetOutputDevice(char* out, int cap);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index be009122..ba7536bf 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1062,6 +1062,7 @@ static int display_first(void)
+ #define WM_RSX_BORDERLESS  (WM_APP + 0x52)
+ #define WM_RSX_WINDOW_MODE (WM_APP + 0x53)   /* wParam the mode, or -1: apply the current one again */
+ #define WM_RSX_DISPLAY     (WM_APP + 0x54)   /* wParam the display */
++#define WM_RSX_WINDOW_SIZE (WM_APP + 0x55)   /* wParam width, lParam height (windowed mode only) */
+ static int   s_borderless;
+ static RECT  s_windowed_rect;
+ static LONG  s_windowed_style;
+@@ -1240,6 +1241,43 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         s_display_pending = 1;
+         window_mode_apply(hwnd, 0);
+         return 0;
++    case WM_RSX_WINDOW_SIZE: {
++        if (s_window_mode == 0 && !s_borderless) {
++            int cw = (int)wp, ch = (int)lp;
++            if (cw >= 640 && ch >= 360 && cw <= 7680 && ch <= 4320) {
++                if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
++                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++                MONITORINFO mi = {sizeof mi};
++                const int have_area = GetMonitorInfoA(mon, &mi);
++                DWORD style = (DWORD)GetWindowLongA(hwnd, GWL_STYLE);
++                RECT wr = {0, 0, cw, ch};
++                AdjustWindowRect(&wr, style, FALSE);
++                if (have_area) {
++                    const int aw = mi.rcWork.right - mi.rcWork.left;
++                    const int ah = mi.rcWork.bottom - mi.rcWork.top;
++                    const int fw = (wr.right - wr.left) - cw;
++                    const int fh = (wr.bottom - wr.top) - ch;
++                    if (cw + fw > aw || ch + fh > ah) {
++                        const int sw = aw - fw, sh = ah - fh;
++                        if (sw > 0 && sh > 0) {
++                            if ((long long)sw * ch < (long long)sh * cw) { ch = MulDiv(ch, sw, cw); cw = sw; }
++                            else { cw = MulDiv(cw, sh, ch); ch = sh; }
++                        }
++                        wr.left = 0; wr.top = 0; wr.right = cw; wr.bottom = ch;
++                        AdjustWindowRect(&wr, style, FALSE);
++                    }
++                    const int x = mi.rcWork.left + (aw - (wr.right - wr.left)) / 2;
++                    const int y = mi.rcWork.top  + (ah - (wr.bottom - wr.top)) / 2;
++                    SetWindowPos(hwnd, NULL, x, y, wr.right - wr.left, wr.bottom - wr.top,
++                                 SWP_NOZORDER | SWP_NOACTIVATE);
++                } else {
++                    SetWindowPos(hwnd, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
++                                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
++                }
++            }
++        }
++        return 0;
++    }
+     case WM_DISPLAYCHANGE:   /* HDR switched, or the SDR white level moved meanwhile (hdr_display_check) */
+         display_snapshot();  /* and a display may have come or gone */
+         InterlockedExchange(&s_hdr_requery, 1);
+@@ -1446,8 +1484,17 @@ static HWND create_window(u32 width, u32 height, const char* title)
+     wc.lpszClassName = "ps3recomp_d3d12";
+     RegisterClassExA(&wc);
+ 
+-    if (rsx_aspect() > 0.0f) width = (u32)((float)height * rsx_aspect() + 0.5f);   /* the shape the frame is shown at */
+-    int cw = MulDiv((int)width, dpi, 96), ch = MulDiv((int)height, dpi, 96);
++    const int env_ww = ps3_env_int("RSX_WINDOW_W", 0);
++    const int env_wh = ps3_env_int("RSX_WINDOW_H", 0);
++    int cw, ch;
++    if (env_ww >= 640 && env_wh >= 360 && env_ww <= 7680 && env_wh <= 4320) {
++        cw = env_ww;
++        ch = env_wh;
++    } else {
++        if (rsx_aspect() > 0.0f) width = (u32)((float)height * rsx_aspect() + 0.5f);   /* the shape the frame is shown at */
++        cw = MulDiv((int)width, dpi, 96);
++        ch = MulDiv((int)height, dpi, 96);
++    }
+     /* Centred in its display's work area (the primary's, or RSX_DISPLAY's),
+      * and made smaller (same shape) if it would not fit there. */
+     MONITORINFO mi = {sizeof mi};
+@@ -1545,7 +1592,7 @@ static HWND open_window(u32 width, u32 height, const char* title)
+  * the close at shutdown. */
+ static SDL_Window* s_sdl_window;
+ static Uint32      s_sdl_mail;            /* the event type win_post sends (SDL_RegisterEvents) */
+-enum { WIN_MAIL_TITLE, WIN_MAIL_BORDERLESS, WIN_MAIL_CLOSE, WIN_MAIL_WINDOW_MODE, WIN_MAIL_DISPLAY, WIN_MAIL_PAD_SYNC };
++enum { WIN_MAIL_TITLE, WIN_MAIL_BORDERLESS, WIN_MAIL_CLOSE, WIN_MAIL_WINDOW_MODE, WIN_MAIL_DISPLAY, WIN_MAIL_PAD_SYNC, WIN_MAIL_WINDOW_SIZE };
+ static SRWLOCK     s_win_title_lock;
+ static char        s_win_title[320];
+ static volatile LONG s_refresh_hz;        /* the window's display, 0 until known */
+@@ -1928,8 +1975,17 @@ static void win_key(const SDL_KeyboardEvent* k)
+  * after it shows: the SIZE_CHANGED that follows resizes the swap chain. */
+ static SDL_Window* create_window(u32 width, u32 height, const char* title)
+ {
+-    if (rsx_aspect() > 0.0f) width = (u32)((float)height * rsx_aspect() + 0.5f);   /* the shape the frame is shown at */
+-    int cw = (int)width, ch = (int)height;
++    const int env_ww = ps3_env_int("RSX_WINDOW_W", 0);
++    const int env_wh = ps3_env_int("RSX_WINDOW_H", 0);
++    int cw, ch;
++    if (env_ww >= 640 && env_wh >= 360 && env_ww <= 7680 && env_wh <= 4320) {
++        cw = env_ww;
++        ch = env_wh;
++    } else {
++        if (rsx_aspect() > 0.0f) width = (u32)((float)height * rsx_aspect() + 0.5f);   /* the shape the frame is shown at */
++        cw = (int)width;
++        ch = (int)height;
++    }
+     SDL_Rect area;
+     int disp = display_first();
+     if (disp < 0) disp = 0;
+@@ -2027,6 +2083,32 @@ static DWORD WINAPI window_thread(LPVOID p)
+                 move_to_display(w, (int)(intptr_t)e.user.data1);
+                 win_size_note();
+             }
++            if (e.user.code == WIN_MAIL_WINDOW_SIZE) {
++                if (s_mode_target == 0 && !s_borderless) {
++                    const u32 packed = (u32)(uintptr_t)e.user.data1;
++                    int cw = (int)(packed >> 16), ch = (int)(packed & 0xFFFFu);
++                    if (cw >= 640 && ch >= 360 && cw <= 7680 && ch <= 4320) {
++                        if (SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(w);
++                        int disp = SDL_GetWindowDisplayIndex(w);
++                        if (disp < 0) disp = 0;
++                        SDL_Rect area;
++                        if (SDL_GetDisplayUsableBounds(disp, &area) == 0 && area.w > 0 && area.h > 0 &&
++                            (cw > area.w || ch > area.h)) {
++                            if ((long long)area.w * ch < (long long)area.h * cw) {
++                                ch = (int)((long long)ch * area.w / cw);
++                                cw = area.w;
++                            } else {
++                                cw = (int)((long long)cw * area.h / ch);
++                                ch = area.h;
++                            }
++                        }
++                        SDL_SetWindowSize(w, cw, ch);
++                        SDL_SetWindowPosition(w, SDL_WINDOWPOS_CENTERED_DISPLAY(disp),
++                                              SDL_WINDOWPOS_CENTERED_DISPLAY(disp));
++                        win_size_note();
++                    }
++                }
++            }
+             if (e.user.code == WIN_MAIL_TITLE) {
+                 char t[sizeof s_win_title];
+                 AcquireSRWLockExclusive(&s_win_title_lock);
+@@ -3449,6 +3531,53 @@ static int depth_buffer_make(void)
+     return 0;
+ }
+ 
++#ifdef _WIN32
++#define RSX_GPU_MAX 16
++static char s_dxgi_gpu_names[RSX_GPU_MAX][128];
++static int  s_dxgi_gpu_count = 0;
++static char s_dxgi_gpu_active[128] = "";
++
++static int dxgi_ascii_ieq(const char* a, const char* b)
++{
++    if (!a || !b) return 0;
++    while (*a && *b) {
++        unsigned char ca = (unsigned char)*a++;
++        unsigned char cb = (unsigned char)*b++;
++        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
++        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
++        if (ca != cb) return 0;
++    }
++    return *a == '\0' && *b == '\0';
++}
++
++static int dxgi_ascii_icontains(const char* hay, const char* needle)
++{
++    if (!hay || !needle || !needle[0]) return 0;
++    const size_t nlen = strlen(needle);
++    for (const char* p = hay; *p; p++) {
++        size_t i = 0;
++        while (i < nlen && p[i]) {
++            unsigned char ca = (unsigned char)p[i];
++            unsigned char cb = (unsigned char)needle[i];
++            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
++            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
++            if (ca != cb) break;
++            i++;
++        }
++        if (i == nlen) return 1;
++    }
++    return 0;
++}
++
++static void dxgi_desc_to_utf8(const WCHAR* ws, char* out, int cap)
++{
++    if (!out || cap <= 0) return;
++    out[0] = '\0';
++    if (!ws || !ws[0]) return;
++    if (WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, cap, NULL, NULL) <= 0) out[0] = '\0';
++}
++#endif
++
+ static int init_d3d12(u32 width, u32 height)
+ {
+     HRESULT hr;
+@@ -3511,8 +3640,8 @@ static int init_d3d12(u32 width, u32 height)
+ 
+     /* Create D3D12 device. On a dual-GPU laptop a NULL adapter usually lands on
+      * the integrated GPU; explicitly pick the high-performance (discrete)
+-     * adapter via IDXGIFactory6. Set CELLMARK_IGPU to force the low-power one
+-     * (for A/B testing a suspected iGPU-driver stall). */
++     * adapter via IDXGIFactory6. RSX_GPU_ADAPTER=<index|substring> overrides
++     * adapter selection; CELLMARK_IGPU forces low-power. */
+     {
+         IDXGIFactory6* factory6 = NULL;
+         if (SUCCEEDED(factory->lpVtbl->QueryInterface(
+@@ -3520,24 +3649,73 @@ static int init_d3d12(u32 width, u32 height)
+             DXGI_GPU_PREFERENCE pref = getenv("CELLMARK_IGPU")
+                 ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
+                 : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
++#ifdef _WIN32
++            const char* want_gpu = getenv("RSX_GPU_ADAPTER");
++            if (want_gpu && (!want_gpu[0] || dxgi_ascii_ieq(want_gpu, "auto"))) want_gpu = NULL;
++            int want_idx = -1;
++            if (want_gpu) {
++                int all_digits = 1;
++                for (const char* p = want_gpu; *p; p++) {
++                    if (*p < '0' || *p > '9') { all_digits = 0; break; }
++                }
++                if (all_digits) want_idx = atoi(want_gpu);
++            }
++            s_dxgi_gpu_count = 0;
++            s_dxgi_gpu_active[0] = '\0';
++            /* First pass: snapshot all hardware adapters & try explicit RSX_GPU_ADAPTER match. */
+             IDXGIAdapter1* adapter = NULL;
+             for (UINT ai = 0; factory6->lpVtbl->EnumAdapterByGpuPreference(
+                      factory6, ai, pref, &IID_IDXGIAdapter1, (void**)&adapter)
+                      != DXGI_ERROR_NOT_FOUND; ai++) {
+                 DXGI_ADAPTER_DESC1 ad;
+                 adapter->lpVtbl->GetDesc1(adapter, &ad);
+-                if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+-                    SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
+-                        D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
+-                        (void**)&s_d3d.device))) {
+-                    printf("[D3D12] adapter: %ls (VRAM %llu MB)\n", ad.Description,
+-                           (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+-                    adapter->lpVtbl->Release(adapter);
+-                    break;
++                if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
++                    char nm[128];
++                    dxgi_desc_to_utf8(ad.Description, nm, (int)sizeof(nm));
++                    const int slot = s_dxgi_gpu_count;
++                    if (s_dxgi_gpu_count < RSX_GPU_MAX && nm[0]) {
++                        snprintf(s_dxgi_gpu_names[s_dxgi_gpu_count], 128, "%s", nm);
++                        s_dxgi_gpu_count++;
++                    }
++                    if (!s_d3d.device && want_gpu) {
++                        const int matched = (want_idx >= 0) ? (slot == want_idx)
++                                                            : (dxgi_ascii_ieq(nm, want_gpu) || dxgi_ascii_icontains(nm, want_gpu));
++                        if (matched && SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
++                                D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
++                                (void**)&s_d3d.device))) {
++                            snprintf(s_dxgi_gpu_active, sizeof(s_dxgi_gpu_active), "%s", nm);
++                            printf("[D3D12] adapter (RSX_GPU_ADAPTER): %ls (VRAM %llu MB)\n", ad.Description,
++                                   (unsigned long long)(ad.DedicatedVideoMemory >> 20));
++                        }
++                    }
+                 }
+                 adapter->lpVtbl->Release(adapter);
+                 adapter = NULL;
+             }
++#endif
++            if (!s_d3d.device) {
++                IDXGIAdapter1* adapter = NULL;
++                for (UINT ai = 0; factory6->lpVtbl->EnumAdapterByGpuPreference(
++                         factory6, ai, pref, &IID_IDXGIAdapter1, (void**)&adapter)
++                         != DXGI_ERROR_NOT_FOUND; ai++) {
++                    DXGI_ADAPTER_DESC1 ad;
++                    adapter->lpVtbl->GetDesc1(adapter, &ad);
++                    if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
++                        SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
++                            D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
++                            (void**)&s_d3d.device))) {
++#ifdef _WIN32
++                        dxgi_desc_to_utf8(ad.Description, s_dxgi_gpu_active, (int)sizeof(s_dxgi_gpu_active));
++#endif
++                        printf("[D3D12] adapter: %ls (VRAM %llu MB)\n", ad.Description,
++                               (unsigned long long)(ad.DedicatedVideoMemory >> 20));
++                        adapter->lpVtbl->Release(adapter);
++                        break;
++                    }
++                    adapter->lpVtbl->Release(adapter);
++                    adapter = NULL;
++                }
++            }
+             factory6->lpVtbl->Release(factory6);
+         }
+     }
+@@ -4756,6 +4934,131 @@ static void cap_readback_write(ID3D12Resource* res, u32 w, u32 h, u32 dxgi,
+     rb->lpVtbl->Release(rb);
+ }
+ 
++/* One-shot RGBA8 screenshot readback requested via rsx_d3d12_request_screenshot.
++ * Zero overhead when unarmed (single atomic check on s_shot_pending). */
++static SRWLOCK                 s_shot_lock = SRWLOCK_INIT;
++static volatile LONG           s_shot_pending = 0;
++static rsx_d3d12_screenshot_cb s_shot_cb = NULL;
++static void*                   s_shot_user = NULL;
++static int                     s_shot_after_overlay = 0;
++
++static u8 shot_hdr_linear_to_srgb8(float v)
++{
++    if (v <= 0.0f) return 0;
++    if (v >= 1.0f) return 255;
++    const float s = (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * powf(v, 1.0f / 2.4f) - 0.055f);
++    int iv = (int)(s * 255.0f + 0.5f);
++    if (iv < 0) iv = 0;
++    if (iv > 255) iv = 255;
++    return (u8)iv;
++}
++
++static void shot_readback_if_pending(u32 fi, int after_overlay)
++{
++    if (!InterlockedCompareExchange(&s_shot_pending, 0L, 0L)) return;
++
++    rsx_d3d12_screenshot_cb cb = NULL;
++    void* user = NULL;
++    AcquireSRWLockExclusive(&s_shot_lock);
++    if (s_shot_pending && s_shot_after_overlay == after_overlay) {
++        cb = s_shot_cb;
++        user = s_shot_user;
++        s_shot_cb = NULL;
++        s_shot_user = NULL;
++        InterlockedExchange(&s_shot_pending, 0L);
++    }
++    ReleaseSRWLockExclusive(&s_shot_lock);
++    if (!cb) return;
++
++    ID3D12Resource* res = (fi < FRAME_COUNT) ? s_d3d.swap_buffers[fi] : NULL;
++    const u32 w = s_d3d.win_w, h = s_d3d.win_h;
++    if (!res || !w || !h || !s_d3d.device || !s_d3d.cmd_queue) return;
++
++    const u32 dxgi = (u32)(s_hdr.active ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
++    const u32 bpp = (dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8u : 4u;
++    const u32 pitch = (w * bpp + 255u) & ~255u;
++
++    ID3D12Resource* rb = NULL;
++    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++    D3D12_RESOURCE_DESC rd = {0};
++    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    rd.Width = (u64)pitch * h; rd.Height = 1; rd.DepthOrArraySize = 1;
++    rd.MipLevels = 1; rd.SampleDesc.Count = 1;
++    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    if (FAILED(d3d_create_committed(
++            s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++            D3D12_RESOURCE_STATE_COPY_DEST, NULL,
++            &IID_ID3D12Resource, (void**)&rb)) || !rb)
++        return;
++
++    wait_for_gpu();
++    s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
++    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
++
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.pResource = res;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
++    b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++
++    D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
++    dst.pResource = rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    dst.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)dxgi;
++    dst.PlacedFootprint.Footprint.Width = w; dst.PlacedFootprint.Footprint.Height = h;
++    dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = pitch;
++    src.pResource = res; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    src.SubresourceIndex = 0;
++    s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
++
++    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    b.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
++    s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++
++    s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
++    ID3D12CommandList* cl[] = { (ID3D12CommandList*)s_d3d.cmd_list };
++    s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cl);
++    wait_for_gpu();
++
++    void* mp = NULL; D3D12_RANGE rr = {0, (SIZE_T)pitch * h};
++    if (SUCCEEDED(rb->lpVtbl->Map(rb, 0, &rr, &mp)) && mp) {
++        u8* rgba = (u8*)malloc((size_t)w * (size_t)h * 4u);
++        if (rgba) {
++            if (dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++                const float white = hdr_white_nits() / 80.0f;
++                const float inv_w = white > 0.01f ? (1.0f / white) : 1.0f;
++                for (u32 y = 0; y < h; y++) {
++                    const u16* srow = (const u16*)((const u8*)mp + (u64)y * pitch);
++                    u8* drow = rgba + (size_t)y * (size_t)w * 4u;
++                    for (u32 x = 0; x < w; x++) {
++                        drow[x * 4 + 0] = shot_hdr_linear_to_srgb8(half_value(srow[x * 4 + 0]) * inv_w);
++                        drow[x * 4 + 1] = shot_hdr_linear_to_srgb8(half_value(srow[x * 4 + 1]) * inv_w);
++                        drow[x * 4 + 2] = shot_hdr_linear_to_srgb8(half_value(srow[x * 4 + 2]) * inv_w);
++                        drow[x * 4 + 3] = 255;
++                    }
++                }
++            } else {
++                for (u32 y = 0; y < h; y++) {
++                    const u8* srow = (const u8*)mp + (u64)y * pitch;
++                    u8* drow = rgba + (size_t)y * (size_t)w * 4u;
++                    for (u32 x = 0; x < w; x++) {
++                        drow[x * 4 + 0] = srow[x * 4 + 0];
++                        drow[x * 4 + 1] = srow[x * 4 + 1];
++                        drow[x * 4 + 2] = srow[x * 4 + 2];
++                        drow[x * 4 + 3] = 255;
++                    }
++                }
++            }
++            cb(user, rgba, w, h, w * 4u);
++            free(rgba);
++        }
++        D3D12_RANGE wr = {0, 0};
++        rb->lpVtbl->Unmap(rb, 0, &wr);
++    }
++    rb->lpVtbl->Release(rb);
++}
++
+ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+ {
+     char dir[300]; const char* base = getenv("RSX_CAP_DIR");
+@@ -18289,11 +18592,13 @@ skip_dump_consider: ;
+     /* Present */
+     { LARGE_INTEGER _pq0, _pq1;
+       QueryPerformanceCounter(&_pq0);
++      if (s_rf_present) shot_readback_if_pending(s_d3d.frame_index, 0);
+       if (s_rf_present && s_overlay_on && s_overlay.frame) {
+           if (s_overlay_wake) InterlockedExchange(&s_overlay_wake, 0);   /* (this call is the wake) */
+           s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[s_d3d.frame_index], s_d3d.frame_index,
+                           s_d3d.win_w, s_d3d.win_h);
+       }
++      if (s_rf_present) shot_readback_if_pending(s_d3d.frame_index, 1);
+       if (s_rf_present && knob_present() && !s_session_locked)   /* skipped for an offscreen-only batch */
+           swap_present(1);
+       QueryPerformanceCounter(&_pq1);
+@@ -22883,7 +23188,9 @@ void rsx_d3d12_overlay_tick(void)
+     }
+     ID3D12CommandList* lists[] = {(ID3D12CommandList*)cl};
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, lists);
++    shot_readback_if_pending(fi, 0);
+     s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[fi], fi, s_d3d.win_w, s_d3d.win_h);
++    shot_readback_if_pending(fi, 1);
+     swap_present(0);
+     s_repaints++;
+     move_to_next_frame(1);
+@@ -22974,6 +23281,63 @@ int rsx_d3d12_display_name(int index, char* buf, int cap)
+     ReleaseSRWLockShared(&s_disp_lock);
+     return len;
+ }
++void rsx_d3d12_set_window_size(int width, int height)
++{
++    if (width < 640 || height < 360 || width > 7680 || height > 4320) return;
++    if (!s_d3d.hwnd) return;
++#ifdef _WIN32
++    if (s_window_thread) PostMessageA(s_d3d.hwnd, WM_RSX_WINDOW_SIZE, (WPARAM)width, (LPARAM)height);
++    else SendMessageA(s_d3d.hwnd, WM_RSX_WINDOW_SIZE, (WPARAM)width, (LPARAM)height);
++#else
++    win_post(WIN_MAIL_WINDOW_SIZE, (int)(((u32)width << 16) | ((u32)height & 0xFFFFu)));
++#endif
++}
++int rsx_d3d12_gpu_count(void)
++{
++#ifdef _WIN32
++    return s_dxgi_gpu_count;
++#else
++    return rsx_vkd3d_gpu_count();
++#endif
++}
++int rsx_d3d12_gpu_name(int index, char* buf, int cap)
++{
++#ifdef _WIN32
++    if (buf && cap > 0) buf[0] = '\0';
++    if (index < 0 || index >= s_dxgi_gpu_count || !buf || cap <= 0) return 0;
++    snprintf(buf, (size_t)cap, "%s", s_dxgi_gpu_names[index]);
++    return (int)strlen(buf);
++#else
++    return rsx_vkd3d_gpu_name(index, buf, cap);
++#endif
++}
++int rsx_d3d12_active_gpu(char* buf, int cap)
++{
++#ifdef _WIN32
++    if (buf && cap > 0) buf[0] = '\0';
++    if (!s_dxgi_gpu_active[0] || !buf || cap <= 0) return 0;
++    snprintf(buf, (size_t)cap, "%s", s_dxgi_gpu_active);
++    return (int)strlen(buf);
++#else
++    return rsx_vkd3d_active_gpu(buf, cap);
++#endif
++}
++int rsx_d3d12_request_screenshot(rsx_d3d12_screenshot_cb cb, void* user, int include_overlay)
++{
++    if (!cb || !s_d3d.initialized) return 0;
++    int armed = 0;
++    AcquireSRWLockExclusive(&s_shot_lock);
++    if (!s_shot_pending) {
++        s_shot_cb = cb;
++        s_shot_user = user;
++        s_shot_after_overlay = include_overlay ? 1 : 0;
++        InterlockedExchange(&s_shot_pending, 1L);
++        armed = 1;
++    }
++    ReleaseSRWLockExclusive(&s_shot_lock);
++    if (armed) rsx_d3d12_overlay_wake();
++    return armed;
++}
+ int rsx_d3d12_tearing_supported(void) { return s_d3d.swap_chain && s_d3d.tearing ? 1 : 0; }
+ void rsx_d3d12_set_ui_letterbox(int full_frame_16x9)
+ {
+@@ -23318,6 +23682,11 @@ void     rsx_d3d12_set_outfilter(int mode) { (void)mode; }
+ void     rsx_d3d12_set_display(int display_index) { (void)display_index; }
+ int      rsx_d3d12_display_count(void) { return 0; }
+ int      rsx_d3d12_display_name(int index, char* buf, int cap) { (void)index; if (buf && cap > 0) buf[0] = 0; return 0; }
++void     rsx_d3d12_set_window_size(int width, int height) { (void)width; (void)height; }
++int      rsx_d3d12_gpu_count(void) { return 0; }
++int      rsx_d3d12_gpu_name(int index, char* buf, int cap) { (void)index; if (buf && cap > 0) buf[0] = 0; return 0; }
++int      rsx_d3d12_active_gpu(char* buf, int cap) { if (buf && cap > 0) buf[0] = 0; return 0; }
++int      rsx_d3d12_request_screenshot(rsx_d3d12_screenshot_cb cb, void* user, int include_overlay) { (void)cb; (void)user; (void)include_overlay; return 0; }
+ int      rsx_d3d12_tearing_supported(void) { return 0; }
+ void     rsx_d3d12_set_ui_letterbox(int full_frame_16x9) { (void)full_frame_16x9; }
+ int      rsx_d3d12_ui_letterbox_active(void) { return 0; }
+diff --git a/libs/video/rsx_d3d12_backend.h b/libs/video/rsx_d3d12_backend.h
+index 836ed536..901dbe39 100644
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -178,6 +178,22 @@ void     rsx_d3d12_set_display(int display_index);
+  * before the window opens. */
+ int      rsx_d3d12_display_count(void);
+ int      rsx_d3d12_display_name(int index, char* buf, int cap);
++/* Live windowed-mode resize (clamped to current monitor work area and centred;
++ * ignored while Borderless or Exclusive Fullscreen). Any thread. */
++void     rsx_d3d12_set_window_size(int width, int height);
++/* Detected hardware GPU adapters (DXGI on Windows, Vulkan via vkd3d on Linux).
++ * Snapshotted at device init; RSX_GPU_ADAPTER selects an adapter by index or
++ * case-insensitive substring on next launch ("auto"/empty = discrete default). */
++int      rsx_d3d12_gpu_count(void);
++int      rsx_d3d12_gpu_name(int index, char* buf, int cap);
++int      rsx_d3d12_active_gpu(char* buf, int cap);
++/* One-shot RGBA8 screenshot readback of the next presented swap-chain frame.
++ * include_overlay=0 captures the clean game frame before the overlay draws;
++ * include_overlay=1 captures after the overlay (e.g. Pre-Boot Hub).
++ * Callback runs on the render thread with tightly-packed RGBA8 pixels
++ * (stride_bytes == width * 4). Returns 1 if armed, 0 if busy/uninitialized. */
++typedef void (*rsx_d3d12_screenshot_cb)(void* user, const u8* rgba8, u32 width, u32 height, u32 stride_bytes);
++int      rsx_d3d12_request_screenshot(rsx_d3d12_screenshot_cb cb, void* user, int include_overlay);
+ /* 1 when RSX_VSYNC=0 presents at once on this swap chain (tearing is
+  * supported), 0 when it would still be paced by the compositor. */
+ int      rsx_d3d12_tearing_supported(void);
+diff --git a/libs/video/rsx_vkd3d_dxgi.c b/libs/video/rsx_vkd3d_dxgi.c
+index 704143b0..afdcaa4e 100644
+--- a/libs/video/rsx_vkd3d_dxgi.c
++++ b/libs/video/rsx_vkd3d_dxgi.c
+@@ -45,7 +45,7 @@ static struct {
+     X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
+     X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
+     X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceProperties) X(DestroySurfaceKHR) \
+-    X(GetDeviceProcAddr)
++    X(EnumeratePhysicalDevices) X(GetDeviceProcAddr)
+ #define VK_DEVICE_FNS(X) \
+     X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) \
+     X(QueuePresentKHR) X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(AllocateMemory) \
+@@ -59,6 +59,119 @@ static struct {
+ #undef VK_FN_FIELD
+ } vk;
+ 
++#define VKD3D_GPU_MAX 16
++static char s_vk_gpu_names[VKD3D_GPU_MAX][128];
++static int  s_vk_gpu_count = 0;
++static char s_vk_gpu_active[128] = "";
++
++static int vkd3d_ascii_ieq(const char* a, const char* b)
++{
++    if (!a || !b) return 0;
++    while (*a && *b) {
++        unsigned char ca = (unsigned char)*a++;
++        unsigned char cb = (unsigned char)*b++;
++        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
++        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
++        if (ca != cb) return 0;
++    }
++    return *a == '\0' && *b == '\0';
++}
++
++static int vkd3d_ascii_icontains(const char* hay, const char* needle)
++{
++    if (!hay || !needle || !needle[0]) return 0;
++    const size_t nlen = strlen(needle);
++    for (const char* p = hay; *p; p++) {
++        size_t i = 0;
++        while (i < nlen && p[i]) {
++            unsigned char ca = (unsigned char)p[i];
++            unsigned char cb = (unsigned char)needle[i];
++            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
++            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
++            if (ca != cb) break;
++            i++;
++        }
++        if (i == nlen) return 1;
++    }
++    return 0;
++}
++
++static void vkd3d_apply_adapter_env(PFN_vkGetInstanceProcAddr gipa)
++{
++    const char* want = getenv("RSX_GPU_ADAPTER");
++    if (!want || !want[0] || vkd3d_ascii_ieq(want, "auto")) return;
++    if (getenv("VKD3D_VULKAN_DEVICE") && getenv("VKD3D_VULKAN_DEVICE")[0]) return;
++
++    /* Numeric index passes straight through to VKD3D_VULKAN_DEVICE. */
++    {
++        int all_digits = 1;
++        for (const char* p = want; *p; p++) {
++            if (*p < '0' || *p > '9') { all_digits = 0; break; }
++        }
++        if (all_digits) {
++            setenv("VKD3D_VULKAN_DEVICE", want, 1);
++            LOG("RSX_GPU_ADAPTER=%s -> VKD3D_VULKAN_DEVICE=%s\n", want, want);
++            return;
++        }
++    }
++
++    PFN_vkCreateInstance pCreate = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
++    if (!pCreate) return;
++    VkInstanceCreateInfo ci;
++    memset(&ci, 0, sizeof ci);
++    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
++    VkInstance tmp = VK_NULL_HANDLE;
++    if (pCreate(&ci, NULL, &tmp) != VK_SUCCESS || !tmp) return;
++
++    PFN_vkEnumeratePhysicalDevices pEnum =
++        (PFN_vkEnumeratePhysicalDevices)gipa(tmp, "vkEnumeratePhysicalDevices");
++    PFN_vkGetPhysicalDeviceProperties pProps =
++        (PFN_vkGetPhysicalDeviceProperties)gipa(tmp, "vkGetPhysicalDeviceProperties");
++    PFN_vkDestroyInstance pDestroy =
++        (PFN_vkDestroyInstance)gipa(tmp, "vkDestroyInstance");
++    if (pEnum && pProps) {
++        uint32_t cnt = 0;
++        if (pEnum(tmp, &cnt, NULL) == VK_SUCCESS && cnt > 0) {
++            if (cnt > VKD3D_GPU_MAX) cnt = VKD3D_GPU_MAX;
++            VkPhysicalDevice devs[VKD3D_GPU_MAX];
++            if (pEnum(tmp, &cnt, devs) == VK_SUCCESS) {
++                int match = -1;
++                for (uint32_t i = 0; i < cnt; i++) {
++                    VkPhysicalDeviceProperties pp;
++                    pProps(devs[i], &pp);
++                    if (vkd3d_ascii_ieq(pp.deviceName, want)) { match = (int)i; break; }
++                    if (match < 0 && vkd3d_ascii_icontains(pp.deviceName, want)) match = (int)i;
++                }
++                if (match >= 0) {
++                    char idx[16];
++                    snprintf(idx, sizeof idx, "%d", match);
++                    setenv("VKD3D_VULKAN_DEVICE", idx, 1);
++                    LOG("RSX_GPU_ADAPTER='%s' matched Vulkan GPU #%d\n", want, match);
++                } else {
++                    LOG("RSX_GPU_ADAPTER='%s' not found; using default GPU\n", want);
++                }
++            }
++        }
++    }
++    if (pDestroy) pDestroy(tmp, NULL);
++}
++
++int rsx_vkd3d_gpu_count(void) { return s_vk_gpu_count; }
++int rsx_vkd3d_gpu_name(int index, char* buf, int cap)
++{
++    if (buf && cap > 0) buf[0] = '\0';
++    if (index < 0 || index >= s_vk_gpu_count || !buf || cap <= 0) return 0;
++    snprintf(buf, (size_t)cap, "%s", s_vk_gpu_names[index]);
++    return (int)strlen(buf);
++}
++int rsx_vkd3d_active_gpu(char* buf, int cap)
++{
++    if (buf && cap > 0) buf[0] = '\0';
++    if (!s_vk_gpu_active[0] || !buf || cap <= 0) return 0;
++    snprintf(buf, (size_t)cap, "%s", s_vk_gpu_active);
++    return (int)strlen(buf);
++}
++
+ static HRESULT signal_event(HANDLE event)
+ {
+     return SetEvent(event) ? S_OK : E_FAIL;
+@@ -77,6 +190,7 @@ HRESULT rsx_vkd3d_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFI
+         LOG("no Vulkan for the window (%s)\n", SDL_GetError());
+         return E_FAIL;
+     }
++    vkd3d_apply_adapter_env(gipa);
+     static const char* const dev_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+     struct vkd3d_instance_create_info ii;
+     memset(&ii, 0, sizeof ii);
+@@ -115,6 +229,28 @@ HRESULT rsx_vkd3d_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFI
+     }
+     VkPhysicalDeviceProperties pp;
+     vk.GetPhysicalDeviceProperties(vk.phys, &pp);
++    snprintf(s_vk_gpu_active, sizeof s_vk_gpu_active, "%s", pp.deviceName);
++    s_vk_gpu_count = 0;
++    if (vk.EnumeratePhysicalDevices) {
++        uint32_t cnt = 0;
++        if (vk.EnumeratePhysicalDevices(vk.inst, &cnt, NULL) == VK_SUCCESS && cnt > 0) {
++            if (cnt > VKD3D_GPU_MAX) cnt = VKD3D_GPU_MAX;
++            VkPhysicalDevice devs[VKD3D_GPU_MAX];
++            if (vk.EnumeratePhysicalDevices(vk.inst, &cnt, devs) == VK_SUCCESS) {
++                for (uint32_t i = 0; i < cnt && s_vk_gpu_count < VKD3D_GPU_MAX; i++) {
++                    VkPhysicalDeviceProperties dp;
++                    vk.GetPhysicalDeviceProperties(devs[i], &dp);
++                    if (dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
++                    snprintf(s_vk_gpu_names[s_vk_gpu_count], 128, "%s", dp.deviceName);
++                    s_vk_gpu_count++;
++                }
++            }
++        }
++    }
++    if (s_vk_gpu_count == 0 && s_vk_gpu_active[0]) {
++        snprintf(s_vk_gpu_names[0], 128, "%s", s_vk_gpu_active);
++        s_vk_gpu_count = 1;
++    }
+     LOG("%s (Vulkan %u.%u.%u)\n", pp.deviceName, VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion),
+         VK_VERSION_PATCH(pp.apiVersion));
+     hr = d->lpVtbl->QueryInterface(d, iid, device);
+diff --git a/libs/video/rsx_vkd3d_host.h b/libs/video/rsx_vkd3d_host.h
+index fe1540fb..1039c406 100644
+--- a/libs/video/rsx_vkd3d_host.h
++++ b/libs/video/rsx_vkd3d_host.h
+@@ -173,6 +173,9 @@ extern const GUID IID_IDXGIFactory4, IID_IDXGIFactory5, IID_IDXGIFactory6;
+ extern const GUID IID_IDXGIAdapter1, IID_IDXGISwapChain1, IID_IDXGISwapChain3;
+ 
+ HRESULT CreateDXGIFactory1(REFIID iid, void** factory);
++int     rsx_vkd3d_gpu_count(void);
++int     rsx_vkd3d_gpu_name(int index, char* buf, int cap);
++int     rsx_vkd3d_active_gpu(char* buf, int cap);
+ 
+ #ifdef __cplusplus
+ }

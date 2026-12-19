@@ -222,6 +222,24 @@ enum MenuActionId : int {
     ACT_MAINT_TOGGLE_UNINSTALL_SAVES,
     ACT_MAINT_TOGGLE_UNINSTALL_BACKUP,
     ACT_MAINT_UNINSTALL_RUN,
+    ACT_CYCLE_WINDOW_RES,
+    ACT_CYCLE_GPU_ADAPTER,
+    ACT_CYCLE_UI_SCALE,
+    ACT_CYCLE_MASTER_VOLUME,
+    ACT_CYCLE_AUDIO_DEVICE,
+    ACT_CYCLE_PREFERRED_CONTROLLER,
+    ACT_TOGGLE_RUMBLE,
+    ACT_CYCLE_STICK_DEADZONE,
+    ACT_NET_SELF_TEST,
+    ACT_MAINT_VERIFY_INSTALL,
+    ACT_MAINT_INSTALL_SHORTCUTS,
+    ACT_MAINT_REMOVE_SHORTCUTS,
+    ACT_MAINT_EXPORT_SETTINGS,
+    ACT_MAINT_IMPORT_SETTINGS,
+    ACT_MAINT_RESET_ALL_SETTINGS,
+    ACT_MAINT_ROLLBACK_UPDATE,
+    ACT_DISPLAY_REVERT_KEEP,
+    ACT_DISPLAY_REVERT_NOW,
 };
 
 struct MenuTooltip {
@@ -762,6 +780,78 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "DANGER", "UNINSTALL OVEREDV DATA",
                  "Click twice to remove OveredV build files, tools, caches, and config safely.",
                  "Never deletes unrelated files in custom/portable folders.", true, false };
+    case ACT_CYCLE_WINDOW_RES:
+        return { "LIVE", "WINDOWED RESOLUTION",
+                 "Sets the Windowed-mode size (720p, 900p, 1080p, or 1440p) cleanly.",
+                 "Independent from Internal Resolution; ignored while Borderless/Fullscreen.", false, true };
+    case ACT_CYCLE_GPU_ADAPTER:
+        return { in_game ? "RESTART" : "NEXT LAUNCH", "GPU ADAPTER",
+                 "Choose Auto (discrete default) or pin a specific detected GPU adapter.",
+                 "Useful on dual-GPU laptops; takes effect on the next launch.", true, true };
+    case ACT_CYCLE_UI_SCALE:
+        return { "LIVE", "UI TEXT SCALE",
+                 "Scales Hub and Overlay text readability (90%, 100%, 115%, or 125%).",
+                 "Helpful on Steam Deck, handhelds, and living-room 4K TVs.", false, true };
+    case ACT_CYCLE_MASTER_VOLUME:
+        return { "LIVE", "MASTER VOLUME",
+                 "Adjusts OveredV host output volume (0% to 100%) without touching mixer pacing.",
+                 "Takes effect immediately on both Linux (SDL2) and Windows (WASAPI).", false, true };
+    case ACT_CYCLE_AUDIO_DEVICE:
+        return { "LIVE", "AUDIO OUTPUT DEVICE",
+                 "Selects System Default or switches live to a specific speaker/headset output.",
+                 "Falls back cleanly to System Default if the selected device is unplugged.", false, true };
+    case ACT_CYCLE_PREFERRED_CONTROLLER:
+        return { "LIVE", "PREFERRED CONTROLLER",
+                 "Pins which connected gamepad owns Player 1 (or Auto for first detected).",
+                 "Prevents flight sticks, pedals, or wheels from stealing Player 1.", false, true };
+    case ACT_TOGGLE_RUMBLE:
+        return { "LIVE", "CONTROLLER RUMBLE",
+                 "Enables or disables controller vibration motors immediately.",
+                 "Applies across XInput, DualShock/DualSense HID, and SDL2 controllers.", false, true };
+    case ACT_CYCLE_STICK_DEADZONE:
+        return { "LIVE", "ANALOG STICK DEADZONE",
+                 "Sets radial controller stick deadzone (5% to 40%, default 15%).",
+                 "Increase if your controller has slight stick drift at rest.", false, true };
+    case ACT_NET_SELF_TEST:
+        return { "ACTION", "TEST OVEREDLINK CONNECTION",
+                 "Checks OveredLink API HTTPS/TLS latency, RPCN TCP :31313, and UDP :36100.",
+                 "Use to verify firewall, router, or VPN reachability before launching.", false, false };
+    case ACT_MAINT_VERIFY_INSTALL:
+        return { "ACTION", "VERIFY INSTALLATION",
+                 "Checks compiled game module, ABI/SPU manifest, EBOOT, SPU images & disc root.",
+                 "Reports missing or outdated files without modifying your saves.", false, false };
+    case ACT_MAINT_INSTALL_SHORTCUTS:
+        return { "ACTION", "CREATE OS SHORTCUTS",
+                 "Creates Applications / Start Menu shortcuts (includes a Safe Mode entry).",
+                 "Right-click (Linux) or Start Menu (Windows) lets you boot --safe-mode anytime.", false, false };
+    case ACT_MAINT_REMOVE_SHORTCUTS:
+        return { "ACTION", "REMOVE OS SHORTCUTS",
+                 "Deletes OveredV Applications / Start Menu and Desktop shortcuts cleanly.",
+                 "Does not touch your game data or save profiles.", false, false };
+    case ACT_MAINT_EXPORT_SETTINGS:
+        return { "ACTION", "EXPORT SETTINGS & SCHEMES",
+                 "Saves a sanitized .ini copy of display, audio, and custom control schemes.",
+                 "Automatically strips RPCN credentials, callsigns, and World bindings.", false, false };
+    case ACT_MAINT_IMPORT_SETTINGS:
+        return { "ACTION", "IMPORT SETTINGS & SCHEMES",
+                 "Loads display, audio, and control schemes from a previously exported .ini.",
+                 "Preserves your active save profile and World bindings; saves a .bak backup.", false, false };
+    case ACT_MAINT_RESET_ALL_SETTINGS:
+        return { "DANGER", "RESET ALL SETTINGS",
+                 "Click twice to restore all Display, Audio, Controls & System defaults.",
+                 "Your save profiles, World bindings, and RPCN account login are preserved.", true, false };
+    case ACT_MAINT_ROLLBACK_UPDATE:
+        return { "DANGER", "ROLLBACK PREVIOUS UPDATE",
+                 "Click twice to restore the previous OveredV binary backup (.old / rollback).",
+                 "Restart OveredV afterward to boot the restored version.", true, false };
+    case ACT_DISPLAY_REVERT_KEEP:
+        return { "ACTION", "KEEP DISPLAY CHANGES",
+                 "Confirms the new monitor or Exclusive Fullscreen mode and stops the timer.",
+                 "", false, false };
+    case ACT_DISPLAY_REVERT_NOW:
+        return { "ACTION", "REVERT DISPLAY CHANGES",
+                 "Immediately restores your previous working display mode and monitor.",
+                 "", false, false };
     case ACT_PLAY_INDEP_SAVE:
         return { "PLAY", "PLAY THIS SAVE",
                  "Launch Armored Core V immediately with this save (no account login required).",

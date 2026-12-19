@@ -1789,12 +1789,125 @@ int perf_overlay_from_ini(const char* s)
 }
 
 bool valid_window_mode(int mode)       { return mode >= 0 && mode <= 2; }
+bool valid_window_res(int res)         { return res >= 0 && res <= 3; }
+bool valid_ui_scale(int scale)         { return scale == 90 || scale == 100 || scale == 115 || scale == 125; }
 bool valid_display_index(int index)    { return index >= -1 && index <= 15; }
 bool valid_shadow_scale(int scale)     { return scale == 50 || scale == 100 || scale == 200; }
 bool valid_mip_bias(int bias)          { return bias >= -100 && bias <= 100 && bias % 25 == 0; }
 bool valid_graphics_preset(int preset) { return preset >= 0 && preset <= 3; }
 bool valid_perf_overlay(int level)     { return level >= kPerfOverlayOff && level <= kPerfOverlayDetailed; }
 bool valid_geometry_threads(int threads) { return threads >= -1 && threads <= 8; }
+
+const char* window_res_label(int res)
+{
+    switch (res) {
+    case 1:  return "1600x900";
+    case 2:  return "1920x1080";
+    case 3:  return "2560x1440";
+    default: return "Auto (1280x720)";
+    }
+}
+
+void window_res_dimensions(int res, int& out_w, int& out_h)
+{
+    switch (res) {
+    case 1:  out_w = 1600; out_h = 900;  return;
+    case 2:  out_w = 1920; out_h = 1080; return;
+    case 3:  out_w = 2560; out_h = 1440; return;
+    default: out_w = 1280; out_h = 720;  return;
+    }
+}
+
+std::string sanitize_single_line_device_name(const std::string& raw, size_t max_len)
+{
+    std::string out;
+    out.reserve(std::min(raw.size(), max_len));
+    for (unsigned char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\0' || c < 0x20u) continue;
+        out.push_back(static_cast<char>(c));
+        if (out.size() >= max_len) break;
+    }
+    return trim_ascii(out);
+}
+
+void config_reset_all_settings(LauncherConfig& cfg)
+{
+    // Preserve save profiles, active_profile, World bindings, online_id, server selection & RPCN credentials.
+    cfg.rsx_scale = 100;
+    cfg.rsx_aa = 0;
+    cfg.rsx_outfilter = 0;
+    cfg.aspect_mode = 0;
+    cfg.fov_offset = 0;
+    config_set_window_mode(cfg, 0);
+    cfg.window_res = 0;
+    cfg.display_index = -1;
+    cfg.gpu_adapter.clear();
+    cfg.ui_scale = 100;
+    cfg.vsync = 1;
+    apply_graphics_preset(cfg, is_steam_deck_env() ? kGraphicsPresetSteamDeck : kGraphicsPresetBalanced);
+    cfg.perf_overlay = kPerfOverlayOff;
+    cfg.fps_60 = false;
+    cfg.master_volume = 100;
+    cfg.audio_device.clear();
+    cfg.audio_lag_blocks = 2;
+    cfg.mute_unfocused = false;
+    cfg.preferred_controller.clear();
+    cfg.rumble_enabled = true;
+    cfg.stick_deadzone = 15;
+    cfg.spurs_boost = 4;
+    cfg.geometry_threads = -1;
+    cfg.skip_menu_on_boot = false;
+    cfg.skip_boot_nags = true;
+    cfg.check_updates = true;
+    cfg.scan_tint = 0;
+    cfg.screen_distortion = 0;
+    cfg.discord_rpc = true;
+    cfg.share_map_region = true;
+    cfg.kbm_enabled = true;
+    cfg.kbm_preset = 0;
+    cfg.pad_keys_custom.clear();
+    cfg.active_control_scheme = "builtin:classic";
+    control_schemes_init_builtins(cfg);
+    control_scheme_sync_legacy_fields(cfg);
+    cfg.mouse_look = true;
+    cfg.mouse_aim_mode = MouseAimMode::ChaseReticle;
+    cfg.reticle_style = ReticleStyle::FcsBox;
+    cfg.reticle_color = ReticleColor::Cyan;
+    cfg.reticle_opacity = 65;
+    cfg.chase_elasticity = 100;
+    cfg.mouse_deadzone = 30;
+    cfg.mouse_gamma = 62;
+    cfg.mouse_menus = true;
+    cfg.mouse_sensitivity = 100;
+    cfg.zoom_sensitivity = 100;
+    cfg.mouse_y_scale = 100;
+    cfg.mouse_invert_y = false;
+    cfg.gyro_mode = 0;
+    cfg.gyro_sensitivity = 100;
+    cfg.gyro_invert_y = false;
+    cfg.button_glyphs = ButtonGlyphMode::Auto;
+    cfg.virtual_keyboard = VirtualKeyboardMode::Auto;
+    cfg.overlay_pad_shortcut = OverlayPadShortcut::HoldStartSelect;
+}
+
+void apply_safe_mode_overrides(LauncherConfig& cfg)
+{
+    cfg.safe_mode_active = true;
+    config_set_window_mode(cfg, 0);
+    cfg.window_res = 0;
+    cfg.display_index = -1;
+    cfg.gpu_adapter.clear();
+    cfg.ui_scale = 100;
+    cfg.rsx_scale = 100;
+    cfg.rsx_aa = 0;
+    cfg.rsx_outfilter = 0;
+    cfg.aspect_mode = 0;
+    cfg.vsync = 1;
+    cfg.fps_60 = false;
+    apply_graphics_preset(cfg, kGraphicsPresetBalanced);
+    cfg.audio_device.clear();
+    cfg.skip_menu_on_boot = false;
+}
 
 int resolve_auto_geometry_threads(unsigned hw_threads)
 {
@@ -2387,6 +2500,11 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     sync_custom_server_preset(cfg);
     if (got_env_rpcn_creds) {
         cfg.rpcn_env_creds = true;
+    }
+    if (const char* sm = std::getenv("OVEREDV_SAFE_MODE");
+        sm && (std::strcmp(sm, "1") == 0 || to_lower_ascii(sm) == "true")) {
+        apply_safe_mode_overrides(cfg);
+        std::fprintf(stderr, "[ACV-CFG] Safe Mode active (Windowed 1280x720, Primary Monitor, Balanced, 30 FPS, Default GPU/Audio)\n");
     }
     profiles_refresh(cfg);
 }
@@ -3754,6 +3872,38 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "audio_lag_blocks") {
             int a = std::atoi(val.c_str());
             if (a >= 1 && a <= 4) cfg.audio_lag_blocks = a;
+        } else if (key == "window_res") {
+            int wr = 0;
+            if (parse_int_strict(val.c_str(), wr) && valid_window_res(wr)) cfg.window_res = wr;
+            else {
+                const std::string lv = to_lower_ascii(val);
+                if (lv == "1600x900" || lv == "900p") cfg.window_res = 1;
+                else if (lv == "1920x1080" || lv == "1080p") cfg.window_res = 2;
+                else if (lv == "2560x1440" || lv == "1440p") cfg.window_res = 3;
+                else cfg.window_res = 0;
+            }
+        } else if (key == "gpu_adapter") {
+            const std::string clean = sanitize_single_line_device_name(val, 120);
+            cfg.gpu_adapter = (to_lower_ascii(clean) == "auto") ? "" : clean;
+        } else if (key == "ui_scale") {
+            int us = 0;
+            if (parse_int_strict(val.c_str(), us) && valid_ui_scale(us)) cfg.ui_scale = us;
+        } else if (key == "master_volume") {
+            int mv = 0;
+            if (parse_int_strict(val.c_str(), mv)) cfg.master_volume = std::clamp(mv, 0, 100);
+        } else if (key == "audio_device") {
+            const std::string clean = sanitize_single_line_device_name(val, 120);
+            const std::string lv = to_lower_ascii(clean);
+            cfg.audio_device = (lv == "auto" || lv == "default") ? "" : clean;
+        } else if (key == "preferred_controller") {
+            const std::string clean = sanitize_single_line_device_name(val, 32);
+            const std::string lv = to_lower_ascii(clean);
+            cfg.preferred_controller = (lv == "auto" || lv == "default") ? "" : lv;
+        } else if (key == "rumble_enabled") {
+            cfg.rumble_enabled = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "stick_deadzone") {
+            int sd = 0;
+            if (parse_int_strict(val.c_str(), sd)) cfg.stick_deadzone = std::clamp(sd, 5, 40);
         } else if (key == "mute_unfocused") {
             cfg.mute_unfocused = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "spurs_boost") {
@@ -3971,7 +4121,10 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     const int window_mode = config_window_mode(cfg);
     oss << "borderless=" << (window_mode != 0 ? 1 : 0) << "\n";   // read by builds before window_mode
     oss << "window_mode=" << window_mode_to_ini(window_mode) << "\n";
+    oss << "window_res=" << (valid_window_res(cfg.window_res) ? cfg.window_res : 0) << "\n";
     oss << "display_index=" << (valid_display_index(cfg.display_index) ? cfg.display_index : -1) << "\n";
+    oss << "gpu_adapter=" << sanitize_single_line_device_name(cfg.gpu_adapter, 120) << "\n";
+    oss << "ui_scale=" << (valid_ui_scale(cfg.ui_scale) ? cfg.ui_scale : 100) << "\n";
     oss << "vsync=" << (cfg.vsync ? 1 : 0) << "\n";
     const int shadow_scale = valid_shadow_scale(cfg.shadow_scale) ? cfg.shadow_scale : 100;
     const int mip_bias     = valid_mip_bias(cfg.mip_bias) ? cfg.mip_bias : 0;
@@ -3987,8 +4140,13 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "mip_bias=" << mip_bias << "\n";
     oss << "perf_overlay=" << perf_overlay_to_ini(valid_perf_overlay(cfg.perf_overlay) ? cfg.perf_overlay : kPerfOverlayOff) << "\n";
     oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
+    oss << "master_volume=" << std::clamp(cfg.master_volume, 0, 100) << "\n";
+    oss << "audio_device=" << sanitize_single_line_device_name(cfg.audio_device, 120) << "\n";
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
     oss << "mute_unfocused=" << (cfg.mute_unfocused ? 1 : 0) << "\n";
+    oss << "preferred_controller=" << sanitize_single_line_device_name(cfg.preferred_controller, 32) << "\n";
+    oss << "rumble_enabled=" << (cfg.rumble_enabled ? 1 : 0) << "\n";
+    oss << "stick_deadzone=" << std::clamp(cfg.stick_deadzone, 5, 40) << "\n";
     oss << "spurs_boost=" << cfg.spurs_boost << "\n";
     oss << "geometry_threads=" << cfg.geometry_threads << "\n";
     oss << "skip_menu_on_boot=" << (cfg.skip_menu_on_boot ? 1 : 0) << "\n";
@@ -4198,6 +4356,20 @@ void config_apply_env(const LauncherConfig& cfg)
 
     std::snprintf(num, sizeof(num), "%d", runtime_window_mode(cfg));
     ps3_setenv("RSX_WINDOW_MODE", num);
+    {
+        int ww = 1280, wh = 720;
+        window_res_dimensions(cfg.window_res, ww, wh);
+        if (cfg.window_res > 0) {
+            std::snprintf(num, sizeof(num), "%d", ww);
+            ps3_setenv("RSX_WINDOW_W", num);
+            std::snprintf(num, sizeof(num), "%d", wh);
+            ps3_setenv("RSX_WINDOW_H", num);
+        } else {
+            ps3_setenv("RSX_WINDOW_W", "");
+            ps3_setenv("RSX_WINDOW_H", "");
+        }
+    }
+    ps3_setenv("RSX_GPU_ADAPTER", sanitize_single_line_device_name(cfg.gpu_adapter, 120).c_str());
     ps3_setenv("ACV_LAUNCHER_GFX", "1");
 
     if (!cfg.user_rsx_aspect_override) {
@@ -4216,8 +4388,24 @@ void config_apply_env(const LauncherConfig& cfg)
     ps3_setenv("ACV_60FPS", fps_val);
     ps3_setenv("ACV_SP_60FPS", fps_val);
 
+    std::snprintf(num, sizeof(num), "%d", std::clamp(cfg.master_volume, 0, 100));
+    ps3_setenv("AUDIO_MASTER_VOLUME", num);
+    ps3_setenv("AUDIO_DEVICE", sanitize_single_line_device_name(cfg.audio_device, 120).c_str());
+
     std::snprintf(num, sizeof(num), "%d", cfg.audio_lag_blocks);
     ps3_setenv("AUDIO_LAG_BLOCKS", num);
+
+    ps3_setenv("PAD_CONTROLLER", cfg.preferred_controller.empty() ? "auto" : cfg.preferred_controller.c_str());
+    ps3_setenv("PAD_RUMBLE", cfg.rumble_enabled ? "1" : "0");
+    {
+        const int dz_pct = std::clamp(cfg.stick_deadzone, 5, 40);
+        const int dz_xinput = (dz_pct * 32767 + 50) / 100;
+        const int dz_hid = (dz_pct * 128 + 50) / 100;
+        std::snprintf(num, sizeof(num), "%d", dz_xinput);
+        ps3_setenv("PAD_STICK_DEADZONE", num);
+        std::snprintf(num, sizeof(num), "%d", dz_hid);
+        ps3_setenv("PAD_HID_DEADZONE", num);
+    }
 
     std::snprintf(num, sizeof(num), "%d", cfg.spurs_boost);
     ps3_setenv("SPURS_BOOST_MULTI_SPUS", num);

@@ -560,14 +560,19 @@ if [ -z "${SSL_CERT_FILE:-}" ]; then
     done
 fi
 
-# Consume portable flags before collecting GAME_ARGS (never pass them after EBOOT).
+# Consume launcher flags before collecting GAME_ARGS (never pass them after EBOOT).
 PORTABLE_CLI=0
+SAFE_MODE_CLI=0
 _FILTERED_ARGS=()
 for _arg in "$@"; do
     if [ "$_arg" = "--portable" ]; then PORTABLE_CLI=1
+    elif [ "$_arg" = "--safe-mode" ]; then SAFE_MODE_CLI=1
     else _FILTERED_ARGS+=("$_arg"); fi
 done
 set -- "${_FILTERED_ARGS[@]}"
+if [ "$SAFE_MODE_CLI" = 1 ]; then
+    export OVEREDV_SAFE_MODE=1
+fi
 APPIMAGE_HOME=""
 if [ -n "${APPIMAGE:-}" ]; then
     APPIMAGE_REAL="$(readlink -f "$APPIMAGE" 2>/dev/null || printf '%s' "$APPIMAGE")"

@@ -292,6 +292,12 @@ void phase2_tests() {
     require(updater_apply_linux_appimage_staged(stage.string(), target.string(), abc, &error),
             "atomic AppImage swap");
     require(read(target) == "abc" && !fs::exists(stage), "swapped contents");
+    require(fs::exists(root / "OveredV.AppImage.old") && read(root / "OveredV.AppImage.old") == "old",
+            "preserved .old rollback backup");
+    {
+        auto bad_net = net_self_test_overedlink("bad host;rm -rf /");
+        require(!bad_net.ok && !bad_net.summary.empty(), "net self-test rejects invalid host");
+    }
     require((fs::status(target).permissions() & fs::perms::mask) == fs::perms(0755),
             "AppImage executable mode");
     require(read(root / "overedv_game.so") == "game" && read(root / "gamedata/save") == "save",

@@ -204,15 +204,24 @@ struct LauncherConfig {
     int         fov_offset = 0;          // -10..+25 degrees (step 5, 0=Vanilla)
     bool        borderless = false;      // legacy mirror of window_mode != 0 (see config_window_mode)
     int         window_mode = 0;         // 0=Windowed, 1=Borderless, 2=Fullscreen (exclusive)
+    int         window_res = 0;          // 0=Auto (1280x720), 1=1600x900, 2=1920x1080, 3=2560x1440
     int         display_index = -1;      // -1=Auto (primary), 0..15=specific monitor
+    std::string gpu_adapter;             // "" = Auto (discrete default), else DXGI/Vulkan adapter name/index
+    int         ui_scale = 100;          // 90, 100, 115, 125 percent Hub/Overlay UI scale
     int         vsync = 1;               // 0=Off, 1=On
     int         graphics_preset = 3;     // 0=Steam Deck, 1=Balanced, 2=High, 3=Custom (config_init picks Deck/Balanced)
     int         shadow_scale = 100;      // shadow atlas resolution percent: 50, 100, 200
     int         mip_bias = 0;            // texture LOD bias in hundredths: -100..+100 step 25 (+ = blurrier)
     int         perf_overlay = 0;        // 0=Off, 1=FPS, 2=Compact, 3=Detailed
     bool        fps_60 = false;          // 60 FPS gameplay mode (togglable; kick-physics parity fixes active)
+    int         master_volume = 100;     // 0..100 percent live host master volume
+    std::string audio_device;            // "" = System Default, else SDL2/WASAPI device name
     int         audio_lag_blocks = 2;    // 1..4
     bool        mute_unfocused = false;  // Mute audio when game window loses focus
+    std::string preferred_controller;    // "" = Auto, else PAD_CONTROLLER token ("controller1".."playstation4")
+    bool        rumble_enabled = true;   // Live gamepad vibration toggle (PAD_RUMBLE)
+    int         stick_deadzone = 15;     // 5..40 percent live analog stick radial deadzone
+    bool        safe_mode_active = false; // runtime-only: --safe-mode / OVEREDV_SAFE_MODE=1 session active
     int         spurs_boost = 4;         // 0 or 4
     int         geometry_threads = -1;   // host threads for geometry jobs: -1 auto, 0 off, 1..8
     bool        user_jq_native_override = false; // runtime-only: preserve explicit ACV_JQ_NATIVE env var
@@ -371,12 +380,23 @@ std::string geometry_threads_label(int threads, unsigned hw_threads = 0); // "Au
 
 // Display / graphics validators (INI + env).
 bool valid_window_mode(int mode);                 // 0..2
+bool valid_window_res(int res);                   // 0..3
+bool valid_ui_scale(int scale);                   // 90, 100, 115, 125
 bool valid_display_index(int index);              // -1..15
 bool valid_shadow_scale(int scale);               // 50, 100, 200
 bool valid_mip_bias(int bias);                    // -100..+100 in steps of 25
 bool valid_graphics_preset(int preset);           // 0..3
 bool valid_perf_overlay(int level);               // 0..3
 bool valid_geometry_threads(int threads);         // -1 (auto), 0 (off), 1..8
+const char* window_res_label(int res);
+void window_res_dimensions(int res, int& out_w, int& out_h);
+std::string sanitize_single_line_device_name(const std::string& raw, size_t max_len = 120);
+// Reset all Display, Graphics, Audio, Controls, Aim, and System settings back to clean defaults
+// while preserving save profiles, active_profile, World bindings, online_id, and RPCN credentials.
+void config_reset_all_settings(LauncherConfig& cfg);
+// Apply temporary Safe Mode overrides for this session (Windowed 1280x720, primary monitor,
+// Balanced preset, 30 FPS, VSync ON, Auto GPU/audio, 100% UI scale) without wiping saved INI.
+void apply_safe_mode_overrides(LauncherConfig& cfg);
 
 inline constexpr int kPerfOverlayOff      = 0;
 inline constexpr int kPerfOverlayFps      = 1;

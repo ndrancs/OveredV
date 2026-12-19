@@ -2244,6 +2244,79 @@ static void test_s4_world_binding_and_s5_recoverable_trash(const fs::path& tmp)
     std::printf("  [PASS] test_s4_world_binding_and_s5_recoverable_trash\n");
 }
 
+static void test_hw_audio_pad_reset_and_safe_mode(const fs::path& tmp)
+{
+    const fs::path root = tmp / "hw_audio_pad_safe";
+    const fs::path sd = root / "savedata";
+    fs::create_directories(sd);
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, sd.string().c_str());
+    cfg.window_res = 2; // 1920x1080
+    cfg.gpu_adapter = "Radeon RX 7900";
+    cfg.ui_scale = 115;
+    cfg.master_volume = 65;
+    cfg.audio_device = "Headphones USB";
+    cfg.preferred_controller = "controller2";
+    cfg.rumble_enabled = false;
+    cfg.stick_deadzone = 25;
+    cfg.online_id = "RavenPilot";
+    cfg.rpcn_username = "RavenAcct";
+    cfg.world_profile_bindings["ravenacct@v.overed.link"] = "default";
+    assert(acv::config_save(cfg));
+
+    acv::LauncherConfig loaded;
+    acv::config_init(loaded, sd.string().c_str());
+    assert(loaded.window_res == 2);
+    assert(loaded.gpu_adapter == "Radeon RX 7900");
+    assert(loaded.ui_scale == 115);
+    assert(loaded.master_volume == 65);
+    assert(loaded.audio_device == "Headphones USB");
+    assert(loaded.preferred_controller == "controller2");
+    assert(!loaded.rumble_enabled);
+    assert(loaded.stick_deadzone == 25);
+
+    acv::config_apply_env(loaded);
+    assert(std::string(std::getenv("RSX_WINDOW_W")) == "1920");
+    assert(std::string(std::getenv("RSX_WINDOW_H")) == "1080");
+    assert(std::string(std::getenv("RSX_GPU_ADAPTER")) == "Radeon RX 7900");
+    assert(std::string(std::getenv("AUDIO_MASTER_VOLUME")) == "65");
+    assert(std::string(std::getenv("AUDIO_DEVICE")) == "Headphones USB");
+    assert(std::string(std::getenv("PAD_CONTROLLER")) == "controller2");
+    assert(std::string(std::getenv("PAD_RUMBLE")) == "0");
+    assert(std::atoi(std::getenv("PAD_STICK_DEADZONE")) == (25 * 32767 + 50) / 100);
+    assert(std::atoi(std::getenv("PAD_HID_DEADZONE")) == (25 * 128 + 50) / 100);
+
+    // Safe Mode overrides session display/audio/GPU cleanly without wiping INI
+    acv::apply_safe_mode_overrides(loaded);
+    assert(loaded.safe_mode_active);
+    assert(acv::config_window_mode(loaded) == 0);
+    assert(loaded.window_res == 0);
+    assert(loaded.display_index == -1);
+    assert(loaded.gpu_adapter.empty());
+    assert(loaded.audio_device.empty());
+    assert(loaded.ui_scale == 100);
+    assert(!loaded.fps_60);
+
+    // Reset All Settings restores defaults while preserving online_id, RPCN creds & World bindings
+    loaded.rsx_scale = 300;
+    loaded.master_volume = 20;
+    loaded.rumble_enabled = false;
+    loaded.online_id = "RavenPilot";
+    loaded.rpcn_username = "RavenAcct";
+    loaded.world_profile_bindings["ravenacct@v.overed.link"] = "default";
+    acv::config_reset_all_settings(loaded);
+    assert(loaded.rsx_scale == 100);
+    assert(loaded.master_volume == 100);
+    assert(loaded.rumble_enabled);
+    assert(loaded.stick_deadzone == 15);
+    assert(loaded.online_id == "RavenPilot");
+    assert(loaded.rpcn_username == "RavenAcct");
+    assert(loaded.world_profile_bindings["ravenacct@v.overed.link"] == "default");
+
+    std::printf("  [PASS] test_hw_audio_pad_reset_and_safe_mode\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2267,6 +2340,7 @@ int main()
     test_rpcs3_save_import(tmp);
     test_world_force_upload_and_gprog_online_summary(tmp);
     test_s4_world_binding_and_s5_recoverable_trash(tmp);
+    test_hw_audio_pad_reset_and_safe_mode(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

@@ -77,4 +77,24 @@ void updater_shutdown();
 // means xdg-open was executed, not that the desktop finished opening the URL.
 bool open_url_external(const char* url);
 
+// Built-in OveredLink / custom server connectivity self-test:
+//   1. HTTPS GET https://<host>/api/world/status (TLS + API latency)
+//   2. Non-blocking TCP connect to <host>:<rpcn_port> (default 31313)
+//   3. DNS + UDP route probe to <host>:<udp_port> (default 36100)
+struct NetSelfTestResult {
+    bool ok = false;
+    bool https_ok = false;
+    bool rpcn_tcp_ok = false;
+    bool udp_ok = false;
+    int  https_ms = -1;
+    int  rpcn_tcp_ms = -1;
+    std::string https_detail;
+    std::string rpcn_detail;
+    std::string udp_detail;
+    std::string summary;
+};
+NetSelfTestResult net_self_test_overedlink(const std::string& host,
+                                           int rpcn_port = 31313,
+                                           int udp_port = 36100);
+
 } // namespace acv

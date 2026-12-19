@@ -26,18 +26,25 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ws2_32.lib")
 #endif
 #else
+#include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -943,6 +950,25 @@ bool updater_apply_linux_appimage_staged(const std::string& staged, const std::s
     int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0)
         return fail("Cannot open AppImage directory");
+    // Best-effort preserve previous AppImage at <real>.old for 1-click rollback.
+    // Hardlink + atomic rename uses zero extra disk space on the same filesystem
+    // and never blocks the update if unsupported.
+    {
+        fs::path old_target = real;
+        old_target += ".old";
+        fs::path old_tmp = real;
+        old_tmp += ".old.tmp." + std::to_string(static_cast<long>(getpid()));
+        struct stat old_st{};
+        const bool old_safe = (lstat(old_target.c_str(), &old_st) != 0) ||
+                              (S_ISREG(old_st.st_mode) && !S_ISLNK(old_st.st_mode));
+        if (old_safe) {
+            unlink(old_tmp.c_str());
+            if (link(real.c_str(), old_tmp.c_str()) == 0) {
+                if (rename(old_tmp.c_str(), old_target.c_str()) != 0)
+                    unlink(old_tmp.c_str());
+            }
+        }
+    }
     ok = rename(staged.c_str(), real.c_str()) == 0;
     if (ok)
         ok = fsync(dir) == 0;
@@ -1705,5 +1731,245 @@ bool open_url_external(const char* url) {
     close(error_pipe[0]);
     return reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0 && count == 0;
 #endif
+}
+
+NetSelfTestResult net_self_test_overedlink(const std::string& raw_host,
+                                           int rpcn_port,
+                                           int udp_port)
+{
+    NetSelfTestResult res;
+    std::string host = raw_host;
+    while (!host.empty() && (host.front() == ' ' || host.front() == '\t')) host.erase(host.begin());
+    while (!host.empty() && (host.back() == ' ' || host.back() == '\t')) host.pop_back();
+    if (host.empty() || host.size() > 253u) {
+        res.summary = "Invalid server host.";
+        return res;
+    }
+    for (char c : host) {
+        if (!alpha(c) && !digit(c) && c != '.' && c != '-' && c != ':') {
+            res.summary = "Invalid characters in server host.";
+            return res;
+        }
+    }
+    if (rpcn_port <= 0 || rpcn_port > 65535) rpcn_port = 31313;
+    if (udp_port <= 0 || udp_port > 65535) udp_port = 36100;
+
+    // 1. HTTPS /api/world/status probe (TLS + HTTP status + latency)
+    {
+        const auto t0 = Clock::now();
+#ifdef _WIN32
+        HINTERNET raw = WinHttpOpen(L"OveredV-NetTest", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!raw) raw = WinHttpOpen(L"OveredV-NetTest", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        InternetHandle sess(raw);
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, host.c_str(), -1, nullptr, 0);
+        std::wstring whost(wlen > 0 ? static_cast<size_t>(wlen - 1) : 0u, L'\0');
+        if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, host.c_str(), -1, whost.data(), wlen);
+        if (sess.handle && !whost.empty()) {
+            WinHttpSetTimeouts(sess.handle, 3000, 3000, 3000, 4000);
+            DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            WinHttpSetOption(sess.handle, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
+            InternetHandle conn(WinHttpConnect(sess.handle, whost.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
+            if (conn.handle) {
+                InternetHandle req(WinHttpOpenRequest(conn.handle, L"GET", L"/api/world/status",
+                                                      nullptr, WINHTTP_NO_REFERER,
+                                                      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+                if (req.handle &&
+                    WinHttpSendRequest(req.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                       WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(req.handle, nullptr)) {
+                    DWORD status_code = 0, sz = sizeof(status_code);
+                    if (WinHttpQueryHeaders(req.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                            WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &sz,
+                                            WINHTTP_NO_HEADER_INDEX)) {
+                        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                        res.https_ms = static_cast<int>(ms);
+                        res.https_ok = (status_code >= 200u && status_code < 400u);
+                        res.https_detail = "HTTP " + std::to_string(status_code) + " (" + std::to_string(res.https_ms) + "ms)";
+                    }
+                }
+            }
+        }
+        if (res.https_detail.empty()) res.https_detail = "TLS/HTTPS unreachable";
+#else
+        const std::string url = "https://" + host + "/api/world/status";
+        int pfd[2];
+        if (make_pipe(pfd)) {
+            const int null_fd = private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+            const pid_t pid = fork();
+            if (pid == 0) {
+                close(pfd[0]);
+                if (null_fd >= 0) {
+                    redirect_fd(null_fd, STDIN_FILENO);
+                    redirect_fd(null_fd, STDERR_FILENO);
+                    if (null_fd > STDERR_FILENO) close(null_fd);
+                }
+                redirect_fd(pfd[1], STDOUT_FILENO);
+                if (pfd[1] > STDERR_FILENO) close(pfd[1]);
+                for (int fd = 3; fd < 256; ++fd) close(fd);
+                const char* args[] = {
+                    "curl", "-sS", "--proto", "=https", "--tlsv1.2",
+                    "--connect-timeout", "3", "--max-time", "5",
+                    "-o", "/dev/null", "-w", "%{http_code}", url.c_str(), nullptr
+                };
+                execvp(args[0], const_cast<char* const*>(args));
+                _exit(127);
+            }
+            close(pfd[1]);
+            if (null_fd >= 0) close(null_fd);
+            std::string out_code;
+            if (pid > 0) {
+                char buf[32]{};
+                ssize_t n = 0;
+                while ((n = read(pfd[0], buf, sizeof(buf) - 1)) > 0) {
+                    out_code.append(buf, static_cast<size_t>(n));
+                    if (out_code.size() >= 16) break;
+                }
+                int st = 0;
+                wait_child(pid, &st, 0);
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                int code = 0;
+                if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && !out_code.empty()) {
+                    code = std::atoi(out_code.c_str());
+                }
+                if (code >= 200 && code < 400) {
+                    res.https_ok = true;
+                    res.https_ms = static_cast<int>(ms);
+                    res.https_detail = "HTTP " + std::to_string(code) + " (" + std::to_string(res.https_ms) + "ms)";
+                } else if (code > 0) {
+                    res.https_ms = static_cast<int>(ms);
+                    res.https_detail = "HTTP " + std::to_string(code);
+                } else {
+                    res.https_detail = "TLS/HTTPS unreachable";
+                }
+            }
+            close(pfd[0]);
+        }
+        if (res.https_detail.empty()) res.https_detail = "TLS/HTTPS check failed";
+#endif
+    }
+
+    // 2. TCP reachability to RPCN port + 3. UDP route check to relay port
+    {
+#ifdef _WIN32
+        WSADATA wsa{};
+        const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif
+        // TCP non-blocking connect (3s timeout)
+        {
+            const auto t0 = Clock::now();
+            struct addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo* ai = nullptr;
+            const std::string pstr = std::to_string(rpcn_port);
+            if (getaddrinfo(host.c_str(), pstr.c_str(), &hints, &ai) == 0 && ai) {
+                for (struct addrinfo* cur = ai; cur && !res.rpcn_tcp_ok; cur = cur->ai_next) {
+#ifdef _WIN32
+                    SOCKET s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+                    if (s == INVALID_SOCKET) continue;
+                    u_long nb = 1;
+                    ioctlsocket(s, FIONBIO, &nb);
+                    int rc = connect(s, cur->ai_addr, static_cast<int>(cur->ai_addrlen));
+                    if (rc == 0) {
+                        res.rpcn_tcp_ok = true;
+                    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                        fd_set wfds;
+                        FD_ZERO(&wfds);
+                        FD_SET(s, &wfds);
+                        timeval tv{3, 0};
+                        if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+                            int so_err = 0;
+                            int elen = sizeof(so_err);
+                            if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &elen) == 0 && so_err == 0) {
+                                res.rpcn_tcp_ok = true;
+                            }
+                        }
+                    }
+                    closesocket(s);
+#else
+                    int s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+                    if (s < 0) continue;
+                    int fl = fcntl(s, F_GETFL, 0);
+                    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+                    int rc = connect(s, cur->ai_addr, cur->ai_addrlen);
+                    if (rc == 0) {
+                        res.rpcn_tcp_ok = true;
+                    } else if (errno == EINPROGRESS) {
+                        struct pollfd pfd{};
+                        pfd.fd = s;
+                        pfd.events = POLLOUT;
+                        if (poll(&pfd, 1, 3000) > 0 && (pfd.revents & POLLOUT)) {
+                            int so_err = 0;
+                            socklen_t elen = sizeof(so_err);
+                            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0) {
+                                res.rpcn_tcp_ok = true;
+                            }
+                        }
+                    }
+                    close(s);
+#endif
+                }
+                freeaddrinfo(ai);
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                if (res.rpcn_tcp_ok) {
+                    res.rpcn_tcp_ms = static_cast<int>(ms);
+                    res.rpcn_detail = "TCP :" + std::to_string(rpcn_port) + " OK (" + std::to_string(res.rpcn_tcp_ms) + "ms)";
+                } else {
+                    res.rpcn_detail = "TCP :" + std::to_string(rpcn_port) + " blocked/timeout";
+                }
+            } else {
+                res.rpcn_detail = "DNS failed";
+            }
+        }
+
+        // UDP route probe
+        {
+            struct addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_DGRAM;
+            struct addrinfo* ai = nullptr;
+            const std::string pstr = std::to_string(udp_port);
+            if (getaddrinfo(host.c_str(), pstr.c_str(), &hints, &ai) == 0 && ai) {
+                for (struct addrinfo* cur = ai; cur && !res.udp_ok; cur = cur->ai_next) {
+#ifdef _WIN32
+                    SOCKET s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+                    if (s == INVALID_SOCKET) continue;
+                    const char ping[4] = {'O', 'V', 'P', '1'};
+                    if (connect(s, cur->ai_addr, static_cast<int>(cur->ai_addrlen)) == 0 &&
+                        send(s, ping, 4, 0) == 4) {
+                        res.udp_ok = true;
+                    }
+                    closesocket(s);
+#else
+                    int s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+                    if (s < 0) continue;
+                    const char ping[4] = {'O', 'V', 'P', '1'};
+                    if (connect(s, cur->ai_addr, cur->ai_addrlen) == 0 &&
+                        send(s, ping, 4, 0) == 4) {
+                        res.udp_ok = true;
+                    }
+                    close(s);
+#endif
+                }
+                freeaddrinfo(ai);
+                res.udp_detail = res.udp_ok ? ("UDP :" + std::to_string(udp_port) + " route OK")
+                                            : ("UDP :" + std::to_string(udp_port) + " send failed");
+            } else {
+                res.udp_detail = "UDP DNS failed";
+            }
+        }
+#ifdef _WIN32
+        if (wsa_ok) WSACleanup();
+#endif
+    }
+
+    res.ok = res.https_ok && res.rpcn_tcp_ok;
+    res.summary = (res.ok ? "OVEREDLINK OK - " : "OVEREDLINK ISSUE - ") +
+                  std::string("API: ") + res.https_detail +
+                  " | RPCN: " + res.rpcn_detail +
+                  " | Relay: " + res.udp_detail;
+    return res;
 }
 } // namespace acv

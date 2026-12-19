@@ -33,9 +33,12 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include <objbase.h>
+#  include <shobjidl.h>
 #else
 #  include <fcntl.h>
 #  include <sys/file.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -1408,6 +1411,887 @@ inline MaintenanceResult uninstall_overedv_data(const std::string& data_dir_u8,
                   " files, " + format_bytes_human(res.bytes_affected) + " removed)." +
                   (opts.keep_saves ? " Saves preserved in gamedata/." : " Saves removed.") +
                   backup_note;
+    return res;
+}
+
+/* -------------------------------------------------------------------------
+ * Zero-Dependency Spec-Compliant RGBA8 PNG Writer (for F12 Screenshots)
+ *   - Uses stored (uncompressed) zlib DEFLATE blocks + Adler-32 + CRC-32.
+ *   - Written atomically via write_bytes_atomic so partial PNGs never occur.
+ * ------------------------------------------------------------------------- */
+namespace detail {
+
+inline void append_u32_be(std::vector<uint8_t>& out, uint32_t v)
+{
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+inline void append_png_chunk(std::vector<uint8_t>& out, const char type[4],
+                             const uint8_t* payload, size_t len)
+{
+    append_u32_be(out, static_cast<uint32_t>(len));
+    const size_t type_off = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (len > 0 && payload) out.insert(out.end(), payload, payload + len);
+    const uint32_t crc = crc32_bytes(out.data() + type_off, 4u + len);
+    append_u32_be(out, crc);
+}
+
+inline uint32_t adler32_bytes(const uint8_t* data, size_t n)
+{
+    uint32_t a = 1u, b = 0u;
+    constexpr uint32_t kMod = 65521u;
+    for (size_t i = 0; i < n; ++i) {
+        a += data[i];
+        if (a >= kMod) a -= kMod;
+        b += a;
+        if (b >= kMod) b -= kMod;
+    }
+    return (b << 16) | a;
+}
+
+} // namespace detail
+
+inline bool write_rgba_png_atomic(const std::string& out_path_u8,
+                                  const uint8_t* rgba8,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  uint32_t stride_bytes = 0,
+                                  std::string* err = nullptr)
+{
+    if (!rgba8 || width == 0 || height == 0 || width > 16384u || height > 16384u) {
+        if (err) *err = "Invalid screenshot dimensions or buffer";
+        return false;
+    }
+    const size_t row_bytes = static_cast<size_t>(width) * 4u;
+    const size_t stride = stride_bytes ? static_cast<size_t>(stride_bytes) : row_bytes;
+    if (stride < row_bytes) {
+        if (err) *err = "Invalid screenshot row stride";
+        return false;
+    }
+
+    // Raw filtered scanlines: filter byte (0 = None) + RGBA8 row pixels
+    const size_t raw_len = static_cast<size_t>(height) * (1u + row_bytes);
+    std::vector<uint8_t> raw;
+    raw.reserve(raw_len);
+    for (uint32_t y = 0; y < height; ++y) {
+        raw.push_back(0u);
+        const uint8_t* row = rgba8 + static_cast<size_t>(y) * stride;
+        raw.insert(raw.end(), row, row + row_bytes);
+    }
+
+    // Build zlib stream using stored (non-compressed) DEFLATE blocks (max 65535 bytes each)
+    std::vector<uint8_t> zstream;
+    const size_t nblocks = (raw.size() + 65534u) / 65535u;
+    zstream.reserve(2u + raw.size() + nblocks * 5u + 4u);
+    zstream.push_back(0x78u); // CMF: DEFLATE, 32K window
+    zstream.push_back(0x01u); // FLG: no preset dict, FCHECK valid (0x7801 % 31 == 0)
+    size_t off = 0;
+    while (off < raw.size()) {
+        const size_t chunk = std::min<size_t>(65535u, raw.size() - off);
+        const bool last = (off + chunk == raw.size());
+        const uint16_t len16 = static_cast<uint16_t>(chunk);
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zstream.push_back(last ? 0x01u : 0x00u);
+        detail::append_u16_le(zstream, len16);
+        detail::append_u16_le(zstream, nlen16);
+        zstream.insert(zstream.end(), raw.begin() + static_cast<std::ptrdiff_t>(off),
+                       raw.begin() + static_cast<std::ptrdiff_t>(off + chunk));
+        off += chunk;
+    }
+    detail::append_u32_be(zstream, detail::adler32_bytes(raw.data(), raw.size()));
+
+    // Assemble PNG file
+    std::vector<uint8_t> png;
+    png.reserve(8u + 25u + 12u + zstream.size() + 12u);
+    static const uint8_t kSig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    png.insert(png.end(), kSig, kSig + 8);
+
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13u);
+    detail::append_u32_be(ihdr, width);
+    detail::append_u32_be(ihdr, height);
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(6u); // color type RGBA
+    ihdr.push_back(0u); // compression
+    ihdr.push_back(0u); // filter
+    ihdr.push_back(0u); // interlace
+    detail::append_png_chunk(png, "IHDR", ihdr.data(), ihdr.size());
+    detail::append_png_chunk(png, "IDAT", zstream.data(), zstream.size());
+    detail::append_png_chunk(png, "IEND", nullptr, 0u);
+
+    return detail::write_bytes_atomic(detail::u8_to_path(out_path_u8), png.data(), png.size(), err);
+}
+
+inline std::string make_screenshot_path(const std::string& data_dir_u8)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = detail::u8_to_path(data_dir_u8) / "screenshots";
+    const std::string base = "OveredV_" + detail::timestamp_compact_utc();
+    std::error_code ec;
+    fs::path candidate = dir / (base + ".png");
+    for (int suffix = 1; suffix <= 99 && fs::exists(candidate, ec); ++suffix) {
+        candidate = dir / (base + "_" + std::to_string(suffix) + ".png");
+    }
+    return detail::path_to_u8(candidate);
+}
+
+/* -------------------------------------------------------------------------
+ * Verify Installation Integrity (Quick Sanity Check of Required Assets)
+ * ------------------------------------------------------------------------- */
+struct VerifyItem {
+    std::string name;
+    bool ok = false;
+    std::string detail;
+};
+
+struct VerifyInstallResult {
+    bool all_ok = false;
+    int passed = 0;
+    int total = 0;
+    std::vector<VerifyItem> items;
+    std::string summary;
+};
+
+inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
+                                               int expected_abi = 4,
+                                               int expected_spu_schema = 5)
+{
+    namespace fs = std::filesystem;
+    VerifyInstallResult res;
+    const fs::path dd = detail::u8_to_path(data_dir_u8);
+    std::error_code ec;
+
+    auto add_file_check = [&](const std::string& label, const fs::path& p, uint64_t min_bytes) {
+        VerifyItem item;
+        item.name = label;
+        std::error_code fec;
+        if (!fs::is_regular_file(p, fec) || fec) {
+            item.ok = false;
+            item.detail = "MISSING";
+        } else {
+            const uint64_t sz = fs::file_size(p, fec);
+            if (fec || sz < min_bytes) {
+                item.ok = false;
+                item.detail = "EMPTY / CORRUPT";
+            } else {
+                item.ok = true;
+                item.detail = format_bytes_human(sz);
+            }
+        }
+        res.items.push_back(std::move(item));
+    };
+
+#ifdef _WIN32
+    add_file_check("Game Module (overedv_game.dll)", dd / "overedv_game.dll", 1024u);
+#else
+    add_file_check("Game Module (overedv_game.so)", dd / "overedv_game.so", 1024u);
+#endif
+
+    // Check build_manifest.json + ABI/SPU schema version
+    {
+        VerifyItem item;
+        item.name = "Build Manifest (ABI & SPU schema)";
+        const fs::path mf = dd / "build_manifest.json";
+        std::error_code mec;
+        if (!fs::is_regular_file(mf, mec) || mec) {
+            item.ok = false;
+            item.detail = "MISSING";
+        } else {
+            std::ifstream in(mf, std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            // Strip spaces/newlines to match "abi":4 / "spu_schema":5 robustly
+            std::string compact;
+            compact.reserve(body.size());
+            for (char c : body) {
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') compact.push_back(c);
+            }
+            const bool abi_ok = compact.find("\"abi\":" + std::to_string(expected_abi)) != std::string::npos;
+            const bool spu_ok = compact.find("\"spu_schema\":" + std::to_string(expected_spu_schema)) != std::string::npos;
+            if (abi_ok && spu_ok) {
+                item.ok = true;
+                item.detail = "abi=" + std::to_string(expected_abi) + " spu=" + std::to_string(expected_spu_schema);
+            } else {
+                item.ok = false;
+                item.detail = "SCHEMA MISMATCH (rebuild needed)";
+            }
+        }
+        res.items.push_back(std::move(item));
+    }
+
+    add_file_check("Game Executable (EBOOT.elf)", dd / "work" / "game" / "EBOOT.elf", 1024u);
+    add_file_check("SPU Image (libsre_image.bin)", dd / "work" / "libsre" / "libsre_image.bin", 256u);
+    add_file_check("SPU Image (libspurs_jq_image.bin)", dd / "work" / "libspurs_jq" / "libspurs_jq_image.bin", 256u);
+
+    // Check acv_paths.env + PS3_VFS_ROOT/PS3_GAME/PARAM.SFO
+    {
+        VerifyItem env_item;
+        env_item.name = "Disc Path Config (acv_paths.env)";
+        VerifyItem sfo_item;
+        sfo_item.name = "Game Disc Root (PS3_GAME/PARAM.SFO)";
+        const fs::path envp = dd / "gamedata" / "acv_paths.env";
+        std::error_code pec;
+        std::string vfs_root;
+        if (!fs::is_regular_file(envp, pec) || pec) {
+            env_item.ok = false;
+            env_item.detail = "MISSING";
+            sfo_item.ok = false;
+            sfo_item.detail = "UNKNOWN (no acv_paths.env)";
+        } else {
+            env_item.ok = true;
+            env_item.detail = "OK";
+            std::ifstream in(envp, std::ios::binary);
+            std::string line;
+            while (std::getline(in, line)) {
+                line = detail::trim_ws(line);
+                if (line.rfind("PS3_VFS_ROOT=", 0) == 0) {
+                    vfs_root = detail::trim_ws(line.substr(13));
+                    if (vfs_root.size() >= 2 &&
+                        ((vfs_root.front() == '"' && vfs_root.back() == '"') ||
+                         (vfs_root.front() == '\'' && vfs_root.back() == '\''))) {
+                        vfs_root = vfs_root.substr(1, vfs_root.size() - 2);
+                    }
+                    break;
+                }
+            }
+            if (vfs_root.empty()) {
+                sfo_item.ok = false;
+                sfo_item.detail = "PS3_VFS_ROOT unset";
+            } else {
+                const fs::path sfo = detail::u8_to_path(vfs_root) / "PS3_GAME" / "PARAM.SFO";
+                std::error_code sec;
+                if (fs::is_regular_file(sfo, sec) && !sec && fs::file_size(sfo, sec) > 0) {
+                    sfo_item.ok = true;
+                    sfo_item.detail = "OK";
+                } else {
+                    sfo_item.ok = false;
+                    sfo_item.detail = "MISSING";
+                }
+            }
+        }
+        res.items.push_back(std::move(env_item));
+        res.items.push_back(std::move(sfo_item));
+    }
+
+    res.total = static_cast<int>(res.items.size());
+    res.passed = 0;
+    for (const auto& it : res.items) {
+        if (it.ok) ++res.passed;
+    }
+    res.all_ok = (res.passed == res.total && res.total > 0);
+    if (res.all_ok) {
+        res.summary = "Install verified OK (" + std::to_string(res.passed) + "/" +
+                      std::to_string(res.total) + " checks passed).";
+    } else {
+        res.summary = "Install incomplete: " + std::to_string(res.total - res.passed) +
+                      " of " + std::to_string(res.total) + " checks failed - run Setup or Force Clean Rebuild.";
+    }
+    return res;
+}
+
+/* -------------------------------------------------------------------------
+ * OS Desktop & Start Menu / Applications Shortcut Integration
+ *   - Linux: ~/.local/share/applications/overedv.desktop (+ optional Desktop)
+ *            with a [Desktop Action SafeMode] right-click action.
+ *   - Windows: Start Menu OveredV.lnk + OveredV (Safe Mode).lnk (+ optional
+ *              Desktop OveredV.lnk) via pure Win32 COM IShellLinkW (ole32.dll
+ *              loaded dynamically — zero extra link libs, zero PowerShell).
+ *   - Test override env var: OVEREDV_SHORTCUT_DIR_TEST
+ * ------------------------------------------------------------------------- */
+struct ShortcutStatus {
+    bool menu_shortcut_present = false;
+    bool desktop_shortcut_present = false;
+    std::string menu_shortcut_path;
+    std::string desktop_shortcut_path;
+};
+
+namespace detail {
+
+inline std::filesystem::path shortcut_menu_dir()
+{
+    const std::string test_ov = env_u8("OVEREDV_SHORTCUT_DIR_TEST");
+    if (!test_ov.empty()) return u8_to_path(test_ov) / "menu";
+#ifdef _WIN32
+    const std::string appdata = env_u8("APPDATA");
+    if (appdata.empty()) return {};
+    return u8_to_path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "OveredV";
+#else
+    const std::string xdg = env_u8("XDG_DATA_HOME");
+    if (!xdg.empty()) return u8_to_path(xdg) / "applications";
+    std::string home = env_u8("APPIMAGE_ORIGINAL_HOME");
+    if (home.empty()) home = env_u8("HOME");
+    if (home.empty()) return {};
+    return u8_to_path(home) / ".local" / "share" / "applications";
+#endif
+}
+
+inline std::filesystem::path shortcut_desktop_dir()
+{
+    const std::string test_ov = env_u8("OVEREDV_SHORTCUT_DIR_TEST");
+    if (!test_ov.empty()) return u8_to_path(test_ov) / "desktop";
+#ifdef _WIN32
+    const std::string up = env_u8("USERPROFILE");
+    if (up.empty()) return {};
+    return u8_to_path(up) / "Desktop";
+#else
+    std::string home = env_u8("APPIMAGE_ORIGINAL_HOME");
+    if (home.empty()) home = env_u8("HOME");
+    if (home.empty()) return {};
+    return u8_to_path(home) / "Desktop";
+#endif
+}
+
+#ifdef _WIN32
+inline bool create_win_lnk_com(const std::filesystem::path& lnk_path,
+                               const std::filesystem::path& target_exe,
+                               const std::wstring& arguments,
+                               const std::wstring& description,
+                               std::string* err)
+{
+    static constexpr GUID kClsidShellLink =
+        {0x00021401u, 0x0000u, 0x0000u, {0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u}};
+    static constexpr GUID kIidIShellLinkW =
+        {0x000214F9u, 0x0000u, 0x0000u, {0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u}};
+    static constexpr GUID kIidIPersistFile =
+        {0x0000010Bu, 0x0000u, 0x0000u, {0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u}};
+
+    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    if (!ole) {
+        if (err) *err = "Could not load ole32.dll";
+        return false;
+    }
+    using CoInitFn = HRESULT(WINAPI*)(LPVOID, DWORD);
+    using CoUninitFn = void(WINAPI*)();
+    using CoCreateFn = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+    auto pCoInit = reinterpret_cast<CoInitFn>(reinterpret_cast<void*>(GetProcAddress(ole, "CoInitializeEx")));
+    auto pCoUninit = reinterpret_cast<CoUninitFn>(reinterpret_cast<void*>(GetProcAddress(ole, "CoUninitialize")));
+    auto pCoCreate = reinterpret_cast<CoCreateFn>(reinterpret_cast<void*>(GetProcAddress(ole, "CoCreateInstance")));
+    if (!pCoInit || !pCoUninit || !pCoCreate) {
+        FreeLibrary(ole);
+        if (err) *err = "Missing COM entrypoints in ole32.dll";
+        return false;
+    }
+
+    const HRESULT ci = pCoInit(nullptr, COINIT_APARTMENTTHREADED);
+    const bool need_uninit = SUCCEEDED(ci);
+    bool ok = false;
+    IShellLinkW* link = nullptr;
+    HRESULT hr = pCoCreate(kClsidShellLink, nullptr, CLSCTX_INPROC_SERVER, kIidIShellLinkW,
+                           reinterpret_cast<LPVOID*>(&link));
+    if (SUCCEEDED(hr) && link) {
+        link->SetPath(target_exe.c_str());
+        if (!arguments.empty()) link->SetArguments(arguments.c_str());
+        if (!description.empty()) link->SetDescription(description.c_str());
+        if (target_exe.has_parent_path()) link->SetWorkingDirectory(target_exe.parent_path().c_str());
+        link->SetIconLocation(target_exe.c_str(), 0);
+        IPersistFile* pf = nullptr;
+        hr = link->QueryInterface(kIidIPersistFile, reinterpret_cast<void**>(&pf));
+        if (SUCCEEDED(hr) && pf) {
+            std::error_code ec;
+            if (lnk_path.has_parent_path()) std::filesystem::create_directories(lnk_path.parent_path(), ec);
+            hr = pf->Save(lnk_path.c_str(), TRUE);
+            ok = SUCCEEDED(hr);
+            pf->Release();
+        }
+        link->Release();
+    }
+    if (!ok && err) {
+        char hbuf[32];
+        std::snprintf(hbuf, sizeof(hbuf), "0x%08lX", static_cast<unsigned long>(hr));
+        *err = std::string("COM IShellLinkW save failed (") + hbuf + ")";
+    }
+    if (need_uninit) pCoUninit();
+    FreeLibrary(ole);
+    return ok;
+}
+#endif
+
+} // namespace detail
+
+inline ShortcutStatus query_desktop_shortcut_status()
+{
+    namespace fs = std::filesystem;
+    ShortcutStatus st;
+    std::error_code ec;
+    const fs::path mdir = detail::shortcut_menu_dir();
+    const fs::path ddir = detail::shortcut_desktop_dir();
+#ifdef _WIN32
+    const fs::path mfile = mdir.empty() ? fs::path() : (mdir / "OveredV.lnk");
+    const fs::path dfile = ddir.empty() ? fs::path() : (ddir / "OveredV.lnk");
+#else
+    const fs::path mfile = mdir.empty() ? fs::path() : (mdir / "overedv.desktop");
+    const fs::path dfile = ddir.empty() ? fs::path() : (ddir / "OveredV.desktop");
+#endif
+    st.menu_shortcut_path = detail::path_to_u8(mfile);
+    st.desktop_shortcut_path = detail::path_to_u8(dfile);
+    if (!mfile.empty()) st.menu_shortcut_present = fs::is_regular_file(fs::symlink_status(mfile, ec));
+    if (!dfile.empty()) st.desktop_shortcut_present = fs::is_regular_file(fs::symlink_status(dfile, ec));
+    return st;
+}
+
+inline MaintenanceResult install_desktop_shortcuts(const std::string& app_path_u8,
+                                                   bool create_desktop = false)
+{
+    namespace fs = std::filesystem;
+    MaintenanceResult res;
+    if (app_path_u8.empty()) {
+        res.message = "Executable path is unknown (run from OveredV AppImage or OveredV.exe).";
+        return res;
+    }
+    const fs::path app_p = detail::u8_to_path(app_path_u8);
+    std::error_code ec;
+    if (!fs::exists(app_p, ec)) {
+        res.message = "Executable not found: " + app_path_u8;
+        return res;
+    }
+    const fs::path mdir = detail::shortcut_menu_dir();
+    if (mdir.empty()) {
+        res.message = "Could not determine OS application menu directory.";
+        return res;
+    }
+
+#ifdef _WIN32
+    std::string err;
+    const fs::path main_lnk = mdir / "OveredV.lnk";
+    const fs::path safe_lnk = mdir / "OveredV (Safe Mode).lnk";
+    if (!detail::create_win_lnk_com(main_lnk, app_p, L"", L"OveredV - Armored Core V PC Port", &err)) {
+        res.message = "Failed to create Start Menu shortcut: " + err;
+        return res;
+    }
+    ++res.files_affected;
+    if (detail::create_win_lnk_com(safe_lnk, app_p, L"--safe-mode",
+                                   L"OveredV (Safe Mode: Windowed 720p / Balanced)", &err)) {
+        ++res.files_affected;
+    }
+    if (create_desktop) {
+        const fs::path ddir = detail::shortcut_desktop_dir();
+        if (!ddir.empty() && fs::is_directory(ddir, ec)) {
+            const fs::path desk_lnk = ddir / "OveredV.lnk";
+            if (detail::create_win_lnk_com(desk_lnk, app_p, L"", L"OveredV - Armored Core V PC Port", &err)) {
+                ++res.files_affected;
+            }
+        }
+    }
+    res.ok = true;
+    res.output_path = detail::path_to_u8(main_lnk);
+    res.message = "Created Start Menu" + std::string(create_desktop ? " & Desktop" : "") +
+                  " shortcuts (includes Safe Mode entry).";
+    return res;
+#else
+    auto quote_exec = [](const std::string& p) {
+        std::string out = "\"";
+        for (char c : p) {
+            if (c == '"' || c == '\\' || c == '$' || c == '`') out.push_back('\\');
+            out.push_back(c);
+        }
+        out.push_back('"');
+        return out;
+    };
+    const fs::path canon = fs::weakly_canonical(app_p, ec);
+    const std::string exec_path = detail::path_to_u8(ec ? app_p : canon);
+    const std::string qexec = quote_exec(exec_path);
+    std::ostringstream oss;
+    oss << "[Desktop Entry]\n"
+        << "Type=Application\n"
+        << "Version=1.0\n"
+        << "Name=OveredV\n"
+        << "Comment=Armored Core V Native PC Recompilation\n"
+        << "Exec=" << qexec << "\n"
+        << "Terminal=false\n"
+        << "Categories=Game;ActionGame;\n"
+        << "StartupWMClass=OveredV\n"
+        << "Actions=SafeMode;\n"
+        << "\n"
+        << "[Desktop Action SafeMode]\n"
+        << "Name=Launch OveredV (Safe Mode)\n"
+        << "Exec=" << qexec << " --safe-mode\n";
+    const std::string content = oss.str();
+
+    const fs::path menu_file = mdir / "overedv.desktop";
+    std::string werr;
+    if (!detail::write_bytes_atomic(menu_file, content.data(), content.size(), &werr)) {
+        res.message = "Failed to write .desktop entry: " + werr;
+        return res;
+    }
+    ::chmod(menu_file.c_str(), 0755);
+    ++res.files_affected;
+
+    if (create_desktop) {
+        const fs::path ddir = detail::shortcut_desktop_dir();
+        if (!ddir.empty() && fs::is_directory(ddir, ec)) {
+            const fs::path desk_file = ddir / "OveredV.desktop";
+            if (detail::write_bytes_atomic(desk_file, content.data(), content.size(), &werr)) {
+                ::chmod(desk_file.c_str(), 0755);
+                ++res.files_affected;
+            }
+        }
+    }
+    res.ok = true;
+    res.output_path = detail::path_to_u8(menu_file);
+    res.message = "Created Applications menu" + std::string(create_desktop ? " & Desktop" : "") +
+                  " shortcut (includes right-click Safe Mode action).";
+    return res;
+#endif
+}
+
+inline MaintenanceResult remove_desktop_shortcuts()
+{
+    namespace fs = std::filesystem;
+    MaintenanceResult res;
+    std::error_code ec;
+    const fs::path mdir = detail::shortcut_menu_dir();
+    const fs::path ddir = detail::shortcut_desktop_dir();
+#ifdef _WIN32
+    if (!mdir.empty()) {
+        for (const char* nm : {"OveredV.lnk", "OveredV (Safe Mode).lnk"}) {
+            const fs::path p = mdir / nm;
+            if (fs::exists(fs::symlink_status(p, ec))) {
+                fs::remove(p, ec);
+                if (!ec) ++res.files_affected;
+            }
+        }
+        fs::remove(mdir, ec); // remove OveredV submenu folder if empty
+    }
+    if (!ddir.empty()) {
+        const fs::path p = ddir / "OveredV.lnk";
+        if (fs::exists(fs::symlink_status(p, ec))) {
+            fs::remove(p, ec);
+            if (!ec) ++res.files_affected;
+        }
+    }
+#else
+    if (!mdir.empty()) {
+        const fs::path p = mdir / "overedv.desktop";
+        if (fs::exists(fs::symlink_status(p, ec))) {
+            fs::remove(p, ec);
+            if (!ec) ++res.files_affected;
+        }
+    }
+    if (!ddir.empty()) {
+        const fs::path p = ddir / "OveredV.desktop";
+        if (fs::exists(fs::symlink_status(p, ec))) {
+            fs::remove(p, ec);
+            if (!ec) ++res.files_affected;
+        }
+    }
+#endif
+    res.ok = true;
+    res.message = res.files_affected > 0
+        ? ("Removed " + std::to_string(res.files_affected) + " shortcut file(s).")
+        : "No OveredV shortcuts were found.";
+    return res;
+}
+
+/* -------------------------------------------------------------------------
+ * 1-Click Updater Rollback (Linux <AppImage>.old / Windows OveredV.rollback/)
+ * ------------------------------------------------------------------------- */
+struct RollbackInfo {
+    bool available = false;
+    std::string backup_path;
+    std::string label; // e.g. "Previous version backup (42.1 MB)" or version tag
+};
+
+inline RollbackInfo query_rollback_available(const std::string& data_dir_u8,
+                                             const std::string& app_path_u8)
+{
+    (void)data_dir_u8;
+    namespace fs = std::filesystem;
+    RollbackInfo info;
+    if (app_path_u8.empty()) return info;
+    std::error_code ec;
+#ifdef _WIN32
+    fs::path app_dir = detail::u8_to_path(app_path_u8);
+    if (fs::is_regular_file(app_dir, ec)) app_dir = app_dir.parent_path();
+    const fs::path rb_dir = app_dir / "OveredV.rollback";
+    if (!fs::is_directory(rb_dir, ec) || detail::is_reparse_or_symlink(rb_dir)) return info;
+    if (!fs::is_regular_file(rb_dir / "OveredV.exe", ec) &&
+        !fs::is_regular_file(rb_dir / "OveredV-Host.exe", ec)) {
+        return info;
+    }
+    info.available = true;
+    info.backup_path = detail::path_to_u8(rb_dir);
+    std::string tag;
+    const fs::path meta = rb_dir / "rollback_meta.txt";
+    if (fs::is_regular_file(meta, ec)) {
+        std::ifstream in(meta, std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) {
+            line = detail::trim_ws(line);
+            if (line.rfind("replaced_by=", 0) == 0) tag = detail::trim_ws(line.substr(12));
+        }
+    }
+    info.label = tag.empty() ? "Previous Windows build (OveredV.rollback)"
+                             : ("Prior build before " + tag);
+    return info;
+#else
+    const fs::path real = fs::canonical(detail::u8_to_path(app_path_u8), ec);
+    if (ec) return info;
+    fs::path old_p = real;
+    old_p += ".old";
+    if (detail::is_reparse_or_symlink(old_p) || !fs::is_regular_file(old_p, ec)) return info;
+    const uint64_t sz = fs::file_size(old_p, ec);
+    if (ec || sz == 0) return info;
+    info.available = true;
+    info.backup_path = detail::path_to_u8(old_p);
+    info.label = "Previous AppImage (" + format_bytes_human(sz) + ")";
+    return info;
+#endif
+}
+
+inline MaintenanceResult apply_rollback(const std::string& data_dir_u8,
+                                        const std::string& app_path_u8)
+{
+    namespace fs = std::filesystem;
+    MaintenanceResult res;
+    const RollbackInfo info = query_rollback_available(data_dir_u8, app_path_u8);
+    if (!info.available) {
+        res.message = "No previous update backup was found to roll back to.";
+        return res;
+    }
+    std::error_code ec;
+#ifdef _WIN32
+    const fs::path req = detail::u8_to_path(data_dir_u8) / "update_stage" / "rollback.requested";
+    const std::string marker = "rollback=1\n";
+    std::string werr;
+    if (!detail::write_bytes_atomic(req, marker.data(), marker.size(), &werr)) {
+        res.message = "Could not schedule Windows rollback: " + werr;
+        return res;
+    }
+    res.ok = true;
+    res.output_path = detail::path_to_u8(req);
+    res.message = "Rollback armed - restart OveredV to restore the previous version.";
+    return res;
+#else
+    const fs::path real = fs::canonical(detail::u8_to_path(app_path_u8), ec);
+    if (ec) {
+        res.message = "Could not resolve AppImage path for rollback.";
+        return res;
+    }
+    fs::path old_p = real;
+    old_p += ".old";
+    if (detail::is_reparse_or_symlink(old_p) || !fs::is_regular_file(old_p, ec)) {
+        res.message = "Rollback backup is missing or unsafe.";
+        return res;
+    }
+    ::chmod(old_p.c_str(), 0755);
+    if (::rename(old_p.c_str(), real.c_str()) != 0) {
+        res.message = "Failed to restore previous AppImage (check directory write permissions).";
+        return res;
+    }
+    res.ok = true;
+    res.files_affected = 1;
+    res.output_path = detail::path_to_u8(real);
+    res.message = "Restored previous AppImage - restart OveredV to run the rolled-back build.";
+    return res;
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Sanitized Settings & Control Schemes Export / Import (.ini)
+ *   - Strips credentials & [world_profile_bindings] on export AND import.
+ *   - Preserves local [world_profile_bindings] on import and saves a .bak.
+ * ------------------------------------------------------------------------- */
+namespace detail {
+
+inline bool is_sensitive_ini_key(const std::string& key_lower)
+{
+    return key_lower.find("password") != std::string::npos ||
+           key_lower.find("token") != std::string::npos ||
+           key_lower.find("rpcn_") != std::string::npos ||
+           key_lower.rfind("world_bind.", 0) == 0 ||
+           key_lower == "email" ||
+           key_lower == "active_profile" ||
+           key_lower == "online_id";
+}
+
+inline std::string sanitize_settings_ini_text(const std::string& raw,
+                                              int* valid_pairs_out = nullptr)
+{
+    std::istringstream iss(raw);
+    std::ostringstream oss;
+    std::string line;
+    std::string cur_section;
+    int valid_pairs = 0;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string trimmed = trim_ws(line);
+        if (trimmed.empty()) {
+            oss << "\n";
+            continue;
+        }
+        if (trimmed[0] == '#' || trimmed[0] == ';') {
+            oss << trimmed << "\n";
+            continue;
+        }
+        if (trimmed.front() == '[' && trimmed.back() == ']') {
+            cur_section = lower_ascii(trim_ws(trimmed.substr(1, trimmed.size() - 2)));
+            if (cur_section == "world_profile_bindings") continue;
+            oss << trimmed << "\n";
+            continue;
+        }
+        if (cur_section == "world_profile_bindings") continue;
+        const size_t eq = trimmed.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        const std::string key_low = lower_ascii(trim_ws(trimmed.substr(0, eq)));
+        if (is_sensitive_ini_key(key_low)) continue;
+        oss << trimmed << "\n";
+        ++valid_pairs;
+    }
+    if (valid_pairs_out) *valid_pairs_out = valid_pairs;
+    return oss.str();
+}
+
+inline std::string extract_world_bindings_section(const std::string& raw)
+{
+    std::istringstream iss(raw);
+    std::ostringstream oss;
+    std::string line;
+    bool in_bindings = false;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string trimmed = trim_ws(line);
+        if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+            const std::string sec = lower_ascii(trim_ws(trimmed.substr(1, trimmed.size() - 2)));
+            in_bindings = (sec == "world_profile_bindings");
+            if (in_bindings) oss << "\n[world_profile_bindings]\n";
+            continue;
+        }
+        if (in_bindings && !trimmed.empty()) {
+            oss << trimmed << "\n";
+        }
+    }
+    return oss.str();
+}
+
+} // namespace detail
+
+inline MaintenanceResult export_settings_ini(const std::string& src_ini_u8,
+                                             const std::string& data_dir_u8,
+                                             const std::string& explicit_out_u8 = "")
+{
+    namespace fs = std::filesystem;
+    MaintenanceResult res;
+    const fs::path src = detail::u8_to_path(src_ini_u8);
+    std::error_code ec;
+    if (src.empty() || !fs::is_regular_file(src, ec) || detail::is_reparse_or_symlink(src)) {
+        res.message = "Settings file (acv_launcher.ini) does not exist yet.";
+        return res;
+    }
+    std::ifstream in(src, std::ios::binary);
+    if (!in) {
+        res.message = "Could not read acv_launcher.ini.";
+        return res;
+    }
+    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    int valid_pairs = 0;
+    const std::string clean =
+        "# OveredV Exported Settings & Control Schemes (credentials & slot bindings stripped)\n" +
+        detail::sanitize_settings_ini_text(body, &valid_pairs);
+    if (valid_pairs == 0) {
+        res.message = "No exportable settings found in acv_launcher.ini.";
+        return res;
+    }
+    const fs::path out_p = explicit_out_u8.empty()
+        ? (detail::u8_to_path(data_dir_u8) / "exports" /
+           ("OveredV_Settings_" + detail::timestamp_compact_utc() + ".ini"))
+        : detail::u8_to_path(explicit_out_u8);
+    std::string werr;
+    if (!detail::write_bytes_atomic(out_p, clean.data(), clean.size(), &werr)) {
+        res.message = "Failed to export settings: " + werr;
+        return res;
+    }
+    res.ok = true;
+    res.files_affected = 1;
+    res.bytes_affected = clean.size();
+    res.output_path = detail::path_to_u8(out_p);
+    res.message = "Exported settings & control schemes to: " + res.output_path;
+    return res;
+}
+
+inline MaintenanceResult import_settings_ini(const std::string& src_import_u8,
+                                             const std::string& dst_ini_u8)
+{
+    namespace fs = std::filesystem;
+    MaintenanceResult res;
+    const fs::path src = detail::u8_to_path(src_import_u8);
+    const fs::path dst = detail::u8_to_path(dst_ini_u8);
+    std::error_code ec;
+    if (src.empty() || !fs::is_regular_file(src, ec) || detail::is_reparse_or_symlink(src)) {
+        res.message = "Selected settings file does not exist or is invalid.";
+        return res;
+    }
+    const uint64_t sz = fs::file_size(src, ec);
+    if (ec || sz == 0 || sz > 512u * 1024u) {
+        res.message = "Selected settings file is empty or too large (max 512 KB).";
+        return res;
+    }
+    std::ifstream in(src, std::ios::binary);
+    if (!in) {
+        res.message = "Could not open settings file for reading.";
+        return res;
+    }
+    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (body.find('\0') != std::string::npos) {
+        res.message = "Selected file is binary, not an OveredV .ini file.";
+        return res;
+    }
+    int valid_pairs = 0;
+    std::string merged = detail::sanitize_settings_ini_text(body, &valid_pairs);
+    if (valid_pairs < 2) {
+        res.message = "Selected file does not contain valid OveredV INI settings.";
+        return res;
+    }
+
+    // Preserve local active_profile / online_id / [world_profile_bindings] and back up current INI.
+    if (fs::is_regular_file(dst, ec) && !detail::is_reparse_or_symlink(dst)) {
+        std::ifstream cur_in(dst, std::ios::binary);
+        std::string cur_body((std::istreambuf_iterator<char>(cur_in)), std::istreambuf_iterator<char>());
+        cur_in.close();
+        fs::path bak = dst;
+        bak += ".bak";
+        std::string berr;
+        (void)detail::write_bytes_atomic(bak, cur_body.data(), cur_body.size(), &berr);
+
+        // Preserve local profile, online_id, and world_bind.* keys inside [launcher]
+        std::istringstream ciss(cur_body);
+        std::string cline;
+        std::string cur_sec;
+        std::string local_hdr;
+        while (std::getline(ciss, cline)) {
+            if (!cline.empty() && cline.back() == '\r') cline.pop_back();
+            const std::string t = detail::trim_ws(cline);
+            if (!t.empty() && t.front() == '[' && t.back() == ']') {
+                cur_sec = detail::lower_ascii(detail::trim_ws(t.substr(1, t.size() - 2)));
+                continue;
+            }
+            if (!cur_sec.empty() && cur_sec != "launcher") continue;
+            if (t.rfind("active_profile=", 0) == 0 ||
+                t.rfind("online_id=", 0) == 0 ||
+                t.rfind("world_bind.", 0) == 0) {
+                local_hdr += t + "\n";
+            }
+        }
+        const std::string bindings = detail::extract_world_bindings_section(cur_body);
+        if (!local_hdr.empty()) {
+            merged = "[launcher]\n" + local_hdr + merged;
+        }
+        merged += bindings;
+    }
+
+    std::string werr;
+    if (!detail::write_bytes_atomic(dst, merged.data(), merged.size(), &werr)) {
+        res.message = "Failed to import settings: " + werr;
+        return res;
+    }
+    res.ok = true;
+    res.files_affected = 1;
+    res.bytes_affected = merged.size();
+    res.output_path = detail::path_to_u8(dst);
+    res.message = "Imported " + std::to_string(valid_pairs) +
+                  " setting entries (prior config saved as acv_launcher.ini.bak).";
     return res;
 }
 

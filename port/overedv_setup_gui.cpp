@@ -1424,10 +1424,41 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
             installed.push_back(rel);
             fs::copy_file(unpacked / rel, target);
         }
-        // Commit before cleanup: mapped old DLLs may survive until setup exits.
+        // Commit before cleanup: preserve previous binaries in OveredV.rollback/
+        // for 1-click rollback before removing update_stage/.
         fs::remove(pending);
         installed.clear();
         backed.clear();
+        {
+            const fs::path prev_rb = exe_dir / L"OveredV.rollback";
+            std::error_code rbec;
+            if (!is_name_surrogate_reparse(prev_rb)) {
+                fs::remove_all(prev_rb, rbec);
+                rbec.clear();
+                fs::create_directories(prev_rb, rbec);
+                if (!rbec) {
+                    for (fs::recursive_directory_iterator it(backup, rbec), end; !rbec && it != end; it.increment(rbec)) {
+                        std::error_code iec;
+                        if (it->is_regular_file(iec) && !iec) {
+                            const fs::path rel = it->path().lexically_relative(backup);
+                            if (rel.filename() == L"update.applied") continue;
+                            const fs::path dst = prev_rb / rel;
+                            fs::create_directories(dst.parent_path(), iec);
+                            iec.clear();
+                            fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, iec);
+                        }
+                    }
+                    if (!is_name_surrogate_reparse(old_exe) && fs::is_regular_file(old_exe, rbec)) {
+                        fs::copy_file(old_exe, prev_rb / L"OveredV.exe", fs::copy_options::overwrite_existing, rbec);
+                    }
+                    std::ofstream meta(prev_rb / L"rollback_meta.txt", std::ios::binary | std::ios::trunc);
+                    if (meta) {
+                        const auto tag_it = fields.find("tag");
+                        meta << "replaced_by=" << (tag_it != fields.end() ? tag_it->second : "unknown") << "\n";
+                    }
+                }
+            }
+        }
         std::ofstream(backup / L"update.applied") << "applied\n";
         cleanup_committed_backup();
         ec.clear(); fs::remove_all(stage, ec);
@@ -1437,6 +1468,51 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
     {
         return fail(L"Update could not be applied (file access or disk error).");
     }
+}
+
+bool win_apply_pending_rollback(const std::filesystem::path &data_dir,
+                                const std::filesystem::path &exe_dir,
+                                bool cli_requested)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path req = data_dir / L"update_stage" / L"rollback.requested";
+    const bool has_req = fs::is_regular_file(req, ec);
+    if (!cli_requested && !has_req) return false;
+    fs::remove(req, ec);
+
+    const fs::path rb = exe_dir / L"OveredV.rollback";
+    if (!fs::is_directory(rb, ec)) {
+        MessageBoxW(nullptr, L"No previous version backup (OveredV.rollback) was found.",
+                    L"OveredV Rollback", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    const fs::path old_exe = exe_dir / L"OveredV.exe.old";
+    fs::remove(old_exe, ec);
+    bool restored_any = false;
+    for (fs::recursive_directory_iterator it(rb, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code iec;
+        if (!it->is_regular_file(iec) || iec) continue;
+        const fs::path rel = it->path().lexically_relative(rb);
+        if (rel.filename() == L"rollback_meta.txt") continue;
+        const fs::path dst = exe_dir / rel;
+        fs::create_directories(dst.parent_path(), iec);
+        if (_wcsicmp(rel.c_str(), L"OveredV.exe") == 0 && fs::exists(dst, iec)) {
+            fs::rename(dst, old_exe, iec);
+        } else if (fs::exists(dst, iec)) {
+            fs::remove(dst, iec);
+        }
+        iec.clear();
+        fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, iec);
+        if (!iec) restored_any = true;
+    }
+    if (restored_any) {
+        fs::remove_all(rb, ec);
+        return true;
+    }
+    MessageBoxW(nullptr, L"Could not restore previous binaries from OveredV.rollback.",
+                L"OveredV Rollback Failed", MB_OK | MB_ICONERROR);
+    return false;
 }
 
 bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_menu,
@@ -1752,6 +1828,8 @@ int main(int argc, char** argv)
     bool force_setup = false;
     bool legacy_setup = false;
     bool portable_cli = false;
+    bool safe_mode_cli = false;
+    bool rollback_cli = false;
     bool uninstall_cli = false;
     bool uninstall_keep_saves = true;
     bool uninstall_yes = false;
@@ -1764,11 +1842,13 @@ int main(int argc, char** argv)
             if (i + 1 < argc) dst = argv[++i];
         };
         if (a == "-h" || a == "--help") {
-            std::printf("Usage: overedv-setup [--setup] [--legacy-setup] [--portable] [--uninstall [--keep-saves|--remove-saves] [--backup-saves ZIP] [--yes]] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
+            std::printf("Usage: overedv-setup [--setup] [--legacy-setup] [--portable] [--safe-mode] [--rollback] [--uninstall [--keep-saves|--remove-saves] [--backup-saves ZIP] [--yes]] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
             return 0;
         } else if (a == "--legacy-setup") legacy_setup = true;
         else if (a == "--setup" || a == "--reconfigure") force_setup = true;
         else if (a == "--portable") portable_cli = true;
+        else if (a == "--safe-mode") safe_mode_cli = true;
+        else if (a == "--rollback") rollback_cli = true;
         else if (a == "--uninstall") uninstall_cli = true;
         else if (a == "--keep-saves") uninstall_keep_saves = true;
         else if (a == "--remove-saves") uninstall_keep_saves = false;
@@ -1900,8 +1980,14 @@ int main(int argc, char** argv)
     setup_export("OVEREDV_APP_DIR", paths.app_dir);
     setup_export("OVEREDV_PORTABLE_MODE", resolved.portable_mode);
     setup_export("OVEREDV_PORTABLE_FALLBACK", resolved.portable_fallback ? "1" : "0");
+    if (safe_mode_cli) {
+        setup_export("OVEREDV_SAFE_MODE", "1");
+    }
 
 #ifdef _WIN32
+    if (win_apply_pending_rollback(u8_path(app.data_dir), u8_path(exe_dir), rollback_cli)) {
+        return win_relaunch_updated_setup(u8_path(exe_dir), false, game_args) ? 0 : 1;
+    }
     {
         const auto upd_res = win_apply_pending_update(u8_path(app.data_dir), u8_path(exe_dir));
         if (upd_res == WinUpdateResult::FailedCorrupt)
@@ -1930,6 +2016,7 @@ int main(int argc, char** argv)
 #else
     (void)force_setup;
     (void)legacy_setup;
+    (void)rollback_cli;
     (void)game_args;
 #endif
 

@@ -250,6 +250,181 @@ static void test_migrate_and_uninstall(const fs::path& root)
     std::printf("  [PASS] test_migrate_and_uninstall\n");
 }
 
+static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path& root)
+{
+    // 1. Spec-compliant RGBA8 PNG writer (signature + IHDR + IDAT + IEND)
+    const fs::path png_p = root / "screenshots" / "shot_test.png";
+    uint8_t px[4 * 2 * 4]{}; // 4x2 RGBA8
+    for (size_t i = 0; i < sizeof(px); i += 4) {
+        px[i + 0] = 0x54u;
+        px[i + 1] = 0xD4u;
+        px[i + 2] = 0xF7u;
+        px[i + 3] = 0xFFu;
+    }
+    std::string perr;
+    assert(acv::maint::write_rgba_png_atomic(acv::maint::detail::path_to_u8(png_p), px, 4, 2, 16, &perr));
+    assert(fs::is_regular_file(png_p));
+    {
+        std::ifstream in(png_p, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(bytes.size() > 60u);
+        assert(static_cast<unsigned char>(bytes[0]) == 0x89u && bytes.substr(1, 3) == "PNG");
+        assert(bytes.find("IHDR") != std::string::npos);
+        assert(bytes.find("IDAT") != std::string::npos);
+        assert(bytes.find("IEND") != std::string::npos);
+    }
+    const std::string spath = acv::maint::make_screenshot_path(acv::maint::detail::path_to_u8(root));
+    assert(spath.find("OveredV_") != std::string::npos && spath.ends_with(".png"));
+
+    // 2. Verify Installation Integrity (incomplete -> complete -> schema mismatch)
+    const fs::path vdir = root / "verify_dd";
+    const fs::path disc = root / "verify_disc";
+    fs::create_directories(vdir / "work" / "game");
+    fs::create_directories(vdir / "work" / "libsre");
+    fs::create_directories(vdir / "work" / "libspurs_jq");
+    fs::create_directories(vdir / "gamedata");
+    fs::create_directories(disc / "PS3_GAME");
+    auto v0 = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
+    assert(!v0.all_ok && v0.passed == 0 && v0.total == 7);
+
+    std::string blob(2048, 'X');
+#ifdef _WIN32
+    write_text(vdir / "overedv_game.dll", blob);
+#else
+    write_text(vdir / "overedv_game.so", blob);
+#endif
+    write_text(vdir / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 5}\n");
+    write_text(vdir / "work" / "game" / "EBOOT.elf", blob);
+    write_text(vdir / "work" / "libsre" / "libsre_image.bin", blob);
+    write_text(vdir / "work" / "libspurs_jq" / "libspurs_jq_image.bin", blob);
+    write_text(vdir / "gamedata" / "acv_paths.env",
+               "PS3_VFS_ROOT=\"" + acv::maint::detail::path_to_u8(disc) + "\"\n");
+    write_text(disc / "PS3_GAME" / "PARAM.SFO", "PSF0data");
+    auto v1 = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
+    assert(v1.all_ok && v1.passed == 7 && v1.total == 7);
+
+    write_text(vdir / "build_manifest.json", "{\"abi\": 3, \"spu_schema\": 4}\n");
+    auto v2 = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
+    assert(!v2.all_ok && v2.passed == 6 && v2.total == 7);
+
+    // 3. OS Shortcuts install / query / remove (sandboxed via OVEREDV_SHORTCUT_DIR_TEST)
+    const fs::path sc_root = root / "shortcuts_sandbox";
+    const fs::path fake_exe = root / "OveredV.bin";
+    write_text(fake_exe, "binary");
+    fs::create_directories(sc_root / "desktop");
+    set_test_env("OVEREDV_SHORTCUT_DIR_TEST", acv::maint::detail::path_to_u8(sc_root));
+    assert(!acv::maint::query_desktop_shortcut_status().menu_shortcut_present);
+    auto sc_ins = acv::maint::install_desktop_shortcuts(acv::maint::detail::path_to_u8(fake_exe), true);
+    assert(sc_ins.ok);
+    const auto sc_st = acv::maint::query_desktop_shortcut_status();
+    assert(sc_st.menu_shortcut_present && sc_st.desktop_shortcut_present);
+#ifndef _WIN32
+    {
+        std::ifstream in(sc_st.menu_shortcut_path);
+        std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(txt.find("[Desktop Action SafeMode]") != std::string::npos);
+        assert(txt.find("--safe-mode") != std::string::npos);
+    }
+#endif
+    auto sc_rm = acv::maint::remove_desktop_shortcuts();
+    assert(sc_rm.ok && !acv::maint::query_desktop_shortcut_status().menu_shortcut_present);
+    set_test_env("OVEREDV_SHORTCUT_DIR_TEST", "");
+
+    // 4. 1-Click Rollback query & apply
+    const fs::path rb_app_dir = root / "rb_app";
+    const fs::path rb_data_dir = root / "rb_data";
+    fs::create_directories(rb_app_dir);
+    fs::create_directories(rb_data_dir);
+#ifdef _WIN32
+    const fs::path rb_exe = rb_app_dir / "OveredV.exe";
+    write_text(rb_exe, "NEW_EXE");
+    assert(!acv::maint::query_rollback_available(acv::maint::detail::path_to_u8(rb_data_dir),
+                                                 acv::maint::detail::path_to_u8(rb_exe)).available);
+    write_text(rb_app_dir / "OveredV.rollback" / "OveredV.exe", "OLD_EXE");
+    write_text(rb_app_dir / "OveredV.rollback" / "rollback_meta.txt", "replaced_by=v0.6.4-beta\n");
+    auto rbi = acv::maint::query_rollback_available(acv::maint::detail::path_to_u8(rb_data_dir),
+                                                    acv::maint::detail::path_to_u8(rb_exe));
+    assert(rbi.available && rbi.label.find("v0.6.4-beta") != std::string::npos);
+    auto rbr = acv::maint::apply_rollback(acv::maint::detail::path_to_u8(rb_data_dir),
+                                          acv::maint::detail::path_to_u8(rb_exe));
+    assert(rbr.ok && fs::is_regular_file(rb_data_dir / "update_stage" / "rollback.requested"));
+#else
+    const fs::path rb_img = rb_app_dir / "OveredV.AppImage";
+    write_text(rb_img, "NEW_IMG");
+    assert(!acv::maint::query_rollback_available(acv::maint::detail::path_to_u8(rb_data_dir),
+                                                 acv::maint::detail::path_to_u8(rb_img)).available);
+    write_text(rb_app_dir / "OveredV.AppImage.old", "OLD_IMG");
+    auto rbi = acv::maint::query_rollback_available(acv::maint::detail::path_to_u8(rb_data_dir),
+                                                    acv::maint::detail::path_to_u8(rb_img));
+    assert(rbi.available);
+    auto rbr = acv::maint::apply_rollback(acv::maint::detail::path_to_u8(rb_data_dir),
+                                          acv::maint::detail::path_to_u8(rb_img));
+    assert(rbr.ok);
+    {
+        std::ifstream in(rb_img);
+        std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(s == "OLD_IMG");
+    }
+#endif
+
+    // 5. Sanitized Settings Export & Import (strips secrets, preserves local active_profile + world_bind.*)
+    const fs::path ini_a = root / "ini_a.ini";
+    const fs::path ini_b = root / "ini_b.ini";
+    write_text(ini_a,
+               "[launcher]\n"
+               "active_profile=PilotA\n"
+               "online_id=CallsignA\n"
+               "world_bind.alpha@v.overed.link=PilotA\n"
+               "rpcn_password=SuperSecret99\n"
+               "rsx_scale=200\n"
+               "master_volume=75\n"
+               "[scheme.my_custom]\n"
+               "name=CustomScheme\n");
+    auto exp = acv::maint::export_settings_ini(acv::maint::detail::path_to_u8(ini_a),
+                                               acv::maint::detail::path_to_u8(root));
+    assert(exp.ok && !exp.output_path.empty());
+    {
+        std::ifstream in(acv::maint::detail::u8_to_path(exp.output_path));
+        std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(txt.find("SuperSecret99") == std::string::npos);
+        assert(txt.find("PilotA") == std::string::npos);
+        assert(txt.find("world_bind.") == std::string::npos);
+        assert(txt.find("rsx_scale=200") != std::string::npos);
+        assert(txt.find("master_volume=75") != std::string::npos);
+        assert(txt.find("[scheme.my_custom]") != std::string::npos);
+    }
+
+    write_text(ini_b,
+               "[launcher]\n"
+               "active_profile=PilotB\n"
+               "online_id=CallsignB\n"
+               "world_bind.beta@v.overed.link=PilotB\n"
+               "rsx_scale=100\n");
+    auto imp = acv::maint::import_settings_ini(exp.output_path, acv::maint::detail::path_to_u8(ini_b));
+    assert(imp.ok && fs::is_regular_file(root / "ini_b.ini.bak"));
+    {
+        std::ifstream in(ini_b);
+        std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(txt.find("active_profile=PilotB") != std::string::npos);
+        assert(txt.find("online_id=CallsignB") != std::string::npos);
+        assert(txt.find("world_bind.beta@v.overed.link=PilotB") != std::string::npos);
+        assert(txt.find("rsx_scale=200") != std::string::npos);
+        assert(txt.find("master_volume=75") != std::string::npos);
+    }
+
+    // Reject binary file on import
+    const fs::path bin_f = root / "bad.ini";
+    {
+        std::ofstream out(bin_f, std::ios::binary);
+        const char bad[8] = {'a', '=', '1', '\0', 'b', '=', '2', '\n'};
+        out.write(bad, sizeof(bad));
+    }
+    assert(!acv::maint::import_settings_ini(acv::maint::detail::path_to_u8(bin_f),
+                                            acv::maint::detail::path_to_u8(ini_b)).ok);
+
+    std::printf("  [PASS] test_png_writer_verify_shortcuts_rollback_and_ini_io\n");
+}
+
 int main()
 {
     std::printf("Running ACV maintenance, uninstall & single-instance tests...\n");
@@ -263,6 +438,7 @@ int main()
     test_shader_cache_and_build_scratch(root);
     test_support_bundle_export_scrubs_secrets(root);
     test_migrate_and_uninstall(root);
+    test_png_writer_verify_shortcuts_rollback_and_ini_io(root);
 
     fs::remove_all(root, ec);
     std::printf("ALL ACV MAINTENANCE TESTS PASSED!\n");
