@@ -563,11 +563,17 @@ fi
 # Consume launcher flags before collecting GAME_ARGS (never pass them after EBOOT).
 PORTABLE_CLI=0
 SAFE_MODE_CLI=0
+ROLLBACK_CLI=0
+UNINSTALL_CLI=0
 _FILTERED_ARGS=()
 for _arg in "$@"; do
     if [ "$_arg" = "--portable" ]; then PORTABLE_CLI=1
     elif [ "$_arg" = "--safe-mode" ]; then SAFE_MODE_CLI=1
-    else _FILTERED_ARGS+=("$_arg"); fi
+    elif [ "$_arg" = "--rollback" ]; then ROLLBACK_CLI=1
+    else
+        if [ "$_arg" = "--uninstall" ]; then UNINSTALL_CLI=1; fi
+        _FILTERED_ARGS+=("$_arg")
+    fi
 done
 set -- "${_FILTERED_ARGS[@]}"
 if [ "$SAFE_MODE_CLI" = 1 ]; then
@@ -581,15 +587,42 @@ if [ -n "${APPIMAGE:-}" ]; then
 else
     HOST_DIR="$HERE"
 fi
+if [ "$ROLLBACK_CLI" = 1 ]; then
+    if [ -n "${APPIMAGE_REAL:-}" ] && [ -f "${APPIMAGE_REAL}.old" ] && [ ! -L "${APPIMAGE_REAL}.old" ]; then
+        if mv -f -- "${APPIMAGE_REAL}.old" "$APPIMAGE_REAL"; then
+            chmod 0755 "$APPIMAGE_REAL" 2>/dev/null || true
+            echo "OveredV: restored previous AppImage ($APPIMAGE_REAL). Re-launch OveredV to run the rolled-back build."
+            exit 0
+        fi
+        echo "ERROR: Could not restore ${APPIMAGE_REAL}.old -> $APPIMAGE_REAL" >&2
+        exit 1
+    fi
+    echo "ERROR: No previous AppImage backup (.old) found to roll back." >&2
+    exit 1
+fi
 # portable.txt never rewrites HOME: preserve host X11/Pulse/XDG behavior.
-STANDARD_DATA="${XDG_DATA_HOME:-${APPIMAGE_ORIGINAL_HOME:-$HOME}/.local/share}/OveredV"
-CUSTOM_PTR_FILE="${XDG_CONFIG_HOME:-${APPIMAGE_ORIGINAL_HOME:-$HOME}/.config}/OveredV/data_dir_override.txt"
+ORIG_HOME="${APPIMAGE_ORIGINAL_HOME:-$HOME}"
+STANDARD_DATA="${XDG_DATA_HOME:-$ORIG_HOME/.local/share}/OveredV"
+CUSTOM_PTR_FILE="${XDG_CONFIG_HOME:-$ORIG_HOME/.config}/OveredV/data_dir_override.txt"
 CUSTOM_DATA=""
 if [ -f "$CUSTOM_PTR_FILE" ] && [ ! -L "$CUSTOM_PTR_FILE" ]; then
     IFS= read -r _raw_custom < "$CUSTOM_PTR_FILE" || _raw_custom=""
     _raw_custom="${_raw_custom%$'\r'}"
+    # Trim leading/trailing whitespace and trailing slashes to match acv_maintenance.h
+    _raw_custom="${_raw_custom#"${_raw_custom%%[![:space:]]*}"}"
+    _raw_custom="${_raw_custom%"${_raw_custom##*[![:space:]]}"}"
+    while [ "${#_raw_custom}" -gt 1 ] && [ "${_raw_custom%/}" != "$_raw_custom" ]; do
+        _raw_custom="${_raw_custom%/}"
+    done
     case "$_raw_custom" in
-        /*) [ "$_raw_custom" != "/" ] && [ "$_raw_custom" != "$HOME" ] && CUSTOM_DATA="$_raw_custom" ;;
+        /*)
+            if [ ! -L "$_raw_custom" ]; then
+                case "$_raw_custom" in
+                    /|/home|/usr|/etc|/var|/tmp|/run|"$HOME"|"$ORIG_HOME") ;;
+                    *) CUSTOM_DATA="$_raw_custom" ;;
+                esac
+            fi
+            ;;
     esac
 fi
 PORTABLE_MODE=standard
@@ -618,9 +651,11 @@ elif [ -n "$CUSTOM_DATA" ]; then
         else
             [ -z "$_probe" ] || rm -f -- "$_probe"
             DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
+            export OVEREDV_PORTABLE_FALLBACK=1
         fi
     else
         DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
+        export OVEREDV_PORTABLE_FALLBACK=1
     fi
 else
     DATA_BASE="$STANDARD_DATA"
@@ -673,7 +708,7 @@ FORCE_SETUP=0
 LEGACY_SETUP=0
 SETUP_EXTRA_ARGS=()
 GAME_ARGS=()
-if [ $# -gt 0 ] && [ "$1" = "--uninstall" ]; then
+if [ "$UNINSTALL_CLI" = 1 ]; then
     exec "$HERE/usr/bin/overedv-setup" \
         --src-root "$HERE/usr/share/overedv" \
         --ps3recomp "$HERE/usr/share/overedv/ps3recomp" \
@@ -822,8 +857,8 @@ is_ready_to_play() {
     local mf
     mf="$(dirname "$GAME_MOD")/build_manifest.json"
     if [ -r "$mf" ]; then
-        grep -Eq '"abi"[[:space:]]*:[[:space:]]*4(,|[[:space:]]|$)' "$mf" || return 1
-        grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*5(,|[[:space:]]|$)' "$mf" || return 1
+        grep -Eq '"abi"[[:space:]]*:[[:space:]]*4(,|\}|[[:space:]]|$)' "$mf" || return 1
+        grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*5(,|\}|[[:space:]]|$)' "$mf" || return 1
     fi
     return 0
 }
@@ -981,9 +1016,18 @@ if [ -z "$TOOL" ]; then
     fi
     mkdir -p "$DIR/work/tools"
     TOOL="$DIR/work/tools/appimagetool-x86_64.AppImage"
-    URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-    echo "==> Downloading appimagetool into $TOOL"
-    curl -fL --retry 3 -o "$TOOL.tmp" "$URL"
+    URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+    WANT_SHA="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+    WANT_BYTES="15092216"
+    echo "==> Downloading pinned appimagetool 1.9.1 into $TOOL"
+    curl -fL --proto =https --tlsv1.2 --retry 3 -o "$TOOL.tmp" "$URL"
+    GOT_BYTES="$(wc -c < "$TOOL.tmp" | tr -d '[:space:]')"
+    GOT_SHA="$(sha256sum "$TOOL.tmp" | awk '{print $1}')"
+    if [ "$GOT_BYTES" != "$WANT_BYTES" ] || [ "$GOT_SHA" != "$WANT_SHA" ]; then
+        rm -f "$TOOL.tmp"
+        echo "ERROR: appimagetool 1.9.1 integrity check failed (bytes=$GOT_BYTES/$WANT_BYTES sha256=$GOT_SHA)" >&2
+        exit 1
+    fi
     chmod 0755 "$TOOL.tmp"
     mv "$TOOL.tmp" "$TOOL"
 fi

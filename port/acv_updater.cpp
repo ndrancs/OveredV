@@ -1746,7 +1746,7 @@ NetSelfTestResult net_self_test_overedlink(const std::string& raw_host,
         return res;
     }
     for (char c : host) {
-        if (!alpha(c) && !digit(c) && c != '.' && c != '-' && c != ':') {
+        if (!alpha(c) && !digit(c) && c != '.' && c != '-') {
             res.summary = "Invalid characters in server host.";
             return res;
         }
@@ -1794,6 +1794,7 @@ NetSelfTestResult net_self_test_overedlink(const std::string& raw_host,
         if (res.https_detail.empty()) res.https_detail = "TLS/HTTPS unreachable";
 #else
         const std::string url = "https://" + host + "/api/world/status";
+        HostEnvironment environment;
         int pfd[2];
         if (make_pipe(pfd)) {
             const int null_fd = private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
@@ -1807,9 +1808,10 @@ NetSelfTestResult net_self_test_overedlink(const std::string& raw_host,
                 }
                 redirect_fd(pfd[1], STDOUT_FILENO);
                 if (pfd[1] > STDERR_FILENO) close(pfd[1]);
-                for (int fd = 3; fd < 256; ++fd) close(fd);
+                for (int fd = 3; fd < 1024; ++fd) close(fd);
+                environ = environment.pointers.data();
                 const char* args[] = {
-                    "curl", "-sS", "--proto", "=https", "--tlsv1.2",
+                    "curl", "-q", "-sS", "--proto", "=https", "--tlsv1.2",
                     "--connect-timeout", "3", "--max-time", "5",
                     "-o", "/dev/null", "-w", "%{http_code}", url.c_str(), nullptr
                 };

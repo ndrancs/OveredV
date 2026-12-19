@@ -648,34 +648,6 @@ void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
     }
 }
 
-bool render_emblem_decal_rgba8(const uint8_t* emblem_blob,
-                               size_t emblem_bytes,
-                               int size_px,
-                               std::vector<uint8_t>& out_premul_rgba,
-                               const std::string& usrdir_override,
-                               const std::string& gamedata_root)
-{
-    size_px = std::clamp(size_px, 32, 512);
-    out_premul_rgba.assign(static_cast<size_t>(size_px) * static_cast<size_t>(size_px) * 4u, 0u);
-    const int drawn_layers = composite_emblem_layers(
-        emblem_blob, emblem_bytes, size_px, out_premul_rgba, gamedata_root, usrdir_override);
-    if (drawn_layers == 0) {
-        out_premul_rgba.clear();
-        return false;
-    }
-    /* Convert straight RGBA to premultiplied RGBA so bilinear filtering at transparent
-     * decal edges never dark-fringes bright emblems against dark armor. */
-    const size_t npix = static_cast<size_t>(size_px) * static_cast<size_t>(size_px);
-    for (size_t i = 0; i < npix; ++i) {
-        uint8_t* p = out_premul_rgba.data() + i * 4u;
-        const uint32_t a = p[3];
-        p[0] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * a + 127u) / 255u);
-        p[1] = static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * a + 127u) / 255u);
-        p[2] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * a + 127u) / 255u);
-    }
-    return true;
-}
-
 void render_hero_ac_card_art(HeroAcArtKind kind, int w, int h, std::vector<uint8_t>& out_rgba,
                              const std::string& gamedata_root)
 {

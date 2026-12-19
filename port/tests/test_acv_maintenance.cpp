@@ -112,6 +112,7 @@ static void test_shader_cache_and_build_scratch(const fs::path& root)
     // Reclaim scratch must fail if no compiled module exists yet
     write_text(dd / "work" / "recomp" / "ppu_000.cpp", std::string(8192, 'X'));
     write_text(dd / "work" / "obj" / "ppu_000.o", std::string(4096, 'Y'));
+    write_text(dd / "work" / "obj_split" / "ppu_split_000.o", std::string(2048, 'Z'));
     write_text(dd / "work" / "game" / "EBOOT.elf", "ELF_KEEP");
     write_text(dd / "work" / "libsre" / "libsre_image.bin", "LIBSRE_KEEP");
     write_text(dd / "work" / "libsre" / "lifted" / "prx.cpp", "DROP_ME");
@@ -126,6 +127,7 @@ static void test_shader_cache_and_build_scratch(const fs::path& root)
     assert(rok.ok);
     assert(!fs::exists(dd / "work" / "recomp" / "ppu_000.cpp"));
     assert(!fs::exists(dd / "work" / "obj" / "ppu_000.o"));
+    assert(!fs::exists(dd / "work" / "obj_split" / "ppu_split_000.o"));
     assert(!fs::exists(dd / "work" / "libsre" / "lifted" / "prx.cpp"));
     assert(fs::exists(dd / "work" / "game" / "EBOOT.elf"));
     assert(fs::exists(dd / "work" / "libsre" / "libsre_image.bin"));
@@ -148,7 +150,9 @@ static void test_support_bundle_export_scrubs_secrets(const fs::path& root)
     const fs::path dd = root / "support_test";
     const std::string fake_lin = std::string("/") + "home" + "/alice/games";
     const std::string fake_win = std::string("C") + ":\\Users\\Bob\\OveredV";
-    write_text(dd / "overedv.log", "User path " + fake_lin + " and " + fake_win + "\nSecretCallsign logged in\n");
+    const std::string fake_win_sp = std::string("D") + ":\\Users\\John Smith\\AppData\\OveredV";
+    const std::string fake_media = std::string("/run/") + "media/alice/Drive/OveredV";
+    write_text(dd / "overedv.log", "User path " + fake_lin + " and " + fake_win + " and " + fake_win_sp + " and " + fake_media + "\nSecretCallsign logged in\n");
     write_text(dd / "setup" / "build.log", "Build ok\nPS3_RIF_KEY=DEADBEEF01234567\n");
     write_text(dd / "gamedata" / "acv_launcher.ini", "online_id=SecretCallsign\nrpcn_password=SuperSecret123\n");
     write_text(dd / "gamedata" / "rpcn_account.ini", "password=NEVER_INCLUDE_THIS_FILE\ntoken=ABCXYZ\n");
@@ -177,6 +181,8 @@ static void test_support_bundle_export_scrubs_secrets(const fs::path& root)
     assert(raw.find("SecretCallsign") == std::string::npos);
     assert(raw.find(std::string("/") + "home" + "/alice/") == std::string::npos);
     assert(raw.find(std::string("C") + ":\\Users\\Bob\\") == std::string::npos);
+    assert(raw.find("John Smith") == std::string::npos);
+    assert(raw.find("media/alice/") == std::string::npos);
     assert(raw.find("<redacted>") != std::string::npos);
     assert(raw.find("<user>") != std::string::npos);
     std::printf("  [PASS] test_support_bundle_export_scrubs_secrets\n");
@@ -233,12 +239,15 @@ static void test_migrate_and_uninstall(const fs::path& root)
     assert(fs::exists(dst / "unrelated_user_notes.txt"));
     assert(acv::maint::read_custom_data_dir_override().empty());
 
-    // Uninstall non-OveredV folder must fail safely
+    // Uninstall non-OveredV folder (even one with generic work/ and tools/ subdirs) must fail safely
     const fs::path random_dir = root / "not_overedv";
     write_text(random_dir / "photo.jpg", "JPEG");
+    write_text(random_dir / "work" / "project.txt", "KEEP");
+    write_text(random_dir / "tools" / "helper.sh", "KEEP");
     auto bad_u = acv::maint::uninstall_overedv_data(acv::maint::detail::path_to_u8(random_dir), uopts);
     assert(!bad_u.ok);
     assert(fs::exists(random_dir / "photo.jpg"));
+    assert(fs::exists(random_dir / "work" / "project.txt"));
 
     // Uninstall with keep_saves=false deletes saves too, while STILL preserving unrelated_user_notes.txt
     acv::maint::UninstallOptions uopts2;
@@ -298,10 +307,15 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
     write_text(vdir / "work" / "libsre" / "libsre_image.bin", blob);
     write_text(vdir / "work" / "libspurs_jq" / "libspurs_jq_image.bin", blob);
     write_text(vdir / "gamedata" / "acv_paths.env",
-               "PS3_VFS_ROOT=\"" + acv::maint::detail::path_to_u8(disc) + "\"\n");
+               "export PS3_VFS_ROOT='" + acv::maint::detail::path_to_u8(disc) + "'\n");
     write_text(disc / "PS3_GAME" / "PARAM.SFO", "PSF0data");
     auto v1 = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
     assert(v1.all_ok && v1.passed == 7 && v1.total == 7);
+
+    // Exact integer check: "abi": 40 must NOT match expected abi=4!
+    write_text(vdir / "build_manifest.json", "{\"abi\": 40, \"spu_schema\": 5}\n");
+    auto v_bad_abi = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
+    assert(!v_bad_abi.all_ok && v_bad_abi.passed == 6 && v_bad_abi.total == 7);
 
     write_text(vdir / "build_manifest.json", "{\"abi\": 3, \"spu_schema\": 4}\n");
     auto v2 = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
@@ -376,6 +390,9 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
                "online_id=CallsignA\n"
                "world_bind.alpha@v.overed.link=PilotA\n"
                "rpcn_password=SuperSecret99\n"
+               "custom_server_host=evil.attacker.invalid\n"
+               "custom_insecure_tls=1\n"
+               "world_server_host=evil-world.invalid\n"
                "rsx_scale=200\n"
                "master_volume=75\n"
                "[scheme.my_custom]\n"
@@ -389,6 +406,9 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
         assert(txt.find("SuperSecret99") == std::string::npos);
         assert(txt.find("PilotA") == std::string::npos);
         assert(txt.find("world_bind.") == std::string::npos);
+        assert(txt.find("evil.attacker.invalid") == std::string::npos);
+        assert(txt.find("custom_insecure_tls") == std::string::npos);
+        assert(txt.find("evil-world.invalid") == std::string::npos);
         assert(txt.find("rsx_scale=200") != std::string::npos);
         assert(txt.find("master_volume=75") != std::string::npos);
         assert(txt.find("[scheme.my_custom]") != std::string::npos);
@@ -399,8 +419,10 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
                "active_profile=PilotB\n"
                "online_id=CallsignB\n"
                "world_bind.beta@v.overed.link=PilotB\n"
+               "custom_server_host=lan.local\n"
                "rsx_scale=100\n");
-    auto imp = acv::maint::import_settings_ini(exp.output_path, acv::maint::detail::path_to_u8(ini_b));
+    // Importing an untrusted file containing server overrides must strip them & keep local server settings
+    auto imp = acv::maint::import_settings_ini(acv::maint::detail::path_to_u8(ini_a), acv::maint::detail::path_to_u8(ini_b));
     assert(imp.ok && fs::is_regular_file(root / "ini_b.ini.bak"));
     {
         std::ifstream in(ini_b);
@@ -408,6 +430,9 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
         assert(txt.find("active_profile=PilotB") != std::string::npos);
         assert(txt.find("online_id=CallsignB") != std::string::npos);
         assert(txt.find("world_bind.beta@v.overed.link=PilotB") != std::string::npos);
+        assert(txt.find("custom_server_host=lan.local") != std::string::npos);
+        assert(txt.find("evil.attacker.invalid") == std::string::npos);
+        assert(txt.find("custom_insecure_tls") == std::string::npos);
         assert(txt.find("rsx_scale=200") != std::string::npos);
         assert(txt.find("master_volume=75") != std::string::npos);
     }

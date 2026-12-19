@@ -297,6 +297,8 @@ void phase2_tests() {
     {
         auto bad_net = net_self_test_overedlink("bad host;rm -rf /");
         require(!bad_net.ok && !bad_net.summary.empty(), "net self-test rejects invalid host");
+        auto bad_colon = net_self_test_overedlink("v.overed.link:443");
+        require(!bad_colon.ok && !bad_colon.summary.empty(), "net self-test rejects colon in host");
     }
     require((fs::status(target).permissions() & fs::perms::mask) == fs::perms(0755),
             "AppImage executable mode");

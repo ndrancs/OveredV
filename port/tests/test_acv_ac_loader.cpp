@@ -321,6 +321,15 @@ void test_gprog_decals_and_fingerprint() {
     lo2.decal_emblems[0][0x0Cu + 7u] = 0x06u;
     assert(acv::ac_loadout_fingerprint(lo2) != fp0);
 
+    /* Non-finite (NaN / Inf) decal coordinates in GPROG must be rejected cleanly */
+    {
+        std::vector<uint8_t> bad_gp = g;
+        put_be32(bad_gp, d_core0 + 4u + 3u * 4u, 0x7FC00000u); /* quiet NaN */
+        acv::AcEquippedLoadout bad_lo;
+        assert(acv::parse_gprog_ac_loadout(bad_gp.data(), bad_gp.size(), &bad_lo, &err));
+        assert(bad_lo.part_decals[1].empty());
+    }
+
     /* Showcase default paint order check: [0]=Main, [1]=Sub, [2]=Sup, [3]=Joint, [4]=Opt, [5]=Glow */
     const acv::AcEquippedLoadout def = acv::default_showcase_ac_loadout();
     assert(def.head_paint.rgba[5] == 0xFF8C2AFFu); /* warm visor glow in slot [5] */

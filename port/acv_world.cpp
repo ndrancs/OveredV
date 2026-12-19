@@ -420,7 +420,12 @@ bool write_backup_atomic_nofollow(const std::filesystem::path& dst,
               written == static_cast<DWORD>(payload.size()) &&
               FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || !MoveFileExW(tmp_w.c_str(), dst_w.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    const DWORD dst_attr = GetFileAttributesW(dst_w.c_str());
+    if (dst_attr != INVALID_FILE_ATTRIBUTES && (dst_attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        DeleteFileW(tmp_w.c_str());
+        return false;
+    }
+    if (!ok || !MoveFileExW(tmp_w.c_str(), dst_w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp_w.c_str());
         return false;
     }
@@ -440,7 +445,7 @@ bool marker_account_valid(const std::string& s)
 
 bool marker_host_valid(const std::string& s)
 {
-    if (s.empty() || s.size() > 128 || s.front() == '-' || s.back() == '-' ||
+    if (s.empty() || s.size() > 253 || s.front() == '-' || s.back() == '-' ||
         s.front() == '.' || s.back() == '.' || s.find("..") != std::string::npos) return false;
     for (char c : s)
         if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
@@ -766,17 +771,25 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
     }
 
     /* Paired companion atomic snapshot of sibling PAINT014 / DESDOC files
-     * alongside GPROG_<stamp>_<seq>.DAT so emblems & AC designs stay paired. */
+     * alongside GPROG_<stamp>_<seq>.DAT so emblems & AC designs stay paired.
+     * Fail closed if a companion write fails rather than reporting success with unpaired data. */
     {
         const std::string stem = path_to_u8_world(dst.filename());
         const std::string suffix = (stem.size() == 30u && stem.rfind("GPROG_", 0) == 0)
             ? stem.substr(6) : std::string();
         if (!suffix.empty()) {
-            if (!paint_bytes.empty()) {
-                (void)write_backup_atomic_nofollow(backup_dir / ("PAINT_" + suffix), backup_dir, paint_bytes);
+            const fs::path paint_dst  = backup_dir / ("PAINT_" + suffix);
+            const fs::path desdoc_dst = backup_dir / ("DESDOC_" + suffix);
+            if (!paint_bytes.empty() && !write_backup_atomic_nofollow(paint_dst, backup_dir, paint_bytes)) {
+                std::error_code rm_ec;
+                fs::remove(dst, rm_ec);
+                return WorldBackupStatus::Error;
             }
-            if (!desdoc_bytes.empty()) {
-                (void)write_backup_atomic_nofollow(backup_dir / ("DESDOC_" + suffix), backup_dir, desdoc_bytes);
+            if (!desdoc_bytes.empty() && !write_backup_atomic_nofollow(desdoc_dst, backup_dir, desdoc_bytes)) {
+                std::error_code rm_ec;
+                fs::remove(dst, rm_ec);
+                fs::remove(paint_dst, rm_ec);
+                return WorldBackupStatus::Error;
             }
         }
     }
@@ -910,23 +923,29 @@ bool heal_poisoned_blade_bullet_param(uint8_t bp[0x9C],
                                       const uint8_t base_bp[0x9C])
 {
     if (!bp || !base_bp) return false;
-    /* Only applies to BulletBlade (type == 5), where func_00448148 overwrites
-     * bp+0x08 (blade length) and bp+0x24 (blade width) from GPROG.DAT+0x40. */
-    if (read_be32_buf(bp) != 5u || read_be32_buf(base_bp) != 5u) {
+    /* Binary-verified (BLUS30516 func_00448148): save_item+0x40 overwrites bp+0x08
+     * unconditionally for ALL bullet types (1..11) before branching on bp->type == 5
+     * (which additionally overwrites bp+0x24 blade width). Heal bp+0x08 across every
+     * matching bullet type and bp+0x24 on BulletBlade (type == 5). */
+    const uint32_t btype      = read_be32_buf(bp);
+    const uint32_t base_btype = read_be32_buf(base_bp);
+    if (btype == 0u || btype > 11u || btype != base_btype) {
         return false;
     }
     bool healed = false;
-    const float cur_len  = read_be_f32_buf(bp + 0x08u);
-    const float base_len = read_be_f32_buf(base_bp + 0x08u);
-    if (!(cur_len > 0.0f) && (base_len > 0.0f)) {
+    const float cur_f08  = read_be_f32_buf(bp + 0x08u);
+    const float base_f08 = read_be_f32_buf(base_bp + 0x08u);
+    if (!(cur_f08 > 0.0f) && (base_f08 > 0.0f)) {
         std::memcpy(bp + 0x08u, base_bp + 0x08u, 4u);
         healed = true;
     }
-    const float cur_wid  = read_be_f32_buf(bp + 0x24u);
-    const float base_wid = read_be_f32_buf(base_bp + 0x24u);
-    if (!(cur_wid > 0.0f) && (base_wid > 0.0f)) {
-        std::memcpy(bp + 0x24u, base_bp + 0x24u, 4u);
-        healed = true;
+    if (btype == 5u) {
+        const float cur_wid  = read_be_f32_buf(bp + 0x24u);
+        const float base_wid = read_be_f32_buf(base_bp + 0x24u);
+        if (!(cur_wid > 0.0f) && (base_wid > 0.0f)) {
+            std::memcpy(bp + 0x24u, base_bp + 0x24u, 4u);
+            healed = true;
+        }
     }
     return healed;
 }
@@ -1758,16 +1777,16 @@ void hook_part_holder_set_server_param(ppu_context* ctx)
         uint8_t* const exp = vm_base + spp_ea + 0x10Cu;
 
         const bool bp_all_zero  = is_all_zero_bytes(bp, kBulletParamSize);
-        const bool blade_zero   = !bp_all_zero &&
-                                  (read_be32_buf(bp) == 5u) &&
+        const uint32_t bp_type  = bp_all_zero ? 0u : read_be32_buf(bp);
+        const bool bp_poisoned  = !bp_all_zero && bp_type >= 1u && bp_type <= 11u &&
                                   (!(read_be_f32_buf(bp + 0x08u) > 0.0f) ||
-                                   !(read_be_f32_buf(bp + 0x24u) > 0.0f));
+                                   (bp_type == 5u && !(read_be_f32_buf(bp + 0x24u) > 0.0f)));
         const bool exp_all_zero = is_all_zero_bytes(exp, kExplodeParamSize);
         const bool exp_zero_rad = !exp_all_zero &&
                                   !(read_be_f32_buf(exp + 0x14u) > 0.0f) &&
                                   !(read_be_f32_buf(exp + 0x18u) > 0.0f);
 
-        if (bp_all_zero || blade_zero || exp_all_zero || exp_zero_rad) {
+        if (bp_all_zero || bp_poisoned || exp_all_zero || exp_zero_rad) {
             g_in_weapon_param_backfill = true;
             struct Guard {
                 ~Guard() { g_in_weapon_param_backfill = false; }
@@ -1780,12 +1799,12 @@ void hook_part_holder_set_server_param(ppu_context* ctx)
             if (resolve_holder_part_key(ctx, holder_ea, &category, &parts_id) &&
                 lookup_part_weapon_ids_from_db(ctx, category, parts_id, &bul_id, &exp_id)) {
                 bool healed = false;
-                if (bul_id > 0 && (bp_all_zero || blade_zero)) {
+                if (bul_id > 0 && (bp_all_zero || bp_poisoned)) {
                     const uint32_t src_bp_ea = lookup_guest_bullet_param(ctx, bul_id);
                     if (src_bp_ea != 0u) {
                         if (bp_all_zero) {
                             healed |= backfill_missing_weapon_params(bp, nullptr, vm_base + src_bp_ea, nullptr);
-                        } else if (blade_zero) {
+                        } else if (bp_poisoned) {
                             healed |= heal_poisoned_blade_bullet_param(bp, vm_base + src_bp_ea);
                         }
                     }
@@ -1805,9 +1824,9 @@ void hook_part_holder_set_server_param(ppu_context* ctx)
                     if (g_world_cfg.trace || n <= 3u) {
                         std::fprintf(stderr,
                                      "[acv-world] SetServerPartsParam(0x01000440): healed weapon params "
-                                     "(cat=%u pid=%u bul_id=%d exp_id=%d bp0=%d blade0=%d exp0=%d exp_rad0=%d; total=%u)\n",
+                                     "(cat=%u pid=%u bul_id=%d exp_id=%d bp0=%d bp_pois=%d exp0=%d exp_rad0=%d; total=%u)\n",
                                      static_cast<unsigned>(category), static_cast<unsigned>(parts_id),
-                                     bul_id, exp_id, bp_all_zero ? 1 : 0, blade_zero ? 1 : 0,
+                                     bul_id, exp_id, bp_all_zero ? 1 : 0, bp_poisoned ? 1 : 0,
                                      exp_all_zero ? 1 : 0, exp_zero_rad ? 1 : 0, n);
                     }
                 }
@@ -1841,11 +1860,11 @@ void world_install_hooks()
         const char* raw_account = std::getenv("ACV_WORLD_ACCOUNT");
         const std::string req_account = (raw_account && marker_account_valid(raw_account)) ? raw_account : "";
         const std::string req_host = marker_lower(g_world_cfg.gate_host);
-        if (!bound_account.empty() && !req_account.empty() &&
-            marker_lower(bound_account) != marker_lower(req_account)) {
+        if (!bound_account.empty() &&
+            (req_account.empty() || marker_lower(bound_account) != marker_lower(req_account))) {
             std::fprintf(stderr,
-                         "[acv-world] REFUSING to arm World Mode on foreign save slot (bound=%s, active=%s)\n",
-                         bound_account.c_str(), req_account.c_str());
+                         "[acv-world] REFUSING to arm World Mode on foreign/unbound save slot (bound=%s, active=%s)\n",
+                         bound_account.c_str(), req_account.empty() ? "<unset>" : req_account.c_str());
             g_world_cfg.enabled = false;
             return;
         }

@@ -186,6 +186,9 @@ def _safe_extract_zip(zip_path: Path, dst_dir: Path) -> None:
             name = zi.filename.replace("\\", "/")
             if not name or name.endswith("/"):
                 continue
+            mode = (zi.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise RuntimeError(f"Refusing symlink inside zip archive: {zi.filename!r}")
             parts = PurePosixPath(name).parts
             if name.startswith("/") or ".." in parts or (parts and ":" in parts[0]):
                 raise RuntimeError(f"Refusing unsafe zip entry: {zi.filename!r}")
@@ -264,7 +267,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.6.5",
+            "-U", "OveredV-Setup/0.6.6",
             "-O", dl_tmp.name,
             url,
         ]
@@ -276,7 +279,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.6.5",
+            "-A", "OveredV-Setup/0.6.6",
             "-o", dl_tmp.name,
             url,
         ]
@@ -376,7 +379,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.6.5"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.6.6"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -894,7 +897,7 @@ def ensure_update_0103_pkg(
                         else:
                             req = urllib.request.Request(
                                 UPDATE_0103_PKG_URL,
-                                headers={"User-Agent": "OveredV-Setup/0.6.5"},
+                                headers={"User-Agent": "OveredV-Setup/0.6.6"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
@@ -1498,7 +1501,7 @@ def write_env_file(path: Path, kv: dict[str, str]) -> None:
             lines.append(f"export {k}={sq}")
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _retry_replace(tmp, path)
 
 
 class DataDirLock:
@@ -3685,7 +3688,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     mf_path = data_dir / "build_manifest.json"
     mf_tmp = mf_path.with_suffix(".json.tmp")
     mf_tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.replace(mf_tmp, mf_path)
+    _retry_replace(mf_tmp, mf_path)
 
     em.emit("progress", fraction=1.0, done=1, total=1, label="OveredV is ready to play!")
     em.emit(

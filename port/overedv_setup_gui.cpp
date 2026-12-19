@@ -632,7 +632,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.6.5-beta"
+#  define OVEREDV_VERSION_STR "v0.6.6-beta"
 #endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
@@ -1424,8 +1424,14 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
             installed.push_back(rel);
             fs::copy_file(unpacked / rel, target);
         }
-        // Commit before cleanup: preserve previous binaries in OveredV.rollback/
-        // for 1-click rollback before removing update_stage/.
+        // Commit BEFORE removing update.pending or copying rollback archive:
+        // write update.applied first so a crash/kill in the rollback copy window
+        // never tricks next-launch self-heal into restoring old DLLs over new OveredV.exe.
+        {
+            std::ofstream applied(backup / L"update.applied", std::ios::binary | std::ios::trunc);
+            applied << "applied\n";
+            applied.flush();
+        }
         fs::remove(pending);
         installed.clear();
         backed.clear();
@@ -1439,6 +1445,10 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
                 if (!rbec) {
                     for (fs::recursive_directory_iterator it(backup, rbec), end; !rbec && it != end; it.increment(rbec)) {
                         std::error_code iec;
+                        if (is_name_surrogate_reparse(it->path())) {
+                            it.disable_recursion_pending();
+                            continue;
+                        }
                         if (it->is_regular_file(iec) && !iec) {
                             const fs::path rel = it->path().lexically_relative(backup);
                             if (rel.filename() == L"update.applied") continue;
@@ -1459,7 +1469,6 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
                 }
             }
         }
-        std::ofstream(backup / L"update.applied") << "applied\n";
         cleanup_committed_backup();
         ec.clear(); fs::remove_all(stage, ec);
         return WinUpdateResult::Applied;
@@ -1477,40 +1486,100 @@ bool win_apply_pending_rollback(const std::filesystem::path &data_dir,
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path req = data_dir / L"update_stage" / L"rollback.requested";
-    const bool has_req = fs::is_regular_file(req, ec);
+    const bool has_req = fs::is_regular_file(req, ec) && !is_name_surrogate_reparse(req);
     if (!cli_requested && !has_req) return false;
     fs::remove(req, ec);
 
     const fs::path rb = exe_dir / L"OveredV.rollback";
-    if (!fs::is_directory(rb, ec)) {
+    if (!fs::is_directory(rb, ec) || is_name_surrogate_reparse(rb)) {
         MessageBoxW(nullptr, L"No previous version backup (OveredV.rollback) was found.",
                     L"OveredV Rollback", MB_OK | MB_ICONWARNING);
         return false;
     }
-    const fs::path old_exe = exe_dir / L"OveredV.exe.old";
-    fs::remove(old_exe, ec);
-    bool restored_any = false;
+    // Collect all files inside OveredV.rollback first and reject reparse points/escapes.
+    std::vector<fs::path> rel_files;
     for (fs::recursive_directory_iterator it(rb, ec), end; !ec && it != end; it.increment(ec)) {
+        if (is_name_surrogate_reparse(it->path())) {
+            MessageBoxW(nullptr, L"Refusing rollback: symbolic link or reparse point inside OveredV.rollback.",
+                        L"OveredV Rollback Failed", MB_OK | MB_ICONERROR);
+            return false;
+        }
         std::error_code iec;
         if (!it->is_regular_file(iec) || iec) continue;
         const fs::path rel = it->path().lexically_relative(rb);
-        if (rel.filename() == L"rollback_meta.txt") continue;
+        if (rel.empty() || rel.is_absolute() || rel.filename() == L"rollback_meta.txt") continue;
+        bool bad = false;
+        for (const auto &part : rel) {
+            if (part == L".." || part == L".") { bad = true; break; }
+        }
+        if (bad) return false;
+        rel_files.push_back(rel);
+    }
+    if (ec || rel_files.empty()) {
+        MessageBoxW(nullptr, L"OveredV.rollback backup is empty or unreadable.",
+                    L"OveredV Rollback Failed", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    // Transactional restore: rename loaded binaries (including OveredV.exe and SDL2.dll)
+    // to .rb_old before copying, and undo everything if any single file fails.
+    std::vector<std::pair<fs::path, fs::path>> moved_aside;
+    std::vector<fs::path> newly_created;
+    auto undo_all = [&]() {
+        std::error_code uec;
+        for (auto it = newly_created.rbegin(); it != newly_created.rend(); ++it) {
+            fs::remove(*it, uec);
+            uec.clear();
+        }
+        for (auto it = moved_aside.rbegin(); it != moved_aside.rend(); ++it) {
+            fs::remove(it->first, uec);
+            uec.clear();
+            fs::rename(it->second, it->first, uec);
+            uec.clear();
+        }
+    };
+
+    bool all_ok = true;
+    for (const auto &rel : rel_files) {
+        const fs::path src = rb / rel;
         const fs::path dst = exe_dir / rel;
+        std::error_code iec;
+        if (is_name_surrogate_reparse(dst)) {
+            all_ok = false;
+            break;
+        }
         fs::create_directories(dst.parent_path(), iec);
-        if (_wcsicmp(rel.c_str(), L"OveredV.exe") == 0 && fs::exists(dst, iec)) {
-            fs::rename(dst, old_exe, iec);
-        } else if (fs::exists(dst, iec)) {
-            fs::remove(dst, iec);
+        if (iec) {
+            all_ok = false;
+            break;
+        }
+        if (fs::exists(dst, iec) && !iec) {
+            fs::path old_dst = dst;
+            old_dst += L".old";
+            fs::remove(old_dst, iec);
+            iec.clear();
+            fs::rename(dst, old_dst, iec);
+            if (iec) {
+                all_ok = false;
+                break;
+            }
+            moved_aside.emplace_back(dst, old_dst);
+        } else {
+            newly_created.push_back(dst);
         }
         iec.clear();
-        fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, iec);
-        if (!iec) restored_any = true;
+        fs::copy_file(src, dst, fs::copy_options::overwrite_existing, iec);
+        if (iec) {
+            all_ok = false;
+            break;
+        }
     }
-    if (restored_any) {
+    if (all_ok) {
         fs::remove_all(rb, ec);
         return true;
     }
-    MessageBoxW(nullptr, L"Could not restore previous binaries from OveredV.rollback.",
+    undo_all();
+    MessageBoxW(nullptr, L"Could not restore all previous binaries from OveredV.rollback. Existing install was kept intact.",
                 L"OveredV Rollback Failed", MB_OK | MB_ICONERROR);
     return false;
 }
@@ -1916,6 +1985,20 @@ int main(int argc, char** argv)
     app.data_dir = resolved.data_dir;
 
     if (uninstall_cli) {
+        acv::maint::SingleInstanceGuard uninstall_guard;
+        {
+            std::string gerr;
+            if (!uninstall_guard.acquire(app.data_dir, &gerr)) {
+                std::fprintf(stderr, "OveredV Uninstall: Close running OveredV before uninstalling (%s)\n", gerr.c_str());
+#ifdef _WIN32
+                if (GetConsoleWindow() == nullptr) {
+                    MessageBoxW(nullptr, utf8_to_wide("Please close OveredV before uninstalling.\n\n" + gerr).c_str(),
+                                L"OveredV - Uninstall Blocked", MB_OK | MB_ICONWARNING);
+                }
+#endif
+                return 1;
+            }
+        }
         std::string why;
         if (!acv::maint::is_safe_uninstall_target(app.data_dir, &why)) {
             std::fprintf(stderr, "OveredV Uninstall: %s (%s)\n", why.c_str(), app.data_dir.c_str());
@@ -2014,9 +2097,14 @@ int main(int argc, char** argv)
                                py_use, env_map, game_args);
     }
 #else
+    if (rollback_cli) {
+        const std::string appimage = env_u8("APPIMAGE");
+        const auto rres = acv::maint::apply_rollback(app.data_dir, appimage);
+        std::printf("%s\n", rres.message.c_str());
+        return rres.ok ? 0 : 1;
+    }
     (void)force_setup;
     (void)legacy_setup;
-    (void)rollback_cli;
     (void)game_args;
 #endif
 

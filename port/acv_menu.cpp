@@ -537,8 +537,11 @@ void restore_focus_after_modal_locked(bool activate_pad)
     g_menu.modal_return_action = ACT_NONE;
 }
 
+void apply_live_settings_locked();
+
 void save_config_locked()
 {
+    if (g_menu.maint_uninstalled || g_menu.cfg.safe_mode_active) return;
     std::string err;
     if (!acv::config_save(g_menu.cfg, &err)) {
         set_status_locked(err.empty() ? "Failed saving acv_launcher.ini" : err, true);
@@ -579,7 +582,9 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
                 k == "RPCN_INSECURE_TLS" || k == "PSNR_SERVER" || k == "PS3_NET_ONLINE" ||
                 k == "PS3_NP_ONLINE_ID" || k == "ACV_NET_MODE" || k == "ACV_SERVER_PROTO" ||
                 k == "ACV_SERVER_HOST" || k == "ACV_SERVER_PORT" || k == "RSX_SCALE" || k == "RSX_AA" ||
-                k == "RSX_OUTFILTER" || k == "RSX_ANISO" || k == "ACV_60FPS" || k == "ACV_SP_60FPS")
+                k == "RSX_OUTFILTER" || k == "RSX_ANISO" || k == "ACV_60FPS" || k == "ACV_SP_60FPS" ||
+                k == "VKD3D_VULKAN_DEVICE" || k == "RSX_GPU_ADAPTER" || k == "OVEREDV_DATA_DIR" ||
+                k == "OVEREDV_PORTABLE_MODE" || k == "OVEREDV_SAFE_MODE")
                 return true;
             if (!default_savedata_dir.empty() &&
                 (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
@@ -1013,15 +1018,13 @@ void start_setup_browse_locked(int action_id)
             const acv::maint::MaintenanceResult mres = acv::maint::import_settings_ini(res.path, ini_path);
             g_menu.mtx.lock();
             if (mres.ok) {
+                acv::config_reset_all_settings(g_menu.cfg);
                 acv::config_load(g_menu.cfg);
                 acv::profiles_refresh(g_menu.cfg);
                 g_menu.has_applied_cfg = false;
-                /* apply_live_settings_locked is declared below; mark dirty and save on next action or directly via env */
                 acv::config_apply_env(g_menu.cfg);
-                cellAudioSetHostVolume(static_cast<float>(std::clamp(g_menu.cfg.master_volume, 0, 100)) / 100.0f);
-                cellAudioSetOutputDevice(g_menu.cfg.audio_device.c_str());
-                g_menu.ui_scale_fast.store(acv::valid_ui_scale(g_menu.cfg.ui_scale) ? g_menu.cfg.ui_scale : 100,
-                                           std::memory_order_release);
+                rsx_d3d12_set_display(g_menu.cfg.display_index);
+                apply_live_settings_locked();
             }
             g_menu.maint_status = mres.message;
             g_menu.maint_status_err = !mres.ok;
@@ -3565,6 +3568,22 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         if (ures.ok) {
             g_menu.game_files_ready = false;
             g_menu.cached_paths_valid = false;
+            g_menu.cfg.rpcn_verified = false;
+            g_menu.cfg.rpcn_username.clear();
+            g_menu.cfg.rpcn_cred_host.clear();
+            scrub_string(g_menu.cfg.rpcn_password);
+            scrub_string(g_menu.cfg.rpcn_token);
+            scrub_string(g_menu.rpcn_reset_new_pass);
+            g_menu.rpcn_switch_account = false;
+            g_menu.rpcn_need_code = false;
+            g_menu.rpcn_panel = 0;
+            g_menu.rpcn_auth_ok = false;
+            g_menu.rpcn_auth_err = false;
+            g_menu.rpcn_auth_msg.clear();
+            np_rpcn_set_credentials("", "", "");
+            acv::world_pilot_probe_clear();
+        } else {
+            (void)g_instance_guard.acquire(paths.data_dir);
         }
         set_status_locked(ures.message, !ures.ok);
         break;
@@ -4021,12 +4040,15 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const int cur = acv::config_window_mode(g_menu.cfg);
         const int next = ((cur % max_modes) + dir + max_modes) % max_modes;
         const int prev_disp = g_menu.cfg.display_index;
+        const bool arm_revert = (next == 2 && cur != 2);
         acv::config_set_window_mode(g_menu.cfg, next);
         apply_live_settings_locked();
-        save_config_locked();
+        if (!arm_revert) {
+            save_config_locked();
+        }
         set_status_locked(std::string("Window Mode: ") + acv::window_mode_label(next) +
-                          (next == 2 ? " (confirm within 10s or auto-reverts)" : ""));
-        if (next == 2 && cur != 2) {
+                          (arm_revert ? " (confirm within 10s or auto-reverts)" : ""));
+        if (arm_revert) {
             arm_display_revert_locked(cur, prev_disp);
         }
         break;
@@ -4158,9 +4180,12 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             ? (g_menu.cfg.display_index + 1) : 0;
         int next_slot = (cur_slot + dir + total) % total;
         g_menu.cfg.display_index = next_slot - 1;
+        const bool arm_revert = (n > 1 && g_menu.cfg.display_index != prev_disp);
         rsx_d3d12_set_display(g_menu.cfg.display_index);
         apply_live_settings_locked();
-        save_config_locked();
+        if (!arm_revert) {
+            save_config_locked();
+        }
         if (g_menu.cfg.display_index < 0) {
             set_status_locked("Monitor: Auto (Primary display)");
         } else {
@@ -4169,7 +4194,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             set_status_locked("Monitor: " + std::to_string(g_menu.cfg.display_index + 1) +
                               (dname[0] ? (std::string(": ") + dname) : std::string()));
         }
-        if (n > 1 && g_menu.cfg.display_index != prev_disp) {
+        if (arm_revert) {
             arm_display_revert_locked(prev_mode, prev_disp);
         }
         break;
@@ -7294,6 +7319,7 @@ void clear_ac_3d_preview_pending_state()
 void release_ac_3d_preview_render_thread_locked()
 {
     clear_ac_3d_preview_pending_state();
+    g_menu.ac_preview_inflight_key.clear();
     if (!g_menu.ac_preview) return;
     if (g_menu.ui && g_menu.ac_preview_3d_bound) {
         if (!acv_ui_wait_idle(g_menu.ui)) {
@@ -7450,6 +7476,7 @@ void tick_ac_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
                 std::memcpy(desc.head_center, ready_scene->head_center, sizeof(desc.head_center));
                 desc.head_radius    = ready_scene->head_radius;
 
+                bool bound_ok = false;
                 if (acv_ac_preview_upload_scene(g_menu.ac_preview, &desc)) {
                     unsigned hw = 0, hh = 0, fw = 0, fh = 0;
                     void* hres = acv_ac_preview_head_resource(g_menu.ac_preview, &hw, &hh);
@@ -7466,10 +7493,29 @@ void tick_ac_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
                                         ready_scene->ac_name.c_str(), ready_scene->vertices.size(),
                                         ready_scene->indices.size() / 3, ready_scene->textures.size());
                             std::fflush(stdout);
+                            bound_ok = true;
                         }
                     }
                 }
+                if (!bound_ok && g_menu.ac_preview_3d_bound) {
+                    acv_ui_tex_free(g_menu.ui, 2);
+                    acv_ui_tex_free(g_menu.ui, 4);
+                    g_menu.tex_acv_head = 0;
+                    g_menu.tex_acv_full = 0;
+                    g_menu.ac_preview_3d_bound = false;
+                    g_menu.ac_preview_ac_name.clear();
+                }
             }
+        } else {
+            /* New save failed to load/assemble: clear any stale preview from a previous profile. */
+            if (g_menu.ui && g_menu.ac_preview_3d_bound) {
+                acv_ui_tex_free(g_menu.ui, 2);
+                acv_ui_tex_free(g_menu.ui, 4);
+                g_menu.tex_acv_head = 0;
+                g_menu.tex_acv_full = 0;
+            }
+            g_menu.ac_preview_3d_bound = false;
+            g_menu.ac_preview_ac_name.clear();
         }
     }
 
@@ -8003,15 +8049,15 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- 3D Launcher AC Preview: accurate ACV Hard Light paint job & Head extra zone mapping",
-        "- 3D Launcher AC Preview: equipped AC decals rendered directly onto the 3D AC mesh",
-        "- 3D Launcher AC Preview: warmer front-lit Garage Workshop lighting & bay backdrop",
+        "- Hardened Safe Mode (never overwrites INI), Settings .ini Import & Uninstall cleanup",
+        "- Fixed Windows WM_APP mouse/window message collision & transactional update rollback",
+        "- Fixed Linux --rollback CLI, GPU Adapter picker (vkd3d env cache) & long audio names",
+        "- Hardened D3D12 GPU TDR/writeback sync, F12 screenshot callback & sys_lwmutex guards",
+        "- Generalized online weapon param auto-heal across all projectile types + left/right arm decals",
+        "- 3D Launcher AC Preview: accurate Hard Light paint, equipped decals & warm lighting",
         "- Fixed online / Mercenary Registration laser blades missing beam VFX and melee hitbox",
-        "- Auto-heals older online GPROG.DAT saves with zeroed blade/explosion weapon params",
         "- GPU Adapter picker, live Master Volume, Audio Output Device, Controller & Deadzone",
-        "- Windowed Size, UI Text Scale, 10s Display Auto-Revert, --safe-mode & Reset Settings",
-        "- Verify Install, OS Shortcuts, Update Rollback, Settings .ini Export & F12 PNG shots",
-        "- Custom Install/Data Folder picker, Safe Uninstaller (--uninstall) & Support Bundle .zip",
+        "- Windowed Size, UI Text Scale, 10s Display Auto-Revert, Verify Install & OS Shortcuts",
         "- 7-Wave 60 FPS overhaul (offline & online), 4-cascade shadows & 30,720-entry SRV cache",
     };
     float ny = top_y + 42.0f;

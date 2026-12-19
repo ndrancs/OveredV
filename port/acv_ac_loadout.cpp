@@ -1,5 +1,6 @@
 #include "acv_ac_loadout.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -165,11 +166,13 @@ bool extract_design_block(const uint8_t* data, size_t size, size_t names_off, si
             pd.flags     = rec[1];
             pd.size_x_u8 = rec[2];
             pd.size_y_u8 = rec[3];
+            bool finite_ok = true;
             for (int k = 0; k < 7; ++k) {
                 pd.f[k] = read_bef32(rec + 4u + static_cast<size_t>(k) * 4u);
+                if (!std::isfinite(pd.f[k])) finite_ok = false;
             }
-            /* Skip degenerate zero-scale decal projections. */
-            if (!(pd.f[6] > 1e-4f) || pd.f[6] > 1000.0f) continue;
+            /* Skip non-finite or degenerate zero-scale decal projections. */
+            if (!finite_ok || !(pd.f[6] > 1e-4f) || pd.f[6] > 1000.0f) continue;
             out->part_decals[part].push_back(pd);
             if (tex_id >= 1u && tex_id <= AcEquippedLoadout::kNumDecalEmblems) {
                 used_emblem[static_cast<size_t>(tex_id - 1u)] = true;

@@ -22,7 +22,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   PS3RECOMP_COMMIT: '9ff4bd239f6c22ec03efc3fc0de52993ded21fbc'
@@ -584,6 +584,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs: [build-linux, build-windows]
     if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-24.04
@@ -606,9 +608,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REL_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
-          IS_PRE: ${{ github.event_name == 'push' && 'true' || inputs.prerelease }}
+          DISPATCH_PRE: ${{ inputs.prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [[ "$REL_TAG" == *-* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+          else
+            IS_PRE="$DISPATCH_PRE"
+          fi
           python3 -B scripts/extract_release_notes.py \
             --tag "$REL_TAG" \
             --changelog CHANGELOG.md \
@@ -637,7 +649,9 @@ jobs:
             gh release upload "$REL_TAG" \
               OveredV-x86_64.AppImage OveredV-win64.zip SHA256SUMS.txt \
               --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$REL_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md
+            PRE_EDIT="--prerelease=false"
+            if [ "$IS_PRE" = "true" ]; then PRE_EDIT="--prerelease"; fi
+            gh release edit "$REL_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md "$PRE_EDIT"
           else
             PRE_FLAG=""
             if [ "$IS_PRE" = "true" ]; then PRE_FLAG="--prerelease"; fi

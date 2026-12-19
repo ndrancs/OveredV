@@ -129,7 +129,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0125) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0126) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -308,6 +308,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl link test_rsx_shader_fixes failed" }
           .\test_rsx_shader_fixes.exe
           if ($LASTEXITCODE -ne 0) { throw "test_rsx_shader_fixes failed" }
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/video /c port/tests/test_rsx_clear_rect.c /Fo:test_rsx_clear_rect.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_rsx_clear_rect failed" }
+          & $clangCl /w /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/video test_rsx_clear_rect.obj ps3recomp/libs/video/rsx_commands.c /Fe:test_rsx_clear_rect.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl link test_rsx_clear_rect failed" }
+          .\test_rsx_clear_rect.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_rsx_clear_rect failed" }
+          & $clangCl /W3 /WX /O2 /clang:-msse4.1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c /Fe:test_acv_hooks.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_hooks failed" }
+          .\test_acv_hooks.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_acv_hooks failed" }
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/network port/tests/test_acv_rpcn.c ps3recomp/libs/network/rpcn/rpcn.c ws2_32.lib /Fe:test_acv_rpcn.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_rpcn failed" }
+          .\test_acv_rpcn.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_acv_rpcn failed" }
           # Regression guard: verify freestanding Win64 clang-cl compilation of lifted PPU header (ppu_lift.h) & acv_ppu_hooks.c
           @'
           #define PPU_VM_INLINE 1

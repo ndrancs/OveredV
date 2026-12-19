@@ -2297,8 +2297,18 @@ static void test_hw_audio_pad_reset_and_safe_mode(const fs::path& tmp)
     assert(loaded.audio_device.empty());
     assert(loaded.ui_scale == 100);
     assert(!loaded.fps_60);
+    // Saving while Safe Mode is active MUST NOT overwrite the persisted INI on disk!
+    {
+        std::string serr;
+        assert(acv::config_save(loaded, &serr));
+        acv::LauncherConfig check_disk;
+        acv::config_init(check_disk, sd.string().c_str());
+        assert(check_disk.window_res == 2);
+        assert(check_disk.ui_scale == 115);
+        assert(check_disk.gpu_adapter == "Radeon RX 7900");
+    }
 
-    // Reset All Settings restores defaults while preserving online_id, RPCN creds & World bindings
+    // Reset All Settings restores defaults, exits Safe Mode, and preserves online_id, RPCN creds & World bindings
     loaded.rsx_scale = 300;
     loaded.master_volume = 20;
     loaded.rumble_enabled = false;
@@ -2306,6 +2316,7 @@ static void test_hw_audio_pad_reset_and_safe_mode(const fs::path& tmp)
     loaded.rpcn_username = "RavenAcct";
     loaded.world_profile_bindings["ravenacct@v.overed.link"] = "default";
     acv::config_reset_all_settings(loaded);
+    assert(!loaded.safe_mode_active);
     assert(loaded.rsx_scale == 100);
     assert(loaded.master_volume == 100);
     assert(loaded.rumble_enabled);

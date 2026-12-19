@@ -506,13 +506,30 @@ static void test_weapon_param_fallback_and_heal()
     put_be_f32(expected_wid, 2.25f);
     assert(std::memcmp(blade_bp + 0x24u, expected_wid, 4u) == 0);
 
-    /* Non-blade (type=3 BulletMissile with legitimate 0.0f at +0x08) MUST stay untouched */
+    /* Non-blade projectile types 1..11 (e.g. type=3 BulletMissile) heal poisoned 0.0f at +0x08
+     * when regulation base has positive +0x08, while leaving +0x24 untouched. */
     uint8_t mis_bp[0x9C]{}, mis_base[0x9C]{};
     put_be32(mis_bp + 0x00u, 3u);
     put_be32(mis_base + 0x00u, 3u);
     put_be_f32(mis_base + 0x08u, 5.0f);
-    assert(!acv::heal_poisoned_blade_bullet_param(mis_bp, mis_base));
-    assert(acv::is_all_zero_bytes(mis_bp + 0x08u, 4u));
+    put_be_f32(mis_base + 0x24u, 9.0f);
+    assert(acv::heal_poisoned_blade_bullet_param(mis_bp, mis_base));
+    assert(std::memcmp(mis_bp + 0x08u, mis_base + 0x08u, 4u) == 0);
+    assert(acv::is_all_zero_bytes(mis_bp + 0x24u, 4u));
+
+    /* BulletRigid (type=0) or bullets whose regulation base +0x08 is 0.0f MUST stay untouched */
+    uint8_t rig_bp[0x9C]{}, rig_base[0x9C]{};
+    put_be32(rig_bp + 0x00u, 0u);
+    put_be32(rig_base + 0x00u, 0u);
+    put_be_f32(rig_base + 0x08u, 5.0f);
+    assert(!acv::heal_poisoned_blade_bullet_param(rig_bp, rig_base));
+    assert(acv::is_all_zero_bytes(rig_bp + 0x08u, 4u));
+
+    uint8_t zero_base_bp[0x9C]{}, zero_base[0x9C]{};
+    put_be32(zero_base_bp + 0x00u, 3u);
+    put_be32(zero_base + 0x00u, 3u);
+    assert(!acv::heal_poisoned_blade_bullet_param(zero_base_bp, zero_base));
+    assert(acv::is_all_zero_bytes(zero_base_bp + 0x08u, 4u));
 
     /* heal_poisoned_explode_param: heals poisoned 0.0f/0.0f radii */
     uint8_t exp_p[0x24];

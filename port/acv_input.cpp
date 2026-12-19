@@ -1966,8 +1966,10 @@ int host_no_user_input()
 
 extern "C" void rsx_d3d12_post_message(unsigned msg, unsigned long long wp, long long lp);
 
-constexpr unsigned kMsgAcvSyncRelativeMouse = 0x8000u + 0x54u; /* WM_APP + 0x54 */
-constexpr unsigned kMsgAcvSyncDragCapture   = 0x8000u + 0x55u; /* WM_APP + 0x55 */
+/* Reserve WM_APP + 0x70..0x71 strictly outside rsx_d3d12_backend.c's WM_APP + 0x50..0x5F band
+ * (WM_RSX_DISPLAY = WM_APP+0x54, WM_RSX_WINDOW_SIZE = WM_APP+0x55). */
+constexpr unsigned kMsgAcvSyncRelativeMouse = 0x8000u + 0x70u; /* WM_APP + 0x70 */
+constexpr unsigned kMsgAcvSyncDragCapture   = 0x8000u + 0x71u; /* WM_APP + 0x71 */
 
 std::atomic<unsigned long long> g_win_thread_id{0};
 

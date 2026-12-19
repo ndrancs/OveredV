@@ -1353,7 +1353,8 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
                         const float du = w0 * p0.du + w1 * p1.du + w2 * p2.du;
                         const float dv = w0 * p0.dv + w1 * p1.dv + w2 * p2.dv;
                         const float z  = w0 * p0.z  + w1 * p1.z  + w2 * p2.z;
-                        if (du < 0.0f || du > 1.0f || dv < 0.0f || dv > 1.0f || z < 0.0f || z > 1.0f) continue;
+                        if (!std::isfinite(du) || !std::isfinite(dv) || !std::isfinite(z) ||
+                            du < 0.0f || du > 1.0f || dv < 0.0f || dv > 1.0f || z < 0.0f || z > 1.0f) continue;
 
                         /* 2x2 max-depth occlusion test matching Flver_ACPartsPaint.fpo. */
                         const float dfx = du * static_cast<float>(kDepthSz) - 0.5f;
@@ -1390,42 +1391,13 @@ bool bake_part_decal_atlas(const fs::path& usrdir,
 
     if (!any_painted) return false;
 
-    /* 1-pixel seam dilation into untouched UV1 island border pixels so bilinear GPU sampling
-     * never bleeds transparent black across adjacent chart edges. */
-    std::vector<float> dilated = atlas_f;
-    for (uint32_t y = 0; y < kAtlasSz; ++y) {
-        for (uint32_t x = 0; x < kAtlasSz; ++x) {
-            const size_t idx = (static_cast<size_t>(y) * kAtlasSz + x) * 4u;
-            if (atlas_f[idx + 3u] > 0.002f) continue;
-            float sum[4] = {0, 0, 0, 0};
-            int cnt = 0;
-            const int ox[4] = {-1, 1, 0, 0};
-            const int oy[4] = {0, 0, -1, 1};
-            for (int k = 0; k < 4; ++k) {
-                const int nx = static_cast<int>(x) + ox[k];
-                const int ny = static_cast<int>(y) + oy[k];
-                if (nx < 0 || ny < 0 || nx >= static_cast<int>(kAtlasSz) || ny >= static_cast<int>(kAtlasSz)) continue;
-                const float* np = &atlas_f[(static_cast<size_t>(ny) * kAtlasSz + static_cast<size_t>(nx)) * 4u];
-                if (np[3] > 0.002f) {
-                    sum[0] += np[0]; sum[1] += np[1]; sum[2] += np[2]; sum[3] += np[3];
-                    ++cnt;
-                }
-            }
-            if (cnt > 0) {
-                const float inv_c = 1.0f / static_cast<float>(cnt);
-                dilated[idx + 0u] = sum[0] * inv_c;
-                dilated[idx + 1u] = sum[1] * inv_c;
-                dilated[idx + 2u] = sum[2] * inv_c;
-                dilated[idx + 3u] = sum[3] * inv_c;
-            }
-        }
-    }
-
+    /* Premultiplied RGBA8 output: transparent (0,0,0,0) texels adjacent to painted
+     * pixels interpolate cleanly under bilinear filtering without dark fringes. */
     out_atlas->width  = kAtlasSz;
     out_atlas->height = kAtlasSz;
     out_atlas->rgba.resize(static_cast<size_t>(kAtlasSz) * kAtlasSz * 4u);
     for (size_t i = 0; i < out_atlas->rgba.size(); ++i) {
-        out_atlas->rgba[i] = static_cast<uint8_t>(std::clamp(dilated[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+        out_atlas->rgba[i] = static_cast<uint8_t>(std::clamp(atlas_f[i] * 255.0f + 0.5f, 0.0f, 255.0f));
     }
     return true;
 }
@@ -2132,7 +2104,7 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                            bool is_head,
                            bool is_core,
                            int32_t decal_tex_default = -1,
-                           const std::vector<int32_t>* per_mat_decal_tex = nullptr,
+                           const std::vector<int32_t>* per_mesh_decal_tex = nullptr,
                            uint32_t extra_rgba = 0x808080FFu) {
         /* Register this part's textures and build stem -> texture index map. */
         std::unordered_map<std::string, int32_t> tex_map;
@@ -2175,9 +2147,7 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 mat.normal_tex  = find_tex(!fm.normal_stem.empty() ? fm.normal_stem : (base_stem + "_n"));
                 mat.spec_tex    = find_tex(find_tex(base_stem + "_s") >= 0 ? (base_stem + "_s") : fm.spec_stem);
                 if (!fm.is_emissive) {
-                    mat.decal_tex = (per_mat_decal_tex && mi < per_mat_decal_tex->size())
-                                        ? (*per_mat_decal_tex)[mi]
-                                        : decal_tex_default;
+                    mat.decal_tex = decal_tex_default;
                 }
             } else {
                 mat.decal_tex = decal_tex_default;
@@ -2191,7 +2161,11 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
             core_top_y = bone_world[0].m[1][3] + 0.55f;
         }
 
-        for (const auto& mesh : flv.meshes) {
+        /* Cache cloned materials when distinct meshes (e.g., Left/Right arm) share one
+         * FLVER material index but need different decal atlases. */
+        std::unordered_map<uint64_t, uint32_t> decal_mat_variants;
+        for (size_t mesh_i = 0; mesh_i < flv.meshes.size(); ++mesh_i) {
+            const auto& mesh = flv.meshes[mesh_i];
             if (mesh.verts.empty() || mesh.indices.empty()) continue;
             if (mesh.verts.size() > kMaxSceneVerts - scene.vertices.size() ||
                 mesh.indices.size() > kMaxSceneIdx - scene.indices.size()) {
@@ -2243,12 +2217,32 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 scene.indices.push_back(v_base + mesh.indices[t + 1u]);
             }
 
+            uint32_t mat_idx = mat_base + (mesh.mat_index < n_mats ? mesh.mat_index : 0u);
+            if (per_mesh_decal_tex && mesh_i < per_mesh_decal_tex->size() &&
+                !scene.materials[mat_idx].is_emissive) {
+                const int32_t want_dtex = (*per_mesh_decal_tex)[mesh_i];
+                if (want_dtex != scene.materials[mat_idx].decal_tex) {
+                    const uint64_t vkey = (static_cast<uint64_t>(mat_idx) << 32) |
+                                          static_cast<uint32_t>(want_dtex);
+                    auto vit = decal_mat_variants.find(vkey);
+                    if (vit != decal_mat_variants.end()) {
+                        mat_idx = vit->second;
+                    } else {
+                        AcMaterial cloned = scene.materials[mat_idx];
+                        cloned.decal_tex = want_dtex;
+                        const uint32_t new_idx = static_cast<uint32_t>(scene.materials.size());
+                        scene.materials.push_back(cloned);
+                        decal_mat_variants[vkey] = new_idx;
+                        mat_idx = new_idx;
+                    }
+                }
+            }
             AcSubmesh sm;
             sm.vertex_offset  = v_base;
             sm.vertex_count   = static_cast<uint32_t>(mesh.verts.size());
             sm.index_offset   = i_base;
             sm.index_count    = static_cast<uint32_t>(mesh.indices.size());
-            sm.material_index = mat_base + (mesh.mat_index < n_mats ? mesh.mat_index : 0u);
+            sm.material_index = mat_idx;
             scene.submeshes.push_back(sm);
         }
     };
@@ -2471,7 +2465,7 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
             };
             compute_bone_world_matrices(arm_flv.bones, arm_ov.empty() ? arm_fallback_off : zero3,
                                         arm_ov, arm_rot, nullptr, &arm_world);
-            std::vector<int32_t> arm_mat_decals(arm_flv.materials.size(), -1);
+            std::vector<int32_t> arm_mesh_decals(arm_flv.meshes.size(), -1);
             if (!loadout.part_decals[2].empty() || !loadout.part_decals[3].empty()) {
                 std::vector<Mat4> arm_bind;
                 compute_bone_world_matrices(arm_flv.bones, zero3, no_ov, no_ov, nullptr, &arm_bind);
@@ -2506,14 +2500,11 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                     }
                 }
                 for (size_t mi = 0; mi < arm_flv.meshes.size(); ++mi) {
-                    const uint32_t mati = arm_flv.meshes[mi].mat_index;
-                    if (mati < arm_mat_decals.size()) {
-                        arm_mat_decals[mati] = r_mask[mi] ? arm_r_tex : arm_l_tex;
-                    }
+                    arm_mesh_decals[mi] = r_mask[mi] ? arm_r_tex : arm_l_tex;
                 }
             }
             append_part(arm_flv, arm_tpfs, arm_world, loadout.arm_paint, false, false,
-                        -1, &arm_mat_decals);
+                        -1, &arm_mesh_decals);
             has_arm = true;
         }
     }

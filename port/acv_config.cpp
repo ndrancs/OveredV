@@ -1888,6 +1888,8 @@ void config_reset_all_settings(LauncherConfig& cfg)
     cfg.button_glyphs = ButtonGlyphMode::Auto;
     cfg.virtual_keyboard = VirtualKeyboardMode::Auto;
     cfg.overlay_pad_shortcut = OverlayPadShortcut::HoldStartSelect;
+    // Explicit Reset All Settings exits Safe Mode so clean defaults persist on save.
+    cfg.safe_mode_active = false;
 }
 
 void apply_safe_mode_overrides(LauncherConfig& cfg)
@@ -2956,10 +2958,27 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
         std::ifstream ef(u8_to_path(cfg.gamedata_root) / "acv_paths.env");
         std::string line;
         while (std::getline(ef, line)) {
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
+            if (line.rfind("export ", 0) == 0) {
+                line = line.substr(7);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
+            }
             if (line.rfind("RPCS3_DIR=", 0) == 0) {
                 std::string val = line.substr(10);
                 while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ')) val.pop_back();
-                if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\''))) {
+                if (val.size() >= 2 && val.front() == '\'' && val.back() == '\'') {
+                    const std::string inner = val.substr(1, val.size() - 2);
+                    std::string unq;
+                    for (size_t i = 0; i < inner.size(); ) {
+                        if (inner.compare(i, 4, "'\"'\"'") == 0) {
+                            unq.push_back('\'');
+                            i += 4;
+                        } else {
+                            unq.push_back(inner[i++]);
+                        }
+                    }
+                    val = std::move(unq);
+                } else if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
                     val = val.substr(1, val.size() - 2);
                 }
                 if (!val.empty()) push_root(u8_to_path(val));
@@ -4082,6 +4101,11 @@ bool config_load(LauncherConfig& cfg)
 
 bool config_save(const LauncherConfig& cfg, std::string* err)
 {
+    // Safe Mode overrides display/GPU/audio/60FPS for the current recovery session only;
+    // never clobber the user's saved acv_launcher.ini while Safe Mode is active.
+    if (cfg.safe_mode_active) {
+        return true;
+    }
     const ActiveServerEndpoint ep = active_server_endpoint(cfg);
     std::ostringstream oss;
     oss.imbue(std::locale::classic());

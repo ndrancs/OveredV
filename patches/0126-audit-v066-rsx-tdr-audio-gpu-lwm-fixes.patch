@@ -1,0 +1,585 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index c6dfdcf8..6dc20a7e 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -264,7 +264,7 @@ static int audio_ascii_ieq(const char* a, const char* b)
+     return *a == '\0' && *b == '\0';
+ }
+ 
+-#if AUDIO_BACKEND_WASAPI
++#if AUDIO_BACKEND_WASAPI || AUDIO_BACKEND_SDL2
+ static int audio_ascii_icontains(const char* hay, const char* needle)
+ {
+     if (!hay || !needle || !needle[0]) return 0;
+@@ -412,9 +412,27 @@ static int audio_backend_init(void)
+ 
+     char want_dev[128];
+     audio_get_desired_device(want_dev, sizeof(want_dev));
+-    s_sdl_audio_dev = want_dev[0] ? SDL_OpenAudioDevice(want_dev, 0, &want, &have, 0) : 0;
++    const char* open_dev = NULL;
++    if (want_dev[0]) {
++        const int ndev = SDL_GetNumAudioDevices(0);
++        const char* exact = NULL;
++        const char* partial = NULL;
++        for (int i = 0; i < ndev; i++) {
++            const char* nm = SDL_GetAudioDeviceName(i, 0);
++            if (!nm || !nm[0]) continue;
++            if (!exact && audio_ascii_ieq(nm, want_dev)) {
++                exact = nm;
++                break;
++            }
++            if (!partial && audio_ascii_icontains(nm, want_dev)) {
++                partial = nm;
++            }
++        }
++        open_dev = exact ? exact : (partial ? partial : want_dev);
++    }
++    s_sdl_audio_dev = open_dev ? SDL_OpenAudioDevice(open_dev, 0, &want, &have, 0) : 0;
+     if (s_sdl_audio_dev == 0) {
+-        if (want_dev[0]) {
++        if (open_dev) {
+             fprintf(stderr, "[cellAudio] requested SDL audio device unavailable (%s); falling back to default\n",
+                     SDL_GetError());
+         }
+@@ -522,16 +540,31 @@ static u32 audio_backend_queued_samples(void)
+  * sound server moves it to a new default. When the user picks a different
+  * output device live via cellAudioSetOutputDevice, reopen here on the mixer
+  * thread so there is zero cross-thread contention on s_sdl_audio_dev. */
++static int s_sdl_retry = 0;
++static int s_sdl_said  = 0;
++#define SDL_AUDIO_RETRY_BLOCKS 188
++
+ static void audio_backend_follow(void)
+ {
+ #ifdef _WIN32
+-    if (!InterlockedExchange(&s_audio_dev_dirty, 0L)) return;
++    const int dirty = InterlockedExchange(&s_audio_dev_dirty, 0L) != 0;
+ #else
+-    if (!__atomic_exchange_n(&s_audio_dev_dirty, 0, __ATOMIC_ACQ_REL)) return;
++    const int dirty = __atomic_exchange_n(&s_audio_dev_dirty, 0, __ATOMIC_ACQ_REL) != 0;
+ #endif
+-    audio_backend_shutdown();
++    if (dirty) {
++        audio_backend_shutdown();
++        s_sdl_retry = 1;
++    }
++    if (!s_sdl_retry || --s_sdl_retry) return;
+     if (audio_backend_init() == 0) {
++        s_sdl_said = 0;
+         fprintf(stderr, "[cellAudio] switched SDL output device live\n");
++    } else {
++        if (!s_sdl_said) {
++            fprintf(stderr, "[cellAudio] SDL output reopen failed; retrying every second\n");
++            s_sdl_said = 1;
++        }
++        s_sdl_retry = SDL_AUDIO_RETRY_BLOCKS;
+     }
+ }
+ 
+@@ -696,9 +729,20 @@ static int wasapi_device_friendly_name(IMMDevice* device, char* out, int cap)
+     int len = 0;
+     if (SUCCEEDED(props->lpVtbl->GetValue(props, &ps3r_PKEY_Device_FriendlyName, &v)) &&
+         v.vt == VT_LPWSTR && v.pwszVal && v.pwszVal[0]) {
+-        int n = WideCharToMultiByte(CP_UTF8, 0, v.pwszVal, -1, out, cap, NULL, NULL);
+-        if (n > 1) len = n - 1;
+-        else out[0] = '\0';
++        char full[512];
++        int n = WideCharToMultiByte(CP_UTF8, 0, v.pwszVal, -1, full, (int)sizeof(full), NULL, NULL);
++        if (n > 1) {
++            int copy = n - 1;
++            if (copy >= cap) {
++                copy = cap - 1;
++                while (copy > 0 && ((unsigned char)full[copy] & 0xC0u) == 0x80u) copy--;
++            }
++            memcpy(out, full, (size_t)copy);
++            out[copy] = '\0';
++            len = copy;
++        } else {
++            out[0] = '\0';
++        }
+     }
+     PropVariantClear(&v);
+     props->lpVtbl->Release(props);
+@@ -718,7 +762,7 @@ static IMMDevice* wasapi_find_named_device(IMMDeviceEnumerator* enumerator, cons
+     for (UINT i = 0; i < count; i++) {
+         IMMDevice* d = NULL;
+         if (FAILED(col->lpVtbl->Item(col, i, &d)) || !d) continue;
+-        char nm[128];
++        char nm[512];
+         if (wasapi_device_friendly_name(d, nm, (int)sizeof(nm)) > 0) {
+             if (!exact && audio_ascii_ieq(nm, want)) {
+                 exact = d;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index ba7536bf..5fb75c25 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -3662,8 +3662,11 @@ static int init_d3d12(u32 width, u32 height)
+             }
+             s_dxgi_gpu_count = 0;
+             s_dxgi_gpu_active[0] = '\0';
+-            /* First pass: snapshot all hardware adapters & try explicit RSX_GPU_ADAPTER match. */
++            /* First pass: snapshot all hardware adapters & prefer exact RSX_GPU_ADAPTER match over substring. */
+             IDXGIAdapter1* adapter = NULL;
++            IDXGIAdapter1* partial_adapter = NULL;
++            DXGI_ADAPTER_DESC1 partial_desc;
++            char partial_nm[128] = {0};
+             for (UINT ai = 0; factory6->lpVtbl->EnumAdapterByGpuPreference(
+                      factory6, ai, pref, &IID_IDXGIAdapter1, (void**)&adapter)
+                      != DXGI_ERROR_NOT_FOUND; ai++) {
+@@ -3678,19 +3681,38 @@ static int init_d3d12(u32 width, u32 height)
+                         s_dxgi_gpu_count++;
+                     }
+                     if (!s_d3d.device && want_gpu) {
+-                        const int matched = (want_idx >= 0) ? (slot == want_idx)
+-                                                            : (dxgi_ascii_ieq(nm, want_gpu) || dxgi_ascii_icontains(nm, want_gpu));
+-                        if (matched && SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
++                        const int exact = (want_idx >= 0) ? (slot == want_idx) : dxgi_ascii_ieq(nm, want_gpu);
++                        if (exact && SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
+                                 D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
+                                 (void**)&s_d3d.device))) {
+                             snprintf(s_dxgi_gpu_active, sizeof(s_dxgi_gpu_active), "%s", nm);
+                             printf("[D3D12] adapter (RSX_GPU_ADAPTER): %ls (VRAM %llu MB)\n", ad.Description,
+                                    (unsigned long long)(ad.DedicatedVideoMemory >> 20));
++                        } else if (!exact && want_idx < 0 && !partial_adapter && dxgi_ascii_icontains(nm, want_gpu)) {
++                            partial_adapter = adapter;
++                            partial_desc = ad;
++                            snprintf(partial_nm, sizeof(partial_nm), "%s", nm);
++                            adapter = NULL; /* keep ref until after loop */
+                         }
+                     }
+                 }
+-                adapter->lpVtbl->Release(adapter);
+-                adapter = NULL;
++                if (adapter) {
++                    adapter->lpVtbl->Release(adapter);
++                    adapter = NULL;
++                }
++            }
++            if (!s_d3d.device && partial_adapter) {
++                if (SUCCEEDED(D3D12CreateDevice((IUnknown*)partial_adapter,
++                        D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
++                        (void**)&s_d3d.device))) {
++                    snprintf(s_dxgi_gpu_active, sizeof(s_dxgi_gpu_active), "%s", partial_nm);
++                    printf("[D3D12] adapter (RSX_GPU_ADAPTER): %ls (VRAM %llu MB)\n", partial_desc.Description,
++                           (unsigned long long)(partial_desc.DedicatedVideoMemory >> 20));
++                }
++            }
++            if (partial_adapter) {
++                partial_adapter->lpVtbl->Release(partial_adapter);
++                partial_adapter = NULL;
+             }
+ #endif
+             if (!s_d3d.device) {
+@@ -4499,7 +4521,9 @@ static int wait_for_gpu(void)
+     s_d3d.fence_values[fi] = target;
+     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, target);
+ 
+-    if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < target) {
++    const u64 pre = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
++    if (pre == UINT64_MAX) return 0;
++    if (pre < target) {
+         s_d3d.fence->lpVtbl->SetEventOnCompletion(
+             s_d3d.fence, target, s_d3d.fence_event);
+         /* NEVER wait unbounded here: this runs on the vblank ticker, which also
+@@ -4512,23 +4536,35 @@ static int wait_for_gpu(void)
+          * carry on (subsequent D3D calls fail visibly but the game keeps
+          * running headless). */
+         int done = 0;
+-        for (int tries = 0; tries < 3; tries++) {
++        for (int tries = 0; tries < 3; ) {
+             DWORD wr = WaitForSingleObject(s_d3d.fence_event, 2000);
+-            if (wr == WAIT_OBJECT_0 &&
+-                s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= target) {
++            const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
++            if (got == UINT64_MAX) {
++                printf("[D3D12] wait_for_gpu device removed (completed=UINT64_MAX)\n");
++                fflush(stdout);
++                break;
++            }
++            if (got >= target) {
+                 done = 1;
+                 break;
+             }
++            if (wr == WAIT_OBJECT_0) {
++                /* Spurious or earlier-fence wakeup before target reached; re-arm and continue. */
++                s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, target, s_d3d.fence_event);
++                tries++;
++                continue;
++            }
+             if (wr != WAIT_TIMEOUT) {
+                 printf("[D3D12] wait_for_gpu event wait failed (wr=0x%08lX)\n", (unsigned long)wr);
+                 fflush(stdout);
+                 break;
+             }
++            tries++;
+             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+             printf("[D3D12] wait_for_gpu STUCK %ds: want %llu got %llu removed=0x%08lX\n",
+-                   2 * (tries + 1),
++                   2 * tries,
+                    (unsigned long long)target,
+-                   (unsigned long long)s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence),
++                   (unsigned long long)got,
+                    (long)rr);
+             fflush(stdout);
+             if (rr != 0 /* S_OK: device still alive, keep waiting a bit */)
+@@ -4970,15 +5006,16 @@ static void shot_readback_if_pending(u32 fi, int after_overlay)
+     ReleaseSRWLockExclusive(&s_shot_lock);
+     if (!cb) return;
+ 
++    int delivered = 0;
++    ID3D12Resource* rb = NULL;
+     ID3D12Resource* res = (fi < FRAME_COUNT) ? s_d3d.swap_buffers[fi] : NULL;
+     const u32 w = s_d3d.win_w, h = s_d3d.win_h;
+-    if (!res || !w || !h || !s_d3d.device || !s_d3d.cmd_queue) return;
++    if (!res || !w || !h || !s_d3d.device || !s_d3d.cmd_queue) goto done;
+ 
+     const u32 dxgi = (u32)(s_hdr.active ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
+     const u32 bpp = (dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8u : 4u;
+     const u32 pitch = (w * bpp + 255u) & ~255u;
+ 
+-    ID3D12Resource* rb = NULL;
+     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+     D3D12_RESOURCE_DESC rd = {0};
+     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+@@ -4989,11 +5026,11 @@ static void shot_readback_if_pending(u32 fi, int after_overlay)
+             s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+             D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+             &IID_ID3D12Resource, (void**)&rb)) || !rb)
+-        return;
++        goto done;
+ 
+-    wait_for_gpu();
+-    s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
+-    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
++    if (!wait_for_gpu()) goto done;
++    if (FAILED(s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]))) goto done;
++    if (FAILED(s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL))) goto done;
+ 
+     D3D12_RESOURCE_BARRIER b = {0};
+     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -5016,10 +5053,12 @@ static void shot_readback_if_pending(u32 fi, int after_overlay)
+     b.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
+     s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
+ 
+-    s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+-    ID3D12CommandList* cl[] = { (ID3D12CommandList*)s_d3d.cmd_list };
+-    s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cl);
+-    wait_for_gpu();
++    if (FAILED(s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list))) goto done;
++    {
++        ID3D12CommandList* cl[] = { (ID3D12CommandList*)s_d3d.cmd_list };
++        s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cl);
++    }
++    if (!wait_for_gpu()) goto done;
+ 
+     void* mp = NULL; D3D12_RANGE rr = {0, (SIZE_T)pitch * h};
+     if (SUCCEEDED(rb->lpVtbl->Map(rb, 0, &rr, &mp)) && mp) {
+@@ -5051,12 +5090,15 @@ static void shot_readback_if_pending(u32 fi, int after_overlay)
+                 }
+             }
+             cb(user, rgba, w, h, w * 4u);
++            delivered = 1;
+             free(rgba);
+         }
+         D3D12_RANGE wr = {0, 0};
+         rb->lpVtbl->Unmap(rb, 0, &wr);
+     }
+-    rb->lpVtbl->Release(rb);
++done:
++    if (rb) rb->lpVtbl->Release(rb);
++    if (!delivered) cb(user, NULL, 0, 0, 0);
+ }
+ 
+ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+@@ -12611,9 +12653,20 @@ static CpuWroteRange s_cpu_wrote[CPU_WROTE_MAX];
+ static int           s_cpu_wrote_n = 0;
+ static int           s_cpu_wrote_overflow = 0;
+ 
++static void rt_writeback_store(void);
++
+ static void d3d12_pre_nv3089_cpu_write(void)
+ {
+-    if (rsx_submit_has_wb()) rsx_submit_wait();
++    if (rsx_submit_has_wb() || s_wb_pending) {
++        rsx_submit_wait();
++        if (s_wb_pending) {
++            const int wb_ok = wait_for_gpu();
++            s_wb_pending = 0;
++            if (wb_ok) rt_writeback_store();
++            InterlockedExchange(&s_wb_has_host, 0);
++            InterlockedExchange(&s_wb_has_local_bake, 0);
++        }
++    }
+ }
+ 
+ static void d3d12_note_nv3089_cpu_wrote(u32 guest_addr, u32 nbytes)
+@@ -15794,8 +15847,8 @@ static DWORD WINAPI rsx_submit_thread_proc(LPVOID unused)
+ 
+         const int job_has_zq = (job.zq_nev > 0 || job.zq_lbl_cur_n > 0) ? 1 : 0;
+         render_frame_exec(&job);
++        int wb_ok = 1;
+         if (job.wb_sync) {
+-            int wb_ok = 1;
+             if (s_wb_pending) {
+                 wb_ok = wait_for_gpu();
+                 s_wb_pending = 0;
+@@ -15819,14 +15872,16 @@ static DWORD WINAPI rsx_submit_thread_proc(LPVOID unused)
+             int keep = 0;
+             for (int k = 0; k < s_sub_tail_lbl_n; k++) {
+                 if (s_sub_tail_lbl[k].seq <= job.wb_seq) {
+-                    vm_write32(ppu_hle_inject_base + (s_sub_tail_lbl[k].off & 0x00FFFFFFu),
+-                               s_sub_tail_lbl[k].val);
++                    if (wb_ok) {
++                        vm_write32(ppu_hle_inject_base + (s_sub_tail_lbl[k].off & 0x00FFFFFFu),
++                                   s_sub_tail_lbl[k].val);
++                    }
+                 } else {
+                     if (keep != k) s_sub_tail_lbl[keep] = s_sub_tail_lbl[k];
+                     keep++;
+                 }
+             }
+-            if (keep != s_sub_tail_lbl_n) __atomic_thread_fence(__ATOMIC_RELEASE);
++            if (wb_ok && keep != s_sub_tail_lbl_n) __atomic_thread_fence(__ATOMIC_RELEASE);
+             s_sub_tail_lbl_n = keep;
+         }
+         if (job_has_zq) InterlockedDecrement(&s_sub_has_zq);
+@@ -16014,9 +16069,9 @@ static void render_frame_exec(const AsyncRenderJob* job)
+       QueryPerformanceCounter(&_w1);
+       /* Before the pre-pass below resets `used` and reassigns slots. */
+       if (s_wb_pending) {
+-          ensure_gpu_drained_this_batch();
++          const int wb_ok = ensure_gpu_drained_this_batch();
+           s_wb_pending = 0;
+-          rt_writeback_store();
++          if (wb_ok) rt_writeback_store();
+           InterlockedExchange(&s_wb_has_host, 0);
+           InterlockedExchange(&s_wb_has_local_bake, 0);
+       }
+@@ -18357,10 +18412,10 @@ skip_dump_consider: ;
+         s_wb_pending = 1;
+     } else if (wb_recorded > 0 && write_color_on()) {
+         double _g = perf_on() ? perf_now() : 0.0;
+-        wait_for_gpu();
++        const int wb_ok = wait_for_gpu();
+         dred_report("write-back wait");
+         if (perf_on()) s_perf_gpu += perf_now() - _g;
+-        rt_writeback_store();
++        if (wb_ok) rt_writeback_store();
+     }
+     if (zq_active) {
+         AcquireSRWLockExclusive(&s_zq_lock);
+@@ -19276,9 +19331,9 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+             }
+             /* Fallback: render_frame_submit ran synchronously; finish writeback now. */
+             if (s_wb_pending) {
+-                wait_for_gpu();
++                const int wb_ok = wait_for_gpu();
+                 s_wb_pending = 0;
+-                rt_writeback_store();
++                if (wb_ok) rt_writeback_store();
+                 InterlockedExchange(&s_wb_has_host, 0);
+                 InterlockedExchange(&s_wb_has_local_bake, 0);
+             }
+@@ -19325,9 +19380,9 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+         }
+         if (ls_log > 0) _ls_t2 = perf_now();
+         if (s_wb_pending) {
+-            wait_for_gpu();
++            const int wb_ok = wait_for_gpu();
+             s_wb_pending = 0;
+-            rt_writeback_store();
++            if (wb_ok) rt_writeback_store();
+             InterlockedExchange(&s_wb_has_host, 0);
+             InterlockedExchange(&s_wb_has_local_bake, 0);
+         }
+diff --git a/libs/video/rsx_vkd3d_dxgi.c b/libs/video/rsx_vkd3d_dxgi.c
+index afdcaa4e..09ee33e1 100644
+--- a/libs/video/rsx_vkd3d_dxgi.c
++++ b/libs/video/rsx_vkd3d_dxgi.c
+@@ -96,32 +96,52 @@ static int vkd3d_ascii_icontains(const char* hay, const char* needle)
+     return 0;
+ }
+ 
++static void vkd3d_set_env(const char* name, const char* value)
++{
++#if defined(__GNUC__) || defined(__clang__)
++    __attribute__((weak)) extern void ps3_setenv(const char* name, const char* value);
++    if (ps3_setenv) {
++        ps3_setenv(name, value);
++        return;
++    }
++#endif
++    setenv(name, value, 1);
++}
++
+ static void vkd3d_apply_adapter_env(PFN_vkGetInstanceProcAddr gipa)
+ {
+     const char* want = getenv("RSX_GPU_ADAPTER");
+     if (!want || !want[0] || vkd3d_ascii_ieq(want, "auto")) return;
+     if (getenv("VKD3D_VULKAN_DEVICE") && getenv("VKD3D_VULKAN_DEVICE")[0]) return;
+ 
+-    /* Numeric index passes straight through to VKD3D_VULKAN_DEVICE. */
++    int want_idx = -1;
+     {
+         int all_digits = 1;
+         for (const char* p = want; *p; p++) {
+             if (*p < '0' || *p > '9') { all_digits = 0; break; }
+         }
+-        if (all_digits) {
+-            setenv("VKD3D_VULKAN_DEVICE", want, 1);
+-            LOG("RSX_GPU_ADAPTER=%s -> VKD3D_VULKAN_DEVICE=%s\n", want, want);
+-            return;
+-        }
++        if (all_digits) want_idx = atoi(want);
+     }
+ 
+     PFN_vkCreateInstance pCreate = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+-    if (!pCreate) return;
++    if (!pCreate) {
++        if (want_idx >= 0) {
++            vkd3d_set_env("VKD3D_VULKAN_DEVICE", want);
++            LOG("RSX_GPU_ADAPTER=%s -> VKD3D_VULKAN_DEVICE=%s\n", want, want);
++        }
++        return;
++    }
+     VkInstanceCreateInfo ci;
+     memset(&ci, 0, sizeof ci);
+     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+     VkInstance tmp = VK_NULL_HANDLE;
+-    if (pCreate(&ci, NULL, &tmp) != VK_SUCCESS || !tmp) return;
++    if (pCreate(&ci, NULL, &tmp) != VK_SUCCESS || !tmp) {
++        if (want_idx >= 0) {
++            vkd3d_set_env("VKD3D_VULKAN_DEVICE", want);
++            LOG("RSX_GPU_ADAPTER=%s -> VKD3D_VULKAN_DEVICE=%s\n", want, want);
++        }
++        return;
++    }
+ 
+     PFN_vkEnumeratePhysicalDevices pEnum =
+         (PFN_vkEnumeratePhysicalDevices)gipa(tmp, "vkEnumeratePhysicalDevices");
+@@ -134,18 +154,26 @@ static void vkd3d_apply_adapter_env(PFN_vkGetInstanceProcAddr gipa)
+         if (pEnum(tmp, &cnt, NULL) == VK_SUCCESS && cnt > 0) {
+             if (cnt > VKD3D_GPU_MAX) cnt = VKD3D_GPU_MAX;
+             VkPhysicalDevice devs[VKD3D_GPU_MAX];
+-            if (pEnum(tmp, &cnt, devs) == VK_SUCCESS) {
++            VkResult er = pEnum(tmp, &cnt, devs);
++            if (er == VK_SUCCESS || er == VK_INCOMPLETE) {
+                 int match = -1;
++                int non_cpu_slot = 0;
+                 for (uint32_t i = 0; i < cnt; i++) {
+                     VkPhysicalDeviceProperties pp;
+                     pProps(devs[i], &pp);
+-                    if (vkd3d_ascii_ieq(pp.deviceName, want)) { match = (int)i; break; }
+-                    if (match < 0 && vkd3d_ascii_icontains(pp.deviceName, want)) match = (int)i;
++                    if (want_idx >= 0) {
++                        if (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
++                        if (non_cpu_slot == want_idx) { match = (int)i; break; }
++                        non_cpu_slot++;
++                    } else {
++                        if (vkd3d_ascii_ieq(pp.deviceName, want)) { match = (int)i; break; }
++                        if (match < 0 && vkd3d_ascii_icontains(pp.deviceName, want)) match = (int)i;
++                    }
+                 }
+                 if (match >= 0) {
+                     char idx[16];
+                     snprintf(idx, sizeof idx, "%d", match);
+-                    setenv("VKD3D_VULKAN_DEVICE", idx, 1);
++                    vkd3d_set_env("VKD3D_VULKAN_DEVICE", idx);
+                     LOG("RSX_GPU_ADAPTER='%s' matched Vulkan GPU #%d\n", want, match);
+                 } else {
+                     LOG("RSX_GPU_ADAPTER='%s' not found; using default GPU\n", want);
+@@ -236,7 +264,8 @@ HRESULT rsx_vkd3d_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFI
+         if (vk.EnumeratePhysicalDevices(vk.inst, &cnt, NULL) == VK_SUCCESS && cnt > 0) {
+             if (cnt > VKD3D_GPU_MAX) cnt = VKD3D_GPU_MAX;
+             VkPhysicalDevice devs[VKD3D_GPU_MAX];
+-            if (vk.EnumeratePhysicalDevices(vk.inst, &cnt, devs) == VK_SUCCESS) {
++            VkResult er = vk.EnumeratePhysicalDevices(vk.inst, &cnt, devs);
++            if (er == VK_SUCCESS || er == VK_INCOMPLETE) {
+                 for (uint32_t i = 0; i < cnt && s_vk_gpu_count < VKD3D_GPU_MAX; i++) {
+                     VkPhysicalDeviceProperties dp;
+                     vk.GetPhysicalDeviceProperties(devs[i], &dp);
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 3f900685..426631e3 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -314,10 +314,18 @@ volatile int g_nd_inpump = 0;
+ static void sys_lwmutex_lock(ppu_context* ctx)
+ {
+     uint32_t lwm = (uint32_t)ctx->gpr[3];
++    if (lwm == 0u) {
++        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002u; // CELL_EINVAL
++        return;
++    }
+     uint32_t self = LWM_SELF(ctx);
+     uint64_t timeout_us = ctx->gpr[4];
+     LwmSlot* s = lwm_slot(lwm);
+-    if (__builtin_expect(s != nullptr, 1)) {
++    if (__builtin_expect(s == nullptr, 0)) {
++        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010011u; // CELL_EKRESOURCE
++        return;
++    }
++    if (1) {
+         /* Recursive re-lock by the current holder: bump the count, no wait.
+          * Only the holder ever stamps owner=self, so this check is race-free. */
+         if (__builtin_expect(lwm_rd32(lwm + LWM_OWNER) == self, 0)) {
+@@ -367,22 +375,25 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+ static void sys_lwmutex_trylock(ppu_context* ctx)
+ {
+     uint32_t lwm = (uint32_t)ctx->gpr[3];
++    if (lwm == 0u) {
++        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002u; // CELL_EINVAL
++        return;
++    }
+     uint32_t self = LWM_SELF(ctx);
+     LwmSlot* s = lwm_slot(lwm);
+-    if (__builtin_expect(s != nullptr, 1)) {
+-        if (__builtin_expect(lwm_rd32(lwm + LWM_OWNER) == self, 0)) {
+-            uint32_t rc = lwm_rd32(lwm + LWM_RECUR);
+-            if (rc > 0) {
+-                lwm_wr32(lwm + LWM_RECUR, rc + 1);
+-                ctx->gpr[3] = 0;
+-                return;
+-            }
+-        }
+-        if (!lwm_try(s)) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Au; return; } // CELL_EBUSY
+-    } else if (lwm != 0u) {
++    if (__builtin_expect(s == nullptr, 0)) {
+         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010011u; // CELL_EKRESOURCE
+         return;
+     }
++    if (__builtin_expect(lwm_rd32(lwm + LWM_OWNER) == self, 0)) {
++        uint32_t rc = lwm_rd32(lwm + LWM_RECUR);
++        if (rc > 0) {
++            lwm_wr32(lwm + LWM_RECUR, rc + 1);
++            ctx->gpr[3] = 0;
++            return;
++        }
++    }
++    if (!lwm_try(s)) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Au; return; } // CELL_EBUSY
+     if (__builtin_expect(lwm_trace(), 0)) { LwmTrace* tr = lwm_trace_for(s ? s : lwm_find(lwm)); if (tr) { tr->holder = (long)self; tr->acq_us = lwm_now_us(); tr->acq_fences = g_gcm_ref_pub_count; tr->acq_cpu_us = ppu_thread_cpu_us(self); } }
+     lwm_wr32(lwm + LWM_OWNER, self);
+     lwm_wr32(lwm + LWM_RECUR, 1);
+@@ -391,6 +402,15 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
+ static void sys_lwmutex_unlock(ppu_context* ctx)
+ {
+     uint32_t lwm = (uint32_t)ctx->gpr[3];
++    if (lwm == 0u) {
++        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002u; // CELL_EINVAL
++        return;
++    }
++    LwmSlot* s = lwm_slot(lwm);
++    if (__builtin_expect(s == nullptr, 0)) {
++        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010011u; // CELL_EKRESOURCE
++        return;
++    }
+     uint32_t rc = lwm_rd32(lwm + LWM_RECUR);
+     if (__builtin_expect(rc > 1, 0)) {  /* recursive hold: count down, keep the lock */
+         lwm_wr32(lwm + LWM_RECUR, rc - 1);
+@@ -399,7 +419,6 @@ static void sys_lwmutex_unlock(ppu_context* ctx)
+     }
+     lwm_wr32(lwm + LWM_RECUR, 0);
+     lwm_wr32(lwm + LWM_OWNER, 0);
+-    LwmSlot* s = lwm_slot(lwm);
+     if (__builtin_expect(lwm_trace(), 0)) { LwmTrace* tr = lwm_trace_for(s ? s : lwm_find(lwm));
+         if (tr && tr->holder) { long long held = lwm_now_us() - tr->acq_us;
+             if (held > 100000) {

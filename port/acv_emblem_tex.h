@@ -29,17 +29,6 @@ void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
                          std::vector<uint8_t>& out_rgba,
                          const std::string& gamedata_root = {});
 
-/* Render an Armored Core V emblem blob (0x70C bytes from GPROG.DAT) onto a
- * transparent (0,0,0,0) canvas for 3D AC decal projection. Outputs premultiplied
- * RGBA8 (size_px x size_px * 4 bytes) with no dark UI backing card and no
- * fallback crest. Returns true if at least one layer rendered. */
-bool render_emblem_decal_rgba8(const uint8_t* emblem_blob,
-                               size_t emblem_bytes,
-                               int size_px,
-                               std::vector<uint8_t>& out_premul_rgba,
-                               const std::string& usrdir_override = {},
-                               const std::string& gamedata_root = {});
-
 /* Load hero AC card art at runtime from the player's own installed game files
  * (USRDIR/image/install/00.tpf or PS3_GAME/PIC1.PNG), cropped cleanly to (w x h)
  * RGBA8. Falls back to clean-room procedural Armored Core art if game files are

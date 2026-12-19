@@ -10,7 +10,9 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -172,30 +174,44 @@ inline bool write_bytes_atomic(const std::filesystem::path& dst, const void* dat
         if (err) *err = "Refusing to overwrite symlink/reparse target";
         return false;
     }
-    static uint64_t seq = 0;
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t id = seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
 #ifdef _WIN32
     const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
 #else
     const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
     const fs::path tmp = dst.parent_path() /
-        (path_to_u8(dst.filename()) + ".tmp." + std::to_string(pid) + "." + std::to_string(++seq));
+        u8_to_path(path_to_u8(dst.filename()) + ".tmp." + std::to_string(pid) + "." + std::to_string(id));
+#ifdef _WIN32
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            if (err) *err = "Could not open temporary file for writing";
+        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (err) *err = "Could not create temporary file for writing";
             return false;
         }
-        if (nbytes > 0) out.write(static_cast<const char*>(data), static_cast<std::streamsize>(nbytes));
-        out.flush();
-        if (!out.good()) {
-            out.close();
+        const uint8_t* ptr = static_cast<const uint8_t*>(data);
+        size_t rem = nbytes;
+        bool ok = true;
+        while (rem > 0) {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(rem, 16u * 1024u * 1024u));
+            DWORD wrote = 0;
+            if (!WriteFile(h, ptr, chunk, &wrote, nullptr) || wrote == 0) {
+                ok = false;
+                break;
+            }
+            ptr += wrote;
+            rem -= wrote;
+        }
+        if (ok) (void)FlushFileBuffers(h);
+        CloseHandle(h);
+        if (!ok) {
             fs::remove(tmp, ec);
             if (err) *err = "Write failed (check free disk space)";
             return false;
         }
     }
-#ifdef _WIN32
     if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD le = GetLastError();
         fs::remove(tmp, ec);
@@ -203,6 +219,37 @@ inline bool write_bytes_atomic(const std::filesystem::path& dst, const void* dat
         return false;
     }
 #else
+    {
+        const int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (err) *err = "Could not create temporary file for writing";
+            return false;
+        }
+        const uint8_t* ptr = static_cast<const uint8_t*>(data);
+        size_t rem = nbytes;
+        bool ok = true;
+        while (rem > 0) {
+            const ssize_t wrote = ::write(fd, ptr, rem);
+            if (wrote < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            if (wrote == 0) {
+                ok = false;
+                break;
+            }
+            ptr += static_cast<size_t>(wrote);
+            rem -= static_cast<size_t>(wrote);
+        }
+        if (ok) (void)::fsync(fd);
+        const int cerr = ::close(fd);
+        if (!ok || cerr != 0) {
+            fs::remove(tmp, ec);
+            if (err) *err = "Write failed (check free disk space)";
+            return false;
+        }
+    }
     fs::rename(tmp, dst, ec);
     if (ec) {
         fs::remove(tmp, ec);
@@ -225,9 +272,10 @@ inline bool probe_dir_writable(const std::filesystem::path& dir)
         check = parent;
     }
     if (check.empty() || !fs::is_directory(check, ec) || is_reparse_or_symlink(check)) return false;
-    static uint64_t seq = 0;
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t id = seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
 #ifdef _WIN32
-    const fs::path probe = check / (".overedv-wprobe-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++seq));
+    const fs::path probe = check / u8_to_path(".overedv-wprobe-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(id));
     HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -238,7 +286,7 @@ inline bool probe_dir_writable(const std::filesystem::path& dir)
 #else
     const int dfd = open(check.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) return false;
-    const std::string name = ".overedv-wprobe-" + std::to_string(getpid()) + "-" + std::to_string(++seq);
+    const std::string name = ".overedv-wprobe-" + std::to_string(getpid()) + "-" + std::to_string(id);
     const int fd = openat(dfd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     bool ok = (fd >= 0);
     if (ok) {
@@ -351,6 +399,10 @@ inline bool write_store_zip_atomic(const std::filesystem::path& out_zip,
     }
     const uint32_t cd_size = static_cast<uint32_t>(blob.size()) - cd_off;
 
+    if (cds.size() > 65535u) {
+        if (err) *err = "ZIP entry count exceeds 65535 limit";
+        return false;
+    }
     // End of central directory record (22 bytes)
     append_u32_le(blob, 0x06054B50u);
     append_u16_le(blob, 0u);
@@ -399,16 +451,19 @@ inline std::string scrub_support_text(std::string text, const std::vector<std::s
                 continue;
             }
         }
-        // Scrub user home directory path prefixes (POSIX and Windows)
-        auto scrub_prefix = [&](const std::string& pfx, char sep) {
+        // Scrub user home/mount directory path prefixes (POSIX and Windows, including spaces in Windows usernames)
+        auto scrub_prefix = [&](const std::string& pfx, bool allow_spaces) {
             size_t p = 0;
             while ((p = line.find(pfx, p)) != std::string::npos) {
                 const size_t u0 = p + pfx.size();
                 size_t u1 = u0;
-                while (u1 < line.size() && line[u1] != sep && line[u1] != '/' &&
-                       line[u1] != '\\' && line[u1] != ' ' && line[u1] != '"' && line[u1] != '\'') {
+                while (u1 < line.size() && line[u1] != '/' && line[u1] != '\\' &&
+                       line[u1] != '"' && line[u1] != '\'' &&
+                       (allow_spaces || line[u1] != ' ') && (u1 - u0) < 64u) {
                     ++u1;
                 }
+                // Trim trailing spaces if matched before delimiter-less EOL
+                while (u1 > u0 && line[u1 - 1] == ' ') --u1;
                 if (u1 > u0) {
                     line.replace(u0, u1 - u0, "<user>");
                     p = u0 + 6;
@@ -417,12 +472,26 @@ inline std::string scrub_support_text(std::string text, const std::vector<std::s
                 }
             }
         };
-        scrub_prefix(std::string("/") + "home/", '/');
-        scrub_prefix(std::string("/") + "Users/", '/');
-        scrub_prefix(std::string("C") + ":\\Users\\", '\\');
-        scrub_prefix(std::string("c") + ":\\Users\\", '\\');
-        scrub_prefix(std::string("C:/") + "Users/", '/');
-        scrub_prefix(std::string("c:/") + "Users/", '/');
+        scrub_prefix(std::string("/") + "home/", false);
+        scrub_prefix(std::string("/") + "Users/", true);
+        scrub_prefix(std::string("/") + "run/media/", false);
+        for (size_t i = 0; i + 8 < line.size(); ++i) {
+            const unsigned char drv = static_cast<unsigned char>(line[i]);
+            if (std::isalpha(drv) && line[i + 1] == ':' &&
+                (line.compare(i + 2, 7, "\\Users\\") == 0 || line.compare(i + 2, 7, "/Users/") == 0)) {
+                const size_t u0 = i + 9;
+                size_t u1 = u0;
+                while (u1 < line.size() && line[u1] != '\\' && line[u1] != '/' &&
+                       line[u1] != '"' && line[u1] != '\'' && (u1 - u0) < 64u) {
+                    ++u1;
+                }
+                while (u1 > u0 && line[u1 - 1] == ' ') --u1;
+                if (u1 > u0) {
+                    line.replace(u0, u1 - u0, "<user>");
+                    i = u0 + 5;
+                }
+            }
+        }
         oss << line;
     }
     return oss.str();
@@ -833,7 +902,12 @@ public:
             return false;
         }
         if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            const int fle = errno;
             close(fd);
+            if (fle == ENOLCK || fle == ENOSYS || fle == EOPNOTSUPP) {
+                // Filesystem does not support flock; proceed without blocking startup.
+                return true;
+            }
             if (err) *err = "Another instance of OveredV is already running for this data folder.";
             return false;
         }
@@ -919,6 +993,10 @@ inline MaintenanceResult clear_shader_cache(const std::string& data_dir_u8,
     }
     const fs::path dd = detail::u8_to_path(data_dir_u8);
     const fs::path sc = shader_cache_dir_u8.empty() ? (dd / "shader_cache") : detail::u8_to_path(shader_cache_dir_u8);
+    if (!sc.empty() && detail::path_is_dangerous_root_or_system(sc)) {
+        res.message = "Refusing to clear shader cache pointing to a root/home/system directory";
+        return res;
+    }
 
     std::error_code ec;
     if (!sc.empty() && fs::is_directory(sc, ec) && !detail::is_reparse_or_symlink(sc)) {
@@ -964,7 +1042,8 @@ inline MaintenanceResult reclaim_build_scratch(const std::string& data_dir_u8)
         return res;
     }
     const fs::path work = dd / "work";
-    for (const char* rel : {"recomp", "obj", "spu-lifted", "loader", "gen", "unlock", "tmp",
+    for (const char* rel : {"recomp", "obj", "obj_split", "spu", "spu-lifted", "spu-jobs",
+                            "loader", "gen", "unlock", "tmp",
                             "libsre/lifted", "libspurs_jq/lifted"}) {
         detail::remove_tree_safe(work / rel, res.files_affected, res.bytes_affected);
     }
@@ -989,7 +1068,8 @@ inline MaintenanceResult force_clean_rebuild(const std::string& data_dir_u8)
         return res;
     }
     const fs::path work = dd / "work";
-    for (const char* rel : {"recomp", "obj", "spu-lifted", "loader", "gen", "unlock", "tmp",
+    for (const char* rel : {"recomp", "obj", "obj_split", "spu", "spu-lifted", "spu-jobs",
+                            "loader", "gen", "unlock", "tmp",
                             "libsre/lifted", "libspurs_jq/lifted",
                             ".lift_ppu.stamp", ".lift_prx.stamp", ".lift_spu.stamp"}) {
         detail::remove_tree_safe(work / rel, res.files_affected, res.bytes_affected);
@@ -1124,6 +1204,8 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
 
     static const char* const kManagedItems[] = {
         "gamedata", "work", "tools", "shader_cache", "setup", "support",
+        "backups", "screenshots", "exports",
+        "pso_blobs", "pso_manifest.bin", "d3d12_pso_cache.bin", "vkd3d_pipeline_cache.bin",
         "overedv_game.so", "overedv_game.dll", "build_manifest.json",
         "overedv.log", "overedv.prev.log",
     };
@@ -1161,18 +1243,66 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
             ++res.files_affected;
             res.bytes_affected += fs::file_size(sp, ec);
         } else if (fs::is_directory(sp, ec)) {
-            for (auto it = fs::recursive_directory_iterator(sp, fs::directory_options::skip_permission_denied, ec);
-                 !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code it_ec;
+            for (auto it = fs::recursive_directory_iterator(sp, fs::directory_options::none, it_ec);
+                 !it_ec && it != fs::recursive_directory_iterator(); it.increment(it_ec)) {
                 const fs::path cur = it->path();
+                const fs::path rel = fs::relative(cur, src, ec);
+                if (ec) {
+                    res.message = "Migration failed computing relative path: " + ec.message();
+                    return res;
+                }
+                const fs::path outp = dst / rel;
                 if (detail::is_reparse_or_symlink(cur)) {
                     it.disable_recursion_pending();
+                    // On Linux, gamedata/dev_hdd0/game/BLUS30516 may be a symlink to the v01.03 patch folder.
+                    // Materialize regular files from that known patch symlink so migrated installs keep v01.03.
+                    std::string rel_norm = detail::path_to_u8(rel);
+                    std::replace(rel_norm.begin(), rel_norm.end(), '\\', '/');
+                    if (rel_norm == "gamedata/dev_hdd0/game/BLUS30516") {
+                        std::error_code tec;
+                        const fs::path target = fs::weakly_canonical(cur, tec);
+                        if (!tec && fs::is_directory(target, tec)) {
+                            std::error_code pec;
+                            for (auto pit = fs::recursive_directory_iterator(target, fs::directory_options::none, pec);
+                                 !pec && pit != fs::recursive_directory_iterator(); pit.increment(pec)) {
+                                if (detail::is_reparse_or_symlink(pit->path())) {
+                                    pit.disable_recursion_pending();
+                                    continue;
+                                }
+                                std::error_code rpec;
+                                const fs::path prel = fs::relative(pit->path(), target, rpec);
+                                if (rpec) continue;
+                                const fs::path pout = outp / prel;
+                                if (pit->is_directory(rpec)) {
+                                    fs::create_directories(pout, rpec);
+                                } else if (pit->is_regular_file(rpec)) {
+                                    fs::create_directories(pout.parent_path(), rpec);
+                                    fs::copy_file(pit->path(), pout, fs::copy_options::overwrite_existing, rpec);
+                                    if (rpec) {
+                                        res.message = "Copy failed on patch file " + detail::path_to_u8(prel) + ": " + rpec.message();
+                                        return res;
+                                    }
+                                    ++res.files_affected;
+                                    std::error_code szec;
+                                    const uint64_t sz = fs::file_size(pit->path(), szec);
+                                    if (!szec) res.bytes_affected += sz;
+                                }
+                            }
+                            if (pec) {
+                                res.message = "Migration failed traversing v01.03 patch folder: " + pec.message();
+                                return res;
+                            }
+                        }
+                    }
                     continue;
                 }
-                const fs::path rel = fs::relative(cur, src, ec);
-                if (ec) continue;
-                const fs::path outp = dst / rel;
                 if (it->is_directory(ec)) {
                     fs::create_directories(outp, ec);
+                    if (ec) {
+                        res.message = "Could not create directory " + detail::path_to_u8(rel) + ": " + ec.message();
+                        return res;
+                    }
                 } else if (it->is_regular_file(ec)) {
                     fs::create_directories(outp.parent_path(), ec);
                     fs::copy_file(cur, outp, fs::copy_options::overwrite_existing, ec);
@@ -1186,10 +1316,15 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
                     if (!szec) res.bytes_affected += sz;
                 }
             }
+            if (it_ec) {
+                res.message = "Migration failed scanning " + std::string(item) + ": " + it_ec.message();
+                return res;
+            }
         }
     }
 
-    // Rewrite internal old_dir prefixes inside dst/gamedata/acv_paths.env
+    // Rewrite internal old_dir prefixes inside dst/gamedata/acv_paths.env safely
+    // (boundary-checked and POSIX single-quote escaped so apostrophes never break AppRun).
     const fs::path env_file = dst / "gamedata" / "acv_paths.env";
     if (fs::is_regular_file(env_file, ec)) {
         std::ifstream in(env_file, std::ios::binary);
@@ -1200,13 +1335,67 @@ inline MaintenanceResult migrate_data_directory(const std::string& old_dir_u8,
         const std::string old_s = detail::path_to_u8(ec ? src : src_c);
         const std::string new_s = detail::path_to_u8(ec ? dst : dst_c);
         if (!old_s.empty() && old_s != new_s) {
-            size_t pos = 0;
-            while ((pos = txt.find(old_s, pos)) != std::string::npos) {
-                txt.replace(pos, old_s.size(), new_s);
-                pos += new_s.size();
+            auto unquote_shell_val = [](const std::string& raw) -> std::string {
+                std::string v = detail::trim_ws(raw);
+                if (v.size() >= 2 && v.front() == '\'' && v.back() == '\'') {
+                    std::string out;
+                    const std::string inner = v.substr(1, v.size() - 2);
+                    for (size_t i = 0; i < inner.size(); ) {
+                        if (inner.compare(i, 4, "'\"'\"'") == 0) {
+                            out.push_back('\'');
+                            i += 4;
+                        } else {
+                            out.push_back(inner[i++]);
+                        }
+                    }
+                    return out;
+                }
+                if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+                    return v.substr(1, v.size() - 2);
+                }
+                return v;
+            };
+            auto quote_shell_single = [](const std::string& val) -> std::string {
+                std::string out = "'";
+                for (char c : val) {
+                    if (c == '\'') out += "'\"'\"'";
+                    else out.push_back(c);
+                }
+                out.push_back('\'');
+                return out;
+            };
+            std::istringstream iss(txt);
+            std::ostringstream oss;
+            std::string line;
+            bool modified = false;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const std::string t = detail::trim_ws(line);
+                const bool has_export = (t.rfind("export ", 0) == 0);
+                const std::string body = has_export ? detail::trim_ws(t.substr(7)) : t;
+                const size_t eq = body.find('=');
+                if (!t.empty() && t[0] != '#' && eq != std::string::npos && eq > 0) {
+                    const std::string key = detail::trim_ws(body.substr(0, eq));
+                    std::string val = unquote_shell_val(body.substr(eq + 1));
+                    if (val == old_s ||
+                        (val.size() > old_s.size() && val.compare(0, old_s.size(), old_s) == 0 &&
+                         (val[old_s.size()] == '/' || val[old_s.size()] == '\\'))) {
+                        val = new_s + val.substr(old_s.size());
+                        oss << (has_export ? "export " : "") << key << "=" << quote_shell_single(val) << "\n";
+                        modified = true;
+                        continue;
+                    }
+                }
+                oss << line << "\n";
             }
-            std::string werr;
-            (void)detail::write_bytes_atomic(env_file, txt.data(), txt.size(), &werr);
+            if (modified) {
+                const std::string out_txt = oss.str();
+                std::string werr;
+                if (!detail::write_bytes_atomic(env_file, out_txt.data(), out_txt.size(), &werr)) {
+                    res.message = "Copied data, but failed to update acv_paths.env: " + werr;
+                    return res;
+                }
+            }
         }
     }
 
@@ -1263,16 +1452,19 @@ inline bool is_safe_uninstall_target(const std::string& data_dir_u8, std::string
         if (reason) *reason = "Refusing to uninstall a root, home, or system directory";
         return false;
     }
+    // Require an OveredV-specific sentinel (never bare generic names like "work"/"tools"/"setup"
+    // so portable installs placed inside shared folders like ~/Downloads cannot wipe unrelated dirs).
     bool has_sentinel = false;
-    for (const char* m : {"gamedata", "work", "tools", "shader_cache", "setup",
-                          "overedv_game.so", "overedv_game.dll", "build_manifest.json", "overedv.log"}) {
+    for (const char* m : {"overedv_game.so", "overedv_game.dll", "build_manifest.json",
+                          "overedv.log", "gamedata/acv_launcher.ini", "gamedata/acv_paths.env",
+                          "gamedata/rpcn_account.ini", "gamedata/savedata/BLUS30516GAMEDAT0C8"}) {
         if (fs::exists(dd / m, ec)) {
             has_sentinel = true;
             break;
         }
     }
     if (!has_sentinel) {
-        if (reason) *reason = "Directory does not look like an OveredV data folder (no OveredV files found)";
+        if (reason) *reason = "Directory does not look like an OveredV data folder (no OveredV-specific markers found)";
         return false;
     }
     return true;
@@ -1287,39 +1479,84 @@ inline MaintenanceResult export_all_saves_backup_zip(const std::string& data_dir
     const fs::path gd = dd / "gamedata";
     std::error_code ec;
     std::vector<detail::ZipEntryIn> entries;
+    bool had_save_root = false;
 
     for (const char* sub : {"savedata", "profiles"}) {
         const fs::path base = gd / sub;
         if (!fs::is_directory(base, ec) || detail::is_reparse_or_symlink(base)) continue;
-        for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, ec);
-             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        had_save_root = true;
+        std::error_code it_ec;
+        for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::none, it_ec);
+             !it_ec && it != fs::recursive_directory_iterator(); it.increment(it_ec)) {
             const fs::path cur = it->path();
             if (detail::is_reparse_or_symlink(cur)) {
                 it.disable_recursion_pending();
                 continue;
             }
-            if (!it->is_regular_file(ec)) continue;
+            std::error_code st_ec;
+            if (it->is_directory(st_ec)) {
+                if (st_ec) {
+                    res.message = "Save backup failed inspecting directory: " + st_ec.message();
+                    return res;
+                }
+                continue;
+            }
+            if (!it->is_regular_file(st_ec) || st_ec) {
+                res.message = "Save backup failed: unreadable or unsupported entry under " + std::string(sub);
+                return res;
+            }
             const fs::path rel = fs::relative(cur, gd, ec);
-            if (ec) continue;
+            if (ec) {
+                res.message = "Save backup failed computing relative path: " + ec.message();
+                return res;
+            }
             std::string rel_s = detail::path_to_u8(rel);
             std::replace(rel_s.begin(), rel_s.end(), '\\', '/');
+            std::error_code sz_ec;
+            const uint64_t expected_sz = fs::file_size(cur, sz_ec);
+            if (sz_ec || expected_sz > 256ull * 1024ull * 1024ull) {
+                res.message = "Could not stat save file for backup: " + rel_s;
+                return res;
+            }
             std::ifstream in(cur, std::ios::binary);
             if (!in) {
-                res.message = "Could not read save file for backup: " + rel_s;
+                res.message = "Could not open save file for backup: " + rel_s;
                 return res;
             }
             detail::ZipEntryIn ze;
             ze.name = rel_s;
-            ze.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-            if (!in.eof() && in.fail()) {
-                res.message = "Read error while backing up: " + rel_s;
-                return res;
+            ze.bytes.resize(static_cast<size_t>(expected_sz));
+            if (expected_sz > 0) {
+                in.read(reinterpret_cast<char*>(ze.bytes.data()), static_cast<std::streamsize>(expected_sz));
+                if (static_cast<uint64_t>(in.gcount()) != expected_sz) {
+                    res.message = "Short read while backing up save file: " + rel_s;
+                    return res;
+                }
             }
             res.bytes_affected += ze.bytes.size();
             entries.push_back(std::move(ze));
+            if (entries.size() > 65535u) {
+                res.message = "Save backup aborted: too many files (>65535) for standard ZIP";
+                return res;
+            }
+        }
+        if (it_ec) {
+            res.message = "Save backup aborted due to directory read error in " + std::string(sub) + ": " + it_ec.message();
+            return res;
         }
     }
     if (entries.empty()) {
+        if (had_save_root) {
+            // Confirm directories really contain no non-empty files before claiming empty.
+            for (const char* sub : {"savedata", "profiles"}) {
+                const fs::path base = gd / sub;
+                std::error_code eec;
+                if (fs::is_directory(base, eec) && !fs::is_empty(base, eec)) {
+                    res.message = "Save backup aborted: " + std::string(sub) + " is non-empty but yielded 0 readable files.";
+                    return res;
+                }
+            }
+        }
         res.ok = true;
         res.message = "No save files found to back up.";
         return res;
@@ -1329,6 +1566,18 @@ inline MaintenanceResult export_all_saves_backup_zip(const std::string& data_dir
     if (!detail::write_store_zip_atomic(out_zip, entries, &zerr)) {
         res.message = "Save backup failed: " + zerr;
         return res;
+    }
+    // Verify written ZIP magic & EOCD before callers proceed with destructive uninstall.
+    {
+        std::error_code vec;
+        const uint64_t zsz = fs::file_size(out_zip, vec);
+        std::ifstream zin(out_zip, std::ios::binary);
+        uint8_t magic[4]{};
+        if (vec || zsz < 22u || !zin || !zin.read(reinterpret_cast<char*>(magic), 4) ||
+            magic[0] != 'P' || magic[1] != 'K' || magic[2] != 0x03 || magic[3] != 0x04) {
+            res.message = "Save backup verification failed: written ZIP is unreadable or malformed";
+            return res;
+        }
     }
     res.ok = true;
     res.files_affected = static_cast<uint64_t>(entries.size());
@@ -1365,27 +1614,31 @@ inline MaintenanceResult uninstall_overedv_data(const std::string& data_dir_u8,
 
     const fs::path dd = detail::u8_to_path(data_dir_u8);
     // 2. Remove OveredV managed runtime/build/tool/cache/log artifacts
-    for (const char* top : {"tools", "work", "shader_cache", "setup", "support",
-                            "pso_blobs", "pso_manifest.bin", "d3d12_pso_cache.bin",
+    //    (leave .overedv_instance.lock intact if currently held by caller; never silently wipe user PS3_GAME disc dumps).
+    for (const char* top : {"tools", "work", "shader_cache", "setup", "support", "update_stage",
+                            "pso_blobs", "pso_manifest.bin", "d3d12_pso_cache.bin", "vkd3d_pipeline_cache.bin",
                             "overedv_game.so", "overedv_game.dll", "build_manifest.json",
                             "overedv.log", "overedv.prev.log",
                             "session_active.marker", "session_active.lock",
-                            ".overedv_instance.lock", ".bootstrap.lock"}) {
+                            ".overedv_build.lock", ".bootstrap.lock"}) {
         detail::remove_tree_safe(dd / top, res.files_affected, res.bytes_affected);
     }
 
-    // 3. Remove managed gamedata items (preserving savedata/ & profiles/ if keep_saves)
+    // 3. Remove managed gamedata items (preserving savedata/, profiles/, and user-placed PS3_GAME disc dump)
     const fs::path gd = dd / "gamedata";
     std::error_code ec;
     if (fs::is_directory(gd, ec) && !detail::is_reparse_or_symlink(gd)) {
         for (const char* gitem : {"acv_paths.env", "acv_launcher.ini", "rpcn_account.ini",
-                                  "dev_hdd0", "dev_hdd1", "PS3_GAME", "exdata",
+                                  "dev_hdd0", "dev_hdd1", "exdata",
                                   "world_launch_once", ".world_launch_once"}) {
             detail::remove_tree_safe(gd / gitem, res.files_affected, res.bytes_affected);
         }
         if (!opts.keep_saves) {
             for (const char* sitem : {"savedata", "profiles"}) {
                 detail::remove_tree_safe(gd / sitem, res.files_affected, res.bytes_affected);
+            }
+            for (const char* mitem : {"screenshots", "exports"}) {
+                detail::remove_tree_safe(dd / mitem, res.files_affected, res.bytes_affected);
             }
         }
         // Remove gamedata/ only if now completely empty
@@ -1609,8 +1862,20 @@ inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
             for (char c : body) {
                 if (c != ' ' && c != '\t' && c != '\r' && c != '\n') compact.push_back(c);
             }
-            const bool abi_ok = compact.find("\"abi\":" + std::to_string(expected_abi)) != std::string::npos;
-            const bool spu_ok = compact.find("\"spu_schema\":" + std::to_string(expected_spu_schema)) != std::string::npos;
+            auto has_json_int_field = [&](const std::string& key, int want) -> bool {
+                const std::string pat = "\"" + key + "\":" + std::to_string(want);
+                size_t pos = 0;
+                while ((pos = compact.find(pat, pos)) != std::string::npos) {
+                    const size_t after = pos + pat.size();
+                    if (after == compact.size() || compact[after] == ',' || compact[after] == '}') {
+                        return true;
+                    }
+                    pos = after;
+                }
+                return false;
+            };
+            const bool abi_ok = has_json_int_field("abi", expected_abi);
+            const bool spu_ok = has_json_int_field("spu_schema", expected_spu_schema);
             if (abi_ok && spu_ok) {
                 item.ok = true;
                 item.detail = "abi=" + std::to_string(expected_abi) + " spu=" + std::to_string(expected_spu_schema);
@@ -1647,11 +1912,24 @@ inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
             std::string line;
             while (std::getline(in, line)) {
                 line = detail::trim_ws(line);
+                if (line.rfind("export ", 0) == 0) {
+                    line = detail::trim_ws(line.substr(7));
+                }
                 if (line.rfind("PS3_VFS_ROOT=", 0) == 0) {
                     vfs_root = detail::trim_ws(line.substr(13));
-                    if (vfs_root.size() >= 2 &&
-                        ((vfs_root.front() == '"' && vfs_root.back() == '"') ||
-                         (vfs_root.front() == '\'' && vfs_root.back() == '\''))) {
+                    if (vfs_root.size() >= 2 && vfs_root.front() == '\'' && vfs_root.back() == '\'') {
+                        const std::string inner = vfs_root.substr(1, vfs_root.size() - 2);
+                        std::string unq;
+                        for (size_t i = 0; i < inner.size(); ) {
+                            if (inner.compare(i, 4, "'\"'\"'") == 0) {
+                                unq.push_back('\'');
+                                i += 4;
+                            } else {
+                                unq.push_back(inner[i++]);
+                            }
+                        }
+                        vfs_root = std::move(unq);
+                    } else if (vfs_root.size() >= 2 && vfs_root.front() == '"' && vfs_root.back() == '"') {
                         vfs_root = vfs_root.substr(1, vfs_root.size() - 2);
                     }
                     break;
@@ -1884,6 +2162,8 @@ inline MaintenanceResult install_desktop_shortcuts(const std::string& app_path_u
     auto quote_exec = [](const std::string& p) {
         std::string out = "\"";
         for (char c : p) {
+            if (c == '\r' || c == '\n') continue;
+            if (c == '%') { out += "%%"; continue; }
             if (c == '"' || c == '\\' || c == '$' || c == '`') out.push_back('\\');
             out.push_back(c);
         }
@@ -2104,7 +2384,18 @@ inline bool is_sensitive_ini_key(const std::string& key_lower)
            key_lower.rfind("world_bind.", 0) == 0 ||
            key_lower == "email" ||
            key_lower == "active_profile" ||
-           key_lower == "online_id";
+           key_lower == "online_id" ||
+           key_lower == "gamedata_root" ||
+           // Strip network/server/TLS trust keys so imported shared control files
+           // cannot redirect a user to an attacker server or disable TLS verification.
+           key_lower == "net_mode" ||
+           key_lower == "active_server_idx" ||
+           key_lower.rfind("custom_server_", 0) == 0 ||
+           key_lower == "custom_insecure_tls" ||
+           key_lower == "world_mode" ||
+           key_lower.rfind("world_server_", 0) == 0 ||
+           key_lower == "world_pubkey_path" ||
+           key_lower == "p2p_port";
 }
 
 inline std::string sanitize_settings_ini_text(const std::string& raw,
@@ -2245,7 +2536,8 @@ inline MaintenanceResult import_settings_ini(const std::string& src_import_u8,
         return res;
     }
 
-    // Preserve local active_profile / online_id / [world_profile_bindings] and back up current INI.
+    bool bak_ok = false;
+    // Preserve local active_profile / online_id / network trust / [world_profile_bindings] and back up current INI.
     if (fs::is_regular_file(dst, ec) && !detail::is_reparse_or_symlink(dst)) {
         std::ifstream cur_in(dst, std::ios::binary);
         std::string cur_body((std::istreambuf_iterator<char>(cur_in)), std::istreambuf_iterator<char>());
@@ -2253,9 +2545,9 @@ inline MaintenanceResult import_settings_ini(const std::string& src_import_u8,
         fs::path bak = dst;
         bak += ".bak";
         std::string berr;
-        (void)detail::write_bytes_atomic(bak, cur_body.data(), cur_body.size(), &berr);
+        bak_ok = detail::write_bytes_atomic(bak, cur_body.data(), cur_body.size(), &berr);
 
-        // Preserve local profile, online_id, and world_bind.* keys inside [launcher]
+        // Preserve local identity, network/server trust, and world_bind.* keys inside [launcher]
         std::istringstream ciss(cur_body);
         std::string cline;
         std::string cur_sec;
@@ -2268,10 +2560,12 @@ inline MaintenanceResult import_settings_ini(const std::string& src_import_u8,
                 continue;
             }
             if (!cur_sec.empty() && cur_sec != "launcher") continue;
-            if (t.rfind("active_profile=", 0) == 0 ||
-                t.rfind("online_id=", 0) == 0 ||
-                t.rfind("world_bind.", 0) == 0) {
-                local_hdr += t + "\n";
+            const size_t eq = t.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                const std::string kl = detail::lower_ascii(detail::trim_ws(t.substr(0, eq)));
+                if (detail::is_sensitive_ini_key(kl)) {
+                    local_hdr += t + "\n";
+                }
             }
         }
         const std::string bindings = detail::extract_world_bindings_section(cur_body);
@@ -2290,8 +2584,8 @@ inline MaintenanceResult import_settings_ini(const std::string& src_import_u8,
     res.files_affected = 1;
     res.bytes_affected = merged.size();
     res.output_path = detail::path_to_u8(dst);
-    res.message = "Imported " + std::to_string(valid_pairs) +
-                  " setting entries (prior config saved as acv_launcher.ini.bak).";
+    res.message = "Imported " + std::to_string(valid_pairs) + " setting entries" +
+                  (bak_ok ? " (prior config saved as acv_launcher.ini.bak)." : ".");
     return res;
 }
 
