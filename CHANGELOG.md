@@ -3,6 +3,24 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.6.6-beta] - 2026-12-19
+
+### Full-Stack Security, Reliability & Runtime Hardening Pass
+- **Windows Windowing, Update & Rollback Hardening (`port/acv_input.cpp`, `port/overedv_setup_gui.cpp`, `scripts/build_appimage.sh`, `scripts/overedv_builder.py`):**
+  - **Win32 Message Collision Fix:** Moved `acv_input` relative-mouse/drag-capture messages from `WM_APP + 0x54 / 0x55` to `WM_APP + 0x70 / 0x71`, eliminating the collision with `WM_RSX_DISPLAY` / `WM_RSX_WINDOW_SIZE` on Windows.
+  - **Transactional Update & Rollback:** Hardened Windows `win_apply_pending_update` (records `update.applied` before clearing pending state / staging rollback) and `win_apply_pending_rollback` (reparse-point validation, transactional rename-to-`.old` for locked `SDL2.dll`/`OveredV.exe`, undo-all on partial failure), wired Linux `--rollback` in both `AppRun` and `overedv-setup`, pinned `appimagetool` to `1.9.1` with SHA-256 verification, and rejected symlink ZIP entries in `overedv_builder.py`.
+- **Launcher Safety, Settings Import & Maintenance Hardening (`port/acv_maintenance.h`, `port/acv_config.cpp`, `port/acv_menu.cpp`, `port/acv_updater.cpp`):**
+  - **Safe Mode & Display Revert Integrity:** `--safe-mode` now blocks `config_save()` so session recovery overrides never overwrite your persisted `acv_launcher.ini`; switching Monitor or Exclusive Fullscreen defers saving to disk until you confirm **Keep Display Changes**.
+  - **Settings Import & Uninstall Hardening:** Sanitizing `.ini` export/import now strips and preserves local server/network/TLS keys (`custom_server_*`, `custom_insecure_tls`, `world_server_*`, `gamedata_root`) and applies live settings immediately after resetting omitted keys to defaults. Uninstalling requires OveredV-specific markers, acquires the single-instance lock, preserves `gamedata/PS3_GAME`, scrubs in-memory credentials on success, and cleans `work/obj_split` / caches.
+  - **Atomic File I/O & Scrubbing:** Exclusive `O_CREAT|O_EXCL|O_NOFOLLOW` + `fsync` / `CreateFileW(CREATE_NEW|FILE_FLAG_OPEN_REPARSE_POINT)` atomic writes, stricter `acv_paths.env` POSIX quoting & exact JSON int checks in `verify_installation`, Windows usernames with spaces scrubbed in support bundles, and sanitized Linux `curl -q` env in Connection Self-Test.
+- **3D AC Preview & Online Weapon/Save Hardening (`port/acv_ac_loadout.cpp`, `port/acv_flver_loader.cpp`, `port/acv_world.cpp`):**
+  - Rejects non-finite (`NaN`/`Inf`) decal coordinates, supports independent Left/Right arm decals when arms share one FLVER material, clears stale 3D previews cleanly on load failure, generalizes poisoned `BulletParam+0x08` auto-heal across all projectile types `1..11`, and fails closed on foreign-account World save slots and companion `PAINT`/`DESDOC` backup errors.
+- **RSX GPU TDR, Audio, GPU Picker & Kernel Patch (`patches/0126-audit-v066-rsx-tdr-audio-gpu-lwm-fixes.patch`):**
+  - Detects `UINT64_MAX` device removal (TDR) and spurious wakeups in `wait_for_gpu()`, gates writeback stores & tail labels on GPU drain success, drains deferred `s_wb_pending` before CPU `NV3089` writes, invokes screenshot callbacks on every error path, updates frozen `ps3_setenv` env cache + non-CPU Vulkan GPU index mapping in `rsx_vkd3d_dxgi.c`, prefers exact DXGI GPU name match, resolves long (>127B) PipeWire/WASAPI audio device names with SDL2 reopen backoff, and returns `CELL_EINVAL`/`CELL_EKRESOURCE` in `sys_lwmutex_*`.
+- **No game module rebuild required for `v0.6.0`–`v0.6.5` users (`spu_schema=5`, `abi=4` unchanged).**
+
+---
+
 ## [v0.6.5-beta] - 2026-12-19
 
 ### 3D Launcher AC Preview Polish & Online / Mercenary Laser Blade Fix
