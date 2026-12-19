@@ -1,0 +1,199 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -244,6 +244,7 @@
+         u32 off;        /* resolved vm offset (guest upload source), 0 = none */
+         u32 raw;        /* raw RSX offset (offscreen-RT matching) */
+         u32 w, h, fmt;  /* dims + RSX base format */
++        u32 ctrl0;      /* NV4097 TEXTURE_CONTROL0: enable, min_lod[30:19], max_lod[18:7] */
+         u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
+         u32 addr, filt; /* NV4097 TEXTURE_ADDRESS / TEXTURE_FILTER: sampler state;
+                          * filt bits 20-22 (unused by the register) hold
+@@ -652,7 +653,7 @@
+     int                   vp_fp_n, vp_fp_cap;
+     u32                   srv_inc;              /* CBV_SRV_UAV descriptor size   */
+     /* VP path: latest texture bound per unit (t0-t3). */
+-    struct { u32 off, raw, w, h, fmt, ctrl1, mips, pitch, addr, filt, border, tpg_ep; int cube; int set; } cur_texs[RSX_FP_UNITS];
++    struct { u32 off, raw, w, h, fmt, ctrl0, ctrl1, mips, pitch, addr, filt, border, tpg_ep; int cube; int set; } cur_texs[RSX_FP_UNITS];
+     ID3D12DescriptorHeap* samp_heap;            /* shader-visible guest samplers */
+     u32                   samp_inc;
+     u32                   samp_n;               /* 4-sampler tables created so far */
+@@ -11126,7 +11127,7 @@
+      * 2048x2048 shadow/decal depth passes) even when color_offset[0] aliases
+      * a display buffer or is 0. */
+     u32 w = st->surface_clip_w, h = st->surface_clip_h;
+-    if (w < 16 || w > 2048 || h < 16 || h > 2048) { w = 0; h = 0; }
++    if (w < 8 || w > 2048 || h < 8 || h > 2048) { w = 0; h = 0; }
+     if (st->color_target == 0) {
+         if (out_w) *out_w = w;
+         if (out_h) *out_h = h;
+@@ -11309,9 +11310,10 @@
+     return (a & 0xF) == 4 || ((a >> 8) & 0xF) == 4 || ((a >> 16) & 0xF) == 4;
+ }
+ 
+-/* A sampler key is three words a unit: TEXTURE_ADDRESS, tex_filter_key, and
+- * the border colour (0 when no axis uses it, so those units still share). */
+-#define SAMP_KEY_W 3
++/* A sampler key is four words a unit: TEXTURE_ADDRESS, tex_filter_key,
++ * border colour (0 when no axis uses it), and (for multi-mip cubemaps)
++ * TEXTURE_CONTROL0's min/max LOD clamp [30:7] with bit 31 set. */
++#define SAMP_KEY_W 4
+ 
+ /* vp_sampler_table's hint slot for a key: four multiply-xor lanes over its
+  * words, folded. */
+@@ -11335,12 +11337,12 @@
+     static u32 keys[VP_SAMP_TABLES][RSX_FP_UNITS * SAMP_KEY_W];
+     static u64 last[VP_SAMP_TABLES];   /* s_rf_serial of the last draw using it */
+     static const u32 s_def_key[RSX_FP_UNITS * SAMP_KEY_W] = {
+-        0x30303u, 0x01010001u, 0u,
+-        0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u,
+-        0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u,
+-        0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u,
+-        0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u,
+-        0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u, 0x10101u, 0x02060001u, 0u,
++        0x30303u, 0x01010001u, 0u, 0u,
++        0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u,
++        0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u,
++        0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u,
++        0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u,
++        0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u, 0x10101u, 0x02060001u, 0u, 0u,
+     };
+     u32 k[RSX_FP_UNITS * SAMP_KEY_W];
+     memcpy(k, s_def_key, sizeof k);
+@@ -11367,6 +11369,9 @@
+             k[u * SAMP_KEY_W + 1] = tex_filter_key_cfg(filt, dr_unit_shadow(dr, u),
+                                                        s_sf_force, s_sf_aniso, s_sf_bias);
+             k[u * SAMP_KEY_W + 2] = addr_has_border(dr->tex[u].addr) ? dr->tex[u].border : 0u;
++            k[u * SAMP_KEY_W + 3] = (dr->tex[u].cube && (dr->tex[u].ctrl0 & 0x80000000u))
++                                        ? (((dr->tex[u].ctrl0 >> 7) & 0xFFFFFFu) | 0x80000000u)
++                                        : 0u;
+         }
+     }
+     const u64 now = (u64)s_rf_serial;
+@@ -11417,6 +11422,7 @@
+     s_d3d.samp_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &h);
+     for (int u = 0; u < RSX_FP_UNITS; u++) {
+         const u32 a = k[u * SAMP_KEY_W], f = k[u * SAMP_KEY_W + 1], bc = k[u * SAMP_KEY_W + 2];
++        const u32 lod = k[u * SAMP_KEY_W + 3];
+         const u32 minf = (f >> 16) & 7, magf = (f >> 24) & 7;
+         /* min: 1 NEAREST, 2 LINEAR, 3 N_MIP_N, 4 L_MIP_N, 5 N_MIP_L, 6 L_MIP_L,
+          * 7 convolution; mag: 1 NEAREST, 2 LINEAR, 4 convolution. */
+@@ -11450,8 +11456,16 @@
+         sd.BorderColor[2] = (float)(bc & 0xFF) / 255.0f;
+         sd.BorderColor[3] = (float)(bc >> 24) / 255.0f;
+         if (!(f & 0x80000000u)) sd.MipLODBias = (float)(s8)((f >> 8) & 0xFFu) / 100.0f;   /* RSX_MIP_BIAS (tex_filter_key) */
+-        sd.MinLOD = 0.0f;
+-        sd.MaxLOD = (minf == 1 || minf == 2) ? 0.0f : D3D12_FLOAT32_MAX;  /* no mipmapping */
++        if (lod & 0x80000000u) {
++            const float min_lod = (float)((lod >> 12) & 0xFFFu) / 256.0f;
++            float max_lod = (minf == 1 || minf == 2) ? 0.0f : (float)(lod & 0xFFFu) / 256.0f;
++            if (max_lod < min_lod) max_lod = min_lod;
++            sd.MinLOD = min_lod;
++            sd.MaxLOD = max_lod;
++        } else {
++            sd.MinLOD = 0.0f;
++            sd.MaxLOD = (minf == 1 || minf == 2) ? 0.0f : D3D12_FLOAT32_MAX;  /* no mipmapping */
++        }
+         D3D12_CPU_DESCRIPTOR_HANDLE hs = h;
+         hs.ptr += (SIZE_T)(t * RSX_FP_UNITS + (u32)u) * s_d3d.samp_inc;
+         s_d3d.device->lpVtbl->CreateSampler(s_d3d.device, &sd, hs);
+@@ -12890,6 +12904,33 @@
+             }
+         }
+     }
++    /* Also refresh guest checksums on live GPU-synced TextureCube slots whose
++     * guest range overlaps our own RSX_WRITE_COLOR stores: otherwise a deferred
++     * partial writeback (e.g. mips 0..3 written while an oversized mip 4 target
++     * exceeded RSX_WRITE_COLOR_MAX_LOCAL_PX) triggers a spurious CPU re-upload
++     * next frame that clobbers the GPU-synced mip pyramid with stale VRAM. */
++    for (int i = 0; i < VP_TEX_SLOTS; i++) {
++        VPTexSlot* c = &s_d3d.vp_tex[i];
++        if (!c->res || !c->cube || !c->face_bytes || !c->cube_checked_gen) continue;
++        int has_gpu_face = 0;
++        for (int k = 0; k < 6 * RSX_MAX_TEXTURE_LEVELS; k++) {
++            if (c->cube_face_gen[k]) { has_gpu_face = 1; break; }
++        }
++        if (!has_gpu_face) continue;
++        const u32 nb = c->csum_bytes ? c->csum_bytes : (c->face_bytes * 6u);
++        const u64 c0 = c->off, c1 = c0 + nb;
++        for (int j = 0; j < MAX_OFF_RTS; j++) {
++            OffRT* s = &s_d3d.off_rt[j];
++            if (!s->gsum_new || !s->glen) continue;
++            const u64 s0 = s->gaddr, s1 = s0 + s->glen;
++            if (c0 < s1 && s0 < c1) {
++                c->csum = tex_csum(vm_base + c->off, nb);
++                if (ps3_env_int("TEX_VERIFY", 0))
++                    c->fsum = tex_csum_full(vm_base + c->off, nb);
++                break;
++            }
++        }
++    }
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->gsum_new) continue;
+@@ -15407,13 +15448,28 @@
+             const u32 mh = (t->h >> m) ? (t->h >> m) : 1u;
+             const u32 face_raw = t->raw + f * t->face_bytes + t->cube_mip_off[m];
+             if (!(s_off_rt_bloom & off_rt_bloom_bit(face_raw))) continue;
+-            const int ort = off_rt_find_for_tex(face_raw, mw, mh, t->fmt);
++            /* Pick the most recently written matching OffRT (highest color_write_gen)
++             * rather than the lowest slot index, so scene transitions that shift
++             * cubemap offsets into an earlier scene's VRAM cannot sync stale faces. */
++            int ort = -1;
++            u64 best_gen = t->cube_face_gen[f * RSX_MAX_TEXTURE_LEVELS + m];
++            int best_exact = 0;
++            for (int k = 0; k < MAX_OFF_RTS; k++) {
++                const OffRT* cand = &s_d3d.off_rt[k];
++                if (!cand->res || cand->off != face_raw) continue;
++                if ((DXGI_FORMAT)cand->gdxgi != dxfmt) continue;
++                if (cand->h != mh || (cand->w != mw && cand->w != t->w)) continue;
++                if (cand->color_write_gen <= t->cube_face_gen[f * RSX_MAX_TEXTURE_LEVELS + m]) continue;
++                const int exact = (cand->w == mw && cand->h == mh);
++                if (ort < 0 || cand->color_write_gen > best_gen ||
++                    (cand->color_write_gen == best_gen && exact && !best_exact)) {
++                    ort = k;
++                    best_gen = cand->color_write_gen;
++                    best_exact = exact;
++                }
++            }
+             if (ort < 0) continue;
+             OffRT* r = &s_d3d.off_rt[ort];
+-            if (!r->res || r->color_write_gen <= t->cube_face_gen[f * RSX_MAX_TEXTURE_LEVELS + m])
+-                continue;
+-            if ((DXGI_FORMAT)r->gdxgi != dxfmt || r->w < mw || r->h < mh)
+-                continue;
+ 
+             ID3D12Resource* src_res = r->res;
+             const int need_down = (r->hw != r->w || r->hh != r->h || (DXGI_FORMAT)r->dxgi != dxfmt);
+@@ -22141,6 +22197,7 @@
+                     dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
+                     dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
+                     dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
++                    dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0;
+                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
+                     dr->tex[_u].addr  = s_d3d.cur_texs[_u].addr;
+                     dr->tex[_u].filt  = s_d3d.cur_texs[_u].filt;
+@@ -22307,6 +22364,7 @@
+                 dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
+                 dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
+                 dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
++                    dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0;
+                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
+                     dr->tex[_u].addr  = s_d3d.cur_texs[_u].addr;
+                     dr->tex[_u].filt  = s_d3d.cur_texs[_u].filt;
+@@ -22564,6 +22622,7 @@
+             dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
+             dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
+             dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
++                    dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0;
+                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
+                     dr->tex[_u].addr  = s_d3d.cur_texs[_u].addr;
+                     dr->tex[_u].filt  = s_d3d.cur_texs[_u].filt;
+@@ -22783,6 +22842,7 @@
+         s_d3d.cur_texs[unit].raw = offset;
+         s_d3d.cur_texs[unit].w = width; s_d3d.cur_texs[unit].h = height;
+         s_d3d.cur_texs[unit].fmt = format;   /* full byte: LN(0x20)/UN(0x40) kept */
++        s_d3d.cur_texs[unit].ctrl0 = tex->control0;
+         s_d3d.cur_texs[unit].ctrl1 = tex->control1;
+         s_d3d.cur_texs[unit].addr  = tex->address;
+         s_d3d.cur_texs[unit].filt  = (tex->filter & ~0x00700000u) | (((tex->control0 >> 4) & 7u) << 20);

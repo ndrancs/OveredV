@@ -207,9 +207,20 @@ int hit_test_ui_widgets(const UiWidgetHit* items, int count, float vx, float vy)
     return best_idx;
 }
 
-int compute_list_top_index(int cur, int vis, int total, int anchor_mode, int scroll_mode)
+int compute_list_top_index(int cur, int vis, int total, int anchor_mode, int scroll_mode,
+                           int anchor_slot)
 {
     if (total <= 0 || vis <= 0 || cur < 0 || cur >= total) return -1;
+    if (scroll_mode == 3) {
+        /* ACVD guest scroll_mode == 1 (fixed-slot clamped): clamp(cur - slot, 0, max(0, total - slot - 1)). */
+        const int slot    = (anchor_slot >= 0) ? anchor_slot : 0;
+        const int max_top = (total - slot > 0) ? (total - slot - 1) : 0;
+        return std::clamp(cur - slot, 0, max_top);
+    }
+    if (scroll_mode == 1 && anchor_slot >= 0) {
+        /* ACVD guest scroll_mode == 2 (circular with explicit anchor_slot): cur - slot (unclamped). */
+        return cur - anchor_slot;
+    }
     if (scroll_mode == 2) {
         return (cur / vis) * vis;
     }
@@ -266,9 +277,11 @@ bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_fo
                                (!view_locked && ((draw_col != x_axis.cur) || (draw_row != y_axis.cur)));
 
     const int top_col = compute_list_top_index(draw_col, x_axis.vis, x_axis.total,
-                                               x_axis.anchor_mode, x_axis.scroll_mode);
+                                               x_axis.anchor_mode, x_axis.scroll_mode,
+                                               x_axis.anchor_slot);
     const int top_row = compute_list_top_index(draw_row, y_axis.vis, y_axis.total,
-                                               y_axis.anchor_mode, y_axis.scroll_mode);
+                                               y_axis.anchor_mode, y_axis.scroll_mode,
+                                               y_axis.anchor_slot);
     if (x_axis.scroll_mode != 1 && top_col < 0) return false;
     if (y_axis.scroll_mode != 1 && top_row < 0) return false;
 
@@ -283,7 +296,8 @@ bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_fo
         }
 
         const int new_top_row = compute_list_top_index(item_row, y_axis.vis, y_axis.total,
-                                                       y_axis.anchor_mode, y_axis.scroll_mode);
+                                                       y_axis.anchor_mode, y_axis.scroll_mode,
+                                                       y_axis.anchor_slot);
 
         for (int vc = 0; vc < x_axis.vis; vc++) {
             int item_col = top_col + vc;
@@ -306,7 +320,8 @@ bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_fo
             if (cr <= 0.0f || cl >= 1280.0f || cb <= 0.0f || ct >= 720.0f) continue;
 
             const int new_top_col = compute_list_top_index(item_col, x_axis.vis, x_axis.total,
-                                                           x_axis.anchor_mode, x_axis.scroll_mode);
+                                                           x_axis.anchor_mode, x_axis.scroll_mode,
+                                                           x_axis.anchor_slot);
 
             UiWidgetHit h{};
             h.dlg_va      = dlg_va;
@@ -349,10 +364,20 @@ bool list_allows_direct_set_cur_policy(uint32_t obj_vt, bool has_scene_msg_map,
 }
 
 int step_list_disp_for_wheel(int cur_disp, int vis, int total,
-                             int anchor_mode, int scroll_mode, int delta_rows)
+                             int anchor_mode, int scroll_mode, int delta_rows,
+                             int anchor_slot)
 {
     if (total <= 0 || vis <= 0 || delta_rows == 0) return cur_disp;
     cur_disp = std::clamp(cur_disp, 0, total - 1);
+
+    if (scroll_mode == 3) {
+        const int slot       = (anchor_slot >= 0) ? anchor_slot : 0;
+        const int cur_top    = compute_list_top_index(cur_disp, vis, total, anchor_mode, scroll_mode, anchor_slot);
+        const int max_top    = (total - slot > 0) ? (total - slot - 1) : 0;
+        const int target_top = std::clamp(cur_top + delta_rows, 0, max_top);
+        if (target_top == cur_top) return cur_disp;
+        return std::clamp(target_top + slot, 0, total - 1);
+    }
 
     if (scroll_mode == 1) {
         if (total <= 1) return cur_disp;
@@ -361,7 +386,7 @@ int step_list_disp_for_wheel(int cur_disp, int vis, int total,
 
     if (total <= vis) return cur_disp;
 
-    const int cur_top = compute_list_top_index(cur_disp, vis, total, anchor_mode, scroll_mode);
+    const int cur_top = compute_list_top_index(cur_disp, vis, total, anchor_mode, scroll_mode, anchor_slot);
     if (cur_top < 0) return cur_disp;
 
     if (scroll_mode == 2) {
@@ -390,8 +415,8 @@ static bool adjust_axis_cursor_slot(const ListAxisInfo& ax, int* out_dslot)
     const int disp = (ax.disp_cur >= 0 && ax.disp_cur < ax.total) ? ax.disp_cur : ax.cur;
     if (disp == ax.cur) return true;
 
-    const int top_cur  = compute_list_top_index(ax.cur, ax.vis, ax.total, ax.anchor_mode, ax.scroll_mode);
-    const int top_disp = compute_list_top_index(disp, ax.vis, ax.total, ax.anchor_mode, ax.scroll_mode);
+    const int top_cur  = compute_list_top_index(ax.cur, ax.vis, ax.total, ax.anchor_mode, ax.scroll_mode, ax.anchor_slot);
+    const int top_disp = compute_list_top_index(disp, ax.vis, ax.total, ax.anchor_mode, ax.scroll_mode, ax.anchor_slot);
     if (ax.scroll_mode != 1 && (top_cur < 0 || top_disp < 0)) return true;
 
     const int slot_cur = ax.cur - top_cur;
@@ -5065,6 +5090,27 @@ void acv_locksight_mgr_update_hook(ppu_context* ctx)
 
 } // namespace
 
+static std::atomic<const UiMouseTitleOps*> g_title_ui_ops{nullptr};
+
+void ui_mouse_register_title_ops(const UiMouseTitleOps* ops)
+{
+    g_title_ui_ops.store(ops, std::memory_order_release);
+    if (ops) {
+        if (ops->set_enabled) {
+            ops->set_enabled(g_ui_mouse.enabled.load(std::memory_order_acquire));
+        }
+        unsigned w = 0u, h = 0u;
+        {
+            std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+            w = g_ui_mouse.win_w;
+            h = g_ui_mouse.win_h;
+        }
+        if (ops->update_viewport && w && h) {
+            ops->update_viewport(w, h);
+        }
+    }
+}
+
 void ui_mouse_install_hooks()
 {
     ppu_register_function(kAddrMgrTickFunc, acv_menu_mgr_tick_hook);
@@ -5086,6 +5132,10 @@ void ui_mouse_install_hooks()
 void ui_mouse_set_enabled(bool enabled)
 {
     g_ui_mouse.enabled.store(enabled, std::memory_order_release);
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->set_enabled) {
+        ops->set_enabled(enabled);
+        return;
+    }
     if (!enabled) {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         g_ui_mouse.lbutton_held = false;
@@ -5108,6 +5158,9 @@ void ui_mouse_set_enabled(bool enabled)
 
 bool ui_mouse_is_active()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->is_active) {
+        return ops->is_active();
+    }
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) return false;
     if (acv::welcome_is_active_now()) return true;
     const uint64_t now = now_us();
@@ -5124,9 +5177,14 @@ bool ui_mouse_is_active()
 void ui_mouse_update_viewport(unsigned win_w, unsigned win_h)
 {
     if (!win_w || !win_h) return;
-    std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
-    g_ui_mouse.win_w = win_w;
-    g_ui_mouse.win_h = win_h;
+    {
+        std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
+        g_ui_mouse.win_w = win_w;
+        g_ui_mouse.win_h = win_h;
+    }
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->update_viewport) {
+        ops->update_viewport(win_w, win_h);
+    }
 }
 
 extern "C" int rsx_d3d12_ui_letterbox_active(void);
@@ -5134,6 +5192,10 @@ extern "C" int rsx_d3d12_ui_unstretch_active(void);
 
 void ui_mouse_on_move(float wx, float wy)
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->on_move) {
+        ops->on_move(wx, wy);
+        return;
+    }
     const float ar = parse_rsx_aspect(std::getenv("RSX_ASPECT"));
     const bool lb = (rsx_d3d12_ui_letterbox_active() != 0);
     const bool un = (rsx_d3d12_ui_unstretch_active() != 0);
@@ -5166,6 +5228,9 @@ void ui_mouse_on_move(float wx, float wy)
 
 bool ui_mouse_on_lclick(float wx, float wy)
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->on_lclick) {
+        return ops->on_lclick(wx, wy);
+    }
     if (!ui_mouse_is_active()) return false;
     const float ar = parse_rsx_aspect(std::getenv("RSX_ASPECT"));
     const bool lb = (rsx_d3d12_ui_letterbox_active() != 0);
@@ -5271,6 +5336,10 @@ bool ui_mouse_on_lclick(float wx, float wy)
 
 void ui_mouse_on_lbutton_up()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->on_lbutton_up) {
+        ops->on_lbutton_up();
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     g_ui_mouse.lbutton_held       = false;
     g_ui_mouse.lbutton_up_seq++;
@@ -5281,6 +5350,9 @@ void ui_mouse_on_lbutton_up()
 
 bool ui_mouse_on_rclick()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->on_rclick) {
+        return ops->on_rclick();
+    }
     if (!ui_mouse_is_active()) return false;
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     g_ui_mouse.rclick_seq++;
@@ -5289,6 +5361,9 @@ bool ui_mouse_on_rclick()
 
 bool ui_mouse_on_wheel_ex(int notches, unsigned mods)
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->on_wheel_ex) {
+        return ops->on_wheel_ex(notches, mods);
+    }
     if (!ui_mouse_is_active() || notches == 0) return false;
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     g_ui_mouse.wheel_pending = std::clamp(g_ui_mouse.wheel_pending + notches, -8, 8);
@@ -5366,6 +5441,9 @@ bool ui_mouse_on_decoration_nudge(DecorActionId action, unsigned mods)
 
 unsigned ui_mouse_poll_pad_bits()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->poll_pad_bits) {
+        return ops->poll_pad_bits();
+    }
     if (!ui_mouse_is_active()) {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
         if (!g_ui_mouse.pulses.empty() || g_ui_mouse.held_pad_bits != 0u) {
@@ -5394,12 +5472,19 @@ unsigned ui_mouse_poll_pad_bits()
 
 void ui_mouse_reset_pulses()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->reset_pulses) {
+        ops->reset_pulses();
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     clear_pulses_locked();
 }
 
 bool ui_mouse_get_virtual_pos(float* out_vx, float* out_vy)
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->get_virtual_pos) {
+        return ops->get_virtual_pos(out_vx, out_vy);
+    }
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     if (!g_ui_mouse.mouse_valid) return false;
     if (out_vx) *out_vx = g_ui_mouse.mouse_vx;
@@ -5409,6 +5494,9 @@ bool ui_mouse_get_virtual_pos(float* out_vx, float* out_vy)
 
 UiHoverOverlay ui_mouse_get_hover_overlay()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->get_hover_overlay) {
+        return ops->get_hover_overlay();
+    }
     if (!ui_mouse_is_active()) return UiHoverOverlay{};
     std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);
     return g_ui_mouse.hover;
@@ -5467,6 +5555,9 @@ TopBarGuideState ui_mouse_get_top_bar_guide()
 
 LockSightState ui_get_lock_sight_state()
 {
+    if (const auto* ops = g_title_ui_ops.load(std::memory_order_acquire); ops && ops->get_lock_sight_state) {
+        return ops->get_lock_sight_state();
+    }
     const uint64_t t_now = now_us();
     const uint64_t timeout_us = rsx_d3d12_shader_busy()
         ? kLockSightShaderBusyTimeoutUs
@@ -5501,6 +5592,7 @@ DecorationEditMode ui_mouse_get_decoration_mode() { return DecorationEditMode::N
 DecorationOverlayState ui_mouse_get_decoration_overlay() { return DecorationOverlayState{}; }
 TopBarGuideState ui_mouse_get_top_bar_guide() { return TopBarGuideState{}; }
 LockSightState ui_get_lock_sight_state() { return LockSightState{}; }
+void ui_mouse_register_title_ops(const UiMouseTitleOps*) {}
 
 #endif /* ACV_UI_MOUSE_UNIT_TEST */
 

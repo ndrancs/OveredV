@@ -824,6 +824,14 @@ void test_shop_prestep_and_team_chat_pad_bits()
     assert(acv::choose_lr_stepper_pad_bit(rx, lx, rx)         == 0x0020u); /* Right arrow -> Right */
     assert(acv::choose_lr_stepper_pad_bit(sl + 40.0f, lx, rx) == 0x0020u); /* Label click -> cycles Right */
 
+    /* ACVD 44-byte ListAxis fixed-slot clamped (scroll_mode=3) & circular explicit anchor_slot. */
+    assert(acv::compute_list_top_index(0, 6, 12, 0, 3, 2) == 0);
+    assert(acv::compute_list_top_index(5, 6, 12, 0, 3, 2) == 3);
+    assert(acv::compute_list_top_index(11, 6, 12, 0, 3, 2) == 9);
+    assert(acv::compute_list_top_index(4, 6, 12, 0, 1, 2) == 2);
+    assert(acv::step_list_disp_for_wheel(5, 6, 12, 0, 3, +2, 2) == 7);
+    assert(acv::step_list_disp_for_wheel(2, 6, 12, 0, 3, -5, 2) == 2);
+
     std::printf("  [PASS] test_shop_prestep_and_team_chat_pad_bits\n");
 }
 

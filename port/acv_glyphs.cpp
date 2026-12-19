@@ -74,9 +74,10 @@ uint32_t glyph_fnv1a32_u32(uint32_t w)
 
 bool glyph_is_known_ps3_hash(uint64_t h64)
 {
-    /* Full 32,768-byte FNV-1a64 hashes of all 6 shipped s1_ps3*_0000 256x128 DXT5 sheets
-     * (en/intl, jp, fr, ge, it, sp). Zero copyrighted texture bytes stored. */
+    /* Full 32,768-byte FNV-1a64 hashes of shipped s1_ps3*_0000 256x128 DXT5 sheets
+     * (ACV en/intl, jp, fr, ge, it, sp + ACVD BLUS31194 font/s1_ps3). Zero copyrighted texture bytes stored. */
     switch (h64) {
+    case 0xDAA7888F9DDDBA26ull: /* ACVD BLUS31194 font/s1_ps3 */
     case 0xDF5A28136934FF8Dull: /* font_international/s1_ps3 */
     case 0xF9102B2ED257D8EAull: /* font/s1_ps3 */
     case 0x1307A5EF765B876Bull: /* font_international/s1_ps3_fr */

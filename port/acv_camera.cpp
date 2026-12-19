@@ -1165,6 +1165,40 @@ bool camera_get_menu_letterbox()
     return g_menu_letterbox.load(std::memory_order_acquire);
 }
 
+float camera_get_target_aspect()
+{
+    return g_target_aspect.load(std::memory_order_acquire);
+}
+
+int camera_get_fov_offset()
+{
+    return g_fov_offset.load(std::memory_order_acquire);
+}
+
+bool camera_any_16x9_lock_active()
+{
+    return any_16x9_lock_active();
+}
+
+void camera_publish_orig_fov_deg(float fov_deg)
+{
+    g_last_orig_fov_deg.store(fov_deg, std::memory_order_release);
+}
+
+void camera_set_runtime_letterbox(bool sniper_active, bool cutscene_active)
+{
+    const bool s_changed = (g_sniper_letterbox.exchange(sniper_active, std::memory_order_acq_rel) != sniper_active);
+    const bool c_changed = (g_cutscene_letterbox.exchange(cutscene_active, std::memory_order_acq_rel) != cutscene_active);
+    if (s_changed || c_changed) {
+        sync_backend_ui_letterbox();
+    }
+}
+
+void camera_sync_backend_ui_letterbox()
+{
+    sync_backend_ui_letterbox();
+}
+
 #else
 
 void  camera_install_hooks() {}
@@ -1176,6 +1210,12 @@ float camera_get_last_orig_fov_deg() { return 45.0f; }
 bool  camera_is_sniper_mode_active() { return false; }
 void  camera_set_menu_letterbox(bool) {}
 bool  camera_get_menu_letterbox() { return false; }
+float camera_get_target_aspect() { return 16.0f / 9.0f; }
+int   camera_get_fov_offset() { return 0; }
+bool  camera_any_16x9_lock_active() { return false; }
+void  camera_publish_orig_fov_deg(float) {}
+void  camera_set_runtime_letterbox(bool, bool) {}
+void  camera_sync_backend_ui_letterbox() {}
 
 #endif /* ACV_CAMERA_UNIT_TEST */
 

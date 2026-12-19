@@ -227,6 +227,50 @@ void test_boost_distortion_rules()
     std::printf("  [PASS] test_boost_distortion_rules\n");
 }
 
+void test_acvd_scan_tint_rules()
+{
+    constexpr uint64_t kFpAcvd = 0xc939086d8cffb56eull;
+    acv::ClarityDrawContext ctx{};
+    ctx.fp_hash64 = kFpAcvd;
+    ctx.rt_w = 1280u;
+    ctx.rt_h = 720u;
+    ctx.blend = 0u;
+
+    /* Normal ACVD combat grade pass must NOT match Scan Mode. */
+    float normal_k[13 * 4] = {};
+    normal_k[1 * 4 + 2]  = 0.12f;
+    normal_k[10 * 4 + 0] = -0.156f;
+    normal_k[10 * 4 + 1] = -0.082f;
+    normal_k[10 * 4 + 2] = -0.047f;
+    assert(!acv::visual_clarity_is_scan_mode_draw(ctx, normal_k, 13));
+
+    /* ACVD Scan Mode pass (k1.z > 0.20, k10.r < -0.25, k10.b > k10.r + 0.15) matches. */
+    float scan_k[13 * 4] = {};
+    scan_k[1 * 4 + 2]  = 0.30f;
+    scan_k[10 * 4 + 0] = -0.410f;
+    scan_k[10 * 4 + 1] = -0.117f;
+    scan_k[10 * 4 + 2] = -0.076f;
+    assert(acv::visual_clarity_is_scan_mode_draw(ctx, scan_k, 13));
+
+    /* Clean mode lerps k1.z and k10.r straight to the fallback neutral combat grade. */
+    float clean_k[13 * 4];
+    std::memcpy(clean_k, scan_k, sizeof(clean_k));
+    acv::ClaritySettings cfg_clean{ acv::ScanTintMode::Clean, acv::ScreenDistortionMode::Vanilla };
+    assert(acv::visual_clarity_apply_draw(cfg_clean, ctx, clean_k, 13));
+    assert(std::fabs(clean_k[1 * 4 + 2] - 0.12f) < 1e-4f);
+    assert(std::fabs(clean_k[10 * 4 + 0] - (-0.15608f)) < 1e-4f);
+
+    /* Monochrome UAV mode produces equal R=G=B luma weights across matrix rows. */
+    float mono_k[13 * 4];
+    std::memcpy(mono_k, scan_k, sizeof(mono_k));
+    acv::ClaritySettings cfg_mono{ acv::ScanTintMode::Monochrome, acv::ScreenDistortionMode::Vanilla };
+    assert(acv::visual_clarity_apply_draw(cfg_mono, ctx, mono_k, 13));
+    assert(std::fabs(mono_k[8 * 4 + 0] - mono_k[8 * 4 + 1]) < 1e-5f);
+    assert(std::fabs(mono_k[8 * 4 + 1] - mono_k[8 * 4 + 2]) < 1e-5f);
+    assert(std::fabs(mono_k[10 * 4 + 0] - mono_k[10 * 4 + 2]) < 1e-5f);
+    std::printf("  [PASS] test_acvd_scan_tint_rules\n");
+}
+
 void test_ini_roundtrip_helpers()
 {
     assert(acv::scan_tint_mode_from_ini("vanilla") == acv::ScanTintMode::Vanilla);
@@ -249,6 +293,7 @@ int main()
 {
     std::printf("Running ACV visual clarity unit tests...\n");
     test_scan_tint_rules();
+    test_acvd_scan_tint_rules();
     test_boost_distortion_rules();
     test_ini_roundtrip_helpers();
     std::printf("ALL ACV VISUAL CLARITY TESTS PASSED!\n");

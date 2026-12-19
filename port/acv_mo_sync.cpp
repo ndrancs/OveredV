@@ -1,4 +1,5 @@
 #include "acv_mo_sync.h"
+#include "overed_title.h"
 
 #include <atomic>
 #include <cctype>
@@ -22,20 +23,23 @@ namespace acv {
 
 namespace {
 
-/* BLUS30516 v01.03 addresses/offsets verified from EBOOT.elf:
- *   func_013B512C reads g_MO_Mgr at EA 0x02157EA0.
- *   func_013E54B4 enqueues 12-byte "MOMS" (type=5, sub=2, bank_id) into MO_Mgr + 0xA0.
- *   func_013F2DF8 / func_013F2F80 manage ring buffer fields at +0x2C..+0x3C.
- *   func_013F1B20 / func_013F1BB0 stage/clear peek_magic ("MOMS") at +0x40. */
-constexpr uint32_t kMoMgrPtrEa       = 0x02157EA0u;
-constexpr uint32_t kMoRingOff        = 0xA0u;
-constexpr uint32_t kRingBufPtrOff    = kMoRingOff + 0x2Cu;
-constexpr uint32_t kRingCapOff       = kMoRingOff + 0x30u;
-constexpr uint32_t kRingReadPosOff   = kMoRingOff + 0x34u;
-constexpr uint32_t kRingWritePosOff  = kMoRingOff + 0x38u;
-constexpr uint32_t kRingUnreadOff    = kMoRingOff + 0x3Cu;
-constexpr uint32_t kRingPeekMagicOff = kMoRingOff + 0x40u;
-constexpr uint32_t kRingStructEnd    = kMoRingOff + 0x44u;
+/* Title-specific MO_Mgr addresses/offsets verified from EBOOT.elf:
+ *   ACV  (BLUS30516 v01.03): g_MO_Mgr @ 0x02157EA0, command ring @ +0xA0.
+ *   ACVD (BLUS31194 v01.02): g_MO_Mgr @ 0x02235D64, command ring @ +0x98.
+ *   Both rings lay out: +0x2C buf_ptr, +0x30 cap, +0x34 read_pos, +0x38 write_pos,
+ *   +0x3C unread, +0x40 peek_magic ("MOMS"). */
+struct MoLayout {
+    uint32_t mgr_ptr_ea;
+    uint32_t ring_off;
+};
+
+inline MoLayout active_mo_layout()
+{
+    if (overed::active_title_from_env() == overed::TitleId::Acvd) {
+        return { 0x02235D64u, 0x98u };
+    }
+    return { 0x02157EA0u, 0xA0u };
+}
 
 constexpr uint32_t kGuestMinPtr      = 0x00010000u;
 constexpr uint32_t kGuestMaxPtr      = 0xD0000000u;
@@ -91,22 +95,23 @@ bool mo_path_is_fev(const char* guest_path)
 MoQueueState mo_read_queue_state(const uint8_t* vm, size_t vm_size)
 {
     MoQueueState st{};
-    if (!vm || static_cast<uint64_t>(kMoMgrPtrEa) + 4ull > static_cast<uint64_t>(vm_size)) {
+    const MoLayout lay = active_mo_layout();
+    if (!vm || static_cast<uint64_t>(lay.mgr_ptr_ea) + 4ull > static_cast<uint64_t>(vm_size)) {
         return st;
     }
 
     std::atomic_thread_fence(std::memory_order_acquire);
-    const uint32_t mo_mgr = load_be32_atomic(vm, kMoMgrPtrEa);
-    if (!is_valid_guest_ptr(mo_mgr, kRingStructEnd, vm_size)) {
+    const uint32_t mo_mgr = load_be32_atomic(vm, lay.mgr_ptr_ea);
+    if (!is_valid_guest_ptr(mo_mgr, lay.ring_off + 0x44u, vm_size)) {
         return st;
     }
 
-    const uint32_t buf_ptr    = load_be32_atomic(vm, mo_mgr + kRingBufPtrOff);
-    const uint32_t cap        = load_be32_atomic(vm, mo_mgr + kRingCapOff);
-    const uint32_t read_pos   = load_be32_atomic(vm, mo_mgr + kRingReadPosOff);
-    const uint32_t write_pos  = load_be32_atomic(vm, mo_mgr + kRingWritePosOff);
-    const uint32_t unread     = load_be32_atomic(vm, mo_mgr + kRingUnreadOff);
-    const uint32_t peek_magic = load_be32_atomic(vm, mo_mgr + kRingPeekMagicOff);
+    const uint32_t buf_ptr    = load_be32_atomic(vm, mo_mgr + lay.ring_off + 0x2Cu);
+    const uint32_t cap        = load_be32_atomic(vm, mo_mgr + lay.ring_off + 0x30u);
+    const uint32_t read_pos   = load_be32_atomic(vm, mo_mgr + lay.ring_off + 0x34u);
+    const uint32_t write_pos  = load_be32_atomic(vm, mo_mgr + lay.ring_off + 0x38u);
+    const uint32_t unread     = load_be32_atomic(vm, mo_mgr + lay.ring_off + 0x3Cu);
+    const uint32_t peek_magic = load_be32_atomic(vm, mo_mgr + lay.ring_off + 0x40u);
 
     if (cap < kRingMinCap || cap > kRingMaxCap) return st;
     if (buf_ptr < kGuestMinPtr || buf_ptr >= kGuestMaxPtr) return st;

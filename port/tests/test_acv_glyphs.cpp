@@ -167,6 +167,7 @@ int main()
     assert(glyph_is_known_ps3_hash(0xF9102B2ED257D8EAull));
     assert(glyph_is_known_ps3_hash(0x1307A5EF765B876Bull));
     assert(glyph_is_known_ps3_hash(0x4D2603686F1EC3C0ull));
+    assert(glyph_is_known_ps3_hash(0xDAA7888F9DDDBA26ull)); /* ACVD BLUS31194 */
     assert(glyph_is_known_ps3_hash(0x59527377EEBAE77Dull));
     assert(glyph_is_known_ps3_hash(0xE5F4C49E03F2CCDDull));
     assert(!glyph_is_known_ps3_hash(0x123456789ABCDEF0ull));

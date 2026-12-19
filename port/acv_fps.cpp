@@ -469,6 +469,8 @@ bool       g_cam_lerp_patched = false;
 
 std::atomic<bool>     g_60fps_active{false};
 std::atomic<bool>     g_fps_online_locked{false};
+std::atomic<bool>     g_acv_fps_hooks_installed{false};
+std::atomic<void(*)(bool)> g_title_fps_sync_cb{nullptr};
 std::atomic<float>    g_measured_fps{0.0f};
 std::atomic<float>    g_live_frame_dt{1.0f / 30.0f};
 std::atomic<int32_t>  g_last_native_mode{0};
@@ -1135,6 +1137,7 @@ void hook_body_col_trace(ppu_context* ctx)
 
 void fps_install_hooks()
 {
+    g_acv_fps_hooks_installed.store(true, std::memory_order_release);
     ppu_register_function(kAddrDefaultFlip,        hook_default_flip);
     ppu_register_function(kAddrDefaultSetFlipMode, hook_default_set_flip_mode);
     ppu_register_function(kAddrSkipFlip,           hook_skip_flip);
@@ -1267,7 +1270,12 @@ void fps_set_60fps(bool enabled)
         g_live_frame_dt.store(snap_dt, std::memory_order_release);
     }
     sync_gameplay_vblank(fps_is_compensating_30fps());
-    sync_runtime_patches_for_fps(fps_is_compensating_30fps(), get_live_frame_dt());
+    if (g_acv_fps_hooks_installed.load(std::memory_order_acquire)) {
+        sync_runtime_patches_for_fps(fps_is_compensating_30fps(), get_live_frame_dt());
+    }
+    if (auto cb = g_title_fps_sync_cb.load(std::memory_order_acquire)) {
+        cb(enabled);
+    }
     if (!enabled) {
         {
             std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
@@ -1311,6 +1319,23 @@ int32_t fps_get_native_mode()
     return g_last_native_mode.load(std::memory_order_acquire);
 }
 
+void fps_register_title_sync(void (*cb)(bool enabled))
+{
+    g_title_fps_sync_cb.store(cb, std::memory_order_release);
+}
+
+void fps_publish_title_state(float measured_fps, int32_t native_mode, float live_dt)
+{
+    if (measured_fps > 0.0f && std::isfinite(measured_fps)) {
+        g_measured_fps.store(measured_fps, std::memory_order_release);
+    }
+    g_last_native_mode.store(native_mode, std::memory_order_release);
+    if (std::isfinite(live_dt) && live_dt > 0.0f) {
+        g_live_frame_dt.store(live_dt, std::memory_order_release);
+    }
+    sync_gameplay_vblank(fps_is_compensating_30fps());
+}
+
 #else /* ACV_FPS_UNIT_TEST */
 
 void fps_install_hooks() {}
@@ -1322,6 +1347,8 @@ bool fps_is_online_locked() { return false; }
 bool fps_is_60fps_active() { return false; }
 float fps_get_measured_fps() { return 0.0f; }
 int32_t fps_get_native_mode() { return 0; }
+void fps_register_title_sync(void (*)(bool)) {}
+void fps_publish_title_state(float, int32_t, float) {}
 
 #endif /* ACV_FPS_UNIT_TEST */
 

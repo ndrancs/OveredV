@@ -158,4 +158,10 @@ bool    fps_is_60fps_active();
 float   fps_get_measured_fps();
 int32_t fps_get_native_mode();
 
+/* Multi-title runtime bridge (used by sibling titles like ACVD to share the
+ * live Overlay 30/60 FPS toggle, Performance Monitor, and vblank state without
+ * ever touching BLUS30516 guest addresses). */
+void fps_register_title_sync(void (*cb)(bool enabled));
+void fps_publish_title_state(float measured_fps, int32_t native_mode, float live_dt);
+
 } // namespace acv

@@ -139,4 +139,12 @@ bool  camera_is_sniper_mode_active();
 void  camera_set_menu_letterbox(bool active);
 bool  camera_get_menu_letterbox();
 
+/* Multi-title runtime bridge (shared live Aspect/FOV/Letterbox state for sibling titles). */
+float camera_get_target_aspect();
+int   camera_get_fov_offset();
+bool  camera_any_16x9_lock_active();
+void  camera_publish_orig_fov_deg(float fov_deg);
+void  camera_set_runtime_letterbox(bool sniper_active, bool cutscene_active);
+void  camera_sync_backend_ui_letterbox();
+
 } // namespace acv

@@ -68,9 +68,17 @@ std::atomic<uint64_t> g_last_scan_frame{0u};
 std::atomic<bool>     g_ever_saw_scan{false};
 #endif
 
-constexpr uint64_t kFpScanGrade      = 0x732df126817cf0f3ull;
+constexpr uint64_t kFpScanGrade      = 0x732df126817cf0f3ull; /* ACV BLUS30516 v01.03 */
+constexpr uint64_t kFpScanGradeAcvd  = 0xc939086d8cffb56eull; /* ACVD BLUS31194 v01.02 (fp 0x0374C781) */
 constexpr uint64_t kFpLineNoise      = 0x05006a89be8e200full;
 constexpr uint64_t kFpMakeLineNoise  = 0xa46bf09fbdc2f91aull;
+
+#ifndef ACV_VISUAL_CLARITY_UNIT_TEST
+/* Per-frame cache of ACVD's normal combat color-grade pass (slot before Scan Mode)
+ * so Clean/Subtle lerps Scan Mode straight back to the scene's exact HDR grade. */
+uint64_t g_acvd_normal_grade_frame = ~uint64_t(0);
+float    g_acvd_normal_grade_k[13 * 4] = {};
+#endif
 
 inline uint32_t pack_modes(ScanTintMode s, ScreenDistortionMode d)
 {
@@ -154,9 +162,21 @@ bool visual_clarity_is_scan_mode_draw(const ClarityDrawContext& ctx,
                                       int fpk_count)
 {
     if (!fpk || fpk_count < 13) return false;
-    if (ctx.fp_hash64 != kFpScanGrade ||
-        ctx.blend != 0u ||
+    if (ctx.blend != 0u ||
         ctx.rt_w < 1200u || ctx.rt_h < 680u) {
+        return false;
+    }
+    if (ctx.fp_hash64 == kFpScanGradeAcvd) {
+        /* ACVD BLUS31194 v01.02 Scan Mode pass (fp 0x0374C781, 1280x720, blend=0):
+         * Normal combat pass has k[1].z ~ 0.12 and k[10].rgb ~ [-0.156, -0.082, -0.047].
+         * Scan Mode injects a second pass with k[1].z ~ 0.30 and k[10].rgb ~ [-0.410, -0.117, -0.076]. */
+        const float* k1  = &fpk[1 * 4];
+        const float* k10 = &fpk[10 * 4];
+        return (k1[2] > 0.20f) &&
+               (k10[0] < -0.25f) &&
+               (k10[2] > k10[0] + 0.15f);
+    }
+    if (ctx.fp_hash64 != kFpScanGrade) {
         return false;
     }
     const float* k2  = &fpk[2 * 4];
@@ -216,6 +236,69 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
 
     if (cfg.scan_tint != ScanTintMode::Vanilla &&
         visual_clarity_is_scan_mode_draw(ctx, fpk, fpk_count)) {
+        if (ctx.fp_hash64 == kFpScanGradeAcvd) {
+            /* ACVD BLUS31194 v01.02 Scan Mode pass (fp64=0xc939086d8cffb56e):
+             * Lerp toward this frame's normal combat HDR grade pass (or captured baseline
+             * neutral combat grade when invoked standalone) so Clean removes the heavy
+             * teal-cyan wash while preserving ACVD's exact tone-mapping & exposure. */
+            static constexpr float kFallbackNormal[13 * 4] = {
+                2.0f, 0.0f, 0.0f, 0.0f,
+                1.9f, 0.5f, 0.12f, 1.0f,
+                -0.5f, 0.0f, 0.0f, 0.0f,
+                1.9f, 0.5f, 0.12f, 1.0f,
+                1.9f, 0.5f, 0.12f, 1.0f,
+                0.11727f, 0.42322f, 0.087594f, 0.0f,
+                1.9f, 0.5f, 0.12f, 1.0f,
+                1.9f, 0.5f, 0.12f, 1.0f,
+                0.35980f, 0.062748f, 0.044686f, 0.0f,
+                0.022931f, 0.014150f, 0.36710f, 0.0f,
+                -0.15608f, -0.081760f, -0.046840f, 1.0f,
+                1.9f, 0.5f, 0.12f, 1.0f,
+                1.0f, 0.0f, 0.0f, 0.0f,
+            };
+            const float* target = kFallbackNormal;
+#ifndef ACV_VISUAL_CLARITY_UNIT_TEST
+            if (g_acvd_normal_grade_frame == g_cur_rsx_frame.load(std::memory_order_relaxed)) {
+                target = g_acvd_normal_grade_k;
+            }
+#endif
+            static constexpr int kAcvdSlots[] = { 1, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+            if (cfg.scan_tint == ScanTintMode::Monochrome) {
+                for (int idx : kAcvdSlots) {
+                    float* kv = &fpk[idx * 4];
+                    const float* nv = &target[idx * 4];
+                    kv[0] = nv[0];
+                    kv[1] = nv[1];
+                    kv[2] = nv[2];
+                }
+                const float g_row_sum = target[5 * 4 + 0] + target[5 * 4 + 1] + target[5 * 4 + 2];
+                const float r_row_sum = target[8 * 4 + 0] + target[8 * 4 + 1] + target[8 * 4 + 2];
+                const float b_row_sum = target[9 * 4 + 0] + target[9 * 4 + 1] + target[9 * 4 + 2];
+                const float gain = std::max(0.25f, (r_row_sum + g_row_sum + b_row_sum) / 3.0f) * 1.15f;
+                const float luma_r = 0.299f * gain;
+                const float luma_g = 0.587f * gain;
+                const float luma_b = 0.114f * gain;
+                for (int c = 0; c < 3; ++c) {
+                    fpk[5 * 4 + c] = luma_g;
+                    fpk[8 * 4 + c] = luma_r;
+                    fpk[9 * 4 + c] = luma_b;
+                }
+                const float bias_luma = (target[10 * 4 + 0] + target[10 * 4 + 1] + target[10 * 4 + 2]) / 3.0f;
+                fpk[10 * 4 + 0] = bias_luma;
+                fpk[10 * 4 + 1] = bias_luma;
+                fpk[10 * 4 + 2] = bias_luma;
+                return true;
+            }
+            const float s = scan_tint_strength(cfg.scan_tint);
+            for (int idx : kAcvdSlots) {
+                float* kv = &fpk[idx * 4];
+                const float* nv = &target[idx * 4];
+                kv[0] = lerp_neutral(kv[0], nv[0], s);
+                kv[1] = lerp_neutral(kv[1], nv[1], s);
+                kv[2] = lerp_neutral(kv[2], nv[2], s);
+            }
+            return true;
+        }
         static constexpr int kBlendSlots[] = { 2, 4, 5, 6, 7, 12 };
         if (cfg.scan_tint == ScanTintMode::Monochrome) {
             /* ACV Beta UAV monochrome feed: drop source chroma weight to 0 and apply a pure
@@ -419,15 +502,26 @@ void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
     if (!info) return;
     /* Track Scan Mode frame-accurately across all draws, even when scan_tint == Vanilla. */
     g_cur_rsx_frame.store(info->frame, std::memory_order_relaxed);
-    if (info->fp_hash64 == kFpScanGrade &&
-        info->blend == 0u &&
+    if (info->blend == 0u &&
         info->rt_w >= 1200u && info->rt_h >= 680u &&
         info->fpk && info->fpk_count >= 13) {
-        const float* k2  = &info->fpk[2 * 4];
-        const float* k11 = &info->fpk[11 * 4];
-        if ((k2[3] > 0.35f) && (k11[0] < -0.25f) && (k11[2] > k11[0] + 0.15f)) {
-            g_last_scan_frame.store(info->frame, std::memory_order_relaxed);
-            g_ever_saw_scan.store(true, std::memory_order_release);
+        if (info->fp_hash64 == kFpScanGradeAcvd) {
+            const float* k1  = &info->fpk[1 * 4];
+            const float* k10 = &info->fpk[10 * 4];
+            if ((k1[2] > 0.20f) && (k10[0] < -0.25f) && (k10[2] > k10[0] + 0.15f)) {
+                g_last_scan_frame.store(info->frame, std::memory_order_relaxed);
+                g_ever_saw_scan.store(true, std::memory_order_release);
+            } else if (k1[2] <= 0.20f && k10[0] >= -0.25f) {
+                std::memcpy(g_acvd_normal_grade_k, info->fpk, sizeof(g_acvd_normal_grade_k));
+                g_acvd_normal_grade_frame = info->frame;
+            }
+        } else if (info->fp_hash64 == kFpScanGrade) {
+            const float* k2  = &info->fpk[2 * 4];
+            const float* k11 = &info->fpk[11 * 4];
+            if ((k2[3] > 0.35f) && (k11[0] < -0.25f) && (k11[2] > k11[0] + 0.15f)) {
+                g_last_scan_frame.store(info->frame, std::memory_order_relaxed);
+                g_ever_saw_scan.store(true, std::memory_order_release);
+            }
         }
     }
     if (!g_cap.live_file.empty()) {

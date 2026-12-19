@@ -1,0 +1,637 @@
+#include "acvd_camera.h"
+
+#ifdef PS3_GAME_SPLIT
+#include "acv_camera.h"
+#include "acvd_game_calls.h"
+#include "ps3emu/ppu_lift.h"
+#include "rsx_d3d12_backend.h"
+#include "vm.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+extern "C" {
+extern uint8_t* vm_base;
+void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+#ifndef g_trampoline_fn
+extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
+}
+
+namespace acvd {
+namespace {
+
+constexpr float kNativeAspect = 16.0f / 9.0f;
+
+/* Verified BLUS31194 v01.02 guest addresses & struct offsets.
+ * Note: render_ctx's embedded DLFrustum shifted -0x30 relative to ACV
+ * (+0x3D0 instead of +0x400): fov=+0x410, near=+0x414, far=+0x418,
+ * w=+0x41C, h=+0x420, aspect=+0x490, P=+0x4A0, VP=+0x520. */
+constexpr uint32_t kAddrCamDescGetView   = 0x01141F18u; /* CamDesc::GetViewMatrix inside SetCamera 0x00F68C04 */
+constexpr uint32_t kAddrSceneCullMain    = 0x00A47A58u; /* pure virtual: scene frustum + occ cull + pass setup */
+constexpr uint32_t kAddrSceneDispatch    = 0x00A5B7C0u; /* pure virtual: combat dispatch -> scene cull */
+constexpr uint32_t kAddrSceneDispatchT1  = 0x00A5B934u; /* tail-jump thunk -> func_00A5B7C0 */
+constexpr uint32_t kAddrSceneDispatchT2  = 0x00A5B938u; /* r5=0 + tail-jump thunk -> func_00A5B7C0 */
+constexpr uint32_t kAddrSceneClearCombat = 0x00A06B40u; /* pure virtual: combat GetClearColor inside func_00A31C50 */
+constexpr uint32_t kAddrSceneClearGarage = 0x0065CCB0u; /* pure virtual: garage GetClearColor inside func_00A31C50 */
+constexpr uint32_t kAddrOccUpdate        = 0x00A38350u; /* pure virtual: occlusion query buffer rebuild */
+constexpr uint32_t kAddrOccUpdateThunk   = 0x00A3834Cu;
+constexpr uint32_t kAddrOccUpdate2       = 0x00A39510u; /* pure virtual: occlusion query buffer rebuild #2 */
+constexpr uint32_t kAddrOccBase          = 0x01FDAA30u; /* static OccMgr array base (4 slots, stride 0x350) */
+constexpr uint32_t kAddrOccIdx           = 0x01FDB7D8u; /* active OccMgr slot index global */
+constexpr uint32_t kAddrWorldFrustum     = 0x00A13424u; /* pure virtual: IngameWorldImpl + 0x1150 frustum sync */
+constexpr uint32_t kAddrHudPassDraw      = 0x00A17E10u; /* pure virtual: Ingame HUD & MapScan render pass */
+constexpr uint32_t kAddrFriendEmblemCoop = 0x00681440u; /* pure virtual: MissionFrontend Friend AC Emblem/Arrow */
+constexpr uint32_t kAddrFriendEmblemVs   = 0x006A2408u; /* pure virtual: VsFE_Player Friend AC Emblem/Arrow */
+constexpr uint32_t kAddrCombatCsmSplit   = 0x00A3A580u; /* pure virtual: combat CSM shadow cascade splitter */
+constexpr uint32_t kVtblSniperModeHud    = 0x01C9ACA0u; /* ACV_SniperMode: full-screen black scope mask */
+constexpr uint32_t kAddrAuxOccRebuild    = 0x011E4F20u; /* pure virtual: auxiliary caller of func_011840E4 */
+constexpr uint32_t kLrSetNearFarCaller   = 0x00F69264u; /* SetNearFar (0x00F69214) -> SetCamera (0x00F68C04) */
+constexpr uint32_t kTocFrustumBuild      = 0x01DDCDF0u; /* TOC (r2) of func_00F91088 (DLFrustum::BuildPerspective) */
+constexpr uint32_t kRctxFrustumOff       = 0x3D0u;
+constexpr uint32_t kRctxFovOff           = 0x410u;
+constexpr uint32_t kRctxNearOff          = 0x414u;
+constexpr uint32_t kRctxFarOff           = 0x418u;
+constexpr uint32_t kRctxWidthOff         = 0x41Cu;
+constexpr uint32_t kRctxHeightOff        = 0x420u;
+constexpr uint32_t kRctxAspectOff        = 0x490u;
+constexpr uint32_t kCamScratchOffset     = 0x70000u;    /* unused 4 KB page under VM_HLE_INJECT_BASE */
+constexpr uint32_t kCamScratchSlotCount  = 32u;
+constexpr uint32_t kCamScratchSlotBytes  = 128u;        /* 32 * 128 = 4096 bytes */
+
+std::mutex             g_cache_mtx;
+acv::CameraFloatCache  g_aspect_cache{};
+acv::RenderCtxFovCache g_rctx_fov_cache{};
+std::atomic<uint32_t>  g_scratch_slot{0u};
+
+inline void drain_trampoline(ppu_context* ctx)
+{
+    while (g_trampoline_fn) {
+        auto fn = g_trampoline_fn;
+        g_trampoline_fn = nullptr;
+        fn(ctx);
+    }
+}
+
+inline uint32_t float_to_bits(float v)
+{
+    uint32_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+inline float bits_to_float(uint32_t b)
+{
+    float v = 0.0f;
+    std::memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+inline bool valid_guest_ptr(uint32_t ea)
+{
+    return vm_base && ea >= 0x00010000u && ea < 0xE0000000u && (ea & 3u) == 0u;
+}
+
+bool camera_trace_enabled()
+{
+    static int s_trace = -1;
+    if (s_trace < 0) {
+        const char* e = std::getenv("ACV_CAMERA_TRACE");
+        s_trace = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return s_trace != 0;
+}
+
+uint32_t ensure_cam_scratch_base()
+{
+    if (!vm_base) return 0u;
+    return VM_HLE_INJECT_BASE + kCamScratchOffset;
+}
+
+inline float effective_target_aspect()
+{
+    return acv::camera_effective_target_aspect(
+        acv::camera_get_target_aspect(),
+        acv::camera_any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
+}
+
+void trace_cull_hook(const char* name, uint32_t occ_mgr, uint32_t render_ctx,
+                     float target_ar, float ar_before, float ar_after,
+                     uint32_t occ_w_orig, uint32_t occ_w_new)
+{
+    if (!camera_trace_enabled()) return;
+    static std::mutex s_mtx;
+    static const char* s_names[12]{};
+    static int s_counts[12]{};
+    static int s_num = 0;
+    std::lock_guard<std::mutex> lk(s_mtx);
+    int slot = -1;
+    for (int i = 0; i < s_num; ++i) {
+        if (s_names[i] == name) { slot = i; break; }
+    }
+    if (slot < 0 && s_num < 12) {
+        slot = s_num++;
+        s_names[slot] = name;
+        s_counts[slot] = 0;
+    }
+    const int c = (slot >= 0) ? s_counts[slot]++ : 0;
+    if (c < 12 || (c % 1000) == 0) {
+        std::fprintf(stderr, "[ACVD-Camera-Cull] %s #%05d occ=0x%08X rctx=0x%08X target=%.4f occ_w=%u->%u rctx_ar=%.4f->%.4f\n",
+                     name, c, occ_mgr, render_ctx,
+                     static_cast<double>(target_ar), occ_w_orig, occ_w_new,
+                     static_cast<double>(ar_before), static_cast<double>(ar_after));
+    }
+}
+
+void hook_cam_desc_get_view(ppu_context* ctx)
+{
+    const uint32_t cam_desc    = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t r31         = static_cast<uint32_t>(ctx->gpr[31]);
+    const uint32_t render_ctx  = static_cast<uint32_t>(ctx->gpr[21]);
+    const uint32_t r28         = static_cast<uint32_t>(ctx->gpr[28]);
+    const uint32_t r3          = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t expected_r3 = static_cast<uint32_t>(ctx->gpr[1] + 0x130u);
+    const bool from_set_camera =
+        (cam_desc == r31 &&
+         r3 == expected_r3 &&
+         valid_guest_ptr(cam_desc) &&
+         valid_guest_ptr(render_ctx) &&
+         r28 == static_cast<uint32_t>(render_ctx + 0xA00u));
+    const uint32_t caller_lr = from_set_camera
+        ? static_cast<uint32_t>(vm_read64(ctx->gpr[1] + 0x530u))
+        : 0u;
+
+    ACVD_LIFTED_FN(01141F18)(ctx);
+    drain_trampoline(ctx);
+
+    if (!from_set_camera) return;
+
+    const uint32_t is_ortho    = vm_read32(cam_desc + 0x48u);
+    const uint32_t cur_fv_bits = vm_read32(cam_desc + 0x40u);
+    const float    cur_fv      = bits_to_float(cur_fv_bits);
+
+    if (is_ortho != 0u) {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        g_rctx_fov_cache.record(render_ctx, cur_fv, cur_fv);
+        return;
+    }
+
+    const uint32_t aspect_ea   = render_ctx + kRctxAspectOff;
+    const uint32_t cur_ar_bits = vm_read32(aspect_ea);
+    const float    cur_ar      = bits_to_float(cur_ar_bits);
+
+    float orig_ar = cur_ar;
+    float orig_fv = cur_fv;
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        orig_ar = g_aspect_cache.resolve_original(aspect_ea, cur_ar_bits, cur_ar);
+        if (caller_lr == kLrSetNearFarCaller) {
+            orig_fv = g_rctx_fov_cache.resolve_from_render_ctx(render_ctx, cur_fv);
+        }
+    }
+
+    if (orig_ar >= 1.55f && orig_ar <= 1.95f && orig_fv >= 3.0f && orig_fv <= 140.0f) {
+        acv::camera_publish_orig_fov_deg(orig_fv);
+    }
+
+    const bool  lock_16x9 = acv::camera_any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0);
+    const float target_ar = acv::camera_effective_target_aspect(acv::camera_get_target_aspect(), lock_16x9);
+    const bool  lock_fov  = lock_16x9 || acv::camera_is_online_locked();
+    const int   fov_off   = lock_fov ? 0 : acv::camera_get_fov_offset();
+    const auto  res       = acv::camera_compute_projection(orig_ar, orig_fv, target_ar, fov_off);
+
+    const uint32_t new_ar_bits = float_to_bits(res.aspect);
+    const uint32_t new_fv_bits = float_to_bits(res.fov_y_deg);
+    if (new_ar_bits != cur_ar_bits) {
+        vm_write32(aspect_ea, new_ar_bits);
+    }
+
+    float recorded_written_fv = cur_fv;
+    if (new_fv_bits != cur_fv_bits) {
+        const uint32_t scratch_base = ensure_cam_scratch_base();
+        if (scratch_base != 0u) {
+            const uint32_t slot = g_scratch_slot.fetch_add(1u, std::memory_order_relaxed) &
+                                  (kCamScratchSlotCount - 1u);
+            const uint32_t scratch_ea = scratch_base + slot * kCamScratchSlotBytes;
+            std::memcpy(vm_base + scratch_ea, vm_base + cam_desc, kCamScratchSlotBytes);
+            vm_write32(scratch_ea + 0x40u, new_fv_bits);
+            vm_write32(scratch_ea + 0x48u, 0u);
+            ctx->gpr[31] = scratch_ea;
+            recorded_written_fv = res.fov_y_deg;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        g_rctx_fov_cache.record(render_ctx, recorded_written_fv, orig_fv);
+        if (res.modified || new_ar_bits != cur_ar_bits) {
+            g_aspect_cache.record_write(aspect_ea, new_ar_bits, orig_ar);
+        }
+    }
+}
+
+uint32_t resolve_occ_mgr_entry(int32_t explicit_idx)
+{
+    const uint32_t idx = (explicit_idx >= 0) ? static_cast<uint32_t>(explicit_idx) : vm_read32(kAddrOccIdx);
+    if (idx > 64u) return 0u;
+    const uint32_t occ_mgr = kAddrOccBase + idx * 0x350u;
+    return valid_guest_ptr(occ_mgr) ? occ_mgr : 0u;
+}
+
+struct ScopedGuestCullWidth {
+    uint32_t ea     = 0u;
+    uint32_t orig_w = 0u;
+    bool     active = false;
+
+    ScopedGuestCullWidth(uint32_t w_ea, uint32_t h_ea, float target_ar)
+    {
+        if (!valid_guest_ptr(w_ea) || !valid_guest_ptr(h_ea)) return;
+        const uint32_t ow = vm_read32(w_ea);
+        const uint32_t oh = vm_read32(h_ea);
+        const uint32_t nw = acv::camera_compute_cull_width(ow, oh, target_ar);
+        if (nw != ow) {
+            ea     = w_ea;
+            orig_w = ow;
+            active = true;
+            vm_write32(ea, nw);
+        }
+    }
+
+    ~ScopedGuestCullWidth()
+    {
+        if (active) {
+            vm_write32(ea, orig_w);
+        }
+    }
+};
+
+void run_scene_cull_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(ppu_context*))
+{
+    const float target_ar     = effective_target_aspect();
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t occ_mgr    = resolve_occ_mgr_entry(-1);
+
+    const bool has_rctx = valid_guest_ptr(render_ctx);
+    const float ar_before = has_rctx ? bits_to_float(vm_read32(render_ctx + kRctxAspectOff)) : 0.0f;
+    const uint32_t fov_before = has_rctx ? vm_read32(render_ctx + kRctxFovOff) : 0u;
+    const bool need_aspect_fix = (std::fabs(target_ar - kNativeAspect) > 0.01f);
+
+    uint8_t saved_proj_block[0x1A0]{};
+    const bool restore_proj = need_aspect_fix && has_rctx &&
+                              std::fabs(ar_before - target_ar) < 0.05f;
+    if (restore_proj) {
+        std::memcpy(saved_proj_block, vm_base + render_ctx + kRctxAspectOff, sizeof(saved_proj_block));
+    }
+
+    const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
+                                       occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
+                                       occ_mgr ? occ_mgr + 0x2D4u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(has_rctx ? render_ctx + kRctxWidthOff : 0u,
+                                     has_rctx ? render_ctx + kRctxHeightOff : 0u, target_ar);
+        orig(ctx);
+        drain_trampoline(ctx);
+    }
+
+    const float ar_after = has_rctx ? bits_to_float(vm_read32(render_ctx + kRctxAspectOff)) : 0.0f;
+    if (restore_proj && vm_read32(render_ctx + kRctxFovOff) == fov_before &&
+        std::fabs(ar_after - target_ar) > 0.02f) {
+        std::memcpy(vm_base + render_ctx + kRctxAspectOff, saved_proj_block, sizeof(saved_proj_block));
+    }
+    const uint32_t occ_w_new = occ_mgr
+        ? acv::camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar)
+        : 0u;
+    trace_cull_hook(tag, occ_mgr, render_ctx, target_ar, ar_before, ar_after, occ_w_orig, occ_w_new);
+}
+
+void hook_scene_cull_a47a58(ppu_context* ctx)
+{
+    run_scene_cull_with_aspect(ctx, "A47A58", ACVD_LIFTED_FN(00A47A58));
+}
+
+void hook_scene_dispatch_a5b7c0(ppu_context* ctx)
+{
+    run_scene_cull_with_aspect(ctx, "A5B7C0", ACVD_LIFTED_FN(00A5B7C0));
+}
+
+void hook_scene_dispatch_a5b938(ppu_context* ctx)
+{
+    ctx->gpr[5] = 0;
+    run_scene_cull_with_aspect(ctx, "A5B938", ACVD_LIFTED_FN(00A5B7C0));
+}
+
+void hook_aux_occ_11e4f20(ppu_context* ctx)
+{
+    const float target_ar     = effective_target_aspect();
+    const uint32_t this_obj   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t occ_mgr    = valid_guest_ptr(this_obj) ? vm_read32(this_obj + 0xB40u) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ30c(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x30Cu : 0u,
+                                       valid_guest_ptr(occ_mgr) ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ230(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x230u : 0u,
+                                       valid_guest_ptr(occ_mgr) ? occ_mgr + 0x234u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ2d0(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x2D0u : 0u,
+                                       valid_guest_ptr(occ_mgr) ? occ_mgr + 0x2D4u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
+                                     valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+        ACVD_LIFTED_FN(011E4F20)(ctx);
+        drain_trampoline(ctx);
+    }
+}
+
+void run_occ_update_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(ppu_context*))
+{
+    const float target_ar     = effective_target_aspect();
+    const int32_t  slot_idx   = static_cast<int32_t>(ctx->gpr[4]);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
+    const uint32_t occ_mgr    = resolve_occ_mgr_entry(slot_idx);
+    const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
+                                       occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
+                                       occ_mgr ? occ_mgr + 0x2D4u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
+                                     valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+        orig(ctx);
+        drain_trampoline(ctx);
+    }
+    const uint32_t occ_w_new = occ_mgr
+        ? acv::camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar)
+        : 0u;
+    trace_cull_hook(tag, occ_mgr, render_ctx, target_ar, 0.0f, 0.0f, occ_w_orig, occ_w_new);
+}
+
+void hook_occ_update_a38350(ppu_context* ctx)
+{
+    run_occ_update_with_aspect(ctx, "A38350", ACVD_LIFTED_FN(00A38350));
+}
+
+void hook_occ_update_a39510(ppu_context* ctx)
+{
+    run_occ_update_with_aspect(ctx, "A39510", ACVD_LIFTED_FN(00A39510));
+}
+
+void hook_world_frustum_a13424(ppu_context* ctx)
+{
+    const uint32_t world_obj = static_cast<uint32_t>(ctx->gpr[3]);
+    ACVD_LIFTED_FN(00A13424)(ctx);
+    drain_trampoline(ctx);
+
+    if (!valid_guest_ptr(world_obj)) return;
+
+    const bool  lock_16x9 = acv::camera_any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0);
+    const float target_ar = acv::camera_effective_target_aspect(acv::camera_get_target_aspect(), lock_16x9);
+    const bool  lock_fov  = lock_16x9 || acv::camera_is_online_locked();
+    const int   fov_off   = lock_fov ? 0 : acv::camera_get_fov_offset();
+
+    const uint32_t frustum = world_obj + 0x1150u;
+    const uint32_t cur_w   = vm_read32(frustum + 0x4Cu);
+    const uint32_t cur_h   = vm_read32(frustum + 0x50u);
+    const float    cur_ar  = bits_to_float(vm_read32(frustum + 0xC0u));
+    const float    fov     = bits_to_float(vm_read32(frustum + 0x40u));
+    const float    near_z  = bits_to_float(vm_read32(frustum + 0x44u));
+    const float    far_z   = bits_to_float(vm_read32(frustum + 0x48u));
+    if (!std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
+        return;
+    }
+
+    /* Use OveredV's full WorldFrustum computation so 16:10 (Steam Deck) expands vertical
+     * FOV alongside width=1152 instead of narrowing the horizontal cull frustum by ~10%. */
+    const auto wf = acv::camera_compute_world_frustum(cur_w, cur_h, cur_ar, fov, target_ar, fov_off);
+    if (!wf.modified) return;
+
+    ppu_context sub = *ctx;
+    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+    sub.gpr[2] = kTocFrustumBuild;
+    sub.gpr[3] = frustum;
+    sub.gpr[4] = frustum;
+    sub.gpr[8] = wf.width;
+    sub.gpr[9] = cur_h;
+    sub.fpr[1] = static_cast<double>(wf.fov_y_rad);
+    sub.fpr[2] = static_cast<double>(near_z);
+    sub.fpr[3] = static_cast<double>(far_z);
+    sub.fpr[4] = 1.0;
+    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+    ACVD_LIFTED_FN(00F91088)(&sub);
+    drain_trampoline(&sub);
+    trace_cull_hook("A13424", 0u, world_obj, target_ar, cur_ar,
+                    bits_to_float(vm_read32(frustum + 0xC0u)), cur_w, wf.width);
+}
+
+void hook_combat_csm_a3a580(ppu_context* ctx)
+{
+    const float target_ar     = effective_target_aspect();
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
+    ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
+                                 valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+    ACVD_LIFTED_FN(00A3A580)(ctx);
+    drain_trampoline(ctx);
+}
+
+void hook_hud_pass_draw_a17e10(ppu_context* ctx)
+{
+    const uint32_t hud_node = static_cast<uint32_t>(ctx->gpr[3]);
+    bool sniper_active   = false;
+    bool cutscene_active = false;
+    if (valid_guest_ptr(hud_node)) {
+        const uint32_t hud_ctrl = vm_read32(hud_node + 0x08u);
+        if (valid_guest_ptr(hud_ctrl)) {
+            const uint32_t fe_mgr    = vm_read32(hud_ctrl + 0x54u);
+            const uint32_t active_fe = valid_guest_ptr(fe_mgr) ? vm_read32(fe_mgr + 0x08u) : 0u;
+            if (valid_guest_ptr(active_fe) && vm_read32(active_fe) == kVtblSniperModeHud) {
+                sniper_active = true;
+            }
+            const uint32_t hud_mode   = vm_read32(hud_ctrl + 0x44u);
+            const int32_t  fade_state = static_cast<int32_t>(vm_read32(hud_ctrl + 0x3Cu));
+            const uint8_t  bars_vis   = vm_read8(hud_ctrl + 0x3Bu);
+            if (hud_mode == 0u && (fade_state <= 1 || bars_vis != 0u)) {
+                cutscene_active = true;
+            }
+        }
+    }
+    acv::camera_set_runtime_letterbox(sniper_active, cutscene_active);
+    ACVD_LIFTED_FN(00A17E10)(ctx);
+    drain_trampoline(ctx);
+}
+
+void run_hud_marker_with_native_aspect(ppu_context* ctx, const char* tag,
+                                       void (*orig)(ppu_context*))
+{
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const float target_ar     = effective_target_aspect();
+    if (std::fabs(target_ar - kNativeAspect) <= 0.01f || !valid_guest_ptr(render_ctx)) {
+        orig(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+
+    const float cur_ar  = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
+    const float cur_fov = bits_to_float(vm_read32(render_ctx + kRctxFovOff));
+    const float near_z  = bits_to_float(vm_read32(render_ctx + kRctxNearOff));
+    const float far_z   = bits_to_float(vm_read32(render_ctx + kRctxFarOff));
+    if (!std::isfinite(cur_ar) || std::fabs(cur_ar - kNativeAspect) <= 0.02f ||
+        cur_ar < 1.15f || cur_ar > 3.65f ||
+        !std::isfinite(cur_fov) || cur_fov < 0.05f || cur_fov > 2.5f ||
+        !std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
+        orig(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+
+    uint8_t saved_frustum[0x260];
+    std::memcpy(saved_frustum, vm_base + render_ctx + kRctxFrustumOff, sizeof(saved_frustum));
+
+    uint32_t cur_h = vm_read32(render_ctx + kRctxHeightOff);
+    if (cur_h < 180u || cur_h > 4320u) cur_h = 720u;
+    const uint32_t native_w = static_cast<uint32_t>(
+        std::round(static_cast<double>(cur_h) * static_cast<double>(kNativeAspect)));
+    const float native_fov = acv::camera_hud_projection_fov_rad(cur_fov, cur_ar);
+
+    ppu_context sub = *ctx;
+    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+    sub.gpr[2] = kTocFrustumBuild;
+    sub.gpr[3] = render_ctx + kRctxFrustumOff;
+    sub.gpr[4] = render_ctx + kRctxFrustumOff;
+    sub.gpr[8] = native_w;
+    sub.gpr[9] = cur_h;
+    sub.fpr[1] = static_cast<double>(native_fov);
+    sub.fpr[2] = static_cast<double>(near_z);
+    sub.fpr[3] = static_cast<double>(far_z);
+    sub.fpr[4] = 1.0;
+    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+    ACVD_LIFTED_FN(00F91088)(&sub);
+    drain_trampoline(&sub);
+
+    trace_cull_hook(tag, 0u, render_ctx, target_ar, cur_ar,
+                    bits_to_float(vm_read32(render_ctx + kRctxAspectOff)),
+                    vm_read32(render_ctx + kRctxWidthOff), native_w);
+
+    orig(ctx);
+    drain_trampoline(ctx);
+
+    std::memcpy(vm_base + render_ctx + kRctxFrustumOff, saved_frustum, sizeof(saved_frustum));
+}
+
+void hook_friend_emblem_coop_681440(ppu_context* ctx)
+{
+    run_hud_marker_with_native_aspect(ctx, "681440", ACVD_LIFTED_FN(00681440));
+}
+
+void hook_friend_emblem_vs_6a2408(ppu_context* ctx)
+{
+    run_hud_marker_with_native_aspect(ctx, "6A2408", ACVD_LIFTED_FN(006A2408));
+}
+
+void run_scene_clear_color_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(ppu_context*))
+{
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[30]);
+    const uint32_t r27_obj    = static_cast<uint32_t>(ctx->gpr[27]);
+    const uint32_t scene      = static_cast<uint32_t>(ctx->gpr[4]);
+    const bool from_a31c50 =
+        (valid_guest_ptr(render_ctx) &&
+         valid_guest_ptr(r27_obj) &&
+         scene == static_cast<uint32_t>(ctx->gpr[25]) &&
+         scene == static_cast<uint32_t>(ctx->gpr[26]) &&
+         static_cast<uint32_t>(ctx->gpr[3])  == static_cast<uint32_t>(ctx->gpr[1] + 0x80u) &&
+         static_cast<uint32_t>(ctx->gpr[29]) == static_cast<uint32_t>(ctx->gpr[1] + 0x70u));
+
+    orig(ctx);
+    drain_trampoline(ctx);
+
+    if (!from_a31c50) return;
+
+    const float target_ar = effective_target_aspect();
+    if (std::fabs(target_ar - kNativeAspect) <= 0.01f) return;
+
+    const uint32_t cur_w = vm_read32(render_ctx + kRctxWidthOff);
+    const uint32_t cur_h = vm_read32(render_ctx + kRctxHeightOff);
+    const uint32_t new_w = acv::camera_compute_cull_width(cur_w, cur_h, target_ar);
+    if (new_w == cur_w) return;
+
+    const float ar_before   = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
+    const uint32_t fov_bits = vm_read32(render_ctx + kRctxFovOff);
+
+    const uint32_t queue  = vm_read32(r27_obj + 0x18u);
+    const uint32_t qwords = valid_guest_ptr(queue) ? vm_read32(queue) : 0u;
+    if (qwords >= 6u && qwords < 0x10000u) {
+        const uint32_t pkt = queue + 0x10u + ((qwords - 6u) << 4);
+        if (valid_guest_ptr(pkt) &&
+            vm_read32(pkt + 0x4Cu) == cur_w &&
+            vm_read32(pkt + 0x50u) == cur_h &&
+            vm_read32(pkt + 0x40u) == fov_bits) {
+            vm_write32(pkt + 0x4Cu, new_w);
+        }
+    }
+
+    ppu_context sub = *ctx;
+    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+    sub.gpr[2] = kTocFrustumBuild;
+    sub.gpr[3] = render_ctx + kRctxFrustumOff;
+    sub.gpr[4] = render_ctx + kRctxFrustumOff;
+    sub.gpr[8] = new_w;
+    sub.gpr[9] = cur_h;
+    sub.fpr[1] = static_cast<double>(bits_to_float(fov_bits));
+    sub.fpr[2] = static_cast<double>(bits_to_float(vm_read32(render_ctx + kRctxNearOff)));
+    sub.fpr[3] = static_cast<double>(bits_to_float(vm_read32(render_ctx + kRctxFarOff)));
+    sub.fpr[4] = 1.0;
+    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+    ACVD_LIFTED_FN(00F91088)(&sub);
+    drain_trampoline(&sub);
+
+    const uint32_t written_ar_bits = vm_read32(render_ctx + kRctxAspectOff);
+    const float ar_after = bits_to_float(written_ar_bits);
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        g_aspect_cache.record_write(render_ctx + kRctxAspectOff, written_ar_bits, kNativeAspect);
+    }
+    trace_cull_hook(tag, 0u, render_ctx, target_ar, ar_before, ar_after, cur_w, new_w);
+}
+
+void hook_scene_clear_combat(ppu_context* ctx)
+{
+    run_scene_clear_color_with_aspect(ctx, "A06B40", ACVD_LIFTED_FN(00A06B40));
+}
+
+void hook_scene_clear_garage(ppu_context* ctx)
+{
+    run_scene_clear_color_with_aspect(ctx, "65CCB0", ACVD_LIFTED_FN(0065CCB0));
+}
+
+} // namespace
+
+void camera_install_hooks()
+{
+    ppu_register_function(kAddrCamDescGetView,   hook_cam_desc_get_view);
+    ppu_register_function(kAddrSceneCullMain,    hook_scene_cull_a47a58);
+    ppu_register_function(kAddrSceneDispatch,    hook_scene_dispatch_a5b7c0);
+    ppu_register_function(kAddrSceneDispatchT1,  hook_scene_dispatch_a5b7c0);
+    ppu_register_function(kAddrSceneDispatchT2,  hook_scene_dispatch_a5b938);
+    ppu_register_function(kAddrSceneClearCombat, hook_scene_clear_combat);
+    ppu_register_function(kAddrSceneClearGarage, hook_scene_clear_garage);
+    ppu_register_function(kAddrOccUpdate,        hook_occ_update_a38350);
+    ppu_register_function(kAddrOccUpdateThunk,   hook_occ_update_a38350);
+    ppu_register_function(kAddrOccUpdate2,       hook_occ_update_a39510);
+    ppu_register_function(kAddrWorldFrustum,     hook_world_frustum_a13424);
+    ppu_register_function(kAddrHudPassDraw,      hook_hud_pass_draw_a17e10);
+    ppu_register_function(kAddrFriendEmblemCoop, hook_friend_emblem_coop_681440);
+    ppu_register_function(kAddrFriendEmblemVs,   hook_friend_emblem_vs_6a2408);
+    ppu_register_function(kAddrCombatCsmSplit,   hook_combat_csm_a3a580);
+    ppu_register_function(kAddrAuxOccRebuild,    hook_aux_occ_11e4f20);
+    acv::camera_sync_backend_ui_letterbox();
+}
+
+} // namespace acvd
+#endif /* PS3_GAME_SPLIT */

@@ -23,6 +23,7 @@ struct ListAxisInfo {
     int32_t scroll_mode = 0;     /* +0x24: 0=clamped, 1=circular/unclamped, 2=paged */
     int32_t disp_cur    = -1;    /* +0x08: visual draw anchor (List2D::Draw); <0 = use cur */
     bool    scrolling   = false; /* true while ACV scroll animation is in flight */
+    int32_t anchor_slot = -1;    /* ACVD +0x18 explicit cursor slot for fixed-slot/circular modes; <0 = derive from anchor_mode */
 };
 
 /* Focusable widget (or expanded CMenuListCtrl visible cell) extracted from ACV's active
@@ -91,7 +92,8 @@ void filter_contained_orphan_widgets(std::vector<UiWidgetHit>& out, std::size_t 
 
 /* Compute ACV's first visible item index (top_idx) matching func_0049F978 / func_0049FC78.
  * Returns -1 when total <= 0, vis <= 0, or cur is out of range [0, total-1]. */
-int compute_list_top_index(int cur, int vis, int total, int anchor_mode, int scroll_mode);
+int compute_list_top_index(int cur, int vis, int total, int anchor_mode, int scroll_mode,
+                           int anchor_slot = -1);
 
 /* Expand a CMenuListCtrl container rect (sl, st, sr, sb) in 1280x720 virtual space into
  * individual visible cell UiWidgetHit entries matching ACV's exact GetCursorRect geometry.
@@ -107,7 +109,8 @@ bool expand_list_cells(uint32_t dlg_va, uint32_t obj_va, int32_t id, bool obj_fo
  * - = up) so every wheel notch moves the visible top row immediately across all anchor/scroll
  * modes (including center-anchored and circular lists). */
 int step_list_disp_for_wheel(int cur_disp, int vis, int total,
-                             int anchor_mode, int scroll_mode, int delta_rows);
+                             int anchor_mode, int scroll_mode, int delta_rows,
+                             int anchor_slot = -1);
 
 /* Adjust ACV's GetCursorRect output {l, t, r, b} (which computes slot offsets from axis.cur)
  * to align with a decoupled visual viewport anchor (axis.disp_cur). Returns false and zeros
@@ -426,5 +429,24 @@ DecorationEditMode     ui_mouse_get_decoration_mode();
 DecorationOverlayState ui_mouse_get_decoration_overlay();
 TopBarGuideState       ui_mouse_get_top_bar_guide();
 LockSightState         ui_get_lock_sight_state();
+
+/* Multi-title runtime bridge (sibling titles register their guest-hook UI mouse
+ * handlers here so acv_input & acv_menu drive them identically with zero ACV VA bleed). */
+struct UiMouseTitleOps {
+    void           (*set_enabled)(bool enabled) = nullptr;
+    bool           (*is_active)() = nullptr;
+    void           (*update_viewport)(unsigned win_w, unsigned win_h) = nullptr;
+    void           (*on_move)(float wx, float wy) = nullptr;
+    bool           (*on_lclick)(float wx, float wy) = nullptr;
+    void           (*on_lbutton_up)() = nullptr;
+    bool           (*on_rclick)() = nullptr;
+    bool           (*on_wheel_ex)(int notches, unsigned mods) = nullptr;
+    unsigned       (*poll_pad_bits)() = nullptr;
+    void           (*reset_pulses)() = nullptr;
+    bool           (*get_virtual_pos)(float* out_vx, float* out_vy) = nullptr;
+    UiHoverOverlay (*get_hover_overlay)() = nullptr;
+    LockSightState (*get_lock_sight_state)() = nullptr;
+};
+void ui_mouse_register_title_ops(const UiMouseTitleOps* ops);
 
 } // namespace acv

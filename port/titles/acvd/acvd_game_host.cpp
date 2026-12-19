@@ -2,8 +2,14 @@
  * Armored Core: Verdict Day (BLUS31194 v01.02) in OveredV split builds. */
 #ifdef PS3_GAME_SPLIT
 #include "acvd_game_host.h"
+#include "acvd_camera.h"
+#include "acvd_fps.h"
 #include "acvd_game_calls.h"
+#include "acvd_ui_mouse.h"
 #include "acvd_welcome.h"
+#include "acv_glyphs.h"
+#include "acv_mo_sync.h"
+#include "acv_visual_clarity.h"
 #include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
 
@@ -65,7 +71,15 @@ int resolve_acvd_lifted(const void* func_table, uint64_t count)
 void install_acvd_hooks()
 {
     acvd::welcome_install_hooks();
-    std::fprintf(stderr, "[overedv-acvd] installed BLUS31194 v01.02 Alpha singleplayer hooks\n");
+    acvd::fps_install_hooks();
+    acvd::camera_install_hooks();
+    acv::visual_clarity_install_hooks();
+    acv::glyphs_install_hooks();
+    acv::mo_sync_install_hooks();
+    acvd::ui_mouse_install_hooks();
+    std::fprintf(stderr,
+        "[overedv-acvd] installed BLUS31194 v01.02 Alpha 2 singleplayer hooks "
+        "(FPS/Camera/Clarity/Glyphs/MO/UI-Mouse)\n");
 }
 } // namespace
 
