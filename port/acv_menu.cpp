@@ -7407,6 +7407,8 @@ void tick_ac_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
                     gs.material_index = s.material_index;
                     sms.push_back(gs);
                 }
+                static_assert(sizeof(acv::AcVertex) == sizeof(AcvAcPreviewVertex),
+                              "AcVertex and AcvAcPreviewVertex must match layout");
                 std::vector<AcvAcPreviewMaterial> mats;
                 mats.reserve(ready_scene->materials.size());
                 for (const auto& m : ready_scene->materials) {
@@ -7415,7 +7417,9 @@ void tick_ac_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
                     gm.mask_tex    = m.mask_tex;
                     gm.normal_tex  = m.normal_tex;
                     gm.spec_tex    = m.spec_tex;
+                    gm.decal_tex   = m.decal_tex;
                     for (int k = 0; k < 6; ++k) gm.paint_rgba[k] = m.paint_rgba[k];
+                    gm.extra_rgba  = m.extra_rgba;
                     gm.is_emissive = m.is_emissive ? 1 : 0;
                     mats.push_back(gm);
                 }

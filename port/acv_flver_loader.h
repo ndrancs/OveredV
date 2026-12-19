@@ -10,14 +10,15 @@
 
 namespace acv {
 
-/* GPU-ready interleaved vertex (48 bytes) in ACV world space (+Y up, -Z forward). */
+/* GPU-ready interleaved vertex (56 bytes) in ACV world space (+Y up, -Z forward). */
 struct AcVertex {
     float pos[3];
     float normal[3];
     float tangent[4]; /* xyz = tangent, w = handedness (+1 / -1) */
     float uv[2];
+    float uv1[2];     /* second UV channel for ACV g_Decal atlas */
 };
-static_assert(sizeof(AcVertex) == 48, "AcVertex must be tightly packed 48 bytes");
+static_assert(sizeof(AcVertex) == 56, "AcVertex must be tightly packed 56 bytes");
 
 struct AcTextureRgba {
     uint32_t             width  = 0;
@@ -30,11 +31,13 @@ struct AcMaterial {
     int32_t                 mask_tex    = -1; /* *_c paint zone mask */
     int32_t                 normal_tex  = -1; /* *_n tangent-space normal map */
     int32_t                 spec_tex    = -1; /* *_s specular map */
+    int32_t                 decal_tex   = -1; /* baked premultiplied RGBA8 g_Decal atlas */
     std::array<uint32_t, 6> paint_rgba  = {
         0x808080FFu, 0x808080FFu, 0xFFFFFFFFu,
         0x808080FFu, 0xFFFFFFFFu, 0xE67822FFu
     };
-    bool is_emissive = false; /* ACParts_phong visor/eye optics */
+    uint32_t extra_rgba  = 0x808080FFu; /* zone 0 extra color (Head) */
+    bool     is_emissive = false;       /* ACParts_phong visor/eye optics */
 };
 
 struct AcSubmesh {
@@ -101,6 +104,13 @@ struct TpfNamedTexture {
 };
 bool parse_tpf_textures(const uint8_t* tpf, size_t tpf_len, uint32_t max_dim,
                         std::vector<TpfNamedTexture>* out, std::string* err = nullptr);
+
+/* Rasterize an ACV emblem blob (0x70C bytes from GPROG.DAT) onto a transparent
+ * premultiplied RGBA8 image using USRDIR/image/emblem_piece/ and image/emblem/.
+ * Returns true if at least one layer rendered. */
+bool rasterize_decal_emblem_rgba8(const std::filesystem::path& usrdir,
+                                  const uint8_t* emblem_blob, size_t emblem_bytes,
+                                  uint32_t size_px, AcTextureRgba* out_premul);
 
 /* Assemble a complete 3D AC render scene from local disc USRDIR + equipped loadout. */
 bool assemble_ac_render_scene(const std::filesystem::path& usrdir,

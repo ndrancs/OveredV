@@ -169,7 +169,8 @@ PieceCache& piece_cache()
     return c;
 }
 
-std::vector<fs::path> discover_image_roots(const std::string& gamedata_root)
+std::vector<fs::path> discover_image_roots(const std::string& gamedata_root,
+                                           const std::string& usrdir_override = {})
 {
     std::vector<fs::path> roots;
     auto push_if_dir = [&](const fs::path& p) {
@@ -181,6 +182,13 @@ std::vector<fs::path> discover_image_roots(const std::string& gamedata_root)
             roots.push_back(p);
         }
     };
+
+    /* 0. Explicit USRDIR override (from 3D AC scene loader / unit tests) */
+    if (!usrdir_override.empty()) {
+        fs::path u(reinterpret_cast<const char8_t*>(usrdir_override.c_str()));
+        push_if_dir(u / "image");
+        push_if_dir(u);
+    }
 
     /* 1. Update USRDIR first (contains extra DLC/patch emblems) */
     if (const char* hdd0 = std::getenv("PS3_HDD0_ROOT"); hdd0 && hdd0[0]) {
@@ -205,14 +213,18 @@ std::vector<fs::path> discover_image_roots(const std::string& gamedata_root)
 }
 
 const CachedPiece* load_emblem_asset_cached(bool is_preset, uint16_t piece_id,
-                                            const std::string& gamedata_root)
+                                            const std::string& gamedata_root,
+                                            const std::string& usrdir_override = {})
 {
     const uint32_t key = (is_preset ? 0x10000u : 0u) | static_cast<uint32_t>(piece_id);
     auto& pc = piece_cache();
     std::lock_guard<std::mutex> lk(pc.mtx);
     auto it = pc.map.find(key);
     if (it != pc.map.end()) {
-        return it->second.loaded ? &it->second : nullptr;
+        if (it->second.loaded || usrdir_override.empty()) {
+            return it->second.loaded ? &it->second : nullptr;
+        }
+        /* Retry negative-cached entries when an explicit usrdir_override is supplied. */
     }
     if (pc.map.size() > 256u) {
         pc.map.clear();
@@ -224,7 +236,7 @@ const CachedPiece* load_emblem_asset_cached(bool is_preset, uint16_t piece_id,
     } else {
         std::snprintf(rel, sizeof(rel), "emblem_piece/piece_%03u.tpf", static_cast<unsigned>(piece_id));
     }
-    const auto roots = discover_image_roots(gamedata_root);
+    const auto roots = discover_image_roots(gamedata_root, usrdir_override);
     for (const auto& root : roots) {
         const fs::path p = root / rel;
         std::ifstream f(p, std::ios::binary | std::ios::ate);
@@ -238,6 +250,13 @@ const CachedPiece* load_emblem_asset_cached(bool is_preset, uint16_t piece_id,
             entry.loaded = true;
             break;
         }
+    }
+    if (it != pc.map.end()) {
+        if (entry.loaded) {
+            it->second = std::move(entry);
+            return &it->second;
+        }
+        return nullptr;
     }
     auto [ins, _] = pc.map.emplace(key, std::move(entry));
     return ins->second.loaded ? &ins->second : nullptr;
@@ -529,6 +548,81 @@ bool decode_tpf_rgba8(const uint8_t* data, size_t size,
     return true;
 }
 
+int composite_emblem_layers(const uint8_t* emblem_blob,
+                            size_t emblem_bytes,
+                            int size_px,
+                            std::vector<uint8_t>& out_rgba,
+                            const std::string& gamedata_root,
+                            const std::string& usrdir_override)
+{
+    int drawn_layers = 0;
+    if (!emblem_blob || emblem_bytes < 0x70Cu) return 0;
+
+    /* 12-byte header + 128 layers * 14 bytes (forward 0..127 painter's order per ACV func_01083298:
+     * layer 0 is background, layer 127 is foreground). */
+    for (int i = 0; i < 128; ++i) {
+        const uint8_t* L = emblem_blob + 0x0Cu + static_cast<size_t>(i) * 14u;
+        const uint16_t raw_id = rd_be16(L + 6u);
+        const uint16_t piece_id = static_cast<uint16_t>(raw_id & 0x0FFFu);
+        if (piece_id == 0u) continue;
+
+        const uint16_t flags_t = rd_be16(L + 4u);
+        const bool is_preset = (flags_t & 0x0100u) != 0u;
+        const unsigned transp = static_cast<unsigned>(flags_t >> 9) & 0x7Fu;
+        const float layer_alpha = std::clamp((100.0f - static_cast<float>(transp)) / 100.0f, 0.0f, 1.0f);
+        if (layer_alpha <= 0.005f) continue;
+
+        const CachedPiece* tex = load_emblem_asset_cached(is_preset, piece_id, gamedata_root, usrdir_override);
+        if (!tex) continue;
+
+        const float tr = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[1])) / 255.0f;
+        const float tg = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[2])) / 255.0f;
+        const float tb = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[3])) / 255.0f;
+
+        const int8_t sx_raw = static_cast<int8_t>(L[8]);
+        const int8_t sy_raw = static_cast<int8_t>(L[9]);
+        const uint16_t trans_rot = rd_be16(L + 12u);
+
+        /* Verified against BLUS30516 func_01083298 (r30=0x01BF9508):
+         *   L[0x8], L[0x9] = signed i8 scale (0 -> 32.0f; negative flips axis)
+         *   L[0xA], L[0xB] = u8 pos magnitude / 256.0f (0x0200 negates X, 0x0100 negates Y)
+         *   rot_deg = (L[0] + (L[0xC] >> 12) * 0.0625f) * (0x0800 ? -1 : +1) */
+        const float sx_val = (sx_raw == 0) ? 32.0f : static_cast<float>(sx_raw);
+        const float sy_val = (sy_raw == 0) ? 32.0f : static_cast<float>(sy_raw);
+        const float sx = is_preset ? 1.0f : (sx_val / 32.0f);
+        const float sy = is_preset ? 1.0f : (sy_val / 32.0f);
+        const float ox = is_preset ? 0.0f : (static_cast<float>(L[10]) / 256.0f) * ((trans_rot & 0x0200u) ? -1.0f : 1.0f);
+        const float oy = is_preset ? 0.0f : (static_cast<float>(L[11]) / 256.0f) * ((trans_rot & 0x0100u) ? -1.0f : 1.0f);
+
+        const unsigned rot_frac = (trans_rot >> 12) & 0x0Fu;
+        const float rot_deg = is_preset ? 0.0f :
+            (static_cast<float>(L[0]) + static_cast<float>(rot_frac) * 0.0625f) *
+            ((trans_rot & 0x0800u) ? -1.0f : 1.0f);
+        const float rad = rot_deg * (3.14159265f / 180.0f);
+        const float cs = std::cos(rad);
+        const float sn = std::sin(rad);
+
+        const float inv_sz = 1.0f / static_cast<float>(size_px);
+        for (int y = 0; y < size_px; ++y) {
+            const float dy = ((static_cast<float>(y) + 0.5f) * inv_sz - 0.5f) - oy;
+            for (int x = 0; x < size_px; ++x) {
+                const float dx = ((static_cast<float>(x) + 0.5f) * inv_sz - 0.5f) - ox;
+                const float rx = (dx * cs + dy * sn) / sx + 0.5f;
+                const float ry = (-dx * sn + dy * cs) / sy + 0.5f;
+                if (rx < 0.0f || rx > 1.0f || ry < 0.0f || ry > 1.0f) continue;
+                float smp[4];
+                sample_rgba_bilinear(*tex, rx, ry, smp);
+                const float sa = smp[3] * layer_alpha;
+                if (sa <= 0.005f) continue;
+                uint8_t* dst = out_rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(size_px) + static_cast<size_t>(x)) * 4u;
+                blend_pixel(dst, smp[0] * tr, smp[1] * tg, smp[2] * tb, sa);
+            }
+        }
+        ++drawn_layers;
+    }
+    return drawn_layers;
+}
+
 void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
                          size_t emblem_bytes,
                          const std::string& pilot_name,
@@ -547,75 +641,39 @@ void render_emblem_rgba8(const uint8_t* emblem_blob_or_null,
         out_rgba[i * 4u + 3u] = 235u;
     }
 
-    int drawn_layers = 0;
-    if (emblem_blob_or_null && emblem_bytes >= 0x70Cu) {
-        /* 12-byte header + 128 layers * 14 bytes (forward 0..127 painter's order per ACV func_01083298:
-         * layer 0 is background, layer 127 is foreground). */
-        for (int i = 0; i < 128; ++i) {
-            const uint8_t* L = emblem_blob_or_null + 0x0Cu + static_cast<size_t>(i) * 14u;
-            const uint16_t raw_id = rd_be16(L + 6u);
-            const uint16_t piece_id = static_cast<uint16_t>(raw_id & 0x0FFFu);
-            if (piece_id == 0u) continue;
-
-            const uint16_t flags_t = rd_be16(L + 4u);
-            const bool is_preset = (flags_t & 0x0100u) != 0u;
-            const unsigned transp = static_cast<unsigned>(flags_t >> 9) & 0x7Fu;
-            const float layer_alpha = std::clamp((100.0f - static_cast<float>(transp)) / 100.0f, 0.0f, 1.0f);
-            if (layer_alpha <= 0.005f) continue;
-
-            const CachedPiece* tex = load_emblem_asset_cached(is_preset, piece_id, gamedata_root);
-            if (!tex) continue;
-
-            const float tr = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[1])) / 255.0f;
-            const float tg = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[2])) / 255.0f;
-            const float tb = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[3])) / 255.0f;
-
-            const int8_t sx_raw = static_cast<int8_t>(L[8]);
-            const int8_t sy_raw = static_cast<int8_t>(L[9]);
-            const uint16_t trans_rot = rd_be16(L + 12u);
-
-            /* Verified against BLUS30516 func_01083298 (r30=0x01BF9508):
-             *   L[0x8], L[0x9] = signed i8 scale (0 -> 32.0f; negative flips axis)
-             *   L[0xA], L[0xB] = u8 pos magnitude / 256.0f (0x0200 negates X, 0x0100 negates Y)
-             *   rot_deg = (L[0] + (L[0xC] >> 12) * 0.0625f) * (0x0800 ? -1 : +1) */
-            const float sx_val = (sx_raw == 0) ? 32.0f : static_cast<float>(sx_raw);
-            const float sy_val = (sy_raw == 0) ? 32.0f : static_cast<float>(sy_raw);
-            float sx = is_preset ? 1.0f : (sx_val / 32.0f);
-            float sy = is_preset ? 1.0f : (sy_val / 32.0f);
-            float ox = is_preset ? 0.0f : (static_cast<float>(L[10]) / 256.0f) * ((trans_rot & 0x0200u) ? -1.0f : 1.0f);
-            float oy = is_preset ? 0.0f : (static_cast<float>(L[11]) / 256.0f) * ((trans_rot & 0x0100u) ? -1.0f : 1.0f);
-
-            const unsigned rot_frac = (trans_rot >> 12) & 0x0Fu;
-            const float rot_deg = is_preset ? 0.0f :
-                (static_cast<float>(L[0]) + static_cast<float>(rot_frac) * 0.0625f) *
-                ((trans_rot & 0x0800u) ? -1.0f : 1.0f);
-            const float rad = rot_deg * (3.14159265f / 180.0f);
-            const float cs = std::cos(rad);
-            const float sn = std::sin(rad);
-
-            const float inv_sz = 1.0f / static_cast<float>(size_px);
-            for (int y = 0; y < size_px; ++y) {
-                const float dy = ((static_cast<float>(y) + 0.5f) * inv_sz - 0.5f) - oy;
-                for (int x = 0; x < size_px; ++x) {
-                    const float dx = ((static_cast<float>(x) + 0.5f) * inv_sz - 0.5f) - ox;
-                    const float rx = (dx * cs + dy * sn) / sx + 0.5f;
-                    const float ry = (-dx * sn + dy * cs) / sy + 0.5f;
-                    if (rx < 0.0f || rx > 1.0f || ry < 0.0f || ry > 1.0f) continue;
-                    float smp[4];
-                    sample_rgba_bilinear(*tex, rx, ry, smp);
-                    const float sa = smp[3] * layer_alpha;
-                    if (sa <= 0.005f) continue;
-                    uint8_t* dst = out_rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(size_px) + static_cast<size_t>(x)) * 4u;
-                    blend_pixel(dst, smp[0] * tr, smp[1] * tg, smp[2] * tb, sa);
-                }
-            }
-            ++drawn_layers;
-        }
-    }
-
+    const int drawn_layers = composite_emblem_layers(
+        emblem_blob_or_null, emblem_bytes, size_px, out_rgba, gamedata_root, {});
     if (drawn_layers == 0) {
         render_fallback_monogram_crest(pilot_name, size_px, out_rgba);
     }
+}
+
+bool render_emblem_decal_rgba8(const uint8_t* emblem_blob,
+                               size_t emblem_bytes,
+                               int size_px,
+                               std::vector<uint8_t>& out_premul_rgba,
+                               const std::string& usrdir_override,
+                               const std::string& gamedata_root)
+{
+    size_px = std::clamp(size_px, 32, 512);
+    out_premul_rgba.assign(static_cast<size_t>(size_px) * static_cast<size_t>(size_px) * 4u, 0u);
+    const int drawn_layers = composite_emblem_layers(
+        emblem_blob, emblem_bytes, size_px, out_premul_rgba, gamedata_root, usrdir_override);
+    if (drawn_layers == 0) {
+        out_premul_rgba.clear();
+        return false;
+    }
+    /* Convert straight RGBA to premultiplied RGBA so bilinear filtering at transparent
+     * decal edges never dark-fringes bright emblems against dark armor. */
+    const size_t npix = static_cast<size_t>(size_px) * static_cast<size_t>(size_px);
+    for (size_t i = 0; i < npix; ++i) {
+        uint8_t* p = out_premul_rgba.data() + i * 4u;
+        const uint32_t a = p[3];
+        p[0] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * a + 127u) / 255u);
+        p[1] = static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * a + 127u) / 255u);
+        p[2] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * a + 127u) / 255u);
+    }
+    return true;
 }
 
 void render_hero_ac_card_art(HeroAcArtKind kind, int w, int h, std::vector<uint8_t>& out_rgba,

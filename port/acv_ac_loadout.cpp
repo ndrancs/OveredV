@@ -10,13 +10,22 @@ namespace fs = std::filesystem;
 namespace acv {
 namespace {
 
-constexpr size_t kGprogMinSize       = 0x38510u;
-constexpr size_t kPrimaryNamesOff    = 0x1D098u;
-constexpr size_t kPrimaryDesignOff   = 0x1D170u;
-constexpr size_t kSecondaryNamesOff  = 0x2D550u;
-constexpr size_t kSecondaryDesignOff = 0x2D628u;
-constexpr size_t kPaintBlockRelOff   = 0xA0u;
-constexpr size_t kPaintBlockStride   = 24u;
+constexpr size_t kGprogMinSize          = 0x38510u;
+constexpr size_t kPrimaryNamesOff       = 0x1D098u;
+constexpr size_t kPrimaryDesignOff      = 0x1D170u;
+constexpr size_t kSecondaryNamesOff     = 0x2D550u;
+constexpr size_t kSecondaryDesignOff    = 0x2D628u;
+constexpr size_t kPaintBlockRelOff      = 0xA0u;
+constexpr size_t kPaintBlockStride      = 24u;
+constexpr size_t kHeadExtraColorRelOff  = 0x3F4u;
+constexpr size_t kDecalEmblemsRelOff    = 0x3F8u;
+constexpr size_t kDecalEmblemStride     = 0x710u;
+constexpr size_t kPlacedDecalsRelOff    = 0x4A98u;
+constexpr size_t kPlacedDecalPartStride = 0x400u; /* 32 slots * 32B */
+constexpr size_t kPlacedDecalSlots      = 32u;
+constexpr size_t kPlacedDecalRecBytes   = 32u;
+constexpr size_t kPilotEmblemRelOff     = 0x5E98u;
+constexpr size_t kDesignBlockMinSpan    = kPilotEmblemRelOff + AcEquippedLoadout::kDecalEmblemBytes;
 
 /* Exact record strides in USRDIR/param/acvparts.bin (categories 0..13). */
 constexpr std::array<uint32_t, AcPartsCatalog::kNumCategories> kAcvPartsStrides = {
@@ -46,6 +55,30 @@ uint32_t read_be32(const uint8_t* p) {
            (static_cast<uint32_t>(p[1]) << 16) |
            (static_cast<uint32_t>(p[2]) << 8)  |
            static_cast<uint32_t>(p[3]);
+}
+
+float read_bef32(const uint8_t* p) {
+    const uint32_t u = read_be32(p);
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+bool emblem_blob_has_layers(const uint8_t* blob, size_t len) {
+    if (!blob || len < AcEquippedLoadout::kDecalEmblemBytes) return false;
+    for (size_t i = 0; i < 128u; ++i) {
+        const uint16_t piece_id = static_cast<uint16_t>(read_be16(blob + 0x0Cu + i * 14u + 6u) & 0x0FFFu);
+        if (piece_id != 0u) return true;
+    }
+    return false;
+}
+
+void fnv1a_feed(uint64_t& h, const void* ptr, size_t len) {
+    const auto* b = static_cast<const uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(b[i]);
+        h *= 1099511628211ull;
+    }
 }
 
 std::string decode_utf16be_ascii(const uint8_t* p, size_t max_chars) {
@@ -83,8 +116,9 @@ AcPartPaint read_paint_slot(const uint8_t* design_base, size_t paint_slot) {
     return out;
 }
 
-bool extract_design_block(const uint8_t* data, size_t names_off, size_t design_off,
+bool extract_design_block(const uint8_t* data, size_t size, size_t names_off, size_t design_off,
                           AcEquippedLoadout* out) {
+    if (design_off + kDesignBlockMinSpan > size) return false;
     const uint8_t* d = data + design_off;
     const uint16_t head = read_be16(d + 0u * 2u);
     const uint16_t core = read_be16(d + 1u * 2u);
@@ -112,6 +146,54 @@ bool extract_design_block(const uint8_t* data, size_t names_off, size_t design_o
     out->booster_paint = read_paint_slot(d, 6u);
     out->hand_r_paint  = read_paint_slot(d, 10u);
     out->hand_l_paint  = read_paint_slot(d, 11u);
+
+    const uint32_t extra = read_be32(d + kHeadExtraColorRelOff);
+    out->head_extra_rgba = (extra == 0u) ? 0x808080FFu : ((extra & 0xFFFFFF00u) | 0xFFu);
+
+    /* Extract active placed decal records (5 parts x 32 slots) and track which emblem blobs are used. */
+    std::array<bool, AcEquippedLoadout::kNumDecalEmblems> used_emblem{};
+    bool used_pilot = false;
+    for (size_t part = 0; part < AcEquippedLoadout::kNumDecalParts; ++part) {
+        out->part_decals[part].clear();
+        const uint8_t* pbase = d + kPlacedDecalsRelOff + part * kPlacedDecalPartStride;
+        for (size_t slot = 0; slot < kPlacedDecalSlots; ++slot) {
+            const uint8_t* rec = pbase + slot * kPlacedDecalRecBytes;
+            const uint8_t tex_id = rec[0];
+            if (tex_id == 0u || tex_id > 11u) continue;
+            AcPlacedDecal pd;
+            pd.tex_id    = tex_id;
+            pd.flags     = rec[1];
+            pd.size_x_u8 = rec[2];
+            pd.size_y_u8 = rec[3];
+            for (int k = 0; k < 7; ++k) {
+                pd.f[k] = read_bef32(rec + 4u + static_cast<size_t>(k) * 4u);
+            }
+            /* Skip degenerate zero-scale decal projections. */
+            if (!(pd.f[6] > 1e-4f) || pd.f[6] > 1000.0f) continue;
+            out->part_decals[part].push_back(pd);
+            if (tex_id >= 1u && tex_id <= AcEquippedLoadout::kNumDecalEmblems) {
+                used_emblem[static_cast<size_t>(tex_id - 1u)] = true;
+            } else if (tex_id == 11u) {
+                used_pilot = true;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < AcEquippedLoadout::kNumDecalEmblems; ++i) {
+        out->decal_emblems[i].clear();
+        if (!used_emblem[i]) continue;
+        const uint8_t* eb = d + kDecalEmblemsRelOff + i * kDecalEmblemStride;
+        if (emblem_blob_has_layers(eb, AcEquippedLoadout::kDecalEmblemBytes)) {
+            out->decal_emblems[i].assign(eb, eb + AcEquippedLoadout::kDecalEmblemBytes);
+        }
+    }
+    out->pilot_emblem.clear();
+    if (used_pilot) {
+        const uint8_t* pb = d + kPilotEmblemRelOff;
+        if (emblem_blob_has_layers(pb, AcEquippedLoadout::kDecalEmblemBytes)) {
+            out->pilot_emblem.assign(pb, pb + AcEquippedLoadout::kDecalEmblemBytes);
+        }
+    }
     return true;
 }
 
@@ -289,13 +371,13 @@ AcEquippedLoadout default_showcase_ac_loadout() {
     lo.hand_l_id  = 1811u;
 
     /* Iconic weathered gunmetal + ACV amber-orange optical sensors.
-     * GPROG paint block order: [0]=Main, [1]=Joint, [2]=Sub, [3]=Support, [4]=Optional, [5]=Glow. */
+     * Exact ACV GPROG order: [0]=Main, [1]=Sub, [2]=Support, [3]=Joint/Frame, [4]=Optional, [5]=Glow. */
     AcPartPaint p;
     p.rgba = {
         0x5C6268FFu, /* [0] Main: tactical gunmetal */
-        0x484C52FFu, /* [1] Joint: dark chassis */
-        0xC8CDD2FFu, /* [2] Sub: light weathered steel */
-        0xC86B24FFu, /* [3] Support: ACV warm amber accent */
+        0xC8CDD2FFu, /* [1] Sub: light weathered steel */
+        0xC86B24FFu, /* [2] Support: ACV warm amber accent */
+        0x484C52FFu, /* [3] Joint/Frame: dark chassis */
         0x8A929AFFu, /* [4] Optional: mid steel */
         0xFF8C2AFFu  /* [5] Glow: glowing orange visor */
     };
@@ -317,11 +399,11 @@ bool parse_gprog_ac_loadout(const uint8_t* data, size_t size, AcEquippedLoadout*
     }
 
     AcEquippedLoadout parsed;
-    if (extract_design_block(data, kPrimaryNamesOff, kPrimaryDesignOff, &parsed)) {
+    if (extract_design_block(data, size, kPrimaryNamesOff, kPrimaryDesignOff, &parsed)) {
         *out = std::move(parsed);
         return true;
     }
-    if (extract_design_block(data, kSecondaryNamesOff, kSecondaryDesignOff, &parsed)) {
+    if (extract_design_block(data, size, kSecondaryNamesOff, kSecondaryDesignOff, &parsed)) {
         *out = std::move(parsed);
         return true;
     }
@@ -455,12 +537,37 @@ bool resolve_ac_part_assets(const fs::path& usrdir, const AcPartsCatalog& catalo
 }
 
 std::string ac_loadout_fingerprint(const AcEquippedLoadout& lo) {
-    char buf[512];
+    /* 64-bit FNV-1a over placed decals + referenced emblem payloads + extra head paint. */
+    uint64_t dh = 14695981039346656037ull;
+    fnv1a_feed(dh, &lo.head_extra_rgba, sizeof(lo.head_extra_rgba));
+    for (size_t part = 0; part < AcEquippedLoadout::kNumDecalParts; ++part) {
+        const uint32_t cnt = static_cast<uint32_t>(lo.part_decals[part].size());
+        fnv1a_feed(dh, &cnt, sizeof(cnt));
+        for (const auto& pd : lo.part_decals[part]) {
+            fnv1a_feed(dh, &pd.tex_id, 1u);
+            fnv1a_feed(dh, &pd.flags, 1u);
+            fnv1a_feed(dh, &pd.size_x_u8, 1u);
+            fnv1a_feed(dh, &pd.size_y_u8, 1u);
+            fnv1a_feed(dh, pd.f, sizeof(pd.f));
+        }
+    }
+    for (size_t i = 0; i < AcEquippedLoadout::kNumDecalEmblems; ++i) {
+        const uint32_t sz = static_cast<uint32_t>(lo.decal_emblems[i].size());
+        fnv1a_feed(dh, &sz, sizeof(sz));
+        if (sz > 0u) fnv1a_feed(dh, lo.decal_emblems[i].data(), sz);
+    }
+    {
+        const uint32_t psz = static_cast<uint32_t>(lo.pilot_emblem.size());
+        fnv1a_feed(dh, &psz, sizeof(psz));
+        if (psz > 0u) fnv1a_feed(dh, lo.pilot_emblem.data(), psz);
+    }
+
+    char buf[640];
     std::snprintf(
         buf, sizeof(buf),
         "p:%u,%u,%u,%u,%u,%u,%u|h:%08x,%08x,%08x,%08x,%08x,%08x|"
         "c:%08x,%08x,%08x,%08x,%08x,%08x|a:%08x,%08x,%08x,%08x,%08x,%08x|"
-        "l:%08x,%08x,%08x,%08x,%08x,%08x|r:%08x,%08x|L:%08x,%08x",
+        "l:%08x,%08x,%08x,%08x,%08x,%08x|r:%08x,%08x|L:%08x,%08x|d:%016llx",
         lo.head_id, lo.core_id, lo.arm_id, lo.leg_id, lo.booster_id, lo.hand_r_id, lo.hand_l_id,
         lo.head_paint.rgba[0], lo.head_paint.rgba[1], lo.head_paint.rgba[2],
         lo.head_paint.rgba[3], lo.head_paint.rgba[4], lo.head_paint.rgba[5],
@@ -471,7 +578,8 @@ std::string ac_loadout_fingerprint(const AcEquippedLoadout& lo) {
         lo.leg_paint.rgba[0], lo.leg_paint.rgba[1], lo.leg_paint.rgba[2],
         lo.leg_paint.rgba[3], lo.leg_paint.rgba[4], lo.leg_paint.rgba[5],
         lo.hand_r_paint.rgba[0], lo.hand_r_paint.rgba[5],
-        lo.hand_l_paint.rgba[0], lo.hand_l_paint.rgba[5]);
+        lo.hand_l_paint.rgba[0], lo.hand_l_paint.rgba[5],
+        static_cast<unsigned long long>(dh));
     return std::string(buf);
 }
 

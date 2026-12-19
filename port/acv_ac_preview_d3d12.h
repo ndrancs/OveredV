@@ -13,6 +13,7 @@ typedef struct {
     float normal[3];
     float tangent[4];
     float uv[2];
+    float uv1[2];
 } AcvAcPreviewVertex;
 
 typedef struct {
@@ -28,7 +29,9 @@ typedef struct {
     int32_t  mask_tex;
     int32_t  normal_tex;
     int32_t  spec_tex;
-    uint32_t paint_rgba[6]; /* 0xRRGGBBAA: Main, Sub, Support, Optional, Joint, Glow */
+    int32_t  decal_tex;
+    uint32_t paint_rgba[6]; /* 0xRRGGBBAA: Main, Sub, Support, Joint, Optional, Glow */
+    uint32_t extra_rgba;    /* 0xRRGGBBAA: Head zone 0 extra paint (0x808080FF default) */
     int      is_emissive;
 } AcvAcPreviewMaterial;
 

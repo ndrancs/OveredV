@@ -4,6 +4,8 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -357,6 +359,7 @@ struct FlverBone {
 };
 
 struct FlverMatInfo {
+    std::string name;
     std::string diffuse_stem;
     std::string spec_stem;
     std::string normal_stem;
@@ -369,11 +372,14 @@ struct FlverMeshVert {
     float    normal[3]  = {0, 1, 0};
     float    tangent[4] = {1, 0, 0, 1};
     float    uv[2]      = {0, 0};
+    float    uv1[2]     = {0, 0};
+    bool     has_uv1    = false;
     uint32_t bone_idx   = 0;
 };
 
 struct FlverMesh {
     uint32_t                   mat_index = 0;
+    uint32_t                   def_bone  = 0;
     std::vector<FlverMeshVert> verts;
     std::vector<uint32_t>      indices; /* triangle list, CCW outward-facing */
 };
@@ -543,9 +549,11 @@ bool parse_flver2(const uint8_t* fd, size_t fd_len, ParsedFlver* out, std::strin
     out->materials.resize(m_cnt);
     for (uint32_t i = 0; i < m_cnt; ++i) {
         const uint8_t* p = fd + m_off + static_cast<size_t>(i) * 32u;
+        const uint32_t name_off = be32(p + 0u);
         const uint32_t mtd_off  = be32(p + 4u);
         const uint32_t mt_cnt   = be32(p + 8u);
         const uint32_t mt_idx   = be32(p + 12u);
+        out->materials[i].name = to_lower_ascii(read_cstr_bounded(fd, fd_len, name_off));
         const std::string mtd = to_lower_ascii(read_cstr_bounded(fd, fd_len, mtd_off));
         out->materials[i].is_emissive = (mtd.find("phong") != std::string::npos);
 
@@ -663,6 +671,7 @@ bool parse_flver2(const uint8_t* fd, size_t fd_len, ParsedFlver* out, std::strin
 
         FlverMesh mesh;
         mesh.mat_index = (mat_i < m_cnt) ? mat_i : 0u;
+        mesh.def_bone  = def_bone;
         mesh.verts.resize(vcnt);
         for (uint32_t v = 0; v < vcnt; ++v) {
             mesh.verts[v].bone_idx = def_bone;
@@ -699,8 +708,19 @@ bool parse_flver2(const uint8_t* fd, size_t fd_len, ParsedFlver* out, std::strin
                         mesh.verts[v].tangent[3] = (p[3] < 127u) ? -1.0f : 1.0f;
                     }
                 } else if (lm.sem == 5u && lm.idx == 0u &&
+                           lm.type == 22u && lm.off <= vb.stride && 8u <= vb.stride - lm.off) {
+                    /* UVPair Short4: first pair = UV0 (diffuse/mask), second pair = UV1 (g_Decal atlas). */
+                    for (uint32_t v = 0; v < n; ++v) {
+                        const uint8_t* p = fd + vb.abs_off + static_cast<size_t>(v) * vb.stride + lm.off;
+                        mesh.verts[v].uv[0]   = static_cast<float>(be16s(p + 0u)) / 2048.0f;
+                        mesh.verts[v].uv[1]   = static_cast<float>(be16s(p + 2u)) / 2048.0f;
+                        mesh.verts[v].uv1[0]  = static_cast<float>(be16s(p + 4u)) / 2048.0f;
+                        mesh.verts[v].uv1[1]  = static_cast<float>(be16s(p + 6u)) / 2048.0f;
+                        mesh.verts[v].has_uv1 = true;
+                    }
+                } else if (lm.sem == 5u && lm.idx == 0u &&
                            (lm.type == 21u || lm.type == 22u) && lm.off <= vb.stride && 4u <= vb.stride - lm.off) {
-                    /* UV (Short2 or UVPair Short4; first pair scaled by 1/2048). */
+                    /* UV Short2 */
                     for (uint32_t v = 0; v < n; ++v) {
                         const uint8_t* p = fd + vb.abs_off + static_cast<size_t>(v) * vb.stride + lm.off;
                         mesh.verts[v].uv[0] = static_cast<float>(be16s(p + 0u)) / 2048.0f;
@@ -713,7 +733,30 @@ bool parse_flver2(const uint8_t* fd, size_t fd_len, ParsedFlver* out, std::strin
                         mesh.verts[v].uv[0] = bef32(p + 0u);
                         mesh.verts[v].uv[1] = bef32(p + 4u);
                     }
+                } else if (lm.sem == 5u && lm.idx == 1u &&
+                           (lm.type == 21u || lm.type == 22u) && lm.off <= vb.stride && 4u <= vb.stride - lm.off) {
+                    /* Separate UV1 Short2 */
+                    for (uint32_t v = 0; v < n; ++v) {
+                        const uint8_t* p = fd + vb.abs_off + static_cast<size_t>(v) * vb.stride + lm.off;
+                        mesh.verts[v].uv1[0]  = static_cast<float>(be16s(p + 0u)) / 2048.0f;
+                        mesh.verts[v].uv1[1]  = static_cast<float>(be16s(p + 2u)) / 2048.0f;
+                        mesh.verts[v].has_uv1 = true;
+                    }
+                } else if (lm.sem == 5u && lm.idx == 1u && lm.type == 1u && lm.off <= vb.stride && 8u <= vb.stride - lm.off) {
+                    /* Separate UV1 Float2 */
+                    for (uint32_t v = 0; v < n; ++v) {
+                        const uint8_t* p = fd + vb.abs_off + static_cast<size_t>(v) * vb.stride + lm.off;
+                        mesh.verts[v].uv1[0]  = bef32(p + 0u);
+                        mesh.verts[v].uv1[1]  = bef32(p + 4u);
+                        mesh.verts[v].has_uv1 = true;
+                    }
                 }
+            }
+        }
+        for (auto& mv : mesh.verts) {
+            if (!mv.has_uv1) {
+                mv.uv1[0] = mv.uv[0];
+                mv.uv1[1] = mv.uv[1];
             }
         }
 
@@ -949,6 +992,440 @@ bool load_part_flver_and_tpf(const AcPartAssetPaths& paths, ParsedFlver* flv_out
             decompress_dcx(tpf_dcx.data(), tpf_dcx.size(), &tpf_raw)) {
             parse_tpf_textures(tpf_raw.data(), tpf_raw.size(), kMaxTexDimGpu, tpf_out, nullptr);
         }
+    }
+    return true;
+}
+
+/* =========================================================================
+ * Self-Contained ACV Decal Emblem Rasterizer & Bind-Pose UV1 Atlas Baker
+ * Verified against BLUS30516 func_0043A9E4 / func_003E6F18 / func_01062938
+ * and Flver_ACPartsPaint.{vpo,fpo}. Zero external link dependencies.
+ * ========================================================================= */
+
+void sample_rgba_bilinear_local(const AcTextureRgba& tex, float u, float v, float out[4]) {
+    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f || tex.width == 0u || tex.height == 0u) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
+    const float fx = u * static_cast<float>(tex.width - 1u);
+    const float fy = v * static_cast<float>(tex.height - 1u);
+    const uint32_t x0 = static_cast<uint32_t>(std::floor(fx));
+    const uint32_t y0 = static_cast<uint32_t>(std::floor(fy));
+    const uint32_t x1 = std::min(x0 + 1u, tex.width - 1u);
+    const uint32_t y1 = std::min(y0 + 1u, tex.height - 1u);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+    const uint8_t* p00 = tex.rgba.data() + (static_cast<size_t>(y0) * tex.width + x0) * 4u;
+    const uint8_t* p10 = tex.rgba.data() + (static_cast<size_t>(y0) * tex.width + x1) * 4u;
+    const uint8_t* p01 = tex.rgba.data() + (static_cast<size_t>(y1) * tex.width + x0) * 4u;
+    const uint8_t* p11 = tex.rgba.data() + (static_cast<size_t>(y1) * tex.width + x1) * 4u;
+    for (int c = 0; c < 4; ++c) {
+        const float top = static_cast<float>(p00[c]) * (1.0f - tx) + static_cast<float>(p10[c]) * tx;
+        const float bot = static_cast<float>(p01[c]) * (1.0f - tx) + static_cast<float>(p11[c]) * tx;
+        out[c] = (top * (1.0f - ty) + bot * ty) * (1.0f / 255.0f);
+    }
+}
+
+void blend_straight_over(uint8_t* dst, float sr, float sg, float sb, float sa) {
+    if (sa <= 0.001f) return;
+    if (sa > 1.0f) sa = 1.0f;
+    const float da = static_cast<float>(dst[3]) * (1.0f / 255.0f);
+    const float out_a = sa + da * (1.0f - sa);
+    if (out_a <= 1e-5f) return;
+    const float dr = static_cast<float>(dst[0]) * (1.0f / 255.0f);
+    const float dg = static_cast<float>(dst[1]) * (1.0f / 255.0f);
+    const float db = static_cast<float>(dst[2]) * (1.0f / 255.0f);
+    const float out_r = (sr * sa + dr * da * (1.0f - sa)) / out_a;
+    const float out_g = (sg * sa + dg * da * (1.0f - sa)) / out_a;
+    const float out_b = (sb * sa + db * da * (1.0f - sa)) / out_a;
+    dst[0] = static_cast<uint8_t>(std::clamp(out_r * 255.0f + 0.5f, 0.0f, 255.0f));
+    dst[1] = static_cast<uint8_t>(std::clamp(out_g * 255.0f + 0.5f, 0.0f, 255.0f));
+    dst[2] = static_cast<uint8_t>(std::clamp(out_b * 255.0f + 0.5f, 0.0f, 255.0f));
+    dst[3] = static_cast<uint8_t>(std::clamp(out_a * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+bool load_emblem_piece_tpf(const fs::path& usrdir, bool is_preset, uint16_t piece_id,
+                           std::unordered_map<uint32_t, AcTextureRgba>* cache,
+                           const AcTextureRgba** out_tex) {
+    const uint32_t key = (is_preset ? 0x10000u : 0u) | static_cast<uint32_t>(piece_id);
+    const auto it = cache->find(key);
+    if (it != cache->end()) {
+        *out_tex = (it->second.width > 0u) ? &it->second : nullptr;
+        return (*out_tex != nullptr);
+    }
+
+    char rel[64];
+    if (is_preset) {
+        std::snprintf(rel, sizeof(rel), "emblem/im%04u.tpf", static_cast<unsigned>(piece_id));
+    } else {
+        std::snprintf(rel, sizeof(rel), "emblem_piece/piece_%03u.tpf", static_cast<unsigned>(piece_id));
+    }
+
+    std::vector<fs::path> img_roots;
+    if (const char* hdd0 = std::getenv("PS3_HDD0_ROOT"); hdd0 && hdd0[0]) {
+        img_roots.push_back(fs::path(reinterpret_cast<const char8_t*>(hdd0)) / "game" / "BLUS30516" / "USRDIR" / "image");
+    }
+    if (!usrdir.empty()) {
+        img_roots.push_back(usrdir / "image");
+    }
+
+    AcTextureRgba decoded;
+    for (const auto& root : img_roots) {
+        std::vector<uint8_t> raw;
+        if (!read_file_bytes(root / rel, &raw, 2u * 1024u * 1024u)) continue;
+        std::vector<TpfNamedTexture> tpfs;
+        if (parse_tpf_textures(raw.data(), raw.size(), 512u, &tpfs, nullptr) && !tpfs.empty()) {
+            decoded = std::move(tpfs[0].image);
+            break;
+        }
+    }
+    auto [ins, _] = cache->emplace(key, std::move(decoded));
+    *out_tex = (ins->second.width > 0u) ? &ins->second : nullptr;
+    return (*out_tex != nullptr);
+}
+
+/* Row-vector 4x4 matrix multiply matching PowerPC Altivec matmul in func_0043A9E4. */
+Mat4 mat4_mul_row(const Mat4& a, const Mat4& b) {
+    Mat4 r{};
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; ++k) s += a.m[i][k] * b.m[k][j];
+            r.m[i][j] = s;
+        }
+    }
+    return r;
+}
+
+/* Build ACV Decal View-Projection matrix in row-vector convention:
+ *   clip = [p_local.x, p_local.y, p_local.z, 1] * (M1 * M2 * M3)
+ * where p_local is transformed by inverse of part base bone in bind pose. */
+Mat4 build_acv_decal_vp(const AcPlacedDecal& pd) {
+    const float rx = pd.f[0], ry = pd.f[1], rz = pd.f[2];
+    const float tx = pd.f[3], ty = pd.f[4], tz = pd.f[5];
+    const float ortho_sz = std::max(pd.f[6], 1e-4f);
+
+    const float cx = std::cos(rx), sx = std::sin(rx);
+    const float cy = std::cos(ry), sy = std::sin(ry);
+    const float cz = std::cos(rz), sz = std::sin(rz);
+
+    Mat4 Rx = mat4_identity();
+    Rx.m[1][1] =  cx; Rx.m[1][2] = sx;
+    Rx.m[2][1] = -sx; Rx.m[2][2] = cx;
+
+    Mat4 Rz = mat4_identity();
+    Rz.m[0][0] =  cz; Rz.m[0][1] = sz;
+    Rz.m[1][0] = -sz; Rz.m[1][1] = cz;
+
+    Mat4 Ry = mat4_identity();
+    Ry.m[0][0] = cy; Ry.m[0][2] = -sy;
+    Ry.m[2][0] = sy; Ry.m[2][2] =  cy;
+
+    Mat4 M1 = mat4_mul_row(mat4_mul_row(Rx, Rz), Ry);
+    M1.m[3][0] = tx;
+    M1.m[3][1] = ty;
+    M1.m[3][2] = tz;
+
+    Mat4 M2 = mat4_identity();
+    M2.m[3][2] = 10.0f;
+
+    const float inv_s = 2.0f / ortho_sz;
+    const float z_scale = 1.0f / (100.0f - 0.1f);
+    Mat4 M3{};
+    M3.m[0][0] = inv_s;
+    M3.m[1][1] = inv_s;
+    M3.m[2][2] = z_scale;
+    M3.m[3][2] = -0.1f * z_scale;
+    M3.m[3][3] = 1.0f;
+
+    return mat4_mul_row(mat4_mul_row(M1, M2), M3);
+}
+
+/* Classify an arm FLVER mesh as Right Arm (0, decal part 2) or Left Arm (1, decal part 3). */
+int classify_arm_mesh_side(const ParsedFlver& flv, const FlverMesh& mesh) {
+    if (mesh.mat_index < flv.materials.size()) {
+        const std::string& nm = flv.materials[mesh.mat_index].name;
+        if (nm.size() >= 2u) {
+            if (nm.compare(nm.size() - 2u, 2u, "_r") == 0) return 0;
+            if (nm.compare(nm.size() - 2u, 2u, "_l") == 0) return 1;
+        }
+    }
+    int bi = (mesh.def_bone < flv.bones.size()) ? static_cast<int>(mesh.def_bone) : -1;
+    int guard = 0;
+    while (bi >= 0 && static_cast<size_t>(bi) < flv.bones.size() && guard++ < 64) {
+        const auto& b = flv.bones[static_cast<size_t>(bi)];
+        if (b.parent < 0) {
+            if (b.name.rfind("r_", 0) == 0 || b.name.rfind("R_", 0) == 0) return 0;
+            return 1;
+        }
+        bi = b.parent;
+    }
+    return 1;
+}
+
+/* Bake all placed decals for one AC decal part onto a 512x512 premultiplied RGBA8 atlas
+ * mapped to UV1, using ACV's exact orthographic bind-pose projection and depth occlusion. */
+bool bake_part_decal_atlas(const fs::path& usrdir,
+                           const AcEquippedLoadout& loadout,
+                           const ParsedFlver& flv,
+                           const std::vector<Mat4>& bind_world,
+                           int base_bone_idx,
+                           const std::vector<uint8_t>& mesh_mask,
+                           const std::vector<AcPlacedDecal>& decals,
+                           std::array<AcTextureRgba, 12>* emblem_cache,
+                           std::array<uint8_t, 12>* emblem_cache_state,
+                           AcTextureRgba* out_atlas) {
+    if (decals.empty() || flv.meshes.empty() || bind_world.empty()) return false;
+
+    constexpr uint32_t kAtlasSz = 512u;
+    constexpr uint32_t kDepthSz = 256u;
+    constexpr uint32_t kEmbSz   = 256u;
+
+    /* Inverse rigid transform of base bone in bind pose: p_local = R^T * (p_world - t). */
+    const Mat4& B = (base_bone_idx >= 0 && static_cast<size_t>(base_bone_idx) < bind_world.size())
+                        ? bind_world[static_cast<size_t>(base_bone_idx)]
+                        : mat4_identity();
+    const float bt[3] = { B.m[0][3], B.m[1][3], B.m[2][3] };
+
+    /* Precompute base-bone-local bind-pose positions once for all included meshes. */
+    struct PartMeshGeom {
+        size_t mesh_idx = 0;
+        std::vector<std::array<float, 3>> local_pos;
+    };
+    std::vector<PartMeshGeom> geoms;
+    for (size_t mi = 0; mi < flv.meshes.size(); ++mi) {
+        if (mi < mesh_mask.size() && !mesh_mask[mi]) continue;
+        const auto& mesh = flv.meshes[mi];
+        if (mesh.verts.empty() || mesh.indices.size() < 3u) continue;
+        if (mesh.mat_index < flv.materials.size() && flv.materials[mesh.mat_index].is_emissive) continue;
+        PartMeshGeom pg;
+        pg.mesh_idx = mi;
+        pg.local_pos.resize(mesh.verts.size());
+        for (size_t vi = 0; vi < mesh.verts.size(); ++vi) {
+            const auto& mv = mesh.verts[vi];
+            const Mat4& M = (mv.bone_idx < bind_world.size()) ? bind_world[mv.bone_idx] : mat4_identity();
+            float wp[3];
+            xf_point(M, mv.pos, wp);
+            const float dx = wp[0] - bt[0];
+            const float dy = wp[1] - bt[1];
+            const float dz = wp[2] - bt[2];
+            pg.local_pos[vi][0] = B.m[0][0] * dx + B.m[1][0] * dy + B.m[2][0] * dz;
+            pg.local_pos[vi][1] = B.m[0][1] * dx + B.m[1][1] * dy + B.m[2][1] * dz;
+            pg.local_pos[vi][2] = B.m[0][2] * dx + B.m[1][2] * dy + B.m[2][2] * dz;
+        }
+        geoms.push_back(std::move(pg));
+    }
+    if (geoms.empty()) return false;
+
+    std::vector<float> atlas_f(static_cast<size_t>(kAtlasSz) * kAtlasSz * 4u, 0.0f);
+    std::vector<float> depth_buf(static_cast<size_t>(kDepthSz) * kDepthSz, 1.0f);
+    bool any_painted = false;
+
+    struct ProjVert { float du, dv, z; };
+    std::vector<std::vector<ProjVert>> proj(geoms.size());
+
+    for (const auto& pd : decals) {
+        if (pd.tex_id == 0u || pd.tex_id > 11u) continue;
+        if ((*emblem_cache_state)[pd.tex_id] == 0u) {
+            const std::vector<uint8_t>* blob = (pd.tex_id <= 10u)
+                ? &loadout.decal_emblems[static_cast<size_t>(pd.tex_id - 1u)]
+                : &loadout.pilot_emblem;
+            const bool ok = (!blob->empty() &&
+                             rasterize_decal_emblem_rgba8(usrdir, blob->data(), blob->size(),
+                                                          kEmbSz, &(*emblem_cache)[pd.tex_id]));
+            (*emblem_cache_state)[pd.tex_id] = ok ? 2u : 1u;
+        }
+        if ((*emblem_cache_state)[pd.tex_id] != 2u) continue;
+        const AcTextureRgba& emb = (*emblem_cache)[pd.tex_id];
+
+        const Mat4 VP = build_acv_decal_vp(pd);
+        const float size_x = (static_cast<float>(pd.size_x_u8) + 1.0f) * (1.0f / 256.0f);
+        const float size_y = (static_cast<float>(pd.size_y_u8) + 1.0f) * (1.0f / 256.0f);
+        const float half_inv_sx = 0.5f / size_x;
+        const float half_inv_sy = 0.5f / size_y;
+
+        /* Project all part vertices into decal UV + ortho Z space. */
+        for (size_t gi = 0; gi < geoms.size(); ++gi) {
+            const auto& lp = geoms[gi].local_pos;
+            auto& pv = proj[gi];
+            pv.resize(lp.size());
+            for (size_t vi = 0; vi < lp.size(); ++vi) {
+                const float x = lp[vi][0], y = lp[vi][1], z = lp[vi][2];
+                const float cx = x * VP.m[0][0] + y * VP.m[1][0] + z * VP.m[2][0] + VP.m[3][0];
+                const float cy = x * VP.m[0][1] + y * VP.m[1][1] + z * VP.m[2][1] + VP.m[3][1];
+                const float cz = x * VP.m[0][2] + y * VP.m[1][2] + z * VP.m[2][2] + VP.m[3][2];
+                pv[vi].du =  cx * half_inv_sx + 0.5f;
+                pv[vi].dv = -cy * half_inv_sy + 0.5f;
+                pv[vi].z  =  cz;
+            }
+        }
+
+        /* Pass 1: Software depth buffer mapped tightly over decal_uv [0, 1]^2. */
+        std::fill(depth_buf.begin(), depth_buf.end(), 1.0f);
+        for (size_t gi = 0; gi < geoms.size(); ++gi) {
+            const auto& mesh = flv.meshes[geoms[gi].mesh_idx];
+            const auto& pv = proj[gi];
+            for (size_t t = 0; t + 2u < mesh.indices.size(); t += 3u) {
+                const ProjVert& p0 = pv[mesh.indices[t + 0u]];
+                const ProjVert& p1 = pv[mesh.indices[t + 1u]];
+                const ProjVert& p2 = pv[mesh.indices[t + 2u]];
+                const float min_u = std::min({p0.du, p1.du, p2.du});
+                const float max_u = std::max({p0.du, p1.du, p2.du});
+                const float min_v = std::min({p0.dv, p1.dv, p2.dv});
+                const float max_v = std::max({p0.dv, p1.dv, p2.dv});
+                if (max_u < -0.02f || min_u > 1.02f || max_v < -0.02f || min_v > 1.02f) continue;
+                if (std::max({p0.z, p1.z, p2.z}) < 0.0f || std::min({p0.z, p1.z, p2.z}) > 1.0f) continue;
+
+                const float x0 = p0.du * kDepthSz, y0 = p0.dv * kDepthSz;
+                const float x1 = p1.du * kDepthSz, y1 = p1.dv * kDepthSz;
+                const float x2 = p2.du * kDepthSz, y2 = p2.dv * kDepthSz;
+                const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if (std::fabs(area) < 1e-5f) continue;
+                const float inv_area = 1.0f / area;
+
+                const int ix0 = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+                const int iy0 = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+                const int ix1 = std::min(static_cast<int>(kDepthSz) - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+                const int iy1 = std::min(static_cast<int>(kDepthSz) - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+
+                for (int py = iy0; py <= iy1; ++py) {
+                    const float fy = static_cast<float>(py) + 0.5f;
+                    for (int px = ix0; px <= ix1; ++px) {
+                        const float fx = static_cast<float>(px) + 0.5f;
+                        const float w0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * inv_area;
+                        const float w1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * inv_area;
+                        const float w2 = 1.0f - w0 - w1;
+                        if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+                        const float z = w0 * p0.z + w1 * p1.z + w2 * p2.z;
+                        if (z < 0.0f || z > 1.0f) continue;
+                        float& db = depth_buf[static_cast<size_t>(py) * kDepthSz + static_cast<size_t>(px)];
+                        if (z < db) db = z;
+                    }
+                }
+            }
+        }
+
+        /* Pass 2: Rasterize covered triangles into UV1 atlas with 2x2 max-depth occlusion test. */
+        for (size_t gi = 0; gi < geoms.size(); ++gi) {
+            const auto& mesh = flv.meshes[geoms[gi].mesh_idx];
+            const auto& pv = proj[gi];
+            for (size_t t = 0; t + 2u < mesh.indices.size(); t += 3u) {
+                const uint32_t i0 = mesh.indices[t + 0u];
+                const uint32_t i1 = mesh.indices[t + 1u];
+                const uint32_t i2 = mesh.indices[t + 2u];
+                const ProjVert& p0 = pv[i0];
+                const ProjVert& p1 = pv[i1];
+                const ProjVert& p2 = pv[i2];
+                const float min_du = std::min({p0.du, p1.du, p2.du});
+                const float max_du = std::max({p0.du, p1.du, p2.du});
+                const float min_dv = std::min({p0.dv, p1.dv, p2.dv});
+                const float max_dv = std::max({p0.dv, p1.dv, p2.dv});
+                if (max_du < 0.0f || min_du > 1.0f || max_dv < 0.0f || min_dv > 1.0f) continue;
+                if (std::max({p0.z, p1.z, p2.z}) < 0.0f || std::min({p0.z, p1.z, p2.z}) > 1.0f) continue;
+
+                const float u0 = mesh.verts[i0].uv1[0], v0 = mesh.verts[i0].uv1[1];
+                const float u1 = mesh.verts[i1].uv1[0], v1 = mesh.verts[i1].uv1[1];
+                const float u2 = mesh.verts[i2].uv1[0], v2 = mesh.verts[i2].uv1[1];
+                if (std::max({u0, u1, u2}) < 0.0f || std::min({u0, u1, u2}) > 1.0f ||
+                    std::max({v0, v1, v2}) < 0.0f || std::min({v0, v1, v2}) > 1.0f) continue;
+
+                const float x0 = u0 * kAtlasSz, y0 = v0 * kAtlasSz;
+                const float x1 = u1 * kAtlasSz, y1 = v1 * kAtlasSz;
+                const float x2 = u2 * kAtlasSz, y2 = v2 * kAtlasSz;
+                const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if (std::fabs(area) < 1e-5f) continue;
+                const float inv_area = 1.0f / area;
+
+                const int ix0 = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+                const int iy0 = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+                const int ix1 = std::min(static_cast<int>(kAtlasSz) - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+                const int iy1 = std::min(static_cast<int>(kAtlasSz) - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+
+                for (int py = iy0; py <= iy1; ++py) {
+                    const float fy = static_cast<float>(py) + 0.5f;
+                    for (int px = ix0; px <= ix1; ++px) {
+                        const float fx = static_cast<float>(px) + 0.5f;
+                        const float w0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * inv_area;
+                        const float w1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * inv_area;
+                        const float w2 = 1.0f - w0 - w1;
+                        if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+
+                        const float du = w0 * p0.du + w1 * p1.du + w2 * p2.du;
+                        const float dv = w0 * p0.dv + w1 * p1.dv + w2 * p2.dv;
+                        const float z  = w0 * p0.z  + w1 * p1.z  + w2 * p2.z;
+                        if (du < 0.0f || du > 1.0f || dv < 0.0f || dv > 1.0f || z < 0.0f || z > 1.0f) continue;
+
+                        /* 2x2 max-depth occlusion test matching Flver_ACPartsPaint.fpo. */
+                        const float dfx = du * static_cast<float>(kDepthSz) - 0.5f;
+                        const float dfy = dv * static_cast<float>(kDepthSz) - 0.5f;
+                        const int dx0 = std::clamp(static_cast<int>(std::floor(dfx)), 0, static_cast<int>(kDepthSz) - 1);
+                        const int dy0 = std::clamp(static_cast<int>(std::floor(dfy)), 0, static_cast<int>(kDepthSz) - 1);
+                        const int dx1 = std::min(dx0 + 1, static_cast<int>(kDepthSz) - 1);
+                        const int dy1 = std::min(dy0 + 1, static_cast<int>(kDepthSz) - 1);
+                        const float dmax = std::max({
+                            depth_buf[static_cast<size_t>(dy0) * kDepthSz + static_cast<size_t>(dx0)],
+                            depth_buf[static_cast<size_t>(dy0) * kDepthSz + static_cast<size_t>(dx1)],
+                            depth_buf[static_cast<size_t>(dy1) * kDepthSz + static_cast<size_t>(dx0)],
+                            depth_buf[static_cast<size_t>(dy1) * kDepthSz + static_cast<size_t>(dx1)]
+                        });
+                        if (z > dmax + 0.00025f) continue;
+
+                        float smp[4];
+                        sample_rgba_bilinear_local(emb, du, dv, smp);
+                        if (smp[3] <= 0.002f) continue;
+
+                        /* Premultiplied Porter-Duff Over: src_premul + dst_premul * (1 - src_a). */
+                        float* dst = &atlas_f[(static_cast<size_t>(py) * kAtlasSz + static_cast<size_t>(px)) * 4u];
+                        const float inv_sa = 1.0f - smp[3];
+                        dst[0] = smp[0] + dst[0] * inv_sa;
+                        dst[1] = smp[1] + dst[1] * inv_sa;
+                        dst[2] = smp[2] + dst[2] * inv_sa;
+                        dst[3] = smp[3] + dst[3] * inv_sa;
+                        any_painted = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!any_painted) return false;
+
+    /* 1-pixel seam dilation into untouched UV1 island border pixels so bilinear GPU sampling
+     * never bleeds transparent black across adjacent chart edges. */
+    std::vector<float> dilated = atlas_f;
+    for (uint32_t y = 0; y < kAtlasSz; ++y) {
+        for (uint32_t x = 0; x < kAtlasSz; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kAtlasSz + x) * 4u;
+            if (atlas_f[idx + 3u] > 0.002f) continue;
+            float sum[4] = {0, 0, 0, 0};
+            int cnt = 0;
+            const int ox[4] = {-1, 1, 0, 0};
+            const int oy[4] = {0, 0, -1, 1};
+            for (int k = 0; k < 4; ++k) {
+                const int nx = static_cast<int>(x) + ox[k];
+                const int ny = static_cast<int>(y) + oy[k];
+                if (nx < 0 || ny < 0 || nx >= static_cast<int>(kAtlasSz) || ny >= static_cast<int>(kAtlasSz)) continue;
+                const float* np = &atlas_f[(static_cast<size_t>(ny) * kAtlasSz + static_cast<size_t>(nx)) * 4u];
+                if (np[3] > 0.002f) {
+                    sum[0] += np[0]; sum[1] += np[1]; sum[2] += np[2]; sum[3] += np[3];
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                const float inv_c = 1.0f / static_cast<float>(cnt);
+                dilated[idx + 0u] = sum[0] * inv_c;
+                dilated[idx + 1u] = sum[1] * inv_c;
+                dilated[idx + 2u] = sum[2] * inv_c;
+                dilated[idx + 3u] = sum[3] * inv_c;
+            }
+        }
+    }
+
+    out_atlas->width  = kAtlasSz;
+    out_atlas->height = kAtlasSz;
+    out_atlas->rgba.resize(static_cast<size_t>(kAtlasSz) * kAtlasSz * 4u);
+    for (size_t i = 0; i < out_atlas->rgba.size(); ++i) {
+        out_atlas->rgba[i] = static_cast<uint8_t>(std::clamp(dilated[i] * 255.0f + 0.5f, 0.0f, 255.0f));
     }
     return true;
 }
@@ -1531,6 +2008,93 @@ bool parse_tpf_textures(const uint8_t* tpf, size_t tpf_len, uint32_t max_dim,
     return !out->empty();
 }
 
+bool rasterize_decal_emblem_rgba8(const fs::path& usrdir,
+                                  const uint8_t* emblem_blob, size_t emblem_bytes,
+                                  uint32_t size_px, AcTextureRgba* out_premul) {
+    if (!emblem_blob || emblem_bytes < 0x70Cu || !out_premul) return false;
+    size_px = std::clamp(size_px, 32u, 512u);
+    out_premul->width  = size_px;
+    out_premul->height = size_px;
+    out_premul->rgba.assign(static_cast<size_t>(size_px) * size_px * 4u, 0u);
+
+    std::unordered_map<uint32_t, AcTextureRgba> piece_cache;
+    int drawn = 0;
+    const float inv_sz = 1.0f / static_cast<float>(size_px);
+
+    for (int i = 0; i < 128; ++i) {
+        const uint8_t* L = emblem_blob + 0x0Cu + static_cast<size_t>(i) * 14u;
+        const uint16_t raw_id   = be16(L + 6u);
+        const uint16_t piece_id = static_cast<uint16_t>(raw_id & 0x0FFFu);
+        if (piece_id == 0u) continue;
+
+        const uint16_t flags_t  = be16(L + 4u);
+        const bool is_preset    = (flags_t & 0x0100u) != 0u;
+        const unsigned transp   = static_cast<unsigned>(flags_t >> 9) & 0x7Fu;
+        const float layer_alpha = std::clamp((100.0f - static_cast<float>(transp)) * 0.01f, 0.0f, 1.0f);
+        if (layer_alpha <= 0.005f) continue;
+
+        const AcTextureRgba* tex = nullptr;
+        if (!load_emblem_piece_tpf(usrdir, is_preset, piece_id, &piece_cache, &tex)) continue;
+
+        const float tr = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[1])) * (1.0f / 255.0f);
+        const float tg = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[2])) * (1.0f / 255.0f);
+        const float tb = is_preset ? 1.0f : static_cast<float>(static_cast<uint8_t>(~L[3])) * (1.0f / 255.0f);
+
+        const int8_t sx_raw = static_cast<int8_t>(L[8]);
+        const int8_t sy_raw = static_cast<int8_t>(L[9]);
+        const uint16_t trans_rot = be16(L + 12u);
+
+        const float sx_val = (sx_raw == 0) ? 32.0f : static_cast<float>(sx_raw);
+        const float sy_val = (sy_raw == 0) ? 32.0f : static_cast<float>(sy_raw);
+        const float sx = is_preset ? 1.0f : (sx_val / 32.0f);
+        const float sy = is_preset ? 1.0f : (sy_val / 32.0f);
+        const float ox = is_preset ? 0.0f : (static_cast<float>(L[10]) / 256.0f) * ((trans_rot & 0x0200u) ? -1.0f : 1.0f);
+        const float oy = is_preset ? 0.0f : (static_cast<float>(L[11]) / 256.0f) * ((trans_rot & 0x0100u) ? -1.0f : 1.0f);
+
+        const unsigned rot_frac = (trans_rot >> 12) & 0x0Fu;
+        const float rot_deg = is_preset ? 0.0f :
+            (static_cast<float>(L[0]) + static_cast<float>(rot_frac) * 0.0625f) *
+            ((trans_rot & 0x0800u) ? -1.0f : 1.0f);
+        const float rad = rot_deg * (3.14159265f / 180.0f);
+        const float cs = std::cos(rad);
+        const float sn = std::sin(rad);
+
+        for (uint32_t y = 0; y < size_px; ++y) {
+            const float dy = ((static_cast<float>(y) + 0.5f) * inv_sz - 0.5f) - oy;
+            for (uint32_t x = 0; x < size_px; ++x) {
+                const float dx = ((static_cast<float>(x) + 0.5f) * inv_sz - 0.5f) - ox;
+                const float rx = (dx * cs + dy * sn) / sx + 0.5f;
+                const float ry = (-dx * sn + dy * cs) / sy + 0.5f;
+                if (rx < 0.0f || rx > 1.0f || ry < 0.0f || ry > 1.0f) continue;
+                float smp[4];
+                sample_rgba_bilinear_local(*tex, rx, ry, smp);
+                const float sa = smp[3] * layer_alpha;
+                if (sa <= 0.005f) continue;
+                uint8_t* dst = out_premul->rgba.data() + (static_cast<size_t>(y) * size_px + x) * 4u;
+                blend_straight_over(dst, smp[0] * tr, smp[1] * tg, smp[2] * tb, sa);
+            }
+        }
+        ++drawn;
+    }
+
+    if (drawn == 0) {
+        out_premul->width = out_premul->height = 0u;
+        out_premul->rgba.clear();
+        return false;
+    }
+
+    /* Convert straight RGBA8 to premultiplied RGBA8 for fringe-free bilinear decal sampling. */
+    const size_t npix = static_cast<size_t>(size_px) * size_px;
+    for (size_t i = 0; i < npix; ++i) {
+        uint8_t* p = out_premul->rgba.data() + i * 4u;
+        const uint32_t a = p[3];
+        p[0] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * a + 127u) / 255u);
+        p[1] = static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * a + 127u) / 255u);
+        p[2] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * a + 127u) / 255u);
+    }
+    return true;
+}
+
 /* =========================================================================
  * Full AC Assembly Pipeline
  * ========================================================================= */
@@ -1558,12 +2122,18 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
     bool  has_bust    = false;
     bool  has_head    = false;
 
+    std::array<AcTextureRgba, 12> decal_emblem_cache{};
+    std::array<uint8_t, 12>       decal_emblem_state{}; /* 0=unloaded, 1=empty, 2=ready */
+
     auto append_part = [&](const ParsedFlver& flv,
                            const std::vector<TpfNamedTexture>& tpfs,
                            const std::vector<Mat4>& bone_world,
                            const AcPartPaint& paint,
                            bool is_head,
-                           bool is_core) {
+                           bool is_core,
+                           int32_t decal_tex_default = -1,
+                           const std::vector<int32_t>* per_mat_decal_tex = nullptr,
+                           uint32_t extra_rgba = 0x808080FFu) {
         /* Register this part's textures and build stem -> texture index map. */
         std::unordered_map<std::string, int32_t> tex_map;
         tex_map.reserve(tpfs.size());
@@ -1585,6 +2155,7 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
         for (size_t mi = 0; mi < n_mats; ++mi) {
             AcMaterial mat;
             mat.paint_rgba = paint.rgba;
+            mat.extra_rgba = extra_rgba;
             if (mi < flv.materials.size()) {
                 const auto& fm = flv.materials[mi];
                 mat.is_emissive = fm.is_emissive;
@@ -1603,6 +2174,13 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 mat.mask_tex    = find_tex(base_stem + "_c");
                 mat.normal_tex  = find_tex(!fm.normal_stem.empty() ? fm.normal_stem : (base_stem + "_n"));
                 mat.spec_tex    = find_tex(find_tex(base_stem + "_s") >= 0 ? (base_stem + "_s") : fm.spec_stem);
+                if (!fm.is_emissive) {
+                    mat.decal_tex = (per_mat_decal_tex && mi < per_mat_decal_tex->size())
+                                        ? (*per_mat_decal_tex)[mi]
+                                        : decal_tex_default;
+                }
+            } else {
+                mat.decal_tex = decal_tex_default;
             }
             scene.materials.push_back(mat);
         }
@@ -1641,6 +2219,8 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 outv.tangent[3] = -outv.tangent[3];
                 outv.uv[0]      = mv.uv[0];
                 outv.uv[1]      = mv.uv[1];
+                outv.uv1[0]     = mv.uv1[0];
+                outv.uv1[1]     = mv.uv1[1];
 
                 expand_bb(full_min, full_max, outv.pos);
                 has_full = true;
@@ -1737,7 +2317,20 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 leg_kosi[1] = leg_world[0].m[1][3];
                 leg_kosi[2] = leg_world[0].m[2][3];
             }
-            append_part(leg_flv, leg_tpfs, leg_world, loadout.leg_paint, false, false);
+            int32_t leg_decal_tex = -1;
+            if (!loadout.part_decals[4].empty()) {
+                std::vector<Mat4> leg_bind;
+                compute_bone_world_matrices(leg_flv.bones, zero3, no_ov, no_ov, nullptr, &leg_bind);
+                std::vector<uint8_t> all_meshes(leg_flv.meshes.size(), 1u);
+                AcTextureRgba atlas;
+                if (bake_part_decal_atlas(usrdir, loadout, leg_flv, leg_bind, 0, all_meshes,
+                                          loadout.part_decals[4], &decal_emblem_cache,
+                                          &decal_emblem_state, &atlas)) {
+                    leg_decal_tex = static_cast<int32_t>(scene.textures.size());
+                    scene.textures.push_back(std::move(atlas));
+                }
+            }
+            append_part(leg_flv, leg_tpfs, leg_world, loadout.leg_paint, false, false, leg_decal_tex);
             has_leg = true;
         }
     }
@@ -1764,7 +2357,20 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
                 }
             }
             compute_bone_world_matrices(core_flv.bones, core_offset, no_ov, core_rot, nullptr, &core_world);
-            append_part(core_flv, core_tpfs, core_world, loadout.core_paint, false, true);
+            int32_t core_decal_tex = -1;
+            if (!loadout.part_decals[1].empty()) {
+                std::vector<Mat4> core_bind;
+                compute_bone_world_matrices(core_flv.bones, zero3, no_ov, no_ov, nullptr, &core_bind);
+                std::vector<uint8_t> all_meshes(core_flv.meshes.size(), 1u);
+                AcTextureRgba atlas;
+                if (bake_part_decal_atlas(usrdir, loadout, core_flv, core_bind, 0, all_meshes,
+                                          loadout.part_decals[1], &decal_emblem_cache,
+                                          &decal_emblem_state, &atlas)) {
+                    core_decal_tex = static_cast<int32_t>(scene.textures.size());
+                    scene.textures.push_back(std::move(atlas));
+                }
+            }
+            append_part(core_flv, core_tpfs, core_world, loadout.core_paint, false, true, core_decal_tex);
             has_core = true;
         }
     }
@@ -1791,7 +2397,21 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
             std::vector<Mat4> head_world;
             compute_bone_world_matrices(head_flv.bones, use_sock ? nullptr : head_off,
                                         head_ov, head_rot, use_sock ? &head_sock : nullptr, &head_world);
-            append_part(head_flv, head_tpfs, head_world, loadout.head_paint, true, false);
+            int32_t head_decal_tex = -1;
+            if (!loadout.part_decals[0].empty()) {
+                std::vector<Mat4> head_bind;
+                compute_bone_world_matrices(head_flv.bones, zero3, no_ov, no_ov, nullptr, &head_bind);
+                std::vector<uint8_t> all_meshes(head_flv.meshes.size(), 1u);
+                AcTextureRgba atlas;
+                if (bake_part_decal_atlas(usrdir, loadout, head_flv, head_bind, 0, all_meshes,
+                                          loadout.part_decals[0], &decal_emblem_cache,
+                                          &decal_emblem_state, &atlas)) {
+                    head_decal_tex = static_cast<int32_t>(scene.textures.size());
+                    scene.textures.push_back(std::move(atlas));
+                }
+            }
+            append_part(head_flv, head_tpfs, head_world, loadout.head_paint, true, false,
+                        head_decal_tex, nullptr, loadout.head_extra_rgba);
         }
     }
 
@@ -1851,7 +2471,49 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
             };
             compute_bone_world_matrices(arm_flv.bones, arm_ov.empty() ? arm_fallback_off : zero3,
                                         arm_ov, arm_rot, nullptr, &arm_world);
-            append_part(arm_flv, arm_tpfs, arm_world, loadout.arm_paint, false, false);
+            std::vector<int32_t> arm_mat_decals(arm_flv.materials.size(), -1);
+            if (!loadout.part_decals[2].empty() || !loadout.part_decals[3].empty()) {
+                std::vector<Mat4> arm_bind;
+                compute_bone_world_matrices(arm_flv.bones, zero3, no_ov, no_ov, nullptr, &arm_bind);
+                std::vector<uint8_t> r_mask(arm_flv.meshes.size(), 0u);
+                std::vector<uint8_t> l_mask(arm_flv.meshes.size(), 0u);
+                for (size_t mi = 0; mi < arm_flv.meshes.size(); ++mi) {
+                    if (classify_arm_mesh_side(arm_flv, arm_flv.meshes[mi]) == 0) {
+                        r_mask[mi] = 1u;
+                    } else {
+                        l_mask[mi] = 1u;
+                    }
+                }
+                int32_t arm_r_tex = -1, arm_l_tex = -1;
+                if (!loadout.part_decals[2].empty()) {
+                    AcTextureRgba atlas;
+                    const int r_base = (r_kata >= 0) ? r_kata : 0;
+                    if (bake_part_decal_atlas(usrdir, loadout, arm_flv, arm_bind, r_base, r_mask,
+                                              loadout.part_decals[2], &decal_emblem_cache,
+                                              &decal_emblem_state, &atlas)) {
+                        arm_r_tex = static_cast<int32_t>(scene.textures.size());
+                        scene.textures.push_back(std::move(atlas));
+                    }
+                }
+                if (!loadout.part_decals[3].empty()) {
+                    AcTextureRgba atlas;
+                    const int l_base = (l_kata >= 0) ? l_kata : 0;
+                    if (bake_part_decal_atlas(usrdir, loadout, arm_flv, arm_bind, l_base, l_mask,
+                                              loadout.part_decals[3], &decal_emblem_cache,
+                                              &decal_emblem_state, &atlas)) {
+                        arm_l_tex = static_cast<int32_t>(scene.textures.size());
+                        scene.textures.push_back(std::move(atlas));
+                    }
+                }
+                for (size_t mi = 0; mi < arm_flv.meshes.size(); ++mi) {
+                    const uint32_t mati = arm_flv.meshes[mi].mat_index;
+                    if (mati < arm_mat_decals.size()) {
+                        arm_mat_decals[mati] = r_mask[mi] ? arm_r_tex : arm_l_tex;
+                    }
+                }
+            }
+            append_part(arm_flv, arm_tpfs, arm_world, loadout.arm_paint, false, false,
+                        -1, &arm_mat_decals);
             has_arm = true;
         }
     }

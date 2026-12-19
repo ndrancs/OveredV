@@ -248,6 +248,148 @@ void test_gprog_and_acvparts() {
     std::printf("  [PASS] test_gprog_and_acvparts\n");
 }
 
+void put_be_f32(std::vector<uint8_t>& b, size_t off, float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    put_be32(b, off, bits);
+}
+
+void test_gprog_decals_and_fingerprint() {
+    std::vector<uint8_t> g(0x38510u, 0u);
+    const size_t base = 0x1D170u;
+    put_be16(g, base + 0 * 2, 111); /* head */
+    put_be16(g, base + 1 * 2, 211); /* core */
+    put_be16(g, base + 2 * 2, 311); /* arm */
+    put_be16(g, base + 3 * 2, 111); /* leg */
+    /* Head extra color (zone 0) at +0x3F4 */
+    put_be32(g, base + 0x3F4u, 0x112233FFu);
+    /* Embedded decal emblem slot 0 (tex_id=1) at +0x3F8 */
+    g[base + 0x3F8u + 0x0Cu + 6u] = 0x00u;
+    g[base + 0x3F8u + 0x0Cu + 7u] = 0x05u; /* piece_id = 5 */
+    /* Pilot emblem (tex_id=11) at +0x5E98 */
+    g[base + 0x5E98u + 0x0Cu + 6u] = 0x00u;
+    g[base + 0x5E98u + 0x0Cu + 7u] = 0x09u; /* piece_id = 9 */
+
+    /* Placed decal on Core (part 1, slot 0): valid tex_id=1, ortho_size=0.5 */
+    const size_t d_core0 = base + 0x4A98u + (1u * 32u + 0u) * 32u;
+    g[d_core0 + 0u] = 1u;   /* tex_id = decal_emblems[0] */
+    g[d_core0 + 1u] = 0x01u;
+    g[d_core0 + 2u] = 127u; /* size_x_u8 */
+    g[d_core0 + 3u] = 63u;  /* size_y_u8 */
+    put_be_f32(g, d_core0 + 4u + 0u * 4u, 0.25f);
+    put_be_f32(g, d_core0 + 4u + 3u * 4u, 1.50f);
+    put_be_f32(g, d_core0 + 4u + 6u * 4u, 0.50f); /* ortho_size > 0 */
+
+    /* Degenerate placed decal on Core (part 1, slot 1): ortho_size = 0.0 -> must be skipped */
+    const size_t d_core1 = base + 0x4A98u + (1u * 32u + 1u) * 32u;
+    g[d_core1 + 0u] = 1u;
+    put_be_f32(g, d_core1 + 4u + 6u * 4u, 0.0f);
+
+    /* Placed decal on Leg (part 4, slot 2): pilot emblem tex_id=11 */
+    const size_t d_leg2 = base + 0x4A98u + (4u * 32u + 2u) * 32u;
+    g[d_leg2 + 0u] = 11u;
+    g[d_leg2 + 2u] = 200u;
+    g[d_leg2 + 3u] = 200u;
+    put_be_f32(g, d_leg2 + 4u + 6u * 4u, 1.25f);
+
+    acv::AcEquippedLoadout lo;
+    std::string err;
+    assert(acv::parse_gprog_ac_loadout(g.data(), g.size(), &lo, &err));
+    assert(lo.head_extra_rgba == 0x112233FFu);
+    assert(lo.part_decals[1].size() == 1u);
+    assert(lo.part_decals[1][0].tex_id == 1u);
+    assert(lo.part_decals[1][0].size_x_u8 == 127u && lo.part_decals[1][0].size_y_u8 == 63u);
+    assert(lo.part_decals[1][0].f[6] == 0.50f);
+    assert(lo.part_decals[4].size() == 1u && lo.part_decals[4][0].tex_id == 11u);
+    assert(lo.decal_emblems[0].size() == acv::AcEquippedLoadout::kDecalEmblemBytes);
+    assert(lo.decal_emblems[0][0x0Cu + 7u] == 0x05u);
+    assert(lo.decal_emblems[1].empty()); /* unreferenced slot stays empty */
+    assert(lo.pilot_emblem.size() == acv::AcEquippedLoadout::kDecalEmblemBytes);
+    assert(lo.pilot_emblem[0x0Cu + 7u] == 0x09u);
+
+    /* Fingerprint sensitivity: changing decal placement, emblem bytes, or head_extra changes hash */
+    const std::string fp0 = acv::ac_loadout_fingerprint(lo);
+    acv::AcEquippedLoadout lo2 = lo;
+    lo2.head_extra_rgba = 0x445566FFu;
+    assert(acv::ac_loadout_fingerprint(lo2) != fp0);
+
+    lo2 = lo;
+    lo2.part_decals[1][0].f[3] = 2.0f;
+    assert(acv::ac_loadout_fingerprint(lo2) != fp0);
+
+    lo2 = lo;
+    lo2.decal_emblems[0][0x0Cu + 7u] = 0x06u;
+    assert(acv::ac_loadout_fingerprint(lo2) != fp0);
+
+    /* Showcase default paint order check: [0]=Main, [1]=Sub, [2]=Sup, [3]=Joint, [4]=Opt, [5]=Glow */
+    const acv::AcEquippedLoadout def = acv::default_showcase_ac_loadout();
+    assert(def.head_paint.rgba[5] == 0xFF8C2AFFu); /* warm visor glow in slot [5] */
+    assert(def.core_paint.rgba[0] != def.core_paint.rgba[5]);
+    std::printf("  [PASS] test_gprog_decals_and_fingerprint\n");
+}
+
+void test_decal_emblem_rasterizer() {
+    const fs::path tmp = fs::temp_directory_path() / "overedv_test_decal_usrdir";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    const fs::path piece_dir = tmp / "image" / "emblem_piece";
+    fs::create_directories(piece_dir, ec);
+    assert(!ec);
+
+    /* Build a minimal 4x4 DXT5 white opaque piece_001.tpf (a0=0xFF, c0=0xFFFF, idx=0). */
+    const uint8_t dxt5[16] = {
+        0xFF, 0xFF, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0
+    };
+    std::vector<uint8_t> tpf(16 + 32 + 16 + 16, 0u);
+    std::memcpy(tpf.data(), "TPF\0", 4);
+    put_be32(tpf, 4, 16);
+    put_be32(tpf, 8, 1);
+    tpf[12] = 2; /* PS3 */
+    put_be32(tpf, 16 + 0, 64);
+    put_be32(tpf, 16 + 4, 16);
+    tpf[16 + 8] = 5; /* DXT5 */
+    put_be16(tpf, 16 + 12, 4);
+    put_be16(tpf, 16 + 14, 4);
+    put_be32(tpf, 16 + 24, 48);
+    std::memcpy(tpf.data() + 48, "piece_001", 10);
+    std::memcpy(tpf.data() + 64, dxt5, 16);
+    {
+        std::ofstream ofs(piece_dir / "piece_001.tpf", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(tpf.data()), static_cast<std::streamsize>(tpf.size()));
+    }
+
+    /* 1. Blank emblem must return false */
+    std::vector<uint8_t> blob(acv::AcEquippedLoadout::kDecalEmblemBytes, 0u);
+    acv::AcTextureRgba out;
+    assert(!acv::rasterize_decal_emblem_rgba8(tmp, blob.data(), blob.size(), 64, &out));
+
+    /* 2. Single half-scale red-tinted layer at center:
+     *    ACV stores inverted RGB (~R,~G,~B) in L[1..3], piece_id=1 in L[6..7],
+     *    scale sx=sy=16 (0.5x canvas) in L[8..9], transp=50% in flags_t>>9. */
+    uint8_t* L0 = blob.data() + 0x0Cu;
+    L0[1] = static_cast<uint8_t>(~0xFFu); /* R = 255 */
+    L0[2] = static_cast<uint8_t>(~0x00u); /* G = 0 */
+    L0[3] = static_cast<uint8_t>(~0x00u); /* B = 0 */
+    put_be16(blob, 0x0Cu + 4u, static_cast<uint16_t>(50u << 9)); /* 50% transparency -> alpha=0.5 */
+    put_be16(blob, 0x0Cu + 6u, 1u);       /* piece_id = 1 */
+    L0[8] = 16u; /* sx = 0.5 */
+    L0[9] = 16u; /* sy = 0.5 */
+
+    assert(acv::rasterize_decal_emblem_rgba8(tmp, blob.data(), blob.size(), 64, &out));
+    assert(out.width == 64 && out.height == 64 && out.rgba.size() == 64u * 64u * 4u);
+    /* Corner (0,0) must stay fully transparent (0,0,0,0) */
+    assert(out.rgba[0] == 0 && out.rgba[1] == 0 && out.rgba[2] == 0 && out.rgba[3] == 0);
+    /* Center pixel (32,32) must be premultiplied 50% red (~128, 0, 0, ~128) */
+    const uint8_t* c = out.rgba.data() + (32u * 64u + 32u) * 4u;
+    assert(c[0] >= 120 && c[0] <= 135);
+    assert(c[1] <= 2 && c[2] <= 2);
+    assert(c[3] >= 120 && c[3] <= 135);
+
+    fs::remove_all(tmp, ec);
+    std::printf("  [PASS] test_decal_emblem_rasterizer\n");
+}
+
 } /* namespace */
 
 int main(int argc, char** argv) {
@@ -257,6 +399,8 @@ int main(int argc, char** argv) {
     test_edge_index_decompressor();
     test_dxt_and_tpf();
     test_gprog_and_acvparts();
+    test_gprog_decals_and_fingerprint();
+    test_decal_emblem_rasterizer();
 
     /* Optional local smoke check when caller supplies <usrdir> [gprog_path] */
     if (argc >= 2) {

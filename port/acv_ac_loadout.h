@@ -10,7 +10,9 @@
 namespace acv {
 
 /* 6-channel per-part paint palette from GPROG.DAT (+0xA0 + slot * 24):
- * [0] Main, [1] Sub, [2] Support, [3] Optional, [4] Joint, [5] Glow/Eye.
+ * Exact ACV GPROG / Flver_AC_ColDifSpcBmpColor order (verified against EBOOT):
+ * [0] Main (zone 6), [1] Sub (zone 5), [2] Support (zone 4),
+ * [3] Joint/Frame (zone 3), [4] Optional (zone 2), [5] Glow/Eye (zone 1).
  * Packed as 0xRRGGBBAA. */
 struct AcPartPaint {
     std::array<uint32_t, 6> rgba = {
@@ -19,8 +21,23 @@ struct AcPartPaint {
     };
 };
 
+/* Single placed decal record from GPROG.DAT (design_base + 0x4A98, 5 parts x 32 slots x 32B).
+ * Decal parts: 0=Head, 1=Core, 2=Arm R, 3=Arm L, 4=Leg.
+ * tex_id: 0=empty, 1..10=decal_emblems[tex_id-1], 11=pilot_emblem. */
+struct AcPlacedDecal {
+    uint8_t  tex_id    = 0;
+    uint8_t  flags     = 0;
+    uint8_t  size_x_u8 = 0; /* world_u_scale = (size_x_u8 + 1) / 256.0f */
+    uint8_t  size_y_u8 = 0; /* world_v_scale = (size_y_u8 + 1) / 256.0f */
+    float    f[7]      = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f }; /* rx,ry,rz, tx,ty,tz, ortho_size */
+};
+
 /* Equipped AC loadout extracted from GPROG.DAT (or default iconic ACV showcase). */
 struct AcEquippedLoadout {
+    static constexpr size_t kDecalEmblemBytes = 0x70Cu;
+    static constexpr size_t kNumDecalEmblems  = 10u;
+    static constexpr size_t kNumDecalParts    = 5u; /* Head, Core, ArmR, ArmL, Leg */
+
     std::string ac_name;
     bool        from_save   = false;
     uint16_t    head_id     = 0;
@@ -28,8 +45,8 @@ struct AcEquippedLoadout {
     uint16_t    arm_id      = 0;
     uint16_t    leg_id      = 0;
     uint16_t    booster_id  = 0;
-    uint16_t    hand_r_id   = 0; /* GPROG slot 11 */
-    uint16_t    hand_l_id   = 0; /* GPROG slot 10 */
+    uint16_t    hand_r_id   = 0; /* GPROG slot 10 */
+    uint16_t    hand_l_id   = 0; /* GPROG slot 11 */
     uint16_t    shoulder_id = 0; /* GPROG slot 14 */
 
     AcPartPaint head_paint;
@@ -39,6 +56,13 @@ struct AcEquippedLoadout {
     AcPartPaint booster_paint;
     AcPartPaint hand_r_paint;
     AcPartPaint hand_l_paint;
+    uint32_t    head_extra_rgba = 0x808080FFu; /* design_base + 0x3F4 (zone 0 on Head) */
+
+    /* Embedded 0x70C-byte emblem blobs referenced by placed decals (empty if unused). */
+    std::array<std::vector<uint8_t>, kNumDecalEmblems> decal_emblems;
+    std::vector<uint8_t>                               pilot_emblem; /* tex_id == 11 */
+    /* Active placed decals per decal part in painter's order (slot 0..31). */
+    std::array<std::vector<AcPlacedDecal>, kNumDecalParts> part_decals;
 };
 
 /* Parsed USRDIR/param/acvparts.bin lookup table: (category, part_id) -> model_id. */

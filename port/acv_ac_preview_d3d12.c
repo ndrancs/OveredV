@@ -30,6 +30,7 @@
 #define ACV_PREV_MAX_BUFFERS 4
 #define ACV_PREV_MAX_MATS    64
 #define ACV_PREV_MAX_TEX     128
+#define ACV_PREV_SRVS_PER_MAT 5u
 #define ACV_PREV_CB_STRIDE   256u
 /* 1.5x supersampled offscreen render targets (sampled via 4-tap SSAA in AcvUiDraw). */
 #define ACV_PREV_HEAD_W      1320u
@@ -71,6 +72,7 @@ typedef struct {
 
 typedef struct {
     float paint[6][4];
+    float extra[4];
     int   is_emissive;
     int   has_normal;
 } GpuMaterial;
@@ -89,7 +91,7 @@ struct AcvAcPreviewD3D12 {
     UINT                       rtv_inc;
     ID3D12DescriptorHeap*      dsv_heap;
     UINT                       dsv_inc;
-    ID3D12DescriptorHeap*      srv_heap; /* 4 SRVs per material * ACV_PREV_MAX_MATS */
+    ID3D12DescriptorHeap*      srv_heap; /* 5 SRVs per material * ACV_PREV_MAX_MATS */
     UINT                       srv_inc;
 
     ID3D12Resource*            rtt_head;
@@ -97,9 +99,9 @@ struct AcvAcPreviewD3D12 {
     ID3D12Resource*            rtt_full;
     ID3D12Resource*            dsv_full;
 
-    /* 1x1 fallback textures (diffuse white, paint mask Main, flat normal, neutral spec). */
-    ID3D12Resource*            fb_tex[4];
-    ID3D12Resource*            fb_up[4];
+    /* 1x1 fallback textures (diffuse, paint mask Main, flat normal, neutral spec, empty decal). */
+    ID3D12Resource*            fb_tex[5];
+    ID3D12Resource*            fb_up[5];
     int                        fb_uploaded;
 
     ID3D12CommandAllocator*    alloc[ACV_PREV_MAX_BUFFERS];
@@ -152,36 +154,36 @@ static const char s_bg_ps[] =
     "float4 main(PSIn i) : SV_Target {\n"
     "    float2 uv = i.uv;\n"
     "    float is_full = params.x;\n"
-    "    float3 top_c = lerp(float3(0.012, 0.017, 0.026), float3(0.010, 0.014, 0.022), is_full);\n"
-    "    float3 bot_c = lerp(float3(0.026, 0.030, 0.040), float3(0.020, 0.024, 0.032), is_full);\n"
-    "    float3 col = lerp(top_c, bot_c, pow(saturate(uv.y), 1.45));\n"
-    "    /* Dramatic diagonal overhead hangar bay beam from upper-right */\n"
-    "    float beam_x = (uv.x - (0.64 - uv.y * 0.24)) * 2.6;\n"
-    "    float beam = exp(-beam_x * beam_x * 3.8) * smoothstep(1.05, 0.08, uv.y);\n"
-    "    col += float3(0.095, 0.082, 0.068) * beam * (is_full > 0.5 ? 0.85 : 1.05);\n"
-    "    /* Cold steel-cyan hangar rim haze on shadowed left behind AC silhouette */\n"
-    "    float2 rim_l = (uv - float2(0.28, is_full > 0.5 ? 0.44 : 0.48)) * float2(1.15, 1.35);\n"
-    "    col += float3(0.035, 0.082, 0.135) * exp(-dot(rim_l, rim_l) * 4.8);\n"
-    "    /* Warm industrial furnace ember glow from lower-right bay */\n"
+    "    float3 top_c = lerp(float3(0.034, 0.030, 0.026), float3(0.040, 0.035, 0.029), is_full);\n"
+    "    float3 bot_c = lerp(float3(0.058, 0.048, 0.038), float3(0.068, 0.054, 0.040), is_full);\n"
+    "    float3 col = lerp(top_c, bot_c, pow(saturate(uv.y), 1.40));\n"
+    "    /* Warm overhead hangar bay beam from upper-right */\n"
+    "    float beam_x = (uv.x - (0.62 - uv.y * 0.22)) * 2.3;\n"
+    "    float beam = exp(-beam_x * beam_x * 2.8) * smoothstep(1.05, 0.05, uv.y);\n"
+    "    col += float3(0.155, 0.120, 0.082) * beam * (is_full > 0.5 ? 0.95 : 1.05);\n"
+    "    /* Subtle warm sunlit hangar haze behind AC */\n"
+    "    float2 rim_l = (uv - float2(0.38, is_full > 0.5 ? 0.42 : 0.48)) * float2(1.10, 1.30);\n"
+    "    col += float3(0.095, 0.074, 0.052) * exp(-dot(rim_l, rim_l) * 3.8);\n"
+    "    /* Warm industrial hangar ember glow from lower-right bay */\n"
     "    float2 rim_r = uv - float2(0.82, 0.90);\n"
-    "    col += (accent.rgb * 0.55 + float3(0.48, 0.17, 0.04)) * 0.13 * exp(-dot(rim_r, rim_r) * 4.2);\n"
-    "    /* Dramatic dark hangar deck + subtle warm floor reflection in full-body view */\n"
+    "    col += (accent.rgb * 0.40 + float3(0.45, 0.22, 0.07)) * 0.12 * exp(-dot(rim_r, rim_r) * 4.2);\n"
+    "    /* Hangar deck + warm floor reflection in full-body view */\n"
     "    if (is_full > 0.5) {\n"
     "        float fy = smoothstep(0.66, 0.92, uv.y);\n"
     "        float cx = abs(uv.x - 0.50);\n"
-    "        float ring = exp(-pow((uv.y - 0.84) * 10.0, 2.0)) * exp(-cx * cx * 8.5);\n"
-    "        col = lerp(col, float3(0.009, 0.012, 0.018), fy * 0.72);\n"
-    "        col += (accent.rgb * 0.55 + float3(0.55, 0.24, 0.08)) * ring * 0.22;\n"
+    "        float ring = exp(-pow((uv.y - 0.84) * 10.0, 2.0)) * exp(-cx * cx * 8.0);\n"
+    "        col = lerp(col, float3(0.015, 0.014, 0.013), fy * 0.68);\n"
+    "        col += (accent.rgb * 0.35 + float3(0.55, 0.34, 0.14)) * ring * 0.20;\n"
     "    }\n"
     "    /* Fine tactical scanline texture */\n"
-    "    float scan = 0.985 + 0.015 * sin(uv.y * 420.0);\n"
-    "    /* Deep dramatic vignette framing the AC */\n"
+    "    float scan = 0.988 + 0.012 * sin(uv.y * 420.0);\n"
+    "    /* Soft vignette framing the AC */\n"
     "    float2 v = uv * 2.0 - 1.0;\n"
-    "    float vig = 1.0 - saturate(dot(v * float2(0.76, 0.70), v * float2(0.76, 0.70))) * 0.64;\n"
+    "    float vig = 1.0 - saturate(dot(v * float2(0.74, 0.68), v * float2(0.74, 0.68))) * 0.54;\n"
     "    return float4(col * scan * vig, 1.0);\n"
     "}\n";
 
-/* ---- Armored Core V PBR-Style Mech Shader ---- */
+/* ---- Armored Core V Authentic Paint + Decal + Warm Hangar Mech Shader ---- */
 static const char s_ac_vs[] =
     "cbuffer AcCB : register(b0) {\n"
     "    row_major float4x4 mvp;\n"
@@ -200,13 +202,14 @@ static const char s_ac_vs[] =
     "    float3 normal  : NORMAL;\n"
     "    float4 tangent : TANGENT;\n"
     "    float2 uv      : TEXCOORD0;\n"
+    "    float2 uv1     : TEXCOORD1;\n"
     "};\n"
     "struct VSOut {\n"
     "    float4 pos   : SV_Position;\n"
     "    float3 wpos  : TEXCOORD0;\n"
     "    float3 wnrm  : TEXCOORD1;\n"
     "    float4 wtan  : TEXCOORD2;\n"
-    "    float2 uv    : TEXCOORD3;\n"
+    "    float4 uv01  : TEXCOORD3;\n"
     "};\n"
     "VSOut main(VSIn i) {\n"
     "    VSOut o;\n"
@@ -215,17 +218,19 @@ static const char s_ac_vs[] =
     "    o.wpos = wp.xyz;\n"
     "    o.wnrm = normalize(mul((float3x3)model, i.normal));\n"
     "    o.wtan = float4(normalize(mul((float3x3)model, i.tangent.xyz)), i.tangent.w);\n"
-    "    o.uv   = i.uv;\n"
+    "    o.uv01 = float4(i.uv, i.uv1);\n"
     "    return o;\n"
     "}\n";
 
 static const char s_ac_ps[] =
-    "Texture2D<float4> t_diff : register(t0);\n"
-    "Texture2D<float4> t_mask : register(t1);\n"
-    "Texture2D<float4> t_nrm  : register(t2);\n"
-    "Texture2D<float4> t_spec : register(t3);\n"
-    "SamplerState smp    : register(s0);\n"
-    "SamplerState smp_pt : register(s1);\n"
+    "Texture2D<float4> t_diff  : register(t0);\n"
+    "Texture2D<float4> t_mask  : register(t1);\n"
+    "Texture2D<float4> t_nrm   : register(t2);\n"
+    "Texture2D<float4> t_spec  : register(t3);\n"
+    "Texture2D<float4> t_decal : register(t4);\n"
+    "SamplerState smp       : register(s0);\n"
+    "SamplerState smp_pt    : register(s1);\n"
+    "SamplerState smp_decal : register(s2);\n"
     "cbuffer AcCB : register(b0) {\n"
     "    row_major float4x4 mvp;\n"
     "    row_major float4x4 model;\n"
@@ -243,7 +248,7 @@ static const char s_ac_ps[] =
     "    float3 wpos  : TEXCOORD0;\n"
     "    float3 wnrm  : TEXCOORD1;\n"
     "    float4 wtan  : TEXCOORD2;\n"
-    "    float2 uv    : TEXCOORD3;\n"
+    "    float4 uv01  : TEXCOORD3;\n"
     "};\n"
     "float3 srgb_to_lin(float3 c) { return pow(max(c, 0.0001), 2.2); }\n"
     "float3 lin_to_srgb(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2); }\n"
@@ -251,11 +256,13 @@ static const char s_ac_ps[] =
     "    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));\n"
     "}\n"
     "float4 main(PSIn i, bool front_face : SV_IsFrontFace) : SV_Target {\n"
-    "    float4 diff_s = t_diff.Sample(smp, i.uv);\n"
+    "    float2 uv0 = i.uv01.xy;\n"
+    "    float2 uv1 = i.uv01.zw;\n"
+    "    float4 diff_s = t_diff.Sample(smp, uv0);\n"
     "    /* Point-sample discrete *_c paint zone mask so zone IDs never bleed across UV seams. */\n"
-    "    float4 mask_s = t_mask.Sample(smp_pt, i.uv);\n"
-    "    float4 nrm_s  = t_nrm.Sample(smp, i.uv);\n"
-    "    float4 spec_s = t_spec.Sample(smp, i.uv);\n"
+    "    float4 mask_s = t_mask.Sample(smp_pt, uv0);\n"
+    "    float4 nrm_s  = t_nrm.Sample(smp, uv0);\n"
+    "    float4 spec_s = t_spec.Sample(smp, uv0);\n"
     "    float3 N0 = normalize(i.wnrm) * (front_face ? 1.0 : -1.0);\n"
     "    float3 N = N0;\n"
     "    if (flags.w > 0.5) {\n"
@@ -272,16 +279,16 @@ static const char s_ac_ps[] =
     "        }\n"
     "    }\n"
     "    float3 V = normalize(cam_pos.xyz - i.wpos);\n"
-    "    /* Emissive visor / optical sensor shader (ACParts_phong) — piercing glow in shadow */\n"
+    "    /* Emissive visor / optical sensor shader (ACParts_phong) — preserve vivid saturated hue */\n"
     "    if (flags.x > 0.5) {\n"
     "        float lum = max(diff_s.r, max(diff_s.g, diff_s.b));\n"
     "        float3 glow_lin = srgb_to_lin(paint_glow.rgb);\n"
     "        float ndv = saturate(dot(N, V));\n"
-    "        float3 core_hot = lerp(glow_lin * 5.4, float3(3.6, 2.9, 2.2), saturate(lum * 0.78));\n"
-    "        float3 emissive = core_hot * (0.55 + 2.25 * lum) * (0.82 + 0.55 * ndv);\n"
+    "        float3 core_hot = glow_lin * 4.4 + float3(0.32, 0.24, 0.16) * pow(saturate(lum), 3.0);\n"
+    "        float3 emissive = core_hot * (0.45 + 1.85 * lum) * (0.85 + 0.35 * ndv);\n"
     "        return float4(lin_to_srgb(aces_tonemap(emissive)), 1.0);\n"
     "    }\n"
-    "    /* Exact ACV Flver_AC_ColDifSpcBmpColor paint zone formula: floor((R - 0.025)*8 + 0.5) */\n"
+    "    /* Exact ACV Flver_AC_ColDifSpcBmpColorDecal paint zone formula: floor((R - 0.025)*8 + 0.5) */\n"
     "    int zone = (int)floor((mask_s.r - 0.025) * 8.0 + 0.5);\n"
     "    float3 pcol = float3(0.5, 0.5, 0.5);\n"
     "    if (zone == 6) {\n"
@@ -296,53 +303,61 @@ static const char s_ac_ps[] =
     "        pcol = paint_opt.rgb;\n"
     "    } else if (zone == 1) {\n"
     "        pcol = paint_glow.rgb;\n"
+    "    } else if (zone == 0) {\n"
+    "        pcol = float3(paint_main.w, paint_sub.w, paint_sup.w);\n"
     "    }\n"
-    "    /* Photoshop Overlay blend in sRGB weighted by mask.g: preserves dark panel crevices,\n"
-    "     * black mesh cutouts, worn bare steel edges, and stenciled markings verbatim. */\n"
-    "    float3 ov_lo = 2.0 * diff_s.rgb * pcol;\n"
-    "    float3 ov_hi = 1.0 - 2.0 * (1.0 - diff_s.rgb) * (1.0 - pcol);\n"
-    "    float3 painted_srgb = lerp(ov_lo, ov_hi, step(0.5, diff_s.rgb));\n"
+    "    /* Exact ACV StaticDrawParam (+0x228/+0x22C = [0.20, 0.80]) color range and\n"
+    "     * exact Flver_AC_ColDifSpcBmpColorDecal.fpo blend (0.5 >= pcol -> Screen,\n"
+    "     * pcol > 0.5 -> Multiply): preserves dark cloth folds & crevices on vivid\n"
+    "     * red/white paints while delivering deep saturated navy/charcoal on dark paints. */\n"
+    "    pcol = lerp(0.20, 0.80, pcol);\n"
+    "    float3 hl_mul = 2.0 * diff_s.rgb * pcol;\n"
+    "    float3 hl_scr = 1.0 - 2.0 * (1.0 - diff_s.rgb) * (1.0 - pcol);\n"
+    "    float3 painted_srgb = saturate(lerp(hl_mul, hl_scr, step(pcol, 0.5)));\n"
     "    float3 base_srgb = lerp(diff_s.rgb, painted_srgb, mask_s.g);\n"
-    "    float3 albedo = srgb_to_lin(base_srgb);\n"
-    "    /* Dramatic high-contrast ACV hangar hero lighting:\n"
-    "     * - Strong warm tungsten overhead side-key carving bold planes & shadow falloff\n"
-    "     * - Deep moody shadow side with restrained cool steel-blue hangar bounce\n"
-    "     * - Dual-tone cinematic edge rims (cold steel-cyan left rim + warm furnace amber right kicker) */\n"
-    "    float3 L_key  = normalize(float3( 0.72,  0.68, -0.34));\n"
-    "    float3 L_fill = normalize(float3(-0.78,  0.18, -0.52));\n"
-    "    float3 L_rim  = normalize(float3(-0.78,  0.48,  0.66));\n"
-    "    float3 L_kick = normalize(float3( 0.68, -0.26,  0.70));\n"
-    "    float ndl_k  = saturate(dot(N, L_key));\n"
-    "    float ndl_f  = saturate(dot(N, L_fill));\n"
-    "    float ndl_r  = saturate(dot(N, L_rim));\n"
-    "    float ndl_ki = saturate(dot(N, L_kick));\n"
-    "    float ndv    = saturate(dot(N, V));\n"
-    "    /* Drive specular strictly from ACV *_s map so matte rubber stays dark & worn steel gleams sharply. */\n"
+    "    /* Exact ACV g_Decal premultiplied alpha composite on UV1 before lighting. */\n"
+    "    float4 decal_s = t_decal.Sample(smp_decal, uv1);\n"
+    "    base_srgb = saturate(base_srgb * (1.0 - decal_s.a) + decal_s.rgb);\n"
+    "    float3 albedo = pow(max(base_srgb, 0.0001), 1.95);\n"
+    "    /* Warm, front-lit ACV Garage Workshop lighting (derived from GarageLighting.bin):\n"
+    "     * - Warm tungsten front-three-quarter key illuminating armor plates & decals\n"
+    "     * - Warm amber front-left fill so left armor/shield read clearly without dark side\n"
+    "     * - Neutral-warm hangar hemisphere ambient + warm deck up-bounce\n"
+    "     * - Restrained warm rear edge separation (no icy-blue backlit silhouette) */\n"
+    "    float3 L_key    = normalize(float3( 0.40,  0.50, -0.77));\n"
+    "    float3 L_fill   = normalize(float3(-0.62,  0.22, -0.75));\n"
+    "    float3 L_bounce = normalize(float3( 0.14, -0.82, -0.55));\n"
+    "    float3 L_rim    = normalize(float3(-0.52,  0.50,  0.69));\n"
+    "    float ndl_k = saturate(dot(N, L_key));\n"
+    "    float ndl_f = saturate(dot(N, L_fill));\n"
+    "    float ndl_b = saturate(dot(N, L_bounce));\n"
+    "    float ndl_r = saturate(dot(N, L_rim));\n"
+    "    float ndv   = saturate(dot(N, V));\n"
+    "    /* Drive specular from ACV *_s map so matte paint stays grounded & metal edges gleam. */\n"
     "    float spec_val  = saturate(dot(spec_s.rgb, float3(0.333, 0.333, 0.333)));\n"
-    "    float shininess = lerp(18.0, 108.0, spec_val);\n"
+    "    float shininess = lerp(18.0, 88.0, spec_val);\n"
     "    float3 H_key  = normalize(L_key  + V);\n"
+    "    float3 H_fill = normalize(L_fill + V);\n"
     "    float3 H_rim  = normalize(L_rim  + V);\n"
-    "    float3 H_kick = normalize(L_kick + V);\n"
-    "    float sp_k  = pow(saturate(dot(N, H_key)),  shininess) * (spec_val * spec_val * 3.10);\n"
-    "    float sp_r  = pow(saturate(dot(N, H_rim)),  28.0)      * (spec_val * 0.95);\n"
-    "    float sp_ki = pow(saturate(dot(N, H_kick)), 22.0)      * (spec_val * 0.75);\n"
-    "    float fres  = pow(1.0 - ndv, 3.2) * (0.20 + 0.80 * spec_val);\n"
-    "    /* Deep hangar hemisphere ambient (near-black deck shadow, cool dark steel overhead) */\n"
-    "    float3 amb = lerp(float3(0.012, 0.015, 0.022), float3(0.068, 0.088, 0.122), N.y * 0.5 + 0.5);\n"
-    "    float3 spec_tint = lerp(float3(1.00, 0.96, 0.92), albedo * 1.45 + 0.30, 0.35);\n"
-    "    float3 key_c  = float3(1.18, 0.98, 0.82) * 3.20;\n"
-    "    float3 fill_c = float3(0.24, 0.40, 0.66) * 0.46;\n"
-    "    float3 rim_c  = float3(0.42, 0.78, 1.00) * 2.55;\n"
-    "    float3 kick_c = float3(1.00, 0.40, 0.12) * 1.65;\n"
-    "    /* Slight key-light contrast shaping so lit bevels pop against deep shadow transitions */\n"
-    "    float key_wrap = pow(ndl_k, 1.15);\n"
-    "    float3 lit = albedo * (amb + key_c * key_wrap + fill_c * ndl_f + rim_c * ndl_r * 0.28 + kick_c * ndl_ki * 0.22);\n"
-    "    lit += spec_tint * (key_c * sp_k * 0.78 + rim_c * sp_r * 0.52 + kick_c * sp_ki * 0.45);\n"
-    "    lit += rim_c  * fres * (0.28 + 0.72 * saturate(dot(N, L_rim)  * 0.5 + 0.5));\n"
-    "    lit += kick_c * fres * (0.14 + 0.65 * saturate(dot(N, L_kick) * 0.5 + 0.5));\n"
-    "    /* Stronger ground contact shadow on full-body view */\n"
+    "    float sp_k = pow(saturate(dot(N, H_key)),  shininess) * (spec_val * spec_val * 2.30);\n"
+    "    float sp_b = pow(saturate(dot(N, H_key)),  10.0)      * (0.03 + 0.12 * spec_val);\n"
+    "    float sp_f = pow(saturate(dot(N, H_fill)), 28.0)      * (spec_val * 0.50);\n"
+    "    float sp_r = pow(saturate(dot(N, H_rim)),  26.0)      * (spec_val * 0.26);\n"
+    "    float fres = pow(1.0 - ndv, 3.8) * (0.05 + 0.22 * spec_val);\n"
+    "    /* Warm industrial hangar hemisphere ambient */\n"
+    "    float3 amb = lerp(float3(0.115, 0.096, 0.080), float3(0.245, 0.228, 0.208), N.y * 0.5 + 0.5);\n"
+    "    float3 spec_tint = lerp(float3(1.00, 0.94, 0.87), albedo * 1.25 + 0.32, 0.24);\n"
+    "    float3 key_c    = float3(1.13, 1.01, 0.88) * 2.50;\n"
+    "    float3 fill_c   = float3(0.98, 0.88, 0.76) * 0.86;\n"
+    "    float3 bounce_c = float3(1.00, 0.78, 0.56) * 0.32;\n"
+    "    float3 rim_c    = float3(1.00, 0.82, 0.62) * 0.42;\n"
+    "    float key_wrap  = pow(ndl_k, 1.02);\n"
+    "    float3 lit = albedo * (amb + key_c * key_wrap + fill_c * ndl_f + bounce_c * ndl_b + rim_c * ndl_r * 0.15);\n"
+    "    lit += spec_tint * (key_c * (sp_k * 0.72 + sp_b * 0.45) + fill_c * sp_f * 0.45 + rim_c * sp_r * 0.28);\n"
+    "    lit += rim_c * fres * (0.16 + 0.45 * saturate(dot(N, L_rim) * 0.5 + 0.5));\n"
+    "    /* Subtle ground contact shadow on full-body view */\n"
     "    if (cam_pos.w > 0.5) {\n"
-    "        float ground_ao = lerp(0.45, 1.0, smoothstep(flags.y, flags.y + 1.35, i.wpos.y));\n"
+    "        float ground_ao = lerp(0.58, 1.0, smoothstep(flags.y, flags.y + 1.25, i.wpos.y));\n"
     "        lit *= ground_ao;\n"
     "    }\n"
     "    return float4(lin_to_srgb(aces_tonemap(lit)), 1.0);\n"
@@ -518,17 +533,18 @@ static int prev_create_rtts(AcvAcPreviewD3D12* p)
 
 static int prev_create_fallbacks(AcvAcPreviewD3D12* p)
 {
-    static const uint8_t px[4][4] = {
+    static const uint8_t px[5][4] = {
         { 180, 180, 180, 255 }, /* 0: neutral grey diffuse */
         { 193, 255,   0, 255 }, /* 1: Main paint zone mask (idx=6, full paint weight) */
         { 128, 128, 255, 255 }, /* 2: flat tangent normal */
         {  64,  64,  64, 255 }, /* 3: neutral specular */
+        {   0,   0,   0,   0 }, /* 4: empty transparent decal atlas */
     };
     D3D12_HEAP_PROPERTIES hp, hu;
     memset(&hp, 0, sizeof hp); hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     memset(&hu, 0, sizeof hu); hu.Type = D3D12_HEAP_TYPE_UPLOAD;
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         D3D12_RESOURCE_DESC td;
         memset(&td, 0, sizeof td);
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -628,9 +644,9 @@ static int prev_build_pipelines(AcvAcPreviewD3D12* p)
         if (FAILED(hr)) goto fail;
     }
 
-    /* 2. 3D AC root signature (CBV b0 + 4-SRV descriptor table t0..t3 + wrap linear sampler) & PSO */
+    /* 2. 3D AC root signature (CBV b0 + 5-SRV descriptor table t0..t4 + 3 static samplers) & PSO */
     {
-        D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0,
+        D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ACV_PREV_SRVS_PER_MAT, 0, 0,
                                          D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
         D3D12_ROOT_PARAMETER rp[2];
         memset(rp, 0, sizeof rp);
@@ -642,7 +658,7 @@ static int prev_build_pipelines(AcvAcPreviewD3D12* p)
         rp[1].DescriptorTable.pDescriptorRanges = &range;
         rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-        D3D12_STATIC_SAMPLER_DESC smps[2];
+        D3D12_STATIC_SAMPLER_DESC smps[3];
         memset(smps, 0, sizeof smps);
         /* s0: Anisotropic wrap sampler for diffuse, normal, and specular maps */
         smps[0].Filter = D3D12_FILTER_ANISOTROPIC;
@@ -657,12 +673,19 @@ static int prev_build_pipelines(AcvAcPreviewD3D12* p)
         smps[1].MaxLOD = D3D12_FLOAT32_MAX;
         smps[1].ShaderRegister = 1;
         smps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        /* s2: Linear transparent-border sampler for UV1 g_Decal atlas (prevents out-of-range UV1 wrap) */
+        smps[2].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        smps[2].AddressU = smps[2].AddressV = smps[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        smps[2].BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        smps[2].MaxLOD = D3D12_FLOAT32_MAX;
+        smps[2].ShaderRegister = 2;
+        smps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rsd;
         memset(&rsd, 0, sizeof rsd);
         rsd.NumParameters = 2;
         rsd.pParameters = rp;
-        rsd.NumStaticSamplers = 2;
+        rsd.NumStaticSamplers = 3;
         rsd.pStaticSamplers = smps;
         rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
@@ -675,11 +698,12 @@ static int prev_build_pipelines(AcvAcPreviewD3D12* p)
         if (rsb) { rsb->lpVtbl->Release(rsb); rsb = NULL; }
         if (FAILED(hr)) goto fail;
 
-        static const D3D12_INPUT_ELEMENT_DESC il[4] = {
+        static const D3D12_INPUT_ELEMENT_DESC il[5] = {
             { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
             { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 40, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT,       0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         };
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
         memset(&pd, 0, sizeof pd);
@@ -689,7 +713,7 @@ static int prev_build_pipelines(AcvAcPreviewD3D12* p)
         pd.PS.pShaderBytecode = ac_pb->lpVtbl->GetBufferPointer(ac_pb);
         pd.PS.BytecodeLength  = ac_pb->lpVtbl->GetBufferSize(ac_pb);
         pd.InputLayout.pInputElementDescs = il;
-        pd.InputLayout.NumElements = 4;
+        pd.InputLayout.NumElements = 5;
         pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         pd.RasterizerState.FrontCounterClockwise = TRUE;
@@ -755,7 +779,7 @@ AcvAcPreviewD3D12* acv_ac_preview_create(void* device, void* queue, unsigned buf
 
     memset(&hd, 0, sizeof hd);
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = ACV_PREV_MAX_MATS * 4u;
+    hd.NumDescriptors = ACV_PREV_MAX_MATS * ACV_PREV_SRVS_PER_MAT;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(p->dev->lpVtbl->CreateDescriptorHeap(p->dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&p->srv_heap))) {
         acv_ac_preview_destroy(p); return NULL;
@@ -852,7 +876,7 @@ void acv_ac_preview_destroy(AcvAcPreviewD3D12* p)
             if (p->cb_mapped) p->cb_buf->lpVtbl->Unmap(p->cb_buf, 0, NULL);
             p->cb_buf->lpVtbl->Release(p->cb_buf);
         }
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             if (p->fb_up[i])  p->fb_up[i]->lpVtbl->Release(p->fb_up[i]);
             if (p->fb_tex[i]) p->fb_tex[i]->lpVtbl->Release(p->fb_tex[i]);
         }
@@ -984,7 +1008,7 @@ int acv_ac_preview_upload_scene(AcvAcPreviewD3D12* p, const AcvAcPreviewSceneDes
     if (FAILED(p->cl->lpVtbl->Reset(p->cl, p->alloc[0], NULL))) goto fail;
 
     if (!p->fb_uploaded) {
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             D3D12_TEXTURE_COPY_LOCATION dloc, sloc;
             memset(&dloc, 0, sizeof dloc); memset(&sloc, 0, sizeof sloc);
             dloc.pResource = p->fb_tex[i];
@@ -1082,7 +1106,7 @@ int acv_ac_preview_upload_scene(AcvAcPreviewD3D12* p, const AcvAcPreviewSceneDes
         if (tex_up[i]) { tex_up[i]->lpVtbl->Release(tex_up[i]); tex_up[i] = NULL; }
     }
 
-    /* Populate material SRV table (4 SRVs per material: diffuse, mask, normal, spec). */
+    /* Populate material SRV table (5 SRVs per material: diffuse, mask, normal, spec, decal). */
     const uint32_t mcnt = desc->material_count > ACV_PREV_MAX_MATS ? ACV_PREV_MAX_MATS : desc->material_count;
     p->material_count = mcnt ? mcnt : 1u;
     D3D12_CPU_DESCRIPTOR_HANDLE sh_base;
@@ -1098,9 +1122,10 @@ int acv_ac_preview_upload_scene(AcvAcPreviewD3D12* p, const AcvAcPreviewSceneDes
         const AcvAcPreviewMaterial* src = (m < desc->material_count) ? &desc->materials[m] : NULL;
         GpuMaterial* gm = &p->materials[m];
         memset(gm, 0, sizeof *gm);
-        ID3D12Resource* res[4] = { p->fb_tex[0], p->fb_tex[1], p->fb_tex[2], p->fb_tex[3] };
+        ID3D12Resource* res[5] = { p->fb_tex[0], p->fb_tex[1], p->fb_tex[2], p->fb_tex[3], p->fb_tex[4] };
         if (src) {
             for (int k = 0; k < 6; k++) unpack_rgba_f(src->paint_rgba[k], gm->paint[k]);
+            unpack_rgba_f(src->extra_rgba ? src->extra_rgba : 0x808080FFu, gm->extra);
             gm->is_emissive = src->is_emissive;
             if (src->diffuse_tex >= 0 && (uint32_t)src->diffuse_tex < tcnt && p->scene_tex[src->diffuse_tex])
                 res[0] = p->scene_tex[src->diffuse_tex];
@@ -1112,12 +1137,15 @@ int acv_ac_preview_upload_scene(AcvAcPreviewD3D12* p, const AcvAcPreviewSceneDes
             }
             if (src->spec_tex >= 0 && (uint32_t)src->spec_tex < tcnt && p->scene_tex[src->spec_tex])
                 res[3] = p->scene_tex[src->spec_tex];
+            if (src->decal_tex >= 0 && (uint32_t)src->decal_tex < tcnt && p->scene_tex[src->decal_tex])
+                res[4] = p->scene_tex[src->decal_tex];
         } else {
             for (int k = 0; k < 6; k++) unpack_rgba_f(0x808080FFu, gm->paint[k]);
+            unpack_rgba_f(0x808080FFu, gm->extra);
         }
-        for (int s = 0; s < 4; s++) {
+        for (uint32_t s = 0; s < ACV_PREV_SRVS_PER_MAT; s++) {
             D3D12_CPU_DESCRIPTOR_HANDLE h = sh_base;
-            h.ptr += (SIZE_T)(m * 4u + (uint32_t)s) * p->srv_inc;
+            h.ptr += (SIZE_T)(m * ACV_PREV_SRVS_PER_MAT + s) * p->srv_inc;
             p->dev->lpVtbl->CreateShaderResourceView(p->dev, res[s], &sv, h);
         }
     }
@@ -1293,15 +1321,19 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
         memcpy(cb->model, M_model.m, sizeof cb->model);
         cb->cam_pos[0] = eye[0]; cb->cam_pos[1] = eye[1]; cb->cam_pos[2] = eye[2];
         cb->cam_pos[3] = (float)view_idx;
-        /* GPROG.DAT paint slot order (verified against coloringset.bin & live Garage):
-         * [0]=Main (zone 6), [1]=Joint (zone 3), [2]=Sub (zone 5),
-         * [3]=Support (zone 4), [4]=Optional (zone 2), [5]=Glow (zone 1). */
+        /* Exact ACV GPROG.DAT -> RSX shader param order (verified against EBOOT func_01059D60):
+         * [0]=Main (zone 6), [1]=Sub (zone 5), [2]=Support (zone 4),
+         * [3]=Joint/Frame (zone 3), [4]=Optional (zone 2), [5]=Glow (zone 1).
+         * Pack zone 0 extra RGB (Head) into paint_main.w, paint_sub.w, paint_sup.w. */
         memcpy(cb->paint_main,  gm->paint[0], 16);
-        memcpy(cb->paint_joint, gm->paint[1], 16);
-        memcpy(cb->paint_sub,   gm->paint[2], 16);
-        memcpy(cb->paint_sup,   gm->paint[3], 16);
+        memcpy(cb->paint_sub,   gm->paint[1], 16);
+        memcpy(cb->paint_sup,   gm->paint[2], 16);
+        memcpy(cb->paint_joint, gm->paint[3], 16);
         memcpy(cb->paint_opt,   gm->paint[4], 16);
         memcpy(cb->paint_glow,  gm->paint[5], 16);
+        cb->paint_main[3] = gm->extra[0];
+        cb->paint_sub[3]  = gm->extra[1];
+        cb->paint_sup[3]  = gm->extra[2];
         cb->flags[0] = gm->is_emissive ? 1.0f : 0.0f;
         cb->flags[1] = p->full_bb_min[1];
         cb->flags[2] = time_sec;
@@ -1317,7 +1349,7 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
             p->cl->lpVtbl->SetGraphicsRootConstantBufferView(
                 p->cl, 0, cb_gpu_base + (UINT64)(cb_view_base + bound_mat) * ACV_PREV_CB_STRIDE);
             D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
-            gh.ptr += (UINT64)(bound_mat * 4u) * p->srv_inc;
+            gh.ptr += (UINT64)(bound_mat * ACV_PREV_SRVS_PER_MAT) * p->srv_inc;
             p->cl->lpVtbl->SetGraphicsRootDescriptorTable(p->cl, 1, gh);
         }
         p->cl->lpVtbl->DrawIndexedInstanced(p->cl, sm->index_count, 1, sm->index_offset, 0, 0);
