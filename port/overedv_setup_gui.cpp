@@ -58,6 +58,7 @@
 
 #include "acv_font.h"
 #include "acv_config.h"
+#include "acv_maintenance.h"
 #include "acv_update_archive.h"
 #include "acv_setup_engine.h"
 
@@ -504,6 +505,7 @@ enum ActionId {
     ACT_BROWSE_EBOOT,
     ACT_BROWSE_FW,
     ACT_BROWSE_RPCS3,
+    ACT_CHANGE_DATA_DIR,
     ACT_TOGGLE_IMPORT_SAVE,
     ACT_RESCAN,
     ACT_RESET_OVERRIDES,
@@ -785,8 +787,11 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
             font.draw_clipped(50, static_cast<float>(oy + 13), 0.83f, kColTextDim,
                               "Optional: RPCS3 DLC .rap & saves auto-detected.", 318.0f);
         }
+        const auto dspace = acv::maint::query_disk_space(app.data_dir);
         std::string dd = (env_u8("OVEREDV_PORTABLE_FALLBACK") == "1" ? "Portable folder read-only; using: " : "Data folder: ") + app.data_dir;
-        font.draw_clipped(380, static_cast<float>(oy + 13), 0.83f, kColTextDim, dd, static_cast<float>(kWinW - 430));
+        if (dspace.ok) dd += " (" + acv::maint::format_bytes_human(dspace.available_bytes) + " free)";
+        font.draw_clipped(380, static_cast<float>(oy + 13), 0.81f, kColTextDim, dd, static_cast<float>(kWinW - 562));
+        add_button(kWinW - 172, oy + 7, 124, 24, "CHANGE FOLDER", ACT_CHANGE_DATA_DIR, 0, !busy);
         std::string cinfo = "Build tools: " + app.scan.compiler_msg;
         font.draw_clipped(50, static_cast<float>(oy + 41), 0.83f,
                           app.scan.compiler_ok ? 0x84C8DCFFu : kColAmber, cinfo, static_cast<float>(kWinW - 100));
@@ -1747,6 +1752,10 @@ int main(int argc, char** argv)
     bool force_setup = false;
     bool legacy_setup = false;
     bool portable_cli = false;
+    bool uninstall_cli = false;
+    bool uninstall_keep_saves = true;
+    bool uninstall_yes = false;
+    std::string uninstall_backup_zip;
     std::vector<std::string> game_args;
 
     for (int i = 1; i < argc; ++i) {
@@ -1755,11 +1764,16 @@ int main(int argc, char** argv)
             if (i + 1 < argc) dst = argv[++i];
         };
         if (a == "-h" || a == "--help") {
-            std::printf("Usage: overedv-setup [--setup] [--legacy-setup] [--portable] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
+            std::printf("Usage: overedv-setup [--setup] [--legacy-setup] [--portable] [--uninstall [--keep-saves|--remove-saves] [--backup-saves ZIP] [--yes]] [--src-root DIR] [--ps3recomp DIR] [--data-dir DIR] [--python BIN]\n");
             return 0;
         } else if (a == "--legacy-setup") legacy_setup = true;
         else if (a == "--setup" || a == "--reconfigure") force_setup = true;
         else if (a == "--portable") portable_cli = true;
+        else if (a == "--uninstall") uninstall_cli = true;
+        else if (a == "--keep-saves") uninstall_keep_saves = true;
+        else if (a == "--remove-saves") uninstall_keep_saves = false;
+        else if (a == "--backup-saves") need(uninstall_backup_zip);
+        else if (a == "--yes" || a == "-y") uninstall_yes = true;
         else if (a == "--python") { need(app.python_bin); app.python_explicit = true; }
         else if (a == "--builder") need(app.builder_script);
         else if (a == "--src-root") need(app.src_root);
@@ -1805,6 +1819,9 @@ int main(int argc, char** argv)
 #endif
     paths.portable_cli = portable_cli;
     paths.portable_txt = fs::is_regular_file(u8_path(paths.app_dir) / "portable.txt", path_ec);
+    paths.custom_override_dir = acv::maint::read_custom_data_dir_override();
+    paths.custom_target_writable = !paths.custom_override_dir.empty() &&
+                                   acv::maint::detail::probe_dir_writable(u8_path(paths.custom_override_dir));
     paths.portable_target_writable = setup_writable_probe(paths.app_dir);
     if (!paths.portable_cli && !paths.portable_txt && !paths.appimage_home_dir.empty()) {
         fs::path home_dir = u8_path(paths.appimage_home_dir);
@@ -1817,6 +1834,65 @@ int main(int argc, char** argv)
         resolved.portable_mode = env_u8("OVEREDV_PORTABLE_MODE");
     resolved.portable_fallback = resolved.portable_fallback || env_u8("OVEREDV_PORTABLE_FALLBACK") == "1";
     app.data_dir = resolved.data_dir;
+
+    if (uninstall_cli) {
+        std::string why;
+        if (!acv::maint::is_safe_uninstall_target(app.data_dir, &why)) {
+            std::fprintf(stderr, "OveredV Uninstall: %s (%s)\n", why.c_str(), app.data_dir.c_str());
+#ifdef _WIN32
+            if (GetConsoleWindow() == nullptr) {
+                MessageBoxW(nullptr, utf8_to_wide("Cannot uninstall:\n" + why + "\n\nFolder: " + app.data_dir).c_str(),
+                            L"OveredV - Uninstall", MB_OK | MB_ICONWARNING);
+            }
+#endif
+            return 1;
+        }
+        bool confirmed = uninstall_yes;
+        if (!confirmed) {
+            const std::string prompt =
+                "Remove OveredV build files, tools, caches, and config from:\n" + app.data_dir + "\n\n" +
+                (uninstall_keep_saves
+                     ? "Your save data (gamedata/savedata & gamedata/profiles) will be KEPT."
+                     : "WARNING: Your save data WILL BE DELETED (--remove-saves).") +
+                "\nUnrelated files in the folder will not be touched.";
+#ifdef _WIN32
+            if (GetConsoleWindow() == nullptr) {
+                confirmed = (MessageBoxW(nullptr, utf8_to_wide(prompt + "\n\nContinue with uninstall?").c_str(),
+                                         L"OveredV - Confirm Uninstall",
+                                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES);
+            } else
+#endif
+            {
+                std::printf("%s\nContinue? [y/N]: ", prompt.c_str());
+                std::fflush(stdout);
+                char ans[16]{};
+                if (std::fgets(ans, sizeof(ans), stdin)) {
+                    confirmed = (ans[0] == 'y' || ans[0] == 'Y');
+                }
+            }
+        }
+        if (!confirmed) {
+            std::printf("Uninstall cancelled.\n");
+            return 0;
+        }
+        acv::maint::UninstallOptions uopts;
+        uopts.keep_saves = uninstall_keep_saves;
+        uopts.export_saves_zip_path = uninstall_backup_zip;
+        uopts.clear_custom_pointer = true;
+        uopts.portable_app_dir = paths.app_dir;
+        uopts.remove_portable_txt = resolved.portable_txt_present;
+        const auto ures = acv::maint::uninstall_overedv_data(app.data_dir, uopts);
+        std::printf("%s\n", ures.message.c_str());
+#ifdef _WIN32
+        if (GetConsoleWindow() == nullptr) {
+            MessageBoxW(nullptr, utf8_to_wide(ures.message).c_str(),
+                        ures.ok ? L"OveredV - Uninstall Complete" : L"OveredV - Uninstall Failed",
+                        MB_OK | (ures.ok ? MB_ICONINFORMATION : MB_ICONERROR));
+        }
+#endif
+        return ures.ok ? 0 : 1;
+    }
+
     fs::create_directories(u8_path(app.data_dir), path_ec);
     auto absolute_data = fs::weakly_canonical(u8_path(app.data_dir), path_ec);
     if (!path_ec) app.data_dir = path_u8(absolute_data);
@@ -1856,6 +1932,20 @@ int main(int argc, char** argv)
     (void)legacy_setup;
     (void)game_args;
 #endif
+
+    acv::maint::SingleInstanceGuard setup_guard;
+    if (screenshot_path.empty()) {
+        std::string gerr;
+        if (!setup_guard.acquire(app.data_dir, &gerr)) {
+            std::fprintf(stderr, "overedv-setup: %s\n", gerr.c_str());
+#ifdef _WIN32
+            acv::maint::focus_existing_overedv_window();
+            MessageBoxW(nullptr, utf8_to_wide(gerr).c_str(),
+                        L"OveredV Already Running", MB_OK | MB_ICONINFORMATION);
+#endif
+            return 0;
+        }
+    }
 
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
@@ -2055,6 +2145,28 @@ int main(int argc, char** argv)
                 "RPCS3 Executable | *.AppImage *rpcs3*",
                 L"RPCS3 Executable (rpcs3.exe)\0*rpcs3*.exe;*.exe\0All Files (*.*)\0*.*\0"),
                 app.override_rpcs3);
+        } else if (act == ACT_CHANGE_DATA_DIR) {
+            auto pr = pick_os_path(win, false, "Select OveredV Install / Data Folder (e.g. D:\\Games\\OveredV)");
+            if (!pr.backend_available) {
+                std::lock_guard<std::mutex> lk(app.mtx);
+                app.bootstrap_status = "No native folder picker found - set OVEREDV_DATA_DIR to choose a custom folder.";
+            } else if (!pr.path.empty()) {
+                std::string perr;
+                if (acv::maint::write_custom_data_dir_override(pr.path, &perr)) {
+                    {
+                        std::lock_guard<std::mutex> lk(app.mtx);
+                        app.data_dir = acv::maint::read_custom_data_dir_override();
+                        if (app.data_dir.empty()) app.data_dir = pr.path;
+                        app.bootstrap_status = "Install folder set to: " + app.data_dir;
+                    }
+                    setup_export("OVEREDV_DATA_DIR", app.data_dir);
+                    setup_export("OVEREDV_PORTABLE_MODE", "custom");
+                    app.start_scan();
+                } else {
+                    std::lock_guard<std::mutex> lk(app.mtx);
+                    app.bootstrap_status = "Cannot use folder: " + perr;
+                }
+            }
         } else if (act == ACT_TOGGLE_IMPORT_SAVE) {
             std::lock_guard<std::mutex> lk(app.mtx);
             app.import_save = !app.import_save;
@@ -2363,6 +2475,7 @@ int main(int argc, char** argv)
     open_gcs.clear();
 
     app.shutdown();
+    setup_guard.release();
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(win);
     SDL_Quit();

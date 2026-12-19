@@ -1,0 +1,270 @@
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "acv_maintenance.h"
+
+namespace fs = std::filesystem;
+
+static void set_test_env(const char* k, const std::string& v)
+{
+#ifdef _WIN32
+    const std::wstring wk = acv::maint::detail::u8_to_path(k).wstring();
+    if (v.empty()) {
+        SetEnvironmentVariableW(wk.c_str(), nullptr);
+    } else {
+        const std::wstring wv = acv::maint::detail::u8_to_path(v).wstring();
+        SetEnvironmentVariableW(wk.c_str(), wv.c_str());
+    }
+#else
+    if (v.empty()) unsetenv(k);
+    else setenv(k, v.c_str(), 1);
+#endif
+}
+
+static void write_text(const fs::path& p, const std::string& body)
+{
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    assert(out.good());
+    out.write(body.data(), static_cast<std::streamsize>(body.size()));
+    assert(out.good());
+}
+
+static std::string read_text(const fs::path& p)
+{
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+static void test_custom_pointer_and_validation(const fs::path& root)
+{
+    const fs::path ptr = root / "cfg" / "data_dir_override.txt";
+    const fs::path custom_dir = root / "CustomDrive" / "OveredV";
+    set_test_env("OVEREDV_POINTER_FILE_TEST", acv::maint::detail::path_to_u8(ptr));
+
+    assert(acv::maint::read_custom_data_dir_override().empty());
+
+    std::string err;
+    assert(!acv::maint::write_custom_data_dir_override("relative/path", &err));
+    assert(!err.empty());
+#ifndef _WIN32
+    assert(!acv::maint::write_custom_data_dir_override("/", &err));
+    assert(!acv::maint::write_custom_data_dir_override("/home", &err));
+#endif
+
+    assert(acv::maint::write_custom_data_dir_override(acv::maint::detail::path_to_u8(custom_dir), &err));
+    assert(fs::is_directory(custom_dir));
+    const std::string got = acv::maint::read_custom_data_dir_override();
+    assert(!got.empty());
+    assert(fs::weakly_canonical(acv::maint::detail::u8_to_path(got)) == fs::weakly_canonical(custom_dir));
+
+    assert(acv::maint::clear_custom_data_dir_override(&err));
+    assert(acv::maint::read_custom_data_dir_override().empty());
+    std::printf("  [PASS] test_custom_pointer_and_validation\n");
+}
+
+static void test_single_instance_guard(const fs::path& root)
+{
+    set_test_env("OVEREDV_ALLOW_MULTI_INSTANCE", "");
+    const fs::path d1 = root / "inst_a";
+    const fs::path d2 = root / "inst_b";
+
+    acv::maint::SingleInstanceGuard g1, g2, g3;
+    std::string err;
+    assert(g1.acquire(acv::maint::detail::path_to_u8(d1), &err));
+    assert(g1.is_acquired());
+    // Second guard on same data_dir must fail
+    assert(!g2.acquire(acv::maint::detail::path_to_u8(d1), &err));
+    assert(!err.empty());
+    // Guard on a distinct data_dir must succeed
+    assert(g3.acquire(acv::maint::detail::path_to_u8(d2), &err));
+    assert(g3.is_acquired());
+    // After release, re-acquire must succeed
+    g1.release();
+    assert(!g1.is_acquired());
+    assert(g2.acquire(acv::maint::detail::path_to_u8(d1), &err));
+    g2.release();
+    g3.release();
+    std::printf("  [PASS] test_single_instance_guard\n");
+}
+
+static void test_shader_cache_and_build_scratch(const fs::path& root)
+{
+    const fs::path dd = root / "cache_test";
+    write_text(dd / "shader_cache" / "pso_01.bin", std::string(4096, 'A'));
+    write_text(dd / "shader_cache" / "sub" / "pso_02.bin", std::string(2048, 'B'));
+    write_text(dd / "pso_manifest.bin", std::string(512, 'C'));
+
+    auto cres = acv::maint::clear_shader_cache(acv::maint::detail::path_to_u8(dd));
+    assert(cres.ok);
+    assert(cres.files_affected == 3);
+    assert(cres.bytes_affected == 4096 + 2048 + 512);
+    assert(!fs::exists(dd / "shader_cache" / "pso_01.bin"));
+    assert(!fs::exists(dd / "pso_manifest.bin"));
+
+    // Reclaim scratch must fail if no compiled module exists yet
+    write_text(dd / "work" / "recomp" / "ppu_000.cpp", std::string(8192, 'X'));
+    write_text(dd / "work" / "obj" / "ppu_000.o", std::string(4096, 'Y'));
+    write_text(dd / "work" / "game" / "EBOOT.elf", "ELF_KEEP");
+    write_text(dd / "work" / "libsre" / "libsre_image.bin", "LIBSRE_KEEP");
+    write_text(dd / "work" / "libsre" / "lifted" / "prx.cpp", "DROP_ME");
+    write_text(dd / "work" / "libspurs_jq" / "libspurs_jq_image.bin", "JQ_KEEP");
+    auto rfail = acv::maint::reclaim_build_scratch(acv::maint::detail::path_to_u8(dd));
+    assert(!rfail.ok);
+    assert(fs::exists(dd / "work" / "recomp" / "ppu_000.cpp"));
+
+    // Once module exists, reclaim removes intermediates while preserving runtime ELF + PRX images!
+    write_text(dd / "overedv_game.so", "MOD");
+    auto rok = acv::maint::reclaim_build_scratch(acv::maint::detail::path_to_u8(dd));
+    assert(rok.ok);
+    assert(!fs::exists(dd / "work" / "recomp" / "ppu_000.cpp"));
+    assert(!fs::exists(dd / "work" / "obj" / "ppu_000.o"));
+    assert(!fs::exists(dd / "work" / "libsre" / "lifted" / "prx.cpp"));
+    assert(fs::exists(dd / "work" / "game" / "EBOOT.elf"));
+    assert(fs::exists(dd / "work" / "libsre" / "libsre_image.bin"));
+    assert(fs::exists(dd / "work" / "libspurs_jq" / "libspurs_jq_image.bin"));
+    assert(fs::exists(dd / "overedv_game.so"));
+
+    // Force clean rebuild clears module & manifest while keeping saves
+    write_text(dd / "build_manifest.json", "{\"spu_schema\":5}");
+    write_text(dd / "gamedata" / "savedata" / "GPROG.DAT", "SAVE_KEEP");
+    auto clean = acv::maint::force_clean_rebuild(acv::maint::detail::path_to_u8(dd));
+    assert(clean.ok);
+    assert(!fs::exists(dd / "overedv_game.so"));
+    assert(!fs::exists(dd / "build_manifest.json"));
+    assert(fs::exists(dd / "gamedata" / "savedata" / "GPROG.DAT"));
+    std::printf("  [PASS] test_shader_cache_and_build_scratch\n");
+}
+
+static void test_support_bundle_export_scrubs_secrets(const fs::path& root)
+{
+    const fs::path dd = root / "support_test";
+    const std::string fake_lin = std::string("/") + "home" + "/alice/games";
+    const std::string fake_win = std::string("C") + ":\\Users\\Bob\\OveredV";
+    write_text(dd / "overedv.log", "User path " + fake_lin + " and " + fake_win + "\nSecretCallsign logged in\n");
+    write_text(dd / "setup" / "build.log", "Build ok\nPS3_RIF_KEY=DEADBEEF01234567\n");
+    write_text(dd / "gamedata" / "acv_launcher.ini", "online_id=SecretCallsign\nrpcn_password=SuperSecret123\n");
+    write_text(dd / "gamedata" / "rpcn_account.ini", "password=NEVER_INCLUDE_THIS_FILE\ntoken=ABCXYZ\n");
+
+    const fs::path out_zip = root / "support_out.zip";
+    auto res = acv::maint::export_support_bundle_zip(
+        acv::maint::detail::path_to_u8(dd),
+        "OveredV Summary\nPilot=SecretCallsign\n",
+        {"SecretCallsign"},
+        acv::maint::detail::path_to_u8(out_zip));
+    assert(res.ok);
+    assert(fs::is_regular_file(out_zip));
+    const std::string raw = read_text(out_zip);
+    // ZIP magic PK\x03\x04 and EOCD PK\x05\x06
+    assert(raw.size() > 64);
+    assert(raw[0] == 'P' && raw[1] == 'K' && raw[2] == 3 && raw[3] == 4);
+    assert(raw.find("summary.txt") != std::string::npos);
+    assert(raw.find("overedv.log") != std::string::npos);
+    assert(raw.find("build.log") != std::string::npos);
+    assert(raw.find("acv_launcher.ini") != std::string::npos);
+    // Secrets & rpcn_account.ini must NEVER appear!
+    assert(raw.find("rpcn_account.ini") == std::string::npos);
+    assert(raw.find("NEVER_INCLUDE_THIS_FILE") == std::string::npos);
+    assert(raw.find("SuperSecret123") == std::string::npos);
+    assert(raw.find("DEADBEEF01234567") == std::string::npos);
+    assert(raw.find("SecretCallsign") == std::string::npos);
+    assert(raw.find(std::string("/") + "home" + "/alice/") == std::string::npos);
+    assert(raw.find(std::string("C") + ":\\Users\\Bob\\") == std::string::npos);
+    assert(raw.find("<redacted>") != std::string::npos);
+    assert(raw.find("<user>") != std::string::npos);
+    std::printf("  [PASS] test_support_bundle_export_scrubs_secrets\n");
+}
+
+static void test_migrate_and_uninstall(const fs::path& root)
+{
+    const fs::path ptr = root / "cfg2" / "data_dir_override.txt";
+    set_test_env("OVEREDV_POINTER_FILE_TEST", acv::maint::detail::path_to_u8(ptr));
+
+    const fs::path src = root / "install_old";
+    const fs::path dst = root / "install_new";
+    write_text(src / "overedv_game.so", "GAME_MOD");
+    write_text(src / "build_manifest.json", "{\"spu_schema\":5}");
+    write_text(src / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", "PILOT_SAVE_DATA");
+    write_text(src / "gamedata" / "acv_paths.env",
+               "ACV_EBOOT='" + acv::maint::detail::path_to_u8(fs::weakly_canonical(src)) + "/work/game/EBOOT.elf'\n");
+    write_text(src / "work" / "game" / "EBOOT.elf", "ELF_DATA");
+
+    // Overlapping destination must be rejected
+    auto bad_ov = acv::maint::migrate_data_directory(
+        acv::maint::detail::path_to_u8(src),
+        acv::maint::detail::path_to_u8(src / "sub"),
+        true);
+    assert(!bad_ov.ok);
+
+    // Valid migration copies files, rewrites acv_paths.env, and saves pointer
+    auto mig = acv::maint::migrate_data_directory(
+        acv::maint::detail::path_to_u8(src),
+        acv::maint::detail::path_to_u8(dst),
+        true);
+    assert(mig.ok);
+    assert(fs::exists(dst / "overedv_game.so"));
+    assert(fs::exists(dst / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
+    const std::string env_rewritten = read_text(dst / "gamedata" / "acv_paths.env");
+    assert(env_rewritten.find(acv::maint::detail::path_to_u8(fs::weakly_canonical(dst))) != std::string::npos);
+    assert(!acv::maint::read_custom_data_dir_override().empty());
+
+    // Add an unrelated user file inside dst to verify uninstall NEVER deletes unrelated sibling files!
+    write_text(dst / "unrelated_user_notes.txt", "DO_NOT_DELETE");
+
+    // Uninstall with keep_saves=true + final backup zip
+    const fs::path bak_zip = root / "final_saves.zip";
+    acv::maint::UninstallOptions uopts;
+    uopts.keep_saves = true;
+    uopts.export_saves_zip_path = acv::maint::detail::path_to_u8(bak_zip);
+    uopts.clear_custom_pointer = true;
+    auto ures = acv::maint::uninstall_overedv_data(acv::maint::detail::path_to_u8(dst), uopts);
+    assert(ures.ok);
+    assert(fs::is_regular_file(bak_zip));
+    assert(!fs::exists(dst / "overedv_game.so"));
+    assert(!fs::exists(dst / "work"));
+    assert(fs::exists(dst / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
+    assert(fs::exists(dst / "unrelated_user_notes.txt"));
+    assert(acv::maint::read_custom_data_dir_override().empty());
+
+    // Uninstall non-OveredV folder must fail safely
+    const fs::path random_dir = root / "not_overedv";
+    write_text(random_dir / "photo.jpg", "JPEG");
+    auto bad_u = acv::maint::uninstall_overedv_data(acv::maint::detail::path_to_u8(random_dir), uopts);
+    assert(!bad_u.ok);
+    assert(fs::exists(random_dir / "photo.jpg"));
+
+    // Uninstall with keep_saves=false deletes saves too, while STILL preserving unrelated_user_notes.txt
+    acv::maint::UninstallOptions uopts2;
+    uopts2.keep_saves = false;
+    auto ures2 = acv::maint::uninstall_overedv_data(acv::maint::detail::path_to_u8(dst), uopts2);
+    assert(ures2.ok);
+    assert(!fs::exists(dst / "gamedata"));
+    assert(fs::exists(dst / "unrelated_user_notes.txt"));
+    std::printf("  [PASS] test_migrate_and_uninstall\n");
+}
+
+int main()
+{
+    std::printf("Running ACV maintenance, uninstall & single-instance tests...\n");
+    const fs::path root = fs::temp_directory_path() / "overedv_test_maint";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+
+    test_custom_pointer_and_validation(root);
+    test_single_instance_guard(root);
+    test_shader_cache_and_build_scratch(root);
+    test_support_bundle_export_scrubs_secrets(root);
+    test_migrate_and_uninstall(root);
+
+    fs::remove_all(root, ec);
+    std::printf("ALL ACV MAINTENANCE TESTS PASSED!\n");
+    return 0;
+}

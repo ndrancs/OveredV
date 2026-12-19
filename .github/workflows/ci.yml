@@ -119,6 +119,8 @@ jobs:
           /tmp/test_acv_world
           clang++ $FLAGS port/tests/test_acv_setup_engine.cpp -o /tmp/test_acv_setup_engine
           /tmp/test_acv_setup_engine
+          clang++ $FLAGS port/tests/test_acv_maintenance.cpp -o /tmp/test_acv_maintenance
+          /tmp/test_acv_maintenance
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
           /tmp/overedv-setup --help >/dev/null
 
@@ -265,6 +267,8 @@ jobs:
           Run-Checked .\test_acv_world.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_setup_engine.cpp", "comdlg32.lib", "shell32.lib", "ole32.lib", "uuid.lib", "user32.lib", "/Fe:test_acv_setup_engine.exe"))
           Run-Checked .\test_acv_setup_engine.exe @()
+          Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_maintenance.cpp", "user32.lib", "/Fe:test_acv_maintenance.exe"))
+          Run-Checked .\test_acv_maintenance.exe @()
 
       - name: Build and run Win32 native geometry runner unit tests (clang-cl)
         run: |

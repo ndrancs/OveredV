@@ -2311,6 +2311,13 @@ def scan_environment(
         and comp_ok
     )
 
+    disk_ok, disk_free, disk_req, disk_msg = check_disk_space_preflight(data_dir, {
+        "disc": {"ok": disc_ok, "kind": disc_kind, "path": found_disc},
+        "eboot": {"status": eboot_status},
+        "compiler": {"status": comp_status},
+        "already_built": already_built,
+    })
+
     return {
         "data_dir": str(data_dir),
         "disc": {"ok": disc_ok, "kind": disc_kind, "path": found_disc, "message": disc_msg},
@@ -2352,6 +2359,12 @@ def scan_environment(
             "lld": comp["lld"],
             "message": comp_msg,
         },
+        "disk": {
+            "ok": disk_ok,
+            "free_bytes": disk_free,
+            "required_bytes": disk_req,
+            "message": disk_msg,
+        },
         "extras": {
             "dlc_rap": dlc_rap,
             "rpcs3_save": rpcs3_save,
@@ -2361,6 +2374,53 @@ def scan_environment(
         "game_module": str(mod_path) if already_built else None,
         "can_build": can_build,
     }
+
+
+def estimate_required_build_bytes(data_dir: Path, info: dict) -> int:
+    """Estimate conservative free disk space needed on data_dir's volume before building."""
+    mib = 1024 * 1024
+    need = 300 * mib  # safety headroom
+    disc = info.get("disc") or {}
+    if disc.get("kind") == "iso" and disc.get("path"):
+        extracted_sfo = data_dir / "gamedata" / "PS3_GAME" / "PARAM.SFO"
+        if not extracted_sfo.is_file():
+            try:
+                iso_sz = Path(disc["path"]).stat().st_size
+            except OSError:
+                iso_sz = 4 * 1024 * mib
+            need += iso_sz + 512 * mib
+    eboot = info.get("eboot") or {}
+    if eboot.get("status") == "auto_download":
+        need += 150 * mib
+    comp = info.get("compiler") or {}
+    if comp.get("status") == "auto_download":
+        need += 700 * mib
+    if info.get("already_built"):
+        need += 350 * mib
+    else:
+        need += 1200 * mib
+    return need
+
+
+def check_disk_space_preflight(data_dir: Path, info: dict) -> tuple[bool, int, int, str]:
+    """Return (ok, free_bytes, required_bytes, message) for data_dir's filesystem."""
+    req = estimate_required_build_bytes(data_dir, info)
+    probe = data_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        free = shutil.disk_usage(probe).free
+    except OSError:
+        return True, 0, req, "Disk space check unavailable"
+    gib = float(1024 ** 3)
+    if free < req:
+        msg = (
+            f"Not enough free disk space in {data_dir}: "
+            f"{free / gib:.2f} GB available, ~{req / gib:.2f} GB needed. "
+            "Free up space or click CHANGE FOLDER in Setup to install onto another drive."
+        )
+        return False, free, req, msg
+    return True, free, req, f"{free / gib:.2f} GB free (~{req / gib:.2f} GB needed)"
 
 
 def decrypt_with_rpcs3(
@@ -3063,6 +3123,10 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         return 1
     if not info["compiler"]["ok"]:
         em.emit("error", message="Compiler (clang + lld) not found", detail=info["compiler"]["message"])
+        return 1
+    disk_ok, _disk_free, _disk_req, disk_msg = check_disk_space_preflight(data_dir, info)
+    if not disk_ok:
+        em.emit("error", message="Not enough free disk space to build OveredV", detail=disk_msg)
         return 1
 
     total_steps = 7

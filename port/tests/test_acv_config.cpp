@@ -1437,6 +1437,20 @@ static void test_portable_paths(const fs::path& base)
     assert(fallback.portable_fallback && !fallback.is_portable && fallback.data_dir == "/standard");
     in.legacy_sibling = false;
     assert(acv::resolve_data_dir_precedence(in).portable_mode == "standard");
+    in.custom_override_dir = "/custom/overedv";
+    in.custom_target_writable = true;
+    auto custom_ok = acv::resolve_data_dir_precedence(in);
+    assert(custom_ok.portable_mode == "custom" && custom_ok.is_custom_data_dir && custom_ok.data_dir == "/custom/overedv");
+    in.custom_target_writable = false;
+    auto custom_ro = acv::resolve_data_dir_precedence(in);
+    assert(custom_ro.portable_mode == "standard" && custom_ro.custom_dir_fallback && custom_ro.data_dir == "/standard");
+    // Portable mode must still beat custom_override_dir
+    in.custom_target_writable = true;
+    in.portable_txt = true;
+    in.portable_target_writable = true;
+    assert(acv::resolve_data_dir_precedence(in).portable_mode == "portable_txt");
+    in.portable_txt = false;
+    in.custom_override_dir.clear();
     in.env_override = "/explicit";
     assert(acv::resolve_data_dir_precedence(in).data_dir == "/explicit");
     const fs::path app = base / "portable";

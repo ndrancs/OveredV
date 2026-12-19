@@ -578,6 +578,15 @@ else
 fi
 # portable.txt never rewrites HOME: preserve host X11/Pulse/XDG behavior.
 STANDARD_DATA="${XDG_DATA_HOME:-${APPIMAGE_ORIGINAL_HOME:-$HOME}/.local/share}/OveredV"
+CUSTOM_PTR_FILE="${XDG_CONFIG_HOME:-${APPIMAGE_ORIGINAL_HOME:-$HOME}/.config}/OveredV/data_dir_override.txt"
+CUSTOM_DATA=""
+if [ -f "$CUSTOM_PTR_FILE" ] && [ ! -L "$CUSTOM_PTR_FILE" ]; then
+    IFS= read -r _raw_custom < "$CUSTOM_PTR_FILE" || _raw_custom=""
+    _raw_custom="${_raw_custom%$'\r'}"
+    case "$_raw_custom" in
+        /*) [ "$_raw_custom" != "/" ] && [ "$_raw_custom" != "$HOME" ] && CUSTOM_DATA="$_raw_custom" ;;
+    esac
+fi
 PORTABLE_MODE=standard
 export OVEREDV_PORTABLE_FALLBACK="${OVEREDV_PORTABLE_FALLBACK:-0}"
 if [ -n "${OVEREDV_DATA_DIR:-}" ]; then
@@ -596,10 +605,22 @@ elif [ -n "$APPIMAGE_HOME" ]; then
     fi
 elif [ -f "$HOST_DIR/overedv_game.so" ] || [ -f "$HOST_DIR/gamedata/acv_paths.env" ]; then
     DATA_BASE="$HOST_DIR"; PORTABLE_MODE=legacy_sibling
+elif [ -n "$CUSTOM_DATA" ]; then
+    if mkdir -p "$CUSTOM_DATA" 2>/dev/null; then
+        _probe="$(mktemp "$CUSTOM_DATA/.overedv-probe.XXXXXXXX" 2>/dev/null)" || _probe=""
+        if [ -n "$_probe" ] && rm -f -- "$_probe"; then
+            DATA_BASE="$CUSTOM_DATA"; PORTABLE_MODE=custom
+        else
+            [ -z "$_probe" ] || rm -f -- "$_probe"
+            DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
+        fi
+    else
+        DATA_BASE="$STANDARD_DATA"; PORTABLE_MODE=standard
+    fi
 else
     DATA_BASE="$STANDARD_DATA"
 fi
-if [ -z "${OVEREDV_DATA_DIR:-}" ] && [ "$PORTABLE_MODE" != standard ]; then
+if [ -z "${OVEREDV_DATA_DIR:-}" ] && [ "$PORTABLE_MODE" != standard ] && [ "$PORTABLE_MODE" != custom ]; then
     # mktemp uses exclusive creation, never a predictable symlink-following probe.
     if [ "$PORTABLE_MODE" = appimage_home ]; then
         _probe_dir="$APPIMAGE_HOME"
@@ -647,7 +668,13 @@ FORCE_SETUP=0
 LEGACY_SETUP=0
 SETUP_EXTRA_ARGS=()
 GAME_ARGS=()
-if [ $# -gt 0 ] && [ "$1" = "--legacy-setup" ]; then
+if [ $# -gt 0 ] && [ "$1" = "--uninstall" ]; then
+    exec "$HERE/usr/bin/overedv-setup" \
+        --src-root "$HERE/usr/share/overedv" \
+        --ps3recomp "$HERE/usr/share/overedv/ps3recomp" \
+        --data-dir "$DATA_BASE" \
+        "$@"
+elif [ $# -gt 0 ] && [ "$1" = "--legacy-setup" ]; then
     LEGACY_SETUP=1
     shift
     SETUP_EXTRA_ARGS=("$@")

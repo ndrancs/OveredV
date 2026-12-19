@@ -11,6 +11,7 @@
 #include "acv_glyphs.h"
 #include "acv_input.h"
 #include "acv_launch_plan.h"
+#include "acv_maintenance.h"
 #include "acv_menu_nav.h"
 #include "acv_menu_tooltips.h"
 #include "acv_osk_logic.h"
@@ -201,6 +202,7 @@ enum class ModalKind {
     RpcnAuth,
     WorldForceUploadConfirm,
     BackupsRestore,
+    Maintenance,
 };
 
 struct HitRect {
@@ -292,7 +294,13 @@ struct MenuState {
     float blade_w1 = 688, blade_w2 = 272, blade_off_h = 300;
     float blade_hover[4] = {};
     uint64_t blade_frame_ms = 0, play_blade_since_ms = 0, confirm_update_until_ms = 0,
-             confirm_cancel_update_until_ms = 0;
+             confirm_cancel_update_until_ms = 0, confirm_clean_rebuild_until_ms = 0,
+             confirm_uninstall_until_ms = 0;
+    bool     maint_uninstall_keep_saves = true;
+    bool     maint_uninstall_export_zip = true;
+    std::string maint_status;
+    bool        maint_status_err = false;
+    bool        maint_uninstalled = false;
     acv::WorldSaveGuardResult world_guard;
     bool confirm_world_overwrite = false;
     bool world_guard_confirmed = false;
@@ -425,6 +433,7 @@ struct MenuState {
 };
 
 MenuState g_menu;
+acv::maint::SingleInstanceGuard g_instance_guard;
 
 uint64_t now_steady_ms_early()
 {
@@ -511,6 +520,7 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
 {
 #ifndef _WIN32
     acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
+    g_instance_guard.release();
     std::ifstream in("/proc/self/cmdline", std::ios::binary);
     std::vector<std::string> args;
     if (in.is_open()) {
@@ -583,6 +593,7 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
     (void)default_savedata_dir;
     (void)clear_launcher_pad_keys;
     acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
+    g_instance_guard.release();
     std::fflush(nullptr);
     std::_Exit(skip_menu ? 45 : 44);
 
@@ -594,6 +605,7 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
 void trigger_update_relaunch(const std::string &relaunch_path)
 {
     acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
+    g_instance_guard.release();
     std::fflush(nullptr);
 #ifdef _WIN32
     (void)relaunch_path;
@@ -945,14 +957,55 @@ void start_setup_browse_locked(int action_id)
             res = acv::setup::pick_os_path_native(hwnd, false, "Select RPCS3 Folder or Config Directory");
         } else if (action_id == ACT_SETUP_BROWSE_FW) {
             res = acv::setup::pick_os_path_native(hwnd, false, "Select PS3 dev_flash or Firmware Folder");
+        } else if (action_id == ACT_SETUP_CHANGE_DATA_DIR) {
+            res = acv::setup::pick_os_path_native(hwnd, false, "Select OveredV Install / Data Folder");
+        } else if (action_id == ACT_MAINT_MOVE_DATA_DIR) {
+            res = acv::setup::pick_os_path_native(hwnd, false, "Select Empty Destination Folder for OveredV Data");
         }
         std::lock_guard<std::mutex> lk(g_menu.mtx);
         g_menu.setup_browse_busy.store(false);
         if (!res.backend_available) {
             set_status_locked("No file picker found (install zenity or kdialog on Linux)", true);
+            if (g_menu.modal == ModalKind::Maintenance) {
+                g_menu.maint_status = "No native folder picker found (install zenity or kdialog on Linux).";
+                g_menu.maint_status_err = true;
+            }
             return;
         }
-        if (res.path.empty() || !g_menu.setup_app) return;
+        if (res.path.empty()) return;
+        if (action_id == ACT_MAINT_MOVE_DATA_DIR) {
+            const std::string cur_dir = acv::resolve_active_paths(g_menu.cfg).data_dir;
+            g_menu.maint_status = "Migrating OveredV data to " + res.path + "...";
+            g_menu.maint_status_err = false;
+            g_menu.mtx.unlock();
+            const acv::maint::MaintenanceResult mres = acv::maint::migrate_data_directory(cur_dir, res.path, true);
+            g_menu.mtx.lock();
+            g_menu.cached_paths_valid = false;
+            g_menu.maint_status = mres.message;
+            g_menu.maint_status_err = !mres.ok;
+            set_status_locked(mres.message, !mres.ok);
+            return;
+        }
+        if (action_id == ACT_SETUP_CHANGE_DATA_DIR) {
+            std::string perr;
+            if (!acv::maint::write_custom_data_dir_override(res.path, &perr)) {
+                set_status_locked("Cannot use install folder: " + perr, true);
+                return;
+            }
+            std::string new_dd = acv::maint::read_custom_data_dir_override();
+            if (new_dd.empty()) new_dd = res.path;
+            g_menu.cached_paths_valid = false;
+            if (g_menu.setup_app) {
+                {
+                    std::lock_guard<std::mutex> slk(g_menu.setup_app->mtx);
+                    g_menu.setup_app->data_dir = new_dd;
+                }
+                g_menu.setup_app->start_scan();
+            }
+            set_status_locked("Install folder updated to " + new_dd + " (re-scanning...)");
+            return;
+        }
+        if (!g_menu.setup_app) return;
         {
             std::lock_guard<std::mutex> slk(g_menu.setup_app->mtx);
             if (action_id == ACT_SETUP_BROWSE_DISC || action_id == ACT_SETUP_BROWSE_ISO) {
@@ -1716,7 +1769,8 @@ bool is_confirm_modal(ModalKind mk)
            mk == ModalKind::DeleteControlSchemeConfirm || mk == ModalKind::WorldSyncWarn ||
            mk == ModalKind::WorldForceUploadConfirm || mk == ModalKind::MotdDetail ||
            mk == ModalKind::RebindKey || mk == ModalKind::RebindGamepad ||
-           mk == ModalKind::RpcnAuth || mk == ModalKind::BackupsRestore;
+           mk == ModalKind::RpcnAuth || mk == ModalKind::BackupsRestore ||
+           mk == ModalKind::Maintenance;
 }
 
 bool is_modal_action_id(int action)
@@ -1754,6 +1808,12 @@ bool action_allowed_for_modal(ModalKind mk, int action)
         return action == ACT_RESTORE_BACKUP_ITEM || action == ACT_BACKUPS_SCROLL ||
                action == ACT_EXPORT_SAVE_ZIP || action == ACT_IMPORT_SAVE_ZIP ||
                action == ACT_OPEN_FOLDER;
+    case ModalKind::Maintenance:
+        return action == ACT_MAINT_CLEAR_SHADER_CACHE || action == ACT_MAINT_RECLAIM_SCRATCH ||
+               action == ACT_MAINT_CLEAN_REBUILD || action == ACT_MAINT_MOVE_DATA_DIR ||
+               action == ACT_MAINT_RESET_DATA_DIR || action == ACT_EXPORT_SUPPORT_ZIP ||
+               action == ACT_MAINT_TOGGLE_UNINSTALL_SAVES || action == ACT_MAINT_TOGGLE_UNINSTALL_BACKUP ||
+               action == ACT_MAINT_UNINSTALL_RUN || action == ACT_OPEN_FOLDER || action == ACT_QUIT;
     case ModalKind::DeleteConfirm:
     case ModalKind::ResetDefaultConfirm:
     case ModalKind::DeleteControlSchemeConfirm:
@@ -1957,6 +2017,7 @@ void commit_modal_locked()
     std::string err;
     switch (g_menu.modal) {
     case ModalKind::BackupsRestore:
+    case ModalKind::Maintenance:
         g_menu.modal = ModalKind::None;
         break;
     case ModalKind::NewProfile:
@@ -2865,6 +2926,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_SETUP_BROWSE_UPDATE:
     case ACT_SETUP_BROWSE_RPCS3:
     case ACT_SETUP_BROWSE_FW:
+    case ACT_SETUP_CHANGE_DATA_DIR:
+    case ACT_MAINT_MOVE_DATA_DIR:
         start_setup_browse_locked(action);
         break;
     case ACT_SETUP_CYCLE_RPCS3_USER: {
@@ -2994,6 +3057,155 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         if (!indep_idxs.empty()) {
             g_menu.nav.focus_target(ACT_PLAY_INDEP_SAVE, indep_idxs.front(), acv::kNavZoneContent);
         }
+        break;
+    }
+    case ACT_OPEN_MAINTENANCE_MODAL:
+        capture_modal_return_locked();
+        g_menu.modal = ModalKind::Maintenance;
+        g_menu.modal_err.clear();
+        g_menu.maint_status.clear();
+        g_menu.maint_status_err = false;
+        g_menu.confirm_clean_rebuild_until_ms = 0;
+        g_menu.confirm_uninstall_until_ms = 0;
+        g_menu.cached_paths_valid = false;
+        g_menu.nav.focus_target(ACT_MAINT_CLEAR_SHADER_CACHE, 0, acv::kNavZoneContent);
+        break;
+    case ACT_MAINT_CLEAR_SHADER_CACHE: {
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        acv::maint::MaintenanceResult mres;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            mres = acv::maint::clear_shader_cache(paths.data_dir, paths.shader_cache_dir);
+        }
+        g_menu.maint_status = mres.message;
+        g_menu.maint_status_err = !mres.ok;
+        set_status_locked(mres.message, !mres.ok);
+        break;
+    }
+    case ACT_MAINT_RECLAIM_SCRATCH: {
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        acv::maint::MaintenanceResult mres;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            mres = acv::maint::reclaim_build_scratch(paths.data_dir);
+        }
+        g_menu.maint_status = mres.message;
+        g_menu.maint_status_err = !mres.ok;
+        set_status_locked(mres.message, !mres.ok);
+        break;
+    }
+    case ACT_MAINT_CLEAN_REBUILD: {
+        const uint64_t now = now_steady_ms();
+        if (now > g_menu.confirm_clean_rebuild_until_ms) {
+            g_menu.confirm_clean_rebuild_until_ms = now + 4500ull;
+            g_menu.maint_status = "Click FORCE CLEAN REBUILD again within 4s to wipe compiled module & re-open Setup.";
+            g_menu.maint_status_err = true;
+            set_status_locked(g_menu.maint_status, true);
+            break;
+        }
+        g_menu.confirm_clean_rebuild_until_ms = 0;
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        acv::maint::MaintenanceResult mres;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            mres = acv::maint::force_clean_rebuild(paths.data_dir);
+        }
+        g_menu.maint_status = mres.message;
+        g_menu.maint_status_err = !mres.ok;
+        set_status_locked(mres.message, !mres.ok);
+        if (mres.ok) {
+            g_menu.game_files_ready = false;
+            close_modal_locked();
+            open_inline_setup_locked();
+        }
+        break;
+    }
+    case ACT_MAINT_RESET_DATA_DIR: {
+        std::string err;
+        const bool ok = acv::maint::clear_custom_data_dir_override(&err);
+        g_menu.cached_paths_valid = false;
+        g_menu.maint_status = ok ? "Reset install folder override to default OS location. Restart OveredV to apply."
+                                 : ("Could not clear custom folder pointer: " + err);
+        g_menu.maint_status_err = !ok;
+        set_status_locked(g_menu.maint_status, !ok);
+        break;
+    }
+    case ACT_EXPORT_SUPPORT_ZIP: {
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        const int idx = acv::active_profile_index(g_menu.cfg);
+        const std::string pilot = idx >= 0 ? g_menu.cfg.profiles[static_cast<size_t>(idx)].pilot_name : "";
+        const std::vector<std::string> redact{
+            g_menu.cfg.rpcn_username, g_menu.cfg.rpcn_email, g_menu.cfg.online_id,
+            g_menu.cfg.custom_server_host, g_menu.cfg.world_server_host, pilot};
+        std::string summary = acv::build_bug_report_summary(g_menu.cfg, OVEREDV_VERSION_STR);
+        const auto crash = acv::diagnostics_last_run_crash_info();
+        if (crash.crashed) {
+            summary += "\nLast run crash:\n" + acv::scrub_diagnostic_text(crash.scrubbed_summary, redact);
+        }
+        acv::maint::MaintenanceResult mres;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            mres = acv::maint::export_support_bundle_zip(paths.data_dir, summary, redact);
+            if (mres.ok && !mres.output_path.empty()) {
+                acv::input_set_clipboard_text(mres.output_path.c_str());
+                const auto sup_dir = acv::maint::detail::path_to_u8(
+                    acv::maint::detail::u8_to_path(mres.output_path).parent_path());
+                (void)acv::open_folder_external(sup_dir, false);
+            }
+        }
+        g_menu.maint_status = mres.ok ? (mres.message + " (path copied)") : mres.message;
+        g_menu.maint_status_err = !mres.ok;
+        set_status_locked(g_menu.maint_status, !mres.ok);
+        break;
+    }
+    case ACT_MAINT_TOGGLE_UNINSTALL_SAVES:
+        g_menu.maint_uninstall_keep_saves = !g_menu.maint_uninstall_keep_saves;
+        g_menu.confirm_uninstall_until_ms = 0;
+        break;
+    case ACT_MAINT_TOGGLE_UNINSTALL_BACKUP:
+        g_menu.maint_uninstall_export_zip = !g_menu.maint_uninstall_export_zip;
+        g_menu.confirm_uninstall_until_ms = 0;
+        break;
+    case ACT_MAINT_UNINSTALL_RUN: {
+        const uint64_t now = now_steady_ms();
+        if (now > g_menu.confirm_uninstall_until_ms) {
+            g_menu.confirm_uninstall_until_ms = now + 5000ull;
+            g_menu.maint_status = g_menu.maint_uninstall_keep_saves
+                ? "Click CONFIRM UNINSTALL within 5s to remove OveredV data (saves will be KEPT)."
+                : "WARNING: Click CONFIRM UNINSTALL within 5s to remove OveredV data AND DELETE SAVES.";
+            g_menu.maint_status_err = true;
+            set_status_locked(g_menu.maint_status, true);
+            break;
+        }
+        g_menu.confirm_uninstall_until_ms = 0;
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        acv::maint::UninstallOptions uopts;
+        uopts.keep_saves = g_menu.maint_uninstall_keep_saves;
+        uopts.clear_custom_pointer = true;
+        uopts.portable_app_dir = paths.app_dir;
+        uopts.remove_portable_txt = paths.portable_txt_present;
+        if (g_menu.maint_uninstall_export_zip) {
+            namespace fs = std::filesystem;
+            const fs::path dd = acv::maint::detail::u8_to_path(paths.data_dir);
+            const fs::path parent = dd.has_parent_path() ? dd.parent_path() : dd;
+            const std::string zname = "OveredV_Uninstall_Saves_" + acv::maint::detail::timestamp_compact_utc() + ".zip";
+            uopts.export_saves_zip_path = acv::maint::detail::path_to_u8(parent / zname);
+        }
+        acv::diagnostics_end_session_clean(paths.data_dir);
+        g_instance_guard.release();
+        acv::maint::MaintenanceResult ures;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            ures = acv::maint::uninstall_overedv_data(paths.data_dir, uopts);
+        }
+        g_menu.maint_status = ures.message;
+        g_menu.maint_status_err = !ures.ok;
+        g_menu.maint_uninstalled = ures.ok;
+        if (ures.ok) {
+            g_menu.game_files_ready = false;
+            g_menu.cached_paths_valid = false;
+        }
+        set_status_locked(ures.message, !ures.ok);
         break;
     }
     case ACT_CYCLE_INDEP_NET: {
@@ -7159,6 +7371,12 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         d.acv_setting_row(lx + 12, r0 + rs * 5, col_w - 24, rh, "Discord Rich Presence", c.discord_rpc ? "ON" : "OFF", ACT_TOGGLE_DISCORD_RPC);
         d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, rh, "Check for Updates", c.check_updates ? "ON" : "OFF", ACT_TOGGLE_CHECK_UPDATES);
 
+        d.acv_button(lx + 12, top_y + grp_h - 154.0f, (col_w - 32.0f) * 0.56f, 34.0f,
+                     "MAINTENANCE & UNINSTALL...",
+                     ACT_OPEN_MAINTENANCE_MODAL, 0, 1, 0.80f, 18);
+        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.56f, top_y + grp_h - 154.0f, (col_w - 32.0f) * 0.44f, 34.0f,
+                     "EXPORT SUPPORT .ZIP",
+                     ACT_EXPORT_SUPPORT_ZIP, 0, 0, 0.78f, 18);
         d.acv_button(lx + 12, top_y + grp_h - 114.0f, col_w - 24, 36.0f,
                      "RE-RUN SETUP / INSTALL WIZARD (ISO, UPDATE, RPCS3, FIRMWARE)",
                      ACT_RUN_SETUP_WIZARD, 0, 1, 0.80f, 19);
@@ -7488,6 +7706,8 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
     const float hw = acv_ui_text_width(hdr, 1.06f);
     sd.text(640.0f - hw * 0.5f, 24.0f, 1.06f, 0xF2FAFFFFu, hdr);
     if (vm != acv::setup::ViewMode::Building) {
+        sd.acv_button(922.0f, 16.0f, 166.0f, 34.0f, "INSTALL FOLDER...",
+                      ACT_SETUP_CHANGE_DATA_DIR, 0, 0, 0.80f, 2);
         sd.acv_button(1096.0f, 16.0f, 148.0f, 34.0f, worker_busy ? "SCANNING..." : "RE-SCAN",
                       ACT_SETUP_RESCAN, 0, 0, 0.84f, 2);
     }
@@ -7573,6 +7793,12 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
             sd.text(bx, 60.0f, 0.78f, kColTitleOrange, boot_st.c_str(), bw);
         } else if (vm == acv::setup::ViewMode::Done) {
             sd.text(bx, 60.0f, 0.80f, kOlOk, "Game files built and verified! Choose Log Into OveredV or Launch Independent below.", bw);
+        } else {
+            const std::string dd = g_menu.setup_app ? g_menu.setup_app->data_dir : acv::resolve_active_paths(g_menu.cfg).data_dir;
+            const auto dsp = acv::maint::query_disk_space(dd);
+            std::string dline = "Install / Data folder: " + dd;
+            if (dsp.ok) dline += "  (" + acv::maint::format_bytes_human(dsp.available_bytes) + " free)";
+            sd.text(bx, 60.0f, 0.76f, kColCyanSoft, dline.c_str(), bw);
         }
         auto draw_setup_box = [&](float y, const char* num, const char* title, const char* subtitle,
                                   const std::string& status, bool ok, bool warn_only) {
@@ -8632,6 +8858,98 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.acv_button(gx + 368.0f,  fy, 146.0f, 38.0f, "IMPORT .ZIP",    ACT_IMPORT_SAVE_ZIP,  0, 0, 0.78f, 20);
         d.acv_button(gx + 522.0f,  fy, 130.0f, 38.0f, "OPEN FOLDER",    ACT_OPEN_FOLDER,      1, 0, 0.78f, 20);
         d.acv_button(gx + gw - 118.0f, fy, 118.0f, 38.0f, "CLOSE",      ACT_MODAL_CANCEL,     0, 0, 0.86f, 20);
+        return;
+    }
+    if (g_menu.modal == ModalKind::Maintenance)
+    {
+        if (!g_menu.cached_paths_valid) {
+            g_menu.cached_paths = acv::resolve_active_paths(g_menu.cfg);
+            g_menu.cached_paths_valid = true;
+        }
+        const auto& paths = g_menu.cached_paths;
+        const auto dspace = acv::maint::query_disk_space(paths.data_dir);
+        const uint64_t now = now_steady_ms();
+
+        const float mw = 860.0f, mh = 540.0f;
+        const float mx = (1280.0f - mw) * 0.5f;
+        const float my = (720.0f - mh) * 0.5f;
+        d.add_hit(mx, my, mw, mh, ACT_NONE, 0);
+        d.grad(mx, my, mw, mh, 0x131E2AF8u, 0x070B11FAu);
+        d.acv_chamfer_frame(mx, my, mw, mh, 14.0f, kColCyan);
+        d.acv_section_header(mx + 20.0f, my + 16.0f, mw - 40.0f, 34.0f,
+                             "MAINTENANCE, INSTALL FOLDER, SUPPORT & UNINSTALL",
+                             kColTitleOrange, 0.92f);
+
+        const float gx = mx + 20.0f, gw = mw - 40.0f;
+        const float col_w = (gw - 16.0f) * 0.5f;
+        const float lx = gx, rx = gx + col_w + 16.0f;
+        const float top = my + 60.0f;
+
+        /* Top strip: Active Install / Data Folder + Free Space */
+        d.rect(gx, top, gw, 50.0f, 0x0A141EE8u);
+        d.border(gx, top, gw, 50.0f, 1.0f, 0x35546AFFu);
+        d.rect(gx + 1.0f, top + 1.0f, 4.0f, 48.0f, kColCyan);
+        std::string mode_lbl = "ACTIVE INSTALL FOLDER  [" + paths.portable_mode + "]";
+        if (dspace.ok) {
+            mode_lbl += "   |   " + acv::maint::format_bytes_human(dspace.available_bytes) + " FREE";
+        }
+        d.text(gx + 14.0f, top + 6.0f,  0.76f, kColCyanSoft, mode_lbl.c_str(), gw - 28.0f);
+        d.text(gx + 14.0f, top + 26.0f, 0.80f, kColText,     paths.data_dir.c_str(), gw - 28.0f);
+
+        /* Left column: Storage, Caches & Support */
+        const float cy = top + 62.0f, ch = 310.0f;
+        d.acv_bracket_group(lx, cy, col_w, ch);
+        d.acv_section_header(lx + 10.0f, cy + 6.0f, col_w - 20.0f, 22.0f, "STORAGE, CACHES & SUPPORT", kColCyan, 0.80f);
+        const float bx = lx + 12.0f, bw = col_w - 24.0f;
+        d.acv_button(bx, cy + 38.0f,  bw, 36.0f, "MOVE / CHANGE INSTALL FOLDER...", ACT_MAINT_MOVE_DATA_DIR, 0, 0, 0.82f, 10);
+        if (!acv::maint::read_custom_data_dir_override().empty()) {
+            d.acv_button(bx, cy + 80.0f, bw, 32.0f, "RESET TO DEFAULT OS FOLDER", ACT_MAINT_RESET_DATA_DIR, 0, 0, 0.78f, 10);
+        } else {
+            d.text(bx + 4.0f, cy + 88.0f, 0.74f, kOlMuted, "Using standard/portable folder (click Move to relocate).", bw - 8.0f);
+        }
+        d.acv_button(bx, cy + 120.0f, bw, 36.0f, "CLEAR SHADER / PIPELINE CACHE",  ACT_MAINT_CLEAR_SHADER_CACHE, 0, 0, 0.82f, 11);
+        d.acv_button(bx, cy + 162.0f, bw, 36.0f, "RECLAIM BUILD SCRATCH SPACE",    ACT_MAINT_RECLAIM_SCRATCH,    0, 0, 0.82f, 11);
+        d.acv_button(bx, cy + 204.0f, bw, 36.0f,
+                     now <= g_menu.confirm_clean_rebuild_until_ms ? "CONFIRM CLEAN REBUILD?" : "FORCE CLEAN REBUILD",
+                     ACT_MAINT_CLEAN_REBUILD, 0, 2, 0.82f, 12);
+        d.acv_button(bx, cy + 258.0f, bw, 38.0f, "EXPORT SUPPORT BUNDLE (.ZIP)",   ACT_EXPORT_SUPPORT_ZIP,       0, 1, 0.84f, 13);
+
+        /* Right column: Safe Built-in Uninstaller */
+        d.acv_bracket_group(rx, cy, col_w, ch);
+        d.acv_section_header(rx + 10.0f, cy + 6.0f, col_w - 20.0f, 22.0f, "UNINSTALL OVEREDV DATA", kOlErr, 0.80f);
+        const float ux = rx + 12.0f, uw = col_w - 24.0f;
+        d.text(ux + 2.0f, cy + 38.0f, 0.78f, kColText,
+               "Removes compiled game module, build tools, caches,", uw - 4.0f);
+        d.text(ux + 2.0f, cy + 56.0f, 0.78f, kColText,
+               "and logs. Unrelated files are never deleted.", uw - 4.0f);
+        d.acv_setting_row(ux, cy + 92.0f, uw, 34.0f, "Keep Save Profiles",
+                          g_menu.maint_uninstall_keep_saves ? "YES (SAFE)" : "NO (DELETE)",
+                          ACT_MAINT_TOGGLE_UNINSTALL_SAVES);
+        d.acv_setting_row(ux, cy + 134.0f, uw, 34.0f, "Export Save .ZIP First",
+                          g_menu.maint_uninstall_export_zip ? "ON (SAFE)" : "OFF",
+                          ACT_MAINT_TOGGLE_UNINSTALL_BACKUP);
+        d.text(ux + 2.0f, cy + 180.0f, 0.74f, kOlMuted,
+               "Tip: You can also run OveredV with --uninstall from a", uw - 4.0f);
+        d.text(ux + 2.0f, cy + 196.0f, 0.74f, kOlMuted,
+               "terminal or shortcut. Delete OveredV.exe / AppImage after.", uw - 4.0f);
+        if (g_menu.maint_uninstalled) {
+            d.acv_button(ux, cy + 248.0f, uw, 46.0f, "QUIT OVEREDV NOW", ACT_QUIT, 0, 1, 0.90f, 14);
+        } else {
+            const char* ulbl = (now <= g_menu.confirm_uninstall_until_ms)
+                ? (g_menu.maint_uninstall_keep_saves ? "CONFIRM UNINSTALL (KEEP SAVES)?" : "CONFIRM UNINSTALL (DELETE SAVES)?")
+                : "UNINSTALL OVEREDV DATA";
+            d.acv_button(ux, cy + 248.0f, uw, 46.0f, ulbl, ACT_MAINT_UNINSTALL_RUN, 0, 2, 0.84f, 14);
+        }
+
+        /* Status readout & footer */
+        const float sy = cy + ch + 10.0f;
+        if (!g_menu.maint_status.empty()) {
+            d.text(gx + 4.0f, sy, 0.78f, g_menu.maint_status_err ? kOlErr : kOlOk,
+                   g_menu.maint_status.c_str(), gw - 8.0f);
+        }
+        const float fy = my + mh - 52.0f;
+        d.acv_button(gx,           fy, 180.0f, 36.0f, "OPEN DATA FOLDER", ACT_OPEN_FOLDER, 2, 0, 0.80f, 20);
+        d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.86f, 20);
         return;
     }
     if (g_menu.modal == ModalKind::MotdDetail)
@@ -10690,6 +11008,19 @@ extern "C" void acv_launcher_options_init(void)
     std::setlocale(LC_NUMERIC, "C");
     std::lock_guard<std::mutex> lk(g_menu.mtx);
     if (g_menu.cfg_ready) return;
+    if (!ps3_no_user_input()) {
+        const std::string inst_dir = acv::resolve_active_paths(g_menu.cfg).data_dir;
+        std::string gerr;
+        if (!g_instance_guard.acquire(inst_dir, &gerr)) {
+            std::fprintf(stderr, "[OveredV] %s\n", gerr.c_str());
+#ifdef _WIN32
+            acv::maint::focus_existing_overedv_window();
+            MessageBoxW(nullptr, L"OveredV is already running for this data folder.",
+                        L"OveredV Already Running", MB_OK | MB_ICONINFORMATION);
+#endif
+            std::_Exit(0);
+        }
+    }
     acv::config_init(g_menu.cfg, std::getenv("PS3_SAVEDATA_ROOT"));
     {
         std::string gamedata_dir;

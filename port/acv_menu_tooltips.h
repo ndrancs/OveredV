@@ -211,6 +211,17 @@ enum MenuActionId : int {
     ACT_SETUP_OPEN_LOG,
     ACT_SETUP_GOTO_OVERED,
     ACT_SETUP_GOTO_INDEP,
+    ACT_SETUP_CHANGE_DATA_DIR,
+    ACT_OPEN_MAINTENANCE_MODAL,
+    ACT_MAINT_CLEAR_SHADER_CACHE,
+    ACT_MAINT_RECLAIM_SCRATCH,
+    ACT_MAINT_CLEAN_REBUILD,
+    ACT_MAINT_MOVE_DATA_DIR,
+    ACT_MAINT_RESET_DATA_DIR,
+    ACT_EXPORT_SUPPORT_ZIP,
+    ACT_MAINT_TOGGLE_UNINSTALL_SAVES,
+    ACT_MAINT_TOGGLE_UNINSTALL_BACKUP,
+    ACT_MAINT_UNINSTALL_RUN,
 };
 
 struct MenuTooltip {
@@ -707,6 +718,50 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_SETUP_GOTO_INDEP:
         return { "PLAY", "LAUNCH INDEPENDENT",
                  "Continue to Independent Mode (multiple local saves, no login required).", "", false, false };
+    case ACT_SETUP_CHANGE_DATA_DIR:
+        return { "SETUP", "CHANGE INSTALL / DATA FOLDER",
+                 "Pick an alternate drive or directory (e.g. D:\\Games\\OveredV or SD card).",
+                 "Saves a persistent path pointer; overrides default OS data folder.", false, false };
+    case ACT_OPEN_MAINTENANCE_MODAL:
+        return { "ACTION", "MAINTENANCE, STORAGE & UNINSTALL",
+                 "Clear shader cache, reclaim build space, move data folder, export logs, or uninstall.",
+                 "Safe built-in tools with pre-uninstall save preservation and .zip backups.", false, false };
+    case ACT_MAINT_CLEAR_SHADER_CACHE:
+        return { "ACTION", "CLEAR SHADER / PIPELINE CACHE",
+                 "Removes cached D3D12/Vulkan PSO files so shaders rebuild cleanly on next launch.",
+                 "Helpful after GPU driver updates; saves and game files are untouched.", false, false };
+    case ACT_MAINT_RECLAIM_SCRATCH:
+        return { "ACTION", "RECLAIM BUILD SCRATCH SPACE",
+                 "Deletes intermediate lifted .cpp/.obj build files after overedv_game is linked.",
+                 "Preserves game module, runtime EBOOT/PRX images, and all save profiles.", false, false };
+    case ACT_MAINT_CLEAN_REBUILD:
+        return { "DANGER", "FORCE CLEAN REBUILD",
+                 "Click twice to wipe compiled game module & build stamps, then re-open Setup.",
+                 "All save profiles, configs, and downloaded tools remain untouched.", true, false };
+    case ACT_MAINT_MOVE_DATA_DIR:
+        return { "RESTART", "MOVE DATA FOLDER",
+                 "Copy OveredV data (saves, game module, caches) to an empty folder on another drive.",
+                 "Updates install path pointer; original folder is kept as backup until you remove it.", true, false };
+    case ACT_MAINT_RESET_DATA_DIR:
+        return { "RESTART", "RESET TO DEFAULT DATA FOLDER",
+                 "Clears the custom install folder override and returns to the standard OS location.",
+                 "Takes effect on next launch; files in the custom folder are not deleted.", true, false };
+    case ACT_EXPORT_SUPPORT_ZIP:
+        return { "ACTION", "EXPORT SUPPORT BUNDLE (.ZIP)",
+                 "Creates a privacy-scrubbed .zip with summary, overedv.log, build.log & config.",
+                 "Never includes rpcn_account.ini, passwords, tokens, or save files.", false, false };
+    case ACT_MAINT_TOGGLE_UNINSTALL_SAVES:
+        return { "OPTION", "UNINSTALL: KEEP SAVES",
+                 "When YES (recommended), preserves gamedata/savedata and gamedata/profiles.",
+                 "Set to NO only if you want uninstall to delete all local save profiles.", false, true };
+    case ACT_MAINT_TOGGLE_UNINSTALL_BACKUP:
+        return { "OPTION", "UNINSTALL: EXPORT SAVE BACKUP .ZIP",
+                 "Saves a timestamped backup .zip of all profiles before removing anything.",
+                 "If the backup fails, uninstall aborts safely without deleting any files.", false, true };
+    case ACT_MAINT_UNINSTALL_RUN:
+        return { "DANGER", "UNINSTALL OVEREDV DATA",
+                 "Click twice to remove OveredV build files, tools, caches, and config safely.",
+                 "Never deletes unrelated files in custom/portable folders.", true, false };
     case ACT_PLAY_INDEP_SAVE:
         return { "PLAY", "PLAY THIS SAVE",
                  "Launch Armored Core V immediately with this save (no account login required).",

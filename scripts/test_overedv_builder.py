@@ -982,6 +982,36 @@ class TestOveredvBuilder(unittest.TestCase):
                 f"{rel} forwards unchecked STD_INPUT_HANDLE into child CreateProcessW",
             )
 
+    def test_disk_space_preflight_blocks_low_space_and_allows_sufficient_space(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td) / "data"
+            dd.mkdir()
+            info_fresh = {
+                "disc": {"ok": True, "kind": "dir", "path": str(dd)},
+                "eboot": {"status": "auto_download"},
+                "compiler": {"status": "auto_download"},
+                "already_built": False,
+            }
+            req = ob.estimate_required_build_bytes(dd, info_fresh)
+            self.assertGreater(req, 2 * (1024 ** 3))
+
+            # Low disk space must fail cleanly with actionable CHANGE FOLDER hint
+            fake_low = mock.Mock(total=10 * 1024**3, used=9 * 1024**3, free=256 * 1024**2)
+            with mock.patch.object(ob.shutil, "disk_usage", return_value=fake_low):
+                ok, free_b, req_b, msg = ob.check_disk_space_preflight(dd, info_fresh)
+                self.assertFalse(ok)
+                self.assertEqual(free_b, 256 * 1024**2)
+                self.assertEqual(req_b, req)
+                self.assertIn("CHANGE FOLDER", msg)
+
+            # Sufficient free space must pass
+            fake_ok = mock.Mock(total=100 * 1024**3, used=20 * 1024**3, free=20 * 1024**3)
+            with mock.patch.object(ob.shutil, "disk_usage", return_value=fake_ok):
+                ok, free_b, req_b, msg = ob.check_disk_space_preflight(dd, info_fresh)
+                self.assertTrue(ok)
+                self.assertEqual(free_b, 20 * 1024**3)
+                self.assertIn("free", msg)
+
     def test_os_agnostic_compiler_env_and_windows_rpcs3_hardening(self) -> None:
         from unittest import mock
 

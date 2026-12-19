@@ -1,5 +1,6 @@
 #include "acv_config.h"
 #include "acv_input.h"
+#include "acv_maintenance.h"
 #ifdef ACV_DIAGNOSTICS_RUNTIME
 #include "acv_diagnostics.h"
 #endif
@@ -2117,6 +2118,9 @@ ActivePathsInfo resolve_active_paths(const LauncherConfig& cfg)
     }
 #endif
     in.portable_cli = env("OVEREDV_PORTABLE_MODE") == "cli";
+    in.custom_override_dir = acv::maint::read_custom_data_dir_override();
+    in.custom_target_writable = !in.custom_override_dir.empty() &&
+                                acv::maint::detail::probe_dir_writable(u8_to_path(in.custom_override_dir));
     in.portable_target_writable = is_directory_writable_probe(in.app_dir);
     const bool app_writable = in.portable_target_writable;
     if (!in.portable_cli && !in.portable_txt && !in.appimage_home_dir.empty()) {
@@ -2130,6 +2134,8 @@ ActivePathsInfo resolve_active_paths(const LauncherConfig& cfg)
     const std::string mode = env("OVEREDV_PORTABLE_MODE");
     if (!in.env_override.empty() && (mode == "cli" || mode == "portable_txt" || mode == "appimage_home" || mode == "legacy_sibling")) {
         out.portable_mode = mode; out.is_portable = true;
+    } else if (!in.env_override.empty() && mode == "custom") {
+        out.portable_mode = "custom"; out.is_custom_data_dir = true;
     }
     out.portable_fallback = out.portable_fallback || env("OVEREDV_PORTABLE_FALLBACK") == "1";
     out.savedata_dir = cfg.default_savedata_dir;
