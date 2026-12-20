@@ -82,6 +82,7 @@
     X(00A8B6F0) /* AcMoveCtrl::PostUpdate virtual (60 FPS kick vertical Euler drag fix) */ \
     X(00A8C4D8) /* AcMoveCtrl::KickMove virtual (ACV_FPS_TRACE kick telemetry) */ \
     X(00A92F9C) /* Enemy/Sub-MoveCtrl Update virtual (60 FPS +0x170 countdown pacer) */ \
+    X(00AC5E80) /* KickAction::Update virtual (60 FPS TAE ID 15 phase & exit parity) */ \
     X(00B01680) /* BodyCol::Entry virtual (ACV_FPS_TRACE kick impact telemetry) */ \
     X(00B4E098) /* AC Action/TAE helper virtual (60 FPS [r11+0x8] countdown pacer) */ \
     X(00B7C194) /* AcBehavior +0xDC4 3-frame timer setter virtual (60 FPS 3->6 window) */ \
@@ -93,6 +94,7 @@
     X(00BE3134) /* Enemy/Weapon 2-frame trigger Update virtual (60 FPS +0x10 countdown pacer) */ \
     X(00C5CF18) /* Enemy/Blade behavior Update virtual (60 FPS +0xC countdown pacer) */ \
     X(00C895E0) /* DamageObj::Update virtual (60 FPS 2-frame hitshape activation delay fix) */ \
+    X(00C8CB08) /* DamageObjBase::SetTransform virtual (vt[+0x58] on 5/8 DamageObj subclasses) */ \
     X(00CD8B38) /* ExplodeParamLookup::Get (regulation.bnd ExplodeParam table 0x34 lookup) */ \
     X(00CD9AA8) /* BulletParamLookup::Get (regulation.bnd Bullet*.bin table lookup) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
@@ -207,6 +209,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00A8B6F0 acv_game_calls::f_00A8B6F0
 #define func_00A8C4D8 acv_game_calls::f_00A8C4D8
 #define func_00A92F9C acv_game_calls::f_00A92F9C
+#define func_00AC5E80 acv_game_calls::f_00AC5E80
 #define func_00B01680 acv_game_calls::f_00B01680
 #define func_00B4E098 acv_game_calls::f_00B4E098
 #define func_00B7C194 acv_game_calls::f_00B7C194
@@ -218,6 +221,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00BE3134 acv_game_calls::f_00BE3134
 #define func_00C5CF18 acv_game_calls::f_00C5CF18
 #define func_00C895E0 acv_game_calls::f_00C895E0
+#define func_00C8CB08 acv_game_calls::f_00C8CB08
 #define func_00CD8B38 acv_game_calls::f_00CD8B38
 #define func_00CD9AA8 acv_game_calls::f_00CD9AA8
 #define func_00CF16D0 acv_game_calls::f_00CF16D0

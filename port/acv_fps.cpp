@@ -313,15 +313,46 @@ bool fps_kick_reach_compensation(float vx_60, float vy_60, float vz_60, float dt
     return true;
 }
 
+float fps_kick_action_dt_deficit(float dt)
+{
+    if (!std::isfinite(dt) || dt <= 0.0f || dt >= kDt30Threshold) {
+        return 0.0f;
+    }
+    const float clamped = std::max(dt, 1.0f / 240.0f);
+    return std::max(0.0f, (1.0f / 30.0f) - clamped);
+}
+
+float fps_kick_tae_phase_nudge(float cur_tae_t, float dt)
+{
+    if (!std::isfinite(cur_tae_t) || cur_tae_t < 0.0f) {
+        return 0.0f;
+    }
+    return fps_kick_action_dt_deficit(dt) * 60.0f;
+}
+
+bool fps_kick_damage_obj_matches(uint32_t bullet_id, float life,
+                                 float dx, float dy, float dz)
+{
+    if (bullet_id == 0u || !std::isfinite(life) || life <= 0.0f || life > 1.0f ||
+        !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) {
+        return false;
+    }
+    constexpr float kMaxKickDmgDistSq = 20.0f * 20.0f;
+    return (dx * dx + dy * dy + dz * dz) < kMaxKickDmgDistSq;
+}
+
 void FpsActiveKickTracker::on_kick_move(uint32_t mc_va, uint64_t flip_gen, float dt,
                                         float vx_60, float vy_60, float vz_60)
 {
     if (mc_va == 0u || !std::isfinite(dt) || dt <= 0.0f) return;
-    const bool continuing = (kick_mc_va == mc_va && flip_gen >= kick_gen &&
-                             (flip_gen - kick_gen) <= 2ull);
-    kick_mc_va = mc_va;
-    kick_gen   = flip_gen;
-    kick_dt    = dt;
+    const bool continuing = (kick_mc_va == mc_va && kick_armed &&
+                             flip_gen >= kick_gen && (flip_gen - kick_gen) <= 3ull);
+    kick_mc_va           = mc_va;
+    kick_gen             = flip_gen;
+    kick_dt              = dt;
+    kick_armed           = true;
+    current_mc_is_kicker = true;
+    post_since_kick      = 0u;
     const float live_h = std::sqrt(vx_60 * vx_60 + vz_60 * vz_60);
     const float prev_h = continuing ? std::sqrt(kick_vx_60 * kick_vx_60 + kick_vz_60 * kick_vz_60) : 0.0f;
     if (!continuing || live_h >= prev_h * 0.5f || hold_ticks <= 0) {
@@ -337,8 +368,22 @@ void FpsActiveKickTracker::on_kick_move(uint32_t mc_va, uint64_t flip_gen, float
 void FpsActiveKickTracker::on_post_update(uint32_t mc_va, uint64_t flip_gen, float dt,
                                           float vx_60, float vy_60, float vz_60)
 {
-    last_post_mc_va = mc_va;
-    if (mc_va == 0u || mc_va != kick_mc_va || flip_gen != kick_gen) return;
+    if (mc_va == 0u || mc_va != kick_mc_va) {
+        current_mc_is_kicker = false;
+        return;
+    }
+    if (!kick_armed) {
+        current_mc_is_kicker = false;
+        return;
+    }
+    if (post_since_kick >= 1u || (flip_gen >= kick_gen && (flip_gen - kick_gen) > 2ull)) {
+        /* New simulation tick for this AC without a fresh KickMove: kick ended. */
+        kick_armed           = false;
+        current_mc_is_kicker = false;
+        return;
+    }
+    post_since_kick      = 1u;
+    current_mc_is_kicker = true;
     if (std::isfinite(dt) && dt > 0.0f) kick_dt = dt;
     const float live_h = std::sqrt(vx_60 * vx_60 + vz_60 * vz_60);
     const float prev_h = std::sqrt(kick_vx_60 * kick_vx_60 + kick_vz_60 * kick_vz_60);
@@ -353,7 +398,10 @@ void FpsActiveKickTracker::on_post_update(uint32_t mc_va, uint64_t flip_gen, flo
 bool FpsActiveKickTracker::query_reach(uint64_t flip_gen,
                                        float* out_dx, float* out_dy, float* out_dz) const
 {
-    if (kick_mc_va == 0u || last_post_mc_va != kick_mc_va || kick_gen != flip_gen) {
+    if (!kick_armed || !current_mc_is_kicker || kick_mc_va == 0u) {
+        return false;
+    }
+    if (flip_gen >= kick_gen && (flip_gen - kick_gen) > 2ull) {
         return false;
     }
     return fps_kick_reach_compensation(kick_vx_60, kick_vy_60, kick_vz_60, kick_dt,
@@ -568,9 +616,11 @@ constexpr uint32_t kAddrSkipSetFlipMode    = 0x011AC518u;
 constexpr uint32_t kAddrMoveCtrlApproach    = 0x00A88120u;
 constexpr uint32_t kAddrMoveCtrlPostUpdate  = 0x00A8B6F0u;
 constexpr uint32_t kAddrMoveCtrlKickMove    = 0x00A8C4D8u;
+constexpr uint32_t kAddrKickActionUpdate    = 0x00AC5E80u;
 constexpr uint32_t kAddrBodyColEntry        = 0x00B01680u;
-constexpr uint32_t kAddrDamageObjSetXform   = 0x00299108u;
-constexpr uint32_t kAddrDamageObjUpdate     = 0x00C895E0u;
+constexpr uint32_t kAddrDamageObjSetXform     = 0x00299108u;
+constexpr uint32_t kAddrDamageObjBaseSetXform = 0x00C8CB08u;
+constexpr uint32_t kAddrDamageObjUpdate       = 0x00C895E0u;
 constexpr uint32_t kAddrOwParamRateGetter  = 0x001FDD08u;
 constexpr uint32_t kVtOwParam              = 0x01B541C0u;
 constexpr uint32_t kAddrAcBehaviorTimerSet = 0x00B7C194u;
@@ -601,6 +651,8 @@ enum class LiteralPatchKind : uint8_t {
     EnemyVDrag03,     /* 0x01BD3794: 0.03f   -> 1 - pow(0.97, dt * 30) */
     FfxParticleFade,  /* 0x01BD4440: -0.35f  -> -(1 - pow(0.65, dt * 30)) */
     HavokFixedStep,   /* 0x01BCE300 / 0x01BEE0F8: 1/30.0f -> clamp(dt, 1/240, 1/30) */
+    BodyDirtyEps,     /* 0x01BB3078: 0.01f   -> 0.01f * (dt * 30) (Body::SetTransform dirty gate) */
+    BodyBvhEps,       /* 0x01BB3084: 0.20f   -> 0.20f * (dt * 30) (Body::Update BVH cache gate) */
 };
 
 /* Exclusive single-reader literal-pool float live-patches (verified bit-for-bit in BLUS30516 v01.03 EBOOT.elf): */
@@ -622,6 +674,8 @@ FpsLiteralPatchState g_literal_patches[] = {
     { 0x01BD4440u, 0xBEB33333u, LiteralPatchKind::FfxParticleFade, "ffx-particle-fade", false, 0xBEB33333u },
     { 0x01BCE300u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-991EA0", false, 0x3D088889u },
     { 0x01BEE0F8u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-FA0C60", false, 0x3D088889u },
+    { 0x01BB3078u, 0x3C23D70Au, LiteralPatchKind::BodyDirtyEps,    "body-dirty-0.01",   false, 0x3C23D70Au },
+    { 0x01BB3084u, 0x3E4CCCCDu, LiteralPatchKind::BodyBvhEps,      "body-bvh-0.20",     false, 0x3E4CCCCDu },
 };
 
 /* Shared camera follow smoothing literal (bracketed across combat camera follow virtuals):
@@ -763,6 +817,10 @@ uint32_t compute_literal_patch_bits(const FpsLiteralPatchState& lp, bool compens
         return f32_to_bits(-fps_equivalent_lerp(0.35f, clamped_dt));
     case LiteralPatchKind::HavokFixedStep:
         return fps_havok_dt_enabled() ? f32_to_bits(clamped_dt) : lp.bits_30;
+    case LiteralPatchKind::BodyDirtyEps:
+        return f32_to_bits(0.01f * (clamped_dt * 30.0f));
+    case LiteralPatchKind::BodyBvhEps:
+        return f32_to_bits(0.20f * (clamped_dt * 30.0f));
     }
     return lp.bits_30;
 }
@@ -1008,14 +1066,105 @@ void hook_move_ctrl_post_update(ppu_context* ctx)
     }
 }
 
-void hook_damage_obj_set_transform(ppu_context* ctx)
+bool tae_has_event_start_in_range(uint32_t tae_in, float t_lo, float t_hi)
 {
-    const uint32_t xf_va = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t tdata = vm_read32(tae_in + 0x08u);
+    if (!valid_guest_ptr(tdata)) return true;
+    const uint32_t gcnt = vm_read32(tdata + 0x08u);
+    const uint32_t garr = vm_read32(tdata + 0x0Cu);
+    if (gcnt > 64u || !valid_guest_ptr(garr)) return true;
+    for (uint32_t g = 0u; g < gcnt; ++g) {
+        const uint32_t ge = garr + g * 0x20u;
+        const uint32_t ecnt = vm_read32(ge + 0x00u);
+        const uint32_t earr = vm_read32(ge + 0x04u);
+        if (ecnt > 128u || (ecnt > 0u && !valid_guest_ptr(earr))) return true;
+        for (uint32_t e = 0u; e < ecnt; ++e) {
+            const uint32_t ev = vm_read32(earr + e * 4u);
+            if (!valid_guest_ptr(ev)) continue;
+            const float t0 = vm_read_f32(ev + 0x00u);
+            if (t0 >= t_lo && t0 <= t_hi) return true;
+        }
+    }
+    return false;
+}
+
+void hook_kick_action_update(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const bool valid_this = (vm_base && valid_guest_ptr(this_va));
+    const uint32_t pre_st = valid_this ? vm_read32(this_va + 0x10u) : 99u;
+    const float    pre_el = valid_this ? vm_read_f32(this_va + 0x08u) : -1.0f;
+    uint32_t tae_in = 0u;
+    if (valid_this) {
+        const uint32_t ac_ctx = vm_read32(this_va + 0x04u);
+        if (valid_guest_ptr(ac_ctx)) {
+            const uint32_t tae_wrap = vm_read32(ac_ctx + 0x08u);
+            if (valid_guest_ptr(tae_wrap)) {
+                const uint32_t ti = vm_read32(tae_wrap + 0x08u);
+                if (valid_guest_ptr(ti)) tae_in = ti;
+            }
+        }
+    }
+
+    const float dt = get_live_frame_dt();
+    const float deficit = (fps_is_compensating_30fps() && valid_this)
+                              ? fps_kick_action_dt_deficit(dt)
+                              : 0.0f;
+
+    bool patched_dur = false;
+    uint32_t saved_d1_bits = 0u;
+    if (pre_st == 1u && deficit > 0.0f) {
+        saved_d1_bits = vm_read32(this_va + 0x34u);
+        float d1 = 0.0f;
+        std::memcpy(&d1, &saved_d1_bits, 4);
+        if (std::isfinite(d1) && d1 >= 0.0f) {
+            vm_write_f32(this_va + 0x34u, d1 + deficit);
+            patched_dur = true;
+        }
+    }
+
+    func_00AC5E80(ctx);
+    fps_drain_trampoline(ctx);
+
+    if (patched_dur) {
+        vm_write32(this_va + 0x34u, saved_d1_bits);
+    }
+
+    if (tae_in != 0u && deficit > 0.0f) {
+        const uint32_t post_st = vm_read32(this_va + 0x10u);
+        const bool is_st0_exit  = (pre_st == 0u && post_st == 1u);
+        const bool is_st1_entry = (pre_st == 1u && pre_el == 0.0f);
+        if (is_st0_exit || is_st1_entry) {
+            const float cur_t = vm_read_f32(tae_in + 0x0Cu);
+            const float add_t = fps_kick_tae_phase_nudge(cur_t, dt);
+            if (add_t > 0.0f && !tae_has_event_start_in_range(tae_in, cur_t, cur_t + add_t)) {
+                vm_write_f32(tae_in + 0x0Cu, cur_t + add_t);
+                if (fps_trace_enabled()) {
+                    static uint32_t s_kt_n = 0u;
+                    if (++s_kt_n <= 40u || (s_kt_n % 30u) == 0u) {
+                        std::fprintf(stderr,
+                            "[acv-fps-kick-tae] #%u %s tae_t=%.3f->%.3f dt=%.4f\n",
+                            s_kt_n, is_st0_exit ? "st0->1" : "st1[0]",
+                            cur_t, cur_t + add_t, dt);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void dispatch_damage_obj_set_transform(ppu_context* ctx, void (*orig)(ppu_context*), const char* tag)
+{
+    const uint32_t dmg_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t xf_va  = static_cast<uint32_t>(ctx->gpr[4]);
     bool shifted = false;
     uint32_t saved_xyz[3]{};
-    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(xf_va)) {
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(xf_va) && valid_guest_ptr(dmg_va)) {
         float dx = 0.0f, dy = 0.0f, dz = 0.0f;
         if (t_active_kick.query_reach(g_flip_gen.load(std::memory_order_relaxed), &dx, &dy, &dz)) {
+            const uint32_t bullet_id = vm_read32(dmg_va + 0x264u);
+            const float life         = vm_read_f32(dmg_va + 0x280u);
+            const uint32_t mc_va     = t_active_kick.kick_mc_va;
             saved_xyz[0] = vm_read32(xf_va + 0x00u);
             saved_xyz[1] = vm_read32(xf_va + 0x04u);
             saved_xyz[2] = vm_read32(xf_va + 0x08u);
@@ -1023,7 +1172,12 @@ void hook_damage_obj_set_transform(ppu_context* ctx)
             std::memcpy(&px, &saved_xyz[0], 4);
             std::memcpy(&py, &saved_xyz[1], 4);
             std::memcpy(&pz, &saved_xyz[2], 4);
-            if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
+            if (valid_guest_ptr(mc_va) &&
+                fps_kick_damage_obj_matches(
+                    bullet_id, life,
+                    px - vm_read_f32(mc_va + 0x230u),
+                    py - vm_read_f32(mc_va + 0x234u),
+                    pz - vm_read_f32(mc_va + 0x238u))) {
                 vm_write_f32(xf_va + 0x00u, px + dx);
                 vm_write_f32(xf_va + 0x04u, py + dy);
                 vm_write_f32(xf_va + 0x08u, pz + dz);
@@ -1031,21 +1185,32 @@ void hook_damage_obj_set_transform(ppu_context* ctx)
                 if (fps_trace_enabled()) {
                     static uint32_t s_kd_n = 0u;
                     if (++s_kd_n <= 40u || (s_kd_n % 30u) == 0u) {
+                        const uint32_t vt = vm_read32(dmg_va);
                         std::fprintf(stderr,
-                            "[acv-fps-kick-dmg] #%u shift=(%+.2f,%+.2f,%+.2f) dt=%.4f\n",
-                            s_kd_n, dx, dy, dz, t_active_kick.kick_dt);
+                            "[acv-fps-kick-dmg] #%u (%s vt=0x%08X id=%u) shift=(%+.2f,%+.2f,%+.2f) dt=%.4f\n",
+                            s_kd_n, tag, vt, bullet_id, dx, dy, dz, t_active_kick.kick_dt);
                     }
                 }
             }
         }
     }
-    func_00299108(ctx);
+    orig(ctx);
     fps_drain_trampoline(ctx);
     if (shifted) {
         vm_write32(xf_va + 0x00u, saved_xyz[0]);
         vm_write32(xf_va + 0x04u, saved_xyz[1]);
         vm_write32(xf_va + 0x08u, saved_xyz[2]);
     }
+}
+
+void hook_damage_obj_set_transform(ppu_context* ctx)
+{
+    dispatch_damage_obj_set_transform(ctx, func_00299108, "sub");
+}
+
+void hook_damage_obj_base_set_transform(ppu_context* ctx)
+{
+    dispatch_damage_obj_set_transform(ctx, func_00C8CB08, "base");
 }
 
 void hook_damage_obj_update(ppu_context* ctx)
@@ -1430,8 +1595,9 @@ void fps_install_hooks()
     ppu_register_function(kAddrSkipSetFlipMode,    hook_skip_set_flip_mode);
     ppu_register_function(kAddrMoveCtrlApproach,   hook_move_ctrl_approach);
     ppu_register_function(kAddrMoveCtrlPostUpdate, hook_move_ctrl_post_update);
-    ppu_register_function(kAddrDamageObjSetXform,  hook_damage_obj_set_transform);
-    ppu_register_function(kAddrDamageObjUpdate,    hook_damage_obj_update);
+    ppu_register_function(kAddrDamageObjSetXform,     hook_damage_obj_set_transform);
+    ppu_register_function(kAddrDamageObjBaseSetXform, hook_damage_obj_base_set_transform);
+    ppu_register_function(kAddrDamageObjUpdate,       hook_damage_obj_update);
     ppu_register_function(kAddrOwParamRateGetter,  hook_ow_param_rate_getter);
     ppu_register_function(kAddrAcBehaviorTimerSet, hook_ac_behavior_timer_set);
     ppu_register_function(kAddrEnemyWeaponTrig,    hook_enemy_weapon_trig);
@@ -1454,6 +1620,7 @@ void fps_install_hooks()
     ppu_register_function(kAddrCamFollowUpdate3,   hook_cam_follow_update3);
     ppu_register_function(kAddrCamCtrlUpdate,      hook_cam_ctrl_update);
     ppu_register_function(kAddrMoveCtrlKickMove,   hook_kick_move_trace);
+    ppu_register_function(kAddrKickActionUpdate,   hook_kick_action_update);
     ppu_register_function(kAddrBodyColEntry,       hook_body_col_trace);
 }
 

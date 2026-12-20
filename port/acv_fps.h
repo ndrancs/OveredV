@@ -104,19 +104,44 @@ float fps_bodycol_tangential_scale(float vx0, float vy0, float vz0,
 bool fps_kick_reach_compensation(float vx_60, float vy_60, float vz_60, float dt,
                                  float* out_dx, float* out_dy, float* out_dz);
 
-/* Per-thread Boost Charge Kick velocity tracker pairing KickMove -> PostUpdate ->
- * DamageObj::SetTransform within a single AcObject::Update call. Retains pre-contact
- * kick velocity for up to 6 ticks while KickMove stays active so sustained Tank
- * BodyCol contact frames (where Phase 1 zeroed inward velocity) keep full 30 FPS reach. */
+/* 60 FPS KickAction (ACV 0x00AC5E80 / ACVD 0x00AC06E0) TAE ID 15 phase & exit parity.
+ * KickAction runs a 1-frame State 0 -> State 1 early-return and a State 1 frame-0
+ * pre-increment before el advances, while TAE ID 15 (Kick DamageObj event at
+ * [40.0..46.0] 60 Hz frames) starts ticking on action entry. At 30 FPS those two
+ * frames give tae_t a 4.0-frame head start (so TAE #00 fires at el=0.600s with
+ * 1-2 full 30 Hz frames left before dur=0.6333s expires at el=0.6667s). At 60 FPS
+ * the head start halves to 2.0 frames and State 1 exits at el=0.6500s — the exact
+ * tick TAE #00 crosses 40.0 — leaving 0 active DamageObj frames!
+ * fps_kick_action_dt_deficit(dt) returns (1/30 - clamp(dt, 1/240, 1/30)) when
+ * compensating (>30 FPS), or 0.0f at <=30 FPS. */
+float fps_kick_action_dt_deficit(float dt);
+float fps_kick_tae_phase_nudge(float cur_tae_t, float dt);
+
+/* Strict ownership/proximity filter so DamageObj::SetTransform kick-reach lead
+ * only touches the kicking AC's short-lived melee/kick DamageObj (never enemy
+ * cannon shells or long-lived projectiles in flight while the player kicks). */
+bool fps_kick_damage_obj_matches(uint32_t bullet_id, float life,
+                                 float dx, float dy, float dz);
+
+/* Per-thread Boost Charge Kick velocity tracker pairing KickMove <-> PostUpdate ->
+ * DamageObj::SetTransform (both DamageObjBase 0x00C8CB08/0x00C983A8 and derived
+ * 0x00299108/0x002E3790) within an AcObject::Update call. Immune to async DrawThread
+ * flip_gen increments and supports both KickMove->PostUpdate and PostUpdate->KickMove
+ * call orders while rejecting other ACs and expiring on the next non-kick tick.
+ * Retains pre-contact kick velocity for up to 6 ticks while KickMove stays active so
+ * sustained Tank BodyCol contact frames (where Phase 1 zeroed inward velocity) keep
+ * full 30 FPS reach. */
 struct FpsActiveKickTracker {
-    uint32_t kick_mc_va      = 0u;
-    uint32_t last_post_mc_va = 0u;
-    uint64_t kick_gen        = 0ull;
-    float    kick_vx_60      = 0.0f;
-    float    kick_vy_60      = 0.0f;
-    float    kick_vz_60      = 0.0f;
-    float    kick_dt         = 1.0f / 30.0f;
-    int      hold_ticks      = 0;
+    uint32_t kick_mc_va           = 0u;
+    uint64_t kick_gen             = 0ull;
+    float    kick_vx_60           = 0.0f;
+    float    kick_vy_60           = 0.0f;
+    float    kick_vz_60           = 0.0f;
+    float    kick_dt              = 1.0f / 30.0f;
+    int      hold_ticks           = 0;
+    uint8_t  post_since_kick      = 0u;
+    bool     kick_armed           = false;
+    bool     current_mc_is_kicker = false;
 
     void on_kick_move(uint32_t mc_va, uint64_t flip_gen, float dt,
                       float vx_60, float vy_60, float vz_60);

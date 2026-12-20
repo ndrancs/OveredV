@@ -36,9 +36,11 @@ constexpr uint32_t kAddrSkipSetFlipMode    = 0x0149493Cu;
 constexpr uint32_t kAddrMoveCtrlApproach   = 0x00A8EFE0u; /* AcMoveCtrl::vt[+0x80] approach stick */
 constexpr uint32_t kAddrMoveCtrlPostUpdate = 0x00A9227Cu; /* AcMoveCtrl::PostUpdate (r4=this) */
 constexpr uint32_t kAddrMoveCtrlKickMove   = 0x00A93020u; /* AcMoveCtrl::KickMove (r3=this) */
+constexpr uint32_t kAddrKickActionUpdate   = 0x00AC06E0u; /* KickAction::Update (vt 0x01CCAB48 +0x10) */
 constexpr uint32_t kAddrBodyColEntry       = 0x00AF68D0u; /* AcBodyColListener::OnCollision */
-constexpr uint32_t kAddrDamageObjSetXform  = 0x002E3790u; /* DamageObj::SetTransform (vt[+0x58]) */
-constexpr uint32_t kAddrDamageObjUpdate    = 0x00C948C8u; /* DamageObj::Update (+0x2AA int8 delay) */
+constexpr uint32_t kAddrDamageObjSetXform     = 0x002E3790u; /* DamageObjSub::SetTransform (vt[+0x58], 3/8 subclasses) */
+constexpr uint32_t kAddrDamageObjBaseSetXform = 0x00C983A8u; /* DamageObjBase::SetTransform (vt[+0x58], 5/8 subclasses) */
+constexpr uint32_t kAddrDamageObjUpdate       = 0x00C948C8u; /* DamageObj::Update (+0x2AA int8 delay) */
 constexpr uint32_t kAddrOwParamRateGetter  = 0x003363F4u; /* OwParam::GetRate (vt 0x01CCCD90 +0xC) */
 constexpr uint32_t kVtOwParam              = 0x01CCCD90u;
 constexpr uint32_t kAddrAcBehaviorTimerSet = 0x00B61FB0u; /* AcBehaviorTimerSet (+0xDA8 = 3) */
@@ -90,6 +92,7 @@ enum class LiteralPatchKind : uint8_t {
     OwChargeDecay,    /* 0.80f   (0x3F4CCCCD) -> pow(0.80, dt * 30) */
     EnemyVDrag01,     /* 0.01f   (0x3C23D70A) -> 1 - pow(0.99, dt * 30) */
     FfxFmodTeardown,  /* 1/60.0f (0x3C888889) -> dt * 0.5f */
+    BodyDirtyEps,     /* 0.01f   (0x3C23D70A) -> 0.01f * (dt * 30) (Body::SetTransform dirty gate) */
 };
 
 struct LiteralPatchState {
@@ -107,7 +110,8 @@ struct LiteralPatchState {
  *  - 0x01DC6414 (-0.35f):  exclusive reader func_00AA69A4 (FFX particle fade)
  *  - 0x01DC7D64 (0.80f):   exclusive to OW decay funcs 00B213C8/00B21658/00B21870
  *  - 0x01DC5EA0 (0.01f):   exclusive reader func_00A95850 (enemy vertical drag)
- *  - 0x01DC8A60 (1/60.0f): exclusive reader func_00B55018 (FFX/FMOD teardown timer) */
+ *  - 0x01DC8A60 (1/60.0f): exclusive reader func_00B55018 (FFX/FMOD teardown timer)
+ *  - 0x01DD744C (0.01f):   exclusive reader func_00FBB310/00FBB41C (Body::SetTransform dirty gate) */
 std::mutex g_patch_mtx;
 LiteralPatchState g_literal_patches[] = {
     { 0x01DC1C68u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "vd-havok-934958",   false, 0x3D088889u },
@@ -116,6 +120,7 @@ LiteralPatchState g_literal_patches[] = {
     { 0x01DC7D64u, 0x3F4CCCCDu, LiteralPatchKind::OwChargeDecay,   "vd-ow-decay",       false, 0x3F4CCCCDu },
     { 0x01DC5EA0u, 0x3C23D70Au, LiteralPatchKind::EnemyVDrag01,    "vd-enemy-vdrag01",  false, 0x3C23D70Au },
     { 0x01DC8A60u, 0x3C888889u, LiteralPatchKind::FfxFmodTeardown, "vd-ffx-fmod-B55018", false, 0x3C888889u },
+    { 0x01DD744Cu, 0x3C23D70Au, LiteralPatchKind::BodyDirtyEps,    "vd-body-dirty01",   false, 0x3C23D70Au },
 };
 
 std::mutex              g_dt_mtx;
@@ -237,6 +242,8 @@ uint32_t compute_literal_bits(const LiteralPatchState& lp, bool compensate, floa
         return f32_to_bits(acv::fps_equivalent_lerp(0.01f, clamped_dt));
     case LiteralPatchKind::FfxFmodTeardown:
         return f32_to_bits(clamped_dt * 0.5f);
+    case LiteralPatchKind::BodyDirtyEps:
+        return f32_to_bits(0.01f * (clamped_dt * 30.0f));
     }
     return lp.bits_30;
 }
@@ -522,8 +529,10 @@ void hook_move_ctrl_kick_move(ppu_context* ctx)
         static uint32_t s_log_n = 0u;
         if (++s_log_n <= 120u || (s_log_n % 30u) == 0u) {
             std::fprintf(stderr,
-                "[acvd-fps-kick] #%u 60=%d dt=%.4f ay=%.4f v=(%.2f,%.2f,%.2f) drag=%.4f\n",
+                "[acvd-fps-kick] #%u 60=%d dt=%.4f st=%u pos=(%.1f,%.1f,%.1f) ay=%.4f v=(%.2f,%.2f,%.2f) drag=%.4f\n",
                 s_log_n, acv::fps_is_60fps_active() ? 1 : 0, dt,
+                vm_read32(this_va + 0x1B8u),
+                vm_read_f32(this_va + 0x230u), vm_read_f32(this_va + 0x234u), vm_read_f32(this_va + 0x238u),
                 vm_read_f32(this_va + 0x1E8u), vx, vy, vz,
                 vm_read_f32(this_va + 0x1A4u));
         }
@@ -572,14 +581,19 @@ void hook_move_ctrl_post_update(ppu_context* ctx)
     }
 }
 
-void hook_damage_obj_set_transform(ppu_context* ctx)
+void dispatch_damage_obj_set_transform(ppu_context* ctx, void (*orig)(ppu_context*), const char* tag)
 {
-    const uint32_t xf_va = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t dmg_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t xf_va  = static_cast<uint32_t>(ctx->gpr[4]);
     bool shifted = false;
     uint32_t saved_xyz[3]{};
-    if (is_compensating_30fps() && vm_base && valid_guest_ptr(xf_va)) {
+    const uint64_t fgen = g_flip_gen.load(std::memory_order_relaxed);
+    if (is_compensating_30fps() && vm_base && valid_guest_ptr(xf_va) && valid_guest_ptr(dmg_va)) {
         float dx = 0.0f, dy = 0.0f, dz = 0.0f;
-        if (t_active_kick.query_reach(g_flip_gen.load(std::memory_order_relaxed), &dx, &dy, &dz)) {
+        if (t_active_kick.query_reach(fgen, &dx, &dy, &dz)) {
+            const uint32_t bullet_id = vm_read32(dmg_va + 0x274u);
+            const float life         = vm_read_f32(dmg_va + 0x290u);
+            const uint32_t mc_va     = t_active_kick.kick_mc_va;
             saved_xyz[0] = vm_read32(xf_va + 0x00u);
             saved_xyz[1] = vm_read32(xf_va + 0x04u);
             saved_xyz[2] = vm_read32(xf_va + 0x08u);
@@ -587,7 +601,12 @@ void hook_damage_obj_set_transform(ppu_context* ctx)
             std::memcpy(&px, &saved_xyz[0], 4);
             std::memcpy(&py, &saved_xyz[1], 4);
             std::memcpy(&pz, &saved_xyz[2], 4);
-            if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
+            if (valid_guest_ptr(mc_va) &&
+                acv::fps_kick_damage_obj_matches(
+                    bullet_id, life,
+                    px - vm_read_f32(mc_va + 0x230u),
+                    py - vm_read_f32(mc_va + 0x234u),
+                    pz - vm_read_f32(mc_va + 0x238u))) {
                 vm_write_f32(xf_va + 0x00u, px + dx);
                 vm_write_f32(xf_va + 0x04u, py + dy);
                 vm_write_f32(xf_va + 0x08u, pz + dz);
@@ -595,20 +614,129 @@ void hook_damage_obj_set_transform(ppu_context* ctx)
                 if (fps_trace_enabled()) {
                     static uint32_t s_kd_n = 0u;
                     if (++s_kd_n <= 40u || (s_kd_n % 30u) == 0u) {
+                        const uint32_t vt = vm_read32(dmg_va);
                         std::fprintf(stderr,
-                            "[acvd-fps-kick-dmg] #%u shift=(%+.2f,%+.2f,%+.2f) dt=%.4f\n",
-                            s_kd_n, dx, dy, dz, t_active_kick.kick_dt);
+                            "[acvd-fps-kick-dmg] #%u (%s vt=0x%08X id=%u) shift=(%+.2f,%+.2f,%+.2f) dt=%.4f\n",
+                            s_kd_n, tag, vt, bullet_id, dx, dy, dz, t_active_kick.kick_dt);
                     }
                 }
             }
         }
     }
-    ACVD_LIFTED_FN(002E3790)(ctx);
+    orig(ctx);
     drain_trampoline(ctx);
     if (shifted) {
         vm_write32(xf_va + 0x00u, saved_xyz[0]);
         vm_write32(xf_va + 0x04u, saved_xyz[1]);
         vm_write32(xf_va + 0x08u, saved_xyz[2]);
+    }
+}
+
+void hook_damage_obj_set_transform(ppu_context* ctx)
+{
+    dispatch_damage_obj_set_transform(ctx, ACVD_LIFTED_FN(002E3790), "sub");
+}
+
+void hook_damage_obj_base_set_transform(ppu_context* ctx)
+{
+    dispatch_damage_obj_set_transform(ctx, ACVD_LIFTED_FN(00C983A8), "base");
+}
+
+bool tae_has_event_start_in_range(uint32_t tae_in, float t_lo, float t_hi)
+{
+    const uint32_t tdata = vm_read32(tae_in + 0x08u);
+    if (!valid_guest_ptr(tdata)) return true;
+    const uint32_t gcnt = vm_read32(tdata + 0x08u);
+    const uint32_t garr = vm_read32(tdata + 0x0Cu);
+    if (gcnt > 64u || !valid_guest_ptr(garr)) return true;
+    for (uint32_t g = 0u; g < gcnt; ++g) {
+        const uint32_t ge = garr + g * 0x20u;
+        const uint32_t ecnt = vm_read32(ge + 0x00u);
+        const uint32_t earr = vm_read32(ge + 0x04u);
+        if (ecnt > 128u || (ecnt > 0u && !valid_guest_ptr(earr))) return true;
+        for (uint32_t e = 0u; e < ecnt; ++e) {
+            const uint32_t ev = vm_read32(earr + e * 4u);
+            if (!valid_guest_ptr(ev)) continue;
+            const float t0 = vm_read_f32(ev + 0x00u);
+            if (t0 >= t_lo && t0 <= t_hi) return true;
+        }
+    }
+    return false;
+}
+
+void hook_kick_action_update(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const bool valid_this = (vm_base && valid_guest_ptr(this_va));
+    const uint32_t pre_st = valid_this ? vm_read32(this_va + 0x10u) : 99u;
+    const float    pre_el = valid_this ? vm_read_f32(this_va + 0x08u) : -1.0f;
+    uint32_t tae_in = 0u;
+    if (valid_this) {
+        const uint32_t ac_ctx = vm_read32(this_va + 0x04u);
+        if (valid_guest_ptr(ac_ctx)) {
+            const uint32_t tae_wrap = vm_read32(ac_ctx + 0x08u);
+            if (valid_guest_ptr(tae_wrap)) {
+                const uint32_t ti = vm_read32(tae_wrap + 0x08u);
+                if (valid_guest_ptr(ti)) tae_in = ti;
+            }
+        }
+    }
+
+    const float dt = live_frame_dt();
+    const float deficit = (is_compensating_30fps() && valid_this)
+                              ? acv::fps_kick_action_dt_deficit(dt)
+                              : 0.0f;
+
+    /* 60 FPS KickAction State 1 exit parity: at 30 FPS el steps by dt30, so
+     * el <= min_dur + max_dur stays alive through dur and exits at dur + dt30.
+     * At 60 FPS el exits at dur + dt60 (~16.7ms early), truncating the TAE #00
+     * Kick DamageObj window. Bracket max_dur (+0x34) by +deficit. */
+    bool patched_dur = false;
+    uint32_t saved_d1_bits = 0u;
+    if (pre_st == 1u && deficit > 0.0f) {
+        saved_d1_bits = vm_read32(this_va + 0x34u);
+        float d1 = 0.0f;
+        std::memcpy(&d1, &saved_d1_bits, 4);
+        if (std::isfinite(d1) && d1 >= 0.0f) {
+            vm_write_f32(this_va + 0x34u, d1 + deficit);
+            patched_dur = true;
+        }
+    }
+
+    ACVD_LIFTED_FN(00AC06E0)(ctx);
+    drain_trampoline(ctx);
+
+    if (patched_dur) {
+        vm_write32(this_va + 0x34u, saved_d1_bits);
+    }
+
+    /* 60 FPS KickAction State 0 -> State 1 TAE phase parity:
+     * At 30 FPS the 1-frame State 0 early-return and State 1 frame-0 pre-increment
+     * each advance TAE time by dt30*60 (~2.0) while State 1's el stays 0, giving
+     * tae_t = 4.0 + 60*el. At 60 FPS they advance only dt60*60 (~1.0), leaving
+     * tae_t = 2.0 + 60*el so TAE #00 (40.0..46.0) misses the KickAction window
+     * completely (0 active DamageObj frames). Restore the exact 30 FPS TAE lead
+     * safely (only when no TAE event starts in the nudged interval). */
+    if (tae_in != 0u && deficit > 0.0f) {
+        const uint32_t post_st = vm_read32(this_va + 0x10u);
+        const bool is_st0_exit  = (pre_st == 0u && post_st == 1u);
+        const bool is_st1_entry = (pre_st == 1u && pre_el == 0.0f);
+        if (is_st0_exit || is_st1_entry) {
+            const float cur_t = vm_read_f32(tae_in + 0x0Cu);
+            const float add_t = acv::fps_kick_tae_phase_nudge(cur_t, dt);
+            if (add_t > 0.0f && !tae_has_event_start_in_range(tae_in, cur_t, cur_t + add_t)) {
+                vm_write_f32(tae_in + 0x0Cu, cur_t + add_t);
+                if (fps_trace_enabled()) {
+                    static uint32_t s_kt_n = 0u;
+                    if (++s_kt_n <= 40u || (s_kt_n % 30u) == 0u) {
+                        std::fprintf(stderr,
+                            "[acvd-fps-kick-tae] #%u %s tae_t=%.3f->%.3f dt=%.4f\n",
+                            s_kt_n, is_st0_exit ? "st0->1" : "st1[0]",
+                            cur_t, cur_t + add_t, dt);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -985,9 +1113,11 @@ void fps_install_hooks()
     ppu_register_function(kAddrMoveCtrlApproach,   hook_move_ctrl_approach);
     ppu_register_function(kAddrMoveCtrlPostUpdate, hook_move_ctrl_post_update);
     ppu_register_function(kAddrMoveCtrlKickMove,   hook_move_ctrl_kick_move);
+    ppu_register_function(kAddrKickActionUpdate,   hook_kick_action_update);
     ppu_register_function(kAddrBodyColEntry,       hook_body_col_entry);
-    ppu_register_function(kAddrDamageObjSetXform,  hook_damage_obj_set_transform);
-    ppu_register_function(kAddrDamageObjUpdate,    hook_damage_obj_update);
+    ppu_register_function(kAddrDamageObjSetXform,     hook_damage_obj_set_transform);
+    ppu_register_function(kAddrDamageObjBaseSetXform, hook_damage_obj_base_set_transform);
+    ppu_register_function(kAddrDamageObjUpdate,       hook_damage_obj_update);
     ppu_register_function(kAddrOwParamRateGetter,  hook_ow_param_rate_getter);
     ppu_register_function(kAddrAcBehaviorTimerSet, hook_ac_behavior_timer_set);
     ppu_register_function(kAddrSubMoveCtrlUpdate,  hook_sub_move_ctrl_update);

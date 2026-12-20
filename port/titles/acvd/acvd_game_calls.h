@@ -82,6 +82,7 @@
     X(00A943C0) /* SubMoveCtrl direct wrapper #4 (+0xC0 countdown) */ \
     X(00A946F0) /* SubMoveCtrl direct wrapper #3 (+0xC0 countdown) */ \
     X(00A9C0FC) /* SubMoveCtrl::Update (+0xC0 frame countdown) */ \
+    X(00AC06E0) /* KickAction::Update virtual (vt 0x01CCAB48 +0x10) */ \
     X(00AF68D0) /* AcBodyColListener::OnCollision (60 FPS tangential contact braking fix) */ \
     X(00B61FB0) /* AcBehaviorTimerSet (+0xDA8 = 3 frame timer) */ \
     X(00B97610) /* EnemyBladeUpdate1 (+0x540 frame countdown) */ \
@@ -92,6 +93,7 @@
     X(00BECC20) /* EnemyWeaponTrig (+0x10 frame countdown) */ \
     X(00C6F4F8) /* EnemyBladeUpdate2 (+0xC frame countdown) */ \
     X(00C948C8) /* DamageObj::Update (+0x2AA int8 delay countdown) */ \
+    X(00C983A8) /* DamageObjBase::SetTransform virtual (vt[+0x58] on 5/8 DamageObj subclasses) */ \
     X(00CF8868) /* CLockSightManager::Update */ \
     X(00F0BB18) /* SubMoveCtrl direct wrapper #1 (+0xC0 countdown) */ \
     X(00F0BD1C) /* SubMoveCtrl direct wrapper #2 (+0xC0 countdown) */ \

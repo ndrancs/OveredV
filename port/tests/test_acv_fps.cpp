@@ -239,12 +239,17 @@ int main()
         assert(acv::fps_kick_reach_compensation(0.0f, 0.0f, v100_60, 1.0f / 120.0f, &dx, &dy, &dz));
         assert(std::fabs(dz - 2.5f) < 1e-3f);
 
-        /* ActiveKickTracker: pairs KickMove -> PostUpdate -> DamageObj::SetTransform on same AC,
+        /* ActiveKickTracker: pairs KickMove <-> PostUpdate -> DamageObj::SetTransform on same AC,
+         * survives async DrawThread flip_gen increments, works in either KickMove/PostUpdate order,
          * retains pre-contact velocity when Tank BodyCol stops AC mid-kick, and rejects other ACs. */
         acv::FpsActiveKickTracker kt{};
         kt.on_kick_move(0x31001000u, 100ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
-        kt.on_post_update(0x31001000u, 100ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
+        /* Works even BEFORE PostUpdate runs (or if PostUpdate ran before KickMove) */
         assert(kt.query_reach(100ull, &dx, &dy, &dz));
+        /* Survives DrawThread incrementing flip_gen mid-frame (100 -> 101) */
+        assert(kt.query_reach(101ull, &dx, &dy, &dz));
+        kt.on_post_update(0x31001000u, 101ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
+        assert(kt.query_reach(101ull, &dx, &dy, &dz));
         assert(std::fabs(dz - (100.0f / 60.0f)) < 1e-3f);
         /* Sustained contact tick 101: BodyCol zeroed live velocity, KickMove still active -> retains reach */
         kt.on_kick_move(0x31001000u, 101ull, 1.0f / 60.0f, 0.0f, 0.0f, 0.05f);
@@ -254,9 +259,149 @@ int main()
         /* Other AC runs PostUpdate on tick 101 -> must NOT borrow kicking AC's reach! */
         kt.on_post_update(0x31002000u, 101ull, 1.0f / 60.0f, 0.0f, 0.0f, 0.0f);
         assert(!kt.query_reach(101ull, &dx, &dy, &dz));
-        /* Next tick without KickMove -> expires immediately */
+        /* Next tick without KickMove -> expires immediately on PostUpdate */
+        kt.on_kick_move(0x31001000u, 102ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
         kt.on_post_update(0x31001000u, 102ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
-        assert(!kt.query_reach(102ull, &dx, &dy, &dz));
+        assert(kt.query_reach(102ull, &dx, &dy, &dz));
+        kt.on_post_update(0x31001000u, 103ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
+        assert(!kt.query_reach(103ull, &dx, &dy, &dz));
+        /* Stale flip_gen (>2 flips without update) also expires */
+        kt.on_kick_move(0x31001000u, 104ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
+        assert(!kt.query_reach(107ull, &dx, &dy, &dz));
+    }
+
+    /* KickAction TAE ID 15 [40.0..46.0] phase/exit parity + Kick DamageObj filter (ACV & ACVD). */
+    {
+        const float dt30  = 1.0f / 30.0f;
+        const float dt45  = 1.0f / 45.0f;
+        const float dt60  = 1.0f / 60.0f;
+        const float dt120 = 1.0f / 120.0f;
+        const float dt240 = 1.0f / 240.0f;
+
+        /* Deficit helper: 0 at <=30 FPS / invalid dt; exact (1/30 - clamp(dt, 1/240, 1/30)) above 30 FPS. */
+        assert(acv::fps_kick_action_dt_deficit(dt30) == 0.0f);
+        assert(acv::fps_kick_action_dt_deficit(1.0f / 20.0f) == 0.0f);
+        assert(acv::fps_kick_action_dt_deficit(0.0f) == 0.0f);
+        assert(acv::fps_kick_action_dt_deficit(-0.01f) == 0.0f);
+        assert(acv::fps_kick_action_dt_deficit(std::nanf("")) == 0.0f);
+        assert(std::fabs(acv::fps_kick_action_dt_deficit(dt60)  - (dt30 - dt60))  < 1e-6f);
+        assert(std::fabs(acv::fps_kick_action_dt_deficit(dt120) - (dt30 - dt120)) < 1e-6f);
+        assert(std::fabs(acv::fps_kick_action_dt_deficit(dt240) - (dt30 - dt240)) < 1e-6f);
+        assert(std::fabs(acv::fps_kick_action_dt_deficit(1.0f / 1000.0f) - (dt30 - dt240)) < 1e-6f);
+
+        /* TAE phase nudge helper: +1.0 frame at 60 FPS, +1.5 at 120 FPS, 0 at 30 FPS or negative/NaN tae_t. */
+        assert(acv::fps_kick_tae_phase_nudge(1.0f, dt30) == 0.0f);
+        assert(acv::fps_kick_tae_phase_nudge(-1.0f, dt60) == 0.0f);
+        assert(acv::fps_kick_tae_phase_nudge(std::nanf(""), dt60) == 0.0f);
+        assert(std::fabs(acv::fps_kick_tae_phase_nudge(1.0f, dt60)  - 1.0f) < 1e-5f);
+        assert(std::fabs(acv::fps_kick_tae_phase_nudge(1.0f, dt120) - 1.5f) < 1e-5f);
+
+        /* Kick DamageObj ownership/proximity filter: accepts melee/kick DamageObj (id=99000, life=0.5s, 5.2m),
+         * rejects enemy cannon shells (life=6.5s), distant objects (>=20m), zero id, expired life, and NaNs. */
+        assert(acv::fps_kick_damage_obj_matches(99000u, 0.50f, 3.0f, 0.2f, 4.2f));
+        assert(!acv::fps_kick_damage_obj_matches(0u,     0.50f, 3.0f, 0.2f, 4.2f));
+        assert(!acv::fps_kick_damage_obj_matches(6020u,  6.50f, 3.0f, 0.2f, 4.2f));
+        assert(!acv::fps_kick_damage_obj_matches(99000u, 0.00f, 3.0f, 0.2f, 4.2f));
+        assert(!acv::fps_kick_damage_obj_matches(99000u, 1.01f, 3.0f, 0.2f, 4.2f));
+        assert(!acv::fps_kick_damage_obj_matches(99000u, 0.50f, 20.0f, 0.0f, 0.0f));
+        assert(!acv::fps_kick_damage_obj_matches(99000u, std::nanf(""), 1.0f, 0.0f, 0.0f));
+        assert(!acv::fps_kick_damage_obj_matches(99000u, 0.50f, std::nanf(""), 0.0f, 0.0f));
+
+        /* Full deterministic KickAction + TAE ID 15 [40.0..46.0] Medium Biped tick simulation:
+         * Mirrors AcActionMgr::Update order: (1) TAE tick, (2) KickAction::Update, (3) exit destroys DamageObj.
+         * Medium biped parameters dumped live: startup=0, min_dur=3/60 (0.050s), max_dur=35/60 (0.5833s),
+         * total dur=38/60 (0.633333s), TAE #00 start=40.0, end=46.0. */
+        struct KickSimResult {
+            int   active_dmg_ticks = 0;
+            float active_dmg_sec   = 0.0f;
+            float exit_time_sec    = 0.0f;
+            bool  tae_fired        = false;
+        };
+        auto run_kick_sim = [](float dt, bool compensate, float tae_ev_start) -> KickSimResult {
+            constexpr float kMinDur = 3.0f / 60.0f;
+            constexpr float kMaxDur = 35.0f / 60.0f;
+            int   state   = 0;
+            float el      = 0.0f;
+            float tae_t   = 0.0f;
+            float sim_t   = 0.0f;
+            bool  dmg_on  = false;
+            KickSimResult res{};
+
+            for (int tick = 0; tick < 300; ++tick) {
+                /* 1. TAE update (func_00B420A0 / func_00B53C9C): fires when crossing start_t */
+                const float prev_tae = tae_t;
+                tae_t += dt * 60.0f;
+                if (prev_tae < tae_ev_start && tae_t >= tae_ev_start) {
+                    res.tae_fired = true;
+                    dmg_on = true;
+                }
+
+                /* 2. KickAction::Update (ACV 0x00AC5E80 / ACVD 0x00AC06E0) + our hook */
+                const int   pre_st = state;
+                const float pre_el = el;
+                const float deficit = compensate ? acv::fps_kick_action_dt_deficit(dt) : 0.0f;
+                const float eff_max_dur = (pre_st == 1) ? (kMaxDur + deficit) : kMaxDur;
+                bool exit_action = false;
+
+                if (state == 0) {
+                    /* startup == 0 <= el: transition to State 1, reset el=0, early return! */
+                    state = 1;
+                    el    = 0.0f;
+                } else if (state == 1) {
+                    if (kMinDur + eff_max_dur < el) {
+                        exit_action = true;
+                    }
+                    el += dt;
+                }
+
+                /* Post-hook safe TAE phase nudge (never skips an event start in [cur_t, cur_t + add_t]) */
+                if (deficit > 0.0f && ((pre_st == 0 && state == 1) || (pre_st == 1 && pre_el == 0.0f))) {
+                    const float add_t = acv::fps_kick_tae_phase_nudge(tae_t, dt);
+                    const bool event_in_gap = (tae_ev_start >= tae_t && tae_ev_start <= tae_t + add_t);
+                    if (add_t > 0.0f && !event_in_gap) {
+                        tae_t += add_t;
+                    }
+                }
+
+                sim_t += dt;
+
+                /* 3. Action exit immediately destroys TAE DamageObj (0x00AB9928 -> 0x00B74380) */
+                if (exit_action) {
+                    dmg_on = false;
+                    res.exit_time_sec = sim_t;
+                    break;
+                }
+                if (dmg_on) {
+                    ++res.active_dmg_ticks;
+                    res.active_dmg_sec += dt;
+                }
+            }
+            return res;
+        };
+
+        /* Baseline 30 FPS: fires at el=0.600s (tick 19), stays active >= 1 full 30 Hz frame (>=33ms),
+         * and exits at el=0.6333+ (tick 20, sim_t=0.700s). */
+        const auto r30 = run_kick_sim(dt30, false, 40.0f);
+        assert(r30.tae_fired);
+        assert(r30.active_dmg_ticks >= 1);
+        assert(r30.active_dmg_sec >= 0.033f);
+
+        /* Uncompensated 60 FPS reproduces the exact bug: TAE #00 fires on the exact exit tick -> 0 active frames! */
+        const auto r60_bug = run_kick_sim(dt60, false, 40.0f);
+        assert(r60_bug.active_dmg_ticks == 0);
+
+        /* Compensated 45 / 60 / 120 FPS all restore active Kick DamageObj time (>= 30 FPS) & exit parity! */
+        for (float dt : { dt45, dt60, dt120 }) {
+            const auto r = run_kick_sim(dt, true, 40.0f);
+            assert(r.tae_fired);
+            assert(r.active_dmg_ticks >= 2);
+            assert(r.active_dmg_sec >= r30.active_dmg_sec - 1e-4f && r.active_dmg_sec <= 0.100f);
+            assert(std::fabs(r.exit_time_sec - r30.exit_time_sec) <= dt30 + 1e-4f);
+        }
+
+        /* Early-event safety check: an event starting at t=1.5 inside the nudge window MUST NOT be skipped! */
+        const auto r60_early = run_kick_sim(dt60, true, 1.5f);
+        assert(r60_early.tae_fired);
     }
 
     /* DamageObj 2-frame activation delay pacer: 66.7ms (4 ticks) at 60 FPS vs 2 ticks at 30 FPS. */

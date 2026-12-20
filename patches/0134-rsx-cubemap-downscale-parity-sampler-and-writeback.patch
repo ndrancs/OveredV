@@ -1,0 +1,241 @@
+RSX D3D12 cubemap downscale parity, sampler cache, and writeback guards
+
+Fixes four RSX D3D12 cubemap / offscreen RT caching hazards that can
+corrupt GPU-synced HDR cubemap mips (e.g. IBL reflection maps after
+reusing VRAM offsets for 2D UI targets or running with anisotropic
+filtering / multi-buffered command lists):
+
+1. Size s_down_srv for s_vp_slots * MAX_OFF_RTS and index by
+   (s_rf_parity % nslots) instead of (frame_count & 1), eliminating
+   in-flight descriptor overwrite races when s_vp_slots > 2.
+2. Include tex.cube and cubemap ctrl0 LOD bits in
+   vp_sampler_same_as_prev(), disable forced anisotropy on cubemap
+   samplers, and invalidate cur_bf_valid after cube_sync_from_offrt().
+3. Tighten rt_writeback_store() checksum refreshes so only matching
+   (off, h) OffRT aliases or matching cubemap face-mip layouts refresh
+   checksums, allowing unrelated RT allocations reusing VRAM to drop
+   stale cubemap slots cleanly.
+4. Prefer the newest color_write_gen in off_rt_find_for_tex() when
+   multiple OffRT slots share an offset and dimensions.
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 7f60fd09..4411099b 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -11293,6 +11293,8 @@ static int vp_sampler_same_as_prev(const D3D12DrawRecord* a, const D3D12DrawReco
+         if (a->tex[u].set != b->tex[u].set) return 0;
+         if (!a->tex[u].set) continue;
+         if (a->tex[u].addr != b->tex[u].addr || a->tex[u].filt != b->tex[u].filt) return 0;
++        if (a->tex[u].cube != b->tex[u].cube) return 0;
++        if (a->tex[u].cube && ((a->tex[u].ctrl0 ^ b->tex[u].ctrl0) & 0xFFFFFF80u)) return 0;
+         if (rsx_fmt_is_depth(a->tex[u].fmt & 0x9F) != rsx_fmt_is_depth(b->tex[u].fmt & 0x9F)) return 0;
+         if (a->tex[u].border != b->tex[u].border &&
+             ((a->tex[u].addr & 0xF) == 4 || ((a->tex[u].addr >> 8) & 0xF) == 4 || ((a->tex[u].addr >> 16) & 0xF) == 4))
+@@ -11367,7 +11369,9 @@ static u32 vp_sampler_table(const D3D12DrawRecord* dr)
+                 filt = (filt & ~0x07070000u) | (6u << 16) | (2u << 24);
+             k[u * SAMP_KEY_W]     = dr->tex[u].addr;
+             k[u * SAMP_KEY_W + 1] = tex_filter_key_cfg(filt, dr_unit_shadow(dr, u),
+-                                                       s_sf_force, s_sf_aniso, s_sf_bias);
++                                                       s_sf_force,
++                                                       dr->tex[u].cube ? 0 : s_sf_aniso,
++                                                       s_sf_bias);
+             k[u * SAMP_KEY_W + 2] = addr_has_border(dr->tex[u].addr) ? dr->tex[u].border : 0u;
+             k[u * SAMP_KEY_W + 3] = (dr->tex[u].cube && (dr->tex[u].ctrl0 & 0x80000000u))
+                                         ? (((dr->tex[u].ctrl0 >> 7) & 0xFFFFFFu) | 0x80000000u)
+@@ -11637,8 +11641,12 @@ static int off_rt_find_for_tex(u32 off, u32 w, u32 h, u32 tex_fmt)
+ {
+     if (!off || !(s_off_rt_bloom & off_rt_bloom_bit(off))) return -1;
+     DXGI_FORMAT want = rsx_tex_to_rt_dxgi(tex_fmt);
+-    int best_exact_any = -1, best_sub_used = -1, best_sub_any = -1;
++    int best_exact_used = -1, best_exact_any = -1;
++    int best_sub_used = -1, best_sub_any = -1;
+     int best_dim_used = -1, best_dim_any = -1;
++    u64 gen_exact_used = 0, gen_exact_any = 0;
++    u64 gen_sub_used = 0, gen_sub_any = 0;
++    u64 gen_dim_used = 0, gen_dim_any = 0;
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || r->off != off) continue;
+@@ -11646,24 +11654,46 @@ static int off_rt_find_for_tex(u32 off, u32 w, u32 h, u32 tex_fmt)
+         int fmt_ok = (r->gdxgi == (u32)want || r->dxgi == (u32)want);
+         if (r->w == w && r->h == h) {
+             if (fmt_ok) {
+-                if (r->used) return i;
+-                if (best_exact_any < 0) best_exact_any = i;
++                if (r->used) {
++                    if (best_exact_used < 0 || r->color_write_gen >= gen_exact_used) {
++                        best_exact_used = i; gen_exact_used = r->color_write_gen;
++                    }
++                } else {
++                    if (best_exact_any < 0 || r->color_write_gen >= gen_exact_any) {
++                        best_exact_any = i; gen_exact_any = r->color_write_gen;
++                    }
++                }
+             } else {
+-                if (r->used && best_dim_used < 0) best_dim_used = i;
+-                if (best_dim_any < 0) best_dim_any = i;
++                if (r->used) {
++                    if (best_dim_used < 0 || r->color_write_gen >= gen_dim_used) {
++                        best_dim_used = i; gen_dim_used = r->color_write_gen;
++                    }
++                } else {
++                    if (best_dim_any < 0 || r->color_write_gen >= gen_dim_any) {
++                        best_dim_any = i; gen_dim_any = r->color_write_gen;
++                    }
++                }
+             }
+         } else if (fmt_ok && r->w >= w && r->h == h) {
+             /* Sub-width linear surface sharing pitch (e.g. 1024x720 rendered
+              * into a pitch=5120 1280x720 buffer); rsx_texscale adjusts U. */
+-            if (r->used && best_sub_used < 0) best_sub_used = i;
+-            if (best_sub_any < 0) best_sub_any = i;
++            if (r->used) {
++                if (best_sub_used < 0 || r->color_write_gen >= gen_sub_used) {
++                    best_sub_used = i; gen_sub_used = r->color_write_gen;
++                }
++            } else {
++                if (best_sub_any < 0 || r->color_write_gen >= gen_sub_any) {
++                    best_sub_any = i; gen_sub_any = r->color_write_gen;
++                }
++            }
+         }
+     }
+-    if (best_exact_any >= 0) return best_exact_any;
+-    if (best_sub_used >= 0)  return best_sub_used;
+-    if (best_sub_any >= 0)   return best_sub_any;
+-    if (best_dim_used >= 0)  return best_dim_used;
+-    if (best_dim_any >= 0)   return best_dim_any;
++    if (best_exact_used >= 0) return best_exact_used;
++    if (best_exact_any >= 0)  return best_exact_any;
++    if (best_sub_used >= 0)   return best_sub_used;
++    if (best_sub_any >= 0)    return best_sub_any;
++    if (best_dim_used >= 0)   return best_dim_used;
++    if (best_dim_any >= 0)    return best_dim_any;
+     return off_rt_find(off);
+ }
+ 
+@@ -12210,7 +12240,7 @@ static u32 rt_guest_bpp(u32 dxgi)
+ static ID3D12RootSignature*  s_down_rs;
+ static ID3D12PipelineState*  s_down_pso[8];
+ static u32                   s_down_pso_fmt[8];   /* format, | 1 << 31 for guest byte order */
+-static ID3D12DescriptorHeap* s_down_srv;   /* shader visible, 2 x MAX_OFF_RTS (frame parity) */
++static ID3D12DescriptorHeap* s_down_srv;   /* shader visible, s_vp_slots x MAX_OFF_RTS (render parity) */
+ static ID3D12DescriptorHeap* s_down_rtv;
+ static ID3DBlob*             s_down_vs;
+ static ID3DBlob*             s_down_ps;
+@@ -12272,7 +12302,7 @@ static int down_init(void)
+     if (FAILED(hr)) return 0;
+     D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+-    hd.NumDescriptors = 2 * MAX_OFF_RTS;
++    hd.NumDescriptors = (s_vp_slots ? s_vp_slots : 2u) * MAX_OFF_RTS;
+     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+     if (FAILED(s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd,
+             &IID_ID3D12DescriptorHeap, (void**)&s_down_srv))) return 0;
+@@ -12353,7 +12383,8 @@ static ID3D12Resource* off_rt_downscale(int i, int argb)
+     }
+     const u32 inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+         s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-    const u32 di = (u32)(s_d3d.frame_count & 1u) * MAX_OFF_RTS + (u32)i;
++    const u32 nslots = s_vp_slots ? s_vp_slots : 2u;
++    const u32 di = ((u32)s_rf_parity % nslots) * MAX_OFF_RTS + (u32)i;
+     D3D12_CPU_DESCRIPTOR_HANDLE sc; D3D12_GPU_DESCRIPTOR_HANDLE sg;
+     s_down_srv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_down_srv, &sc);
+     s_down_srv->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_down_srv, &sg);
+@@ -12890,10 +12921,12 @@ static void rt_writeback_store(void)
+         if (has_cpu_overlap) r->gsum_ok = 0;
+     }
+     /* Checksums after every store, so targets that share memory do not
+-     * count each other's write-back as a foreign write. Also refresh any
+-     * other resident target whose guest range overlaps a written target
+-     * (e.g. a 1280x720 slot at the same offset as a 1024x720 slot written
+-     * this frame), so off_rt_drop_rewritten() does not falsely drop it. */
++     * count each other's write-back as a foreign write. Only refresh another
++     * resident target when it shares the same base offset and height (e.g. a
++     * 1280x720 slot aliased by a 1024x720 slot written this frame); a newly
++     * allocated target with different layout/height (e.g. a 256x256 emblem RT
++     * overwriting 128x128/128x64 cubemap faces) must leave the stale faces
++     * with mismatched checksums so off_rt_drop_rewritten() drops them cleanly. */
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || !r->gsum_ok || r->gsum_new || !r->glen) continue;
+@@ -12901,6 +12934,7 @@ static void rt_writeback_store(void)
+         for (int j = 0; j < MAX_OFF_RTS; j++) {
+             OffRT* s = &s_d3d.off_rt[j];
+             if (!s->gsum_new || !s->glen) continue;
++            if (s->off != r->off || s->h != r->h) continue;
+             u64 s0 = s->gaddr, s1 = s0 + s->glen;
+             if (r0 < s1 && s0 < r1) {
+                 r->gsum = tex_csum(vm_base + r->gaddr, r->glen);
+@@ -12909,10 +12943,13 @@ static void rt_writeback_store(void)
+         }
+     }
+     /* Also refresh guest checksums on live GPU-synced TextureCube slots whose
+-     * guest range overlaps our own RSX_WRITE_COLOR stores: otherwise a deferred
+-     * partial writeback (e.g. mips 0..3 written while an oversized mip 4 target
+-     * exceeded RSX_WRITE_COLOR_MAX_LOCAL_PX) triggers a spurious CPU re-upload
+-     * next frame that clobbers the GPU-synced mip pyramid with stale VRAM. */
++     * guest range overlaps our own matching cubemap-face RSX_WRITE_COLOR stores:
++     * otherwise a deferred partial writeback (e.g. mips 0..3 written while an
++     * oversized mip 4 target exceeded RSX_WRITE_COLOR_MAX_LOCAL_PX) triggers a
++     * spurious CPU re-upload next frame that clobbers the GPU-synced mip pyramid.
++     * Require `s` to actually match a face-mip layout of `c` so unrelated RTs
++     * reusing the VRAM range (e.g. a 256x256 emblem canvas at the old cubemap
++     * offset) cannot suppress invalidation of the stale cubemap slot. */
+     for (int i = 0; i < VP_TEX_SLOTS; i++) {
+         VPTexSlot* c = &s_d3d.vp_tex[i];
+         if (!c->res || !c->cube || !c->face_bytes || !c->cube_checked_gen) continue;
+@@ -12923,17 +12960,31 @@ static void rt_writeback_store(void)
+         if (!has_gpu_face) continue;
+         const u32 nb = c->csum_bytes ? c->csum_bytes : (c->face_bytes * 6u);
+         const u64 c0 = c->off, c1 = c0 + nb;
+-        for (int j = 0; j < MAX_OFF_RTS; j++) {
++        const u32 n_mips = (c->mips >= 1u && c->mips <= RSX_MAX_TEXTURE_LEVELS) ? c->mips : 1u;
++        int matched_face = 0;
++        for (int j = 0; j < MAX_OFF_RTS && !matched_face; j++) {
+             OffRT* s = &s_d3d.off_rt[j];
+             if (!s->gsum_new || !s->glen) continue;
++            if (s->gdxgi != c->srv_dxfmt) continue;
+             const u64 s0 = s->gaddr, s1 = s0 + s->glen;
+-            if (c0 < s1 && s0 < c1) {
+-                c->csum = tex_csum(vm_base + c->off, nb);
+-                if (ps3_env_int("TEX_VERIFY", 0))
+-                    c->fsum = tex_csum_full(vm_base + c->off, nb);
+-                break;
++            if (!(c0 < s1 && s0 < c1)) continue;
++            for (u32 f = 0; f < 6u && !matched_face; f++) {
++                for (u32 m = 0; m < n_mips; m++) {
++                    const u32 mw = (c->w >> m) ? (c->w >> m) : 1u;
++                    const u32 mh = (c->h >> m) ? (c->h >> m) : 1u;
++                    const u32 face_raw = c->raw + f * c->face_bytes + c->cube_mip_off[m];
++                    if (s->off == face_raw && s->h == mh && (s->w == mw || s->w == c->w)) {
++                        matched_face = 1;
++                        break;
++                    }
++                }
+             }
+         }
++        if (matched_face) {
++            c->csum = tex_csum(vm_base + c->off, nb);
++            if (ps3_env_int("TEX_VERIFY", 0))
++                c->fsum = tex_csum_full(vm_base + c->off, nb);
++        }
+     }
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+@@ -17705,6 +17756,7 @@ rtt_dump_done:;
+                         cur_fdesc_valid = 0;
+                         cur_vp_valid = 0;
+                         cur_vp_raw_valid = 0;
++                        cur_bf_valid = 0;
+                     }
+                     if (_vp_prof) s_rf_vp[3] += perf_now() - _t0;
+                 }
+@@ -17739,6 +17791,7 @@ rtt_dump_done:;
+                         cur_fdesc_valid = 0;
+                         cur_vp_valid = 0;
+                         cur_vp_raw_valid = 0;
++                        cur_bf_valid = 0;
+                     }
+                 }
+                 if (want != cur_rt || wantm[0] != cur_m[0] ||
