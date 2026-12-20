@@ -1,0 +1,111 @@
+RSX D3D12 NV3089 destination OffRT pitch-aware & exact-dimension ranking
+
+When a title shares a VRAM offset between differently-strided OffRTs
+(e.g. ACVD 0x31D0000 used as both 64x64 pitch=256 emblem staging and
+320x180 pitch=1280 3D Garage bloom RT), the previous NV3089 destination
+lookup ignored dst pitch and exact dimensions, hijacking 64x64 blits
+into the 320x180 slot while subsequent 64x64 texture binds sampled the
+untouched 64x64 slot (stale transparent black).
+
+Match dst OffRTs using pitch-implied stride width (preserving sub-rect
+atlas tile blits where r->w == dst_pitch / dst_bpp, e.g. 512 == 2048/4),
+preferring exact dimensions and latest color_write_gen, and bind
+srv_heap + reset depth/sampler/viewport cache after off_rt_blit_scaled.
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 84b2a852..7f60fd09 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -12409,6 +12409,10 @@ static int off_rt_blit_scaled(int ss, int ds,
+     s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &sg);
+     sg.ptr += (u64)(RT_SRV_BASE + ss) * s_d3d.srv_inc;
+     cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
++    {
++        ID3D12DescriptorHeap* heaps[2] = { s_d3d.srv_heap, s_d3d.samp_heap };
++        cl->lpVtbl->SetDescriptorHeaps(cl, s_d3d.samp_heap ? 2 : 1, heaps);
++    }
+     cl->lpVtbl->SetGraphicsRootSignature(cl, s_down_rs);
+     cl->lpVtbl->SetPipelineState(cl, pso);
+     cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, sg);
+@@ -16626,31 +16630,49 @@ rtt_dump_done:;
+                 sr->used = 1;
+                 const u32 dst_gfmt = (sr->gfmt & 0xFFu) ? ((sr->gfmt & 0xFFu) | 0x100u) : 0x105u;
+                 const int want_host = (dr->rt_dma[0] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+-                int ds = -1;
++                const u32 dst_bpp = rt_guest_bpp((u32)sr->dxgi) ? rt_guest_bpp((u32)sr->dxgi) : 4u;
++                const int has_dst_pitch = (dr->rt_pitch[0] >= dst_bpp &&
++                                           dr->rt_pitch[0] <= 4096u * dst_bpp &&
++                                           (dr->rt_pitch[0] % dst_bpp) == 0u);
++                u32 dst_dw = dr->rt_w;
++                if (has_dst_pitch && dr->rt_pitch[0] >= dst_dw * dst_bpp)
++                    dst_dw = dr->rt_pitch[0] / dst_bpp;
++                u32 want_dh = dr->rt_h;
++                /* A first partial tile blit from a square LOCAL staging atlas
++                 * (e.g. 64x64 from 512x512 0x15F1000 into 0x55EE000) should
++                 * match or allocate the full square atlas (seeded from guest RAM)
++                 * rather than a truncated dw x (dy+h) slice. */
++                if (!want_host && sr->w == sr->h && dst_dw == sr->w && want_dh < sr->h)
++                    want_dh = sr->h;
++                int ds = -1, best_drank = -1;
++                u64 best_dgen = 0;
+                 for (int _i = 0; _i < MAX_OFF_RTS; _i++) {
+                     const OffRT* r = &s_d3d.off_rt[_i];
+                     if (!r->res || r->off != dr->rt_off || r->dxgi != sr->dxgi) continue;
+                     if (r->gdma && ((r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) != want_host))
+                         continue;
+-                    if (r->w >= dr->rt_w && r->h >= dr->rt_h) {
+-                        ds = _i;
+-                        if (r->used) break;
++                    /* Linear NV3089 blits with an explicit pitch stride must not
++                     * alias a differently-strided OffRT at the same VRAM offset
++                     * (e.g. 64x64 p=256 emblem staging vs 320x180 p=1280 bloom RT
++                     * sharing 0x31D0000). Sub-rect tile blits into an atlas still
++                     * satisfy r->w == dst_dw (e.g. 512 == 2048/4). */
++                    if (has_dst_pitch && r->w != dst_dw) continue;
++                    if (r->w >= dst_dw && r->h >= dr->rt_h) {
++                        const int exact_dim   = (r->w == dst_dw && r->h == dr->rt_h);
++                        const int exact_atlas = (r->w == dst_dw && r->h == want_dh);
++                        const int rank = (exact_dim ? 4 : (exact_atlas ? 2 : 0)) + (r->used ? 1 : 0);
++                        if (rank > best_drank ||
++                            (rank == best_drank && r->color_write_gen >= best_dgen)) {
++                            best_drank = rank;
++                            best_dgen  = r->color_write_gen;
++                            ds = _i;
++                        }
+                     }
+                 }
+                 if (ds >= 0) {
+                     s_d3d.off_rt[ds].used = 1;
+                 } else {
+-                    u32 dw = dr->rt_w;
+-                    u32 dh = dr->rt_h;
+-                    if (dr->rt_pitch[0] >= dw * 4u && dr->rt_pitch[0] <= 4096u * 4u)
+-                        dw = dr->rt_pitch[0] / 4u;
+-                    /* A first partial tile blit from a square LOCAL staging atlas
+-                     * (e.g. 64x64 from 512x512 0x15F1000 into 0x55EE000) should
+-                     * allocate the full square atlas (seeded from guest RAM) rather
+-                     * than a truncated dw x (dy+h) slice. */
+-                    if (!want_host && sr->w == sr->h && dw == sr->w && dh < sr->h)
+-                        dh = sr->h;
+-                    ds = off_rt_get_dma(dr->rt_off, dw, dh, dst_gfmt, dr->rt_dma[0]);
++                    ds = off_rt_get_dma(dr->rt_off, dst_dw, want_dh, dst_gfmt, dr->rt_dma[0]);
+                 }
+                 if (ds >= 0) {
+                     s_d3d.off_rt[ds].gfmt   = dst_gfmt;
+@@ -17560,13 +17582,16 @@ rtt_dump_done:;
+                                                     s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+                                                     + (u64)s_rf_parity * s_vf_cap);
+                                             cur_rt = -2;
++                                            cur_z = -2;
+                                             cur_pso = NULL;
+                                             cur_srv_win = -1;
+                                             cur_samp_tbl = -1;
++                                            prev_samp_dr = NULL;
+                                             cur_vcb_slot = ~0u;
+                                             cur_fpcb_slot = ~0u;
+                                             cur_fdesc_valid = 0;
+                                             cur_vp_valid = 0;
++                                            cur_vp_raw_valid = 0;
+                                             cur_bf_valid = 0;
+                                             s_vp_topo_mode = 0;
+                                         }

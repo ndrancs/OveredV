@@ -38,6 +38,7 @@
     X(001C75E0) /* Save DLC/voice validation virtual (preserves controls/options on missing DLC voice) */ \
     X(001FDD08) /* OveredWeapon param vt[+0xC] charge-rate getter (60 FPS OW charge parity) */ \
     X(00212EE0) /* DLFrustum::BuildPerspective (projection + 6 frustum planes + VP) */ \
+    X(00299108) /* DamageObj::SetTransform virtual (vt[+0x58], 60 FPS Kick reach parity) */ \
     X(00442598) /* DesDoc::Reset (clears stale DesDoc+0x08 before Versus Briefing AC Data) */ \
     X(00442C6C) /* PartKey::GetCategory (maps slot category to param category 0..13) */ \
     X(0044D220) /* PartsDB::Instance (regulation.bnd acvparts.bin table directory) */ \
@@ -77,6 +78,7 @@
     X(00A30070) /* Combat CSM shadow cascade splitter virtual (vtbl 0x01B4E8D0 +0x00) */ \
     X(00A3CC1C) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
     X(00A51A30) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
+    X(00A88120) /* AcMoveCtrl::vt[+0x80] approach stick (60 FPS O(1/dt) denominator fix) */ \
     X(00A8B6F0) /* AcMoveCtrl::PostUpdate virtual (60 FPS kick vertical Euler drag fix) */ \
     X(00A8C4D8) /* AcMoveCtrl::KickMove virtual (ACV_FPS_TRACE kick telemetry) */ \
     X(00A92F9C) /* Enemy/Sub-MoveCtrl Update virtual (60 FPS +0x170 countdown pacer) */ \
@@ -161,6 +163,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_001C75E0 acv_game_calls::f_001C75E0
 #define func_001FDD08 acv_game_calls::f_001FDD08
 #define func_00212EE0 acv_game_calls::f_00212EE0
+#define func_00299108 acv_game_calls::f_00299108
 #define func_00442598 acv_game_calls::f_00442598
 #define func_00442C6C acv_game_calls::f_00442C6C
 #define func_0044D220 acv_game_calls::f_0044D220
@@ -200,6 +203,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00A30070 acv_game_calls::f_00A30070
 #define func_00A3CC1C acv_game_calls::f_00A3CC1C
 #define func_00A51A30 acv_game_calls::f_00A51A30
+#define func_00A88120 acv_game_calls::f_00A88120
 #define func_00A8B6F0 acv_game_calls::f_00A8B6F0
 #define func_00A8C4D8 acv_game_calls::f_00A8C4D8
 #define func_00A92F9C acv_game_calls::f_00A92F9C

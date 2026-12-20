@@ -85,6 +85,47 @@ float fps_equivalent_euler_drag_60(float c, float dt);
 bool  fps_blade_substep_bump(float accum, float dt, float* out_bumped_accum);
 float fps_blade_substep_reconcile(float accum_pre, float dt, float accum_post);
 
+/* Exact 30 FPS equivalent tangential contact-braking rescale for
+ * AcBodyColListener::OnCollision (ACV 0x00B01680 / ACVD 0x00AF68D0 -> 0x00AF0F08).
+ * On each contact tick, the guest projects out inward normal velocity (v_t perp n)
+ * and multiplies v_t by (1 - brake) with no dt scaling, draining grazing/contact
+ * speed ~2x faster at 60 FPS. By orthogonal projection, r30 = |v1|^2 / dot(v0, v1)
+ * recovers (1 - brake) without needing n; returning r30^(dt*30 - 1) makes 2 ticks
+ * at 60 FPS match 1 tick at 30 FPS while preserving v1 . n == 0 and |v1*s| <= |v0|. */
+float fps_bodycol_tangential_scale(float vx0, float vy0, float vz0,
+                                   float vx1, float vy1, float vz1, float dt);
+
+/* Exact 30 FPS single-frame Boost Charge (Kick) penetration reach deficit past an
+ * enemy's outer BodyCol pushout shell (ACV 0x00299108 / ACVD 0x002E3790).
+ * At 30 FPS, AcObject::Update advances AC + leg DamageObj by V*(1/30) before
+ * CollisionWorld Phase 1 pushes BodyCol back out; at 60 FPS only V*(1/60) is
+ * traversed (half the reach past wide/low tank shells). Returns true and writes
+ * world-space forward delta (dx, dy, dz) = vel_60 * 60 * (1/30 - dt) (clamped). */
+bool fps_kick_reach_compensation(float vx_60, float vy_60, float vz_60, float dt,
+                                 float* out_dx, float* out_dy, float* out_dz);
+
+/* Per-thread Boost Charge Kick velocity tracker pairing KickMove -> PostUpdate ->
+ * DamageObj::SetTransform within a single AcObject::Update call. Retains pre-contact
+ * kick velocity for up to 6 ticks while KickMove stays active so sustained Tank
+ * BodyCol contact frames (where Phase 1 zeroed inward velocity) keep full 30 FPS reach. */
+struct FpsActiveKickTracker {
+    uint32_t kick_mc_va      = 0u;
+    uint32_t last_post_mc_va = 0u;
+    uint64_t kick_gen        = 0ull;
+    float    kick_vx_60      = 0.0f;
+    float    kick_vy_60      = 0.0f;
+    float    kick_vz_60      = 0.0f;
+    float    kick_dt         = 1.0f / 30.0f;
+    int      hold_ticks      = 0;
+
+    void on_kick_move(uint32_t mc_va, uint64_t flip_gen, float dt,
+                      float vx_60, float vy_60, float vz_60);
+    void on_post_update(uint32_t mc_va, uint64_t flip_gen, float dt,
+                        float vx_60, float vy_60, float vz_60);
+    bool query_reach(uint64_t flip_gen, float* out_dx, float* out_dy, float* out_dz) const;
+    void reset();
+};
+
 /* Per-object 30 Hz frame-delay pacer (unit-tested standalone) for
  * DamageObj::Update (func_00C895E0, *(int8_t*)(obj + 0x29A)) and 30 Hz
  * per-frame i32 countdown fields. Supports variable frame rates (31..240 FPS)

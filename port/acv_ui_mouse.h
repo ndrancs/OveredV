@@ -76,6 +76,29 @@ int32_t compute_slider_value(float vx, float track_l, float track_r, int32_t min
 bool detect_lr_stepper_arrows(const UiSubRect* rects, int count, float row_h,
                               float* out_left_x, float* out_right_x);
 
+/* Non-focusable sibling Static sub-dialog containing a valid < > arrow pair
+ * (e.g. ACVD AC Test Setting2_ボタン paired with shap=Null @TargetButton / @RestartButton). */
+struct SiblingLrSubdlg {
+    float left          = 0.0f;
+    float top           = 0.0f;
+    float right         = 0.0f;
+    float bottom        = 0.0f;
+    float arrow_left_x  = 0.0f;
+    float arrow_right_x = 0.0f;
+};
+
+/* Match a sub_dlg==0 CMenuButton row against an overlapping sibling Static LR-stepper
+ * sub-dialog in the same horizontal band. Returns true and writes virtual arrow X centers. */
+bool match_sibling_lr_subdlg(float btn_l, float btn_t, float btn_r, float btn_b,
+                             const SiblingLrSubdlg* sibs, int count,
+                             float* out_left_x, float* out_right_x);
+
+/* Match a sub_dlg==0 CMenuButton row against direct non-focusable sibling arrow sprites
+ * inside the same dialog (e.g. ACVD @WeaponBuyConfirmNew, @Unac_Settings, @Property). */
+bool match_sibling_lr_arrows(float btn_l, float btn_t, float btn_r, float btn_b,
+                             const UiSubRect* arrows, int count,
+                             float* out_left_x, float* out_right_x);
+
 /* Choose D-Pad Left (0x0080), D-Pad Right (0x0020), or 0 (focus-only) when clicking
  * an Options/Settings horizontal stepper row at vx with arrow centers (left_x, right_x). */
 unsigned choose_lr_stepper_pad_bit(float vx, float left_x, float right_x);

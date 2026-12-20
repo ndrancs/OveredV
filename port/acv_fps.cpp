@@ -246,6 +246,125 @@ float fps_blade_substep_reconcile(float accum_pre, float dt, float accum_post)
     return 0.0f;
 }
 
+float fps_bodycol_tangential_scale(float vx0, float vy0, float vz0,
+                                   float vx1, float vy1, float vz1, float dt)
+{
+    if (!std::isfinite(vx0) || !std::isfinite(vy0) || !std::isfinite(vz0) ||
+        !std::isfinite(vx1) || !std::isfinite(vy1) || !std::isfinite(vz1) ||
+        !std::isfinite(dt)  || dt <= 0.0f || dt >= kDt30Threshold) {
+        return 1.0f;
+    }
+    const float dvx = vx1 - vx0;
+    const float dvy = vy1 - vy0;
+    const float dvz = vz1 - vz0;
+    if ((dvx * dvx + dvy * dvy + dvz * dvz) < 1e-8f) {
+        return 1.0f;
+    }
+    const float post_sq = vx1 * vx1 + vy1 * vy1 + vz1 * vz1;
+    const float dot_01  = vx0 * vx1 + vy0 * vy1 + vz0 * vz1;
+    if (post_sq <= 1e-8f || dot_01 <= 1e-8f) {
+        return 1.0f;
+    }
+    const float r30 = post_sq / dot_01;
+    if (!std::isfinite(r30) || r30 <= 0.01f || r30 >= 0.9999f) {
+        return 1.0f;
+    }
+    const float exp_scale = std::clamp(dt * 30.0f, 1.0f / 8.0f, 1.0f);
+    const float r_step = std::pow(r30, exp_scale);
+    const float scale = r_step / r30;
+    if (!std::isfinite(scale) || scale <= 1.0f) {
+        return 1.0f;
+    }
+    return std::min(scale, 1.0f / r30);
+}
+
+bool fps_kick_reach_compensation(float vx_60, float vy_60, float vz_60, float dt,
+                                 float* out_dx, float* out_dy, float* out_dz)
+{
+    if (out_dx) *out_dx = 0.0f;
+    if (out_dy) *out_dy = 0.0f;
+    if (out_dz) *out_dz = 0.0f;
+    if (!std::isfinite(vx_60) || !std::isfinite(vy_60) || !std::isfinite(vz_60) ||
+        !std::isfinite(dt) || dt <= 0.0f || dt >= kDt30Threshold) {
+        return false;
+    }
+    const float v_horiz_ms = std::sqrt(vx_60 * vx_60 + vz_60 * vz_60) * 60.0f;
+    /* Only compensate active Boost Charge momentum (>= 10 m/s = 36 km/h). */
+    if (!std::isfinite(v_horiz_ms) || v_horiz_ms < 10.0f) {
+        return false;
+    }
+    const float missing_dt = std::max(0.0f, (1.0f / 30.0f) - dt);
+    const float mult = 60.0f * missing_dt; /* 0.0 @ 30 FPS, 1.0 @ 60 FPS, 1.5 @ 120 FPS */
+    float dx = vx_60 * mult;
+    float dy = vy_60 * mult;
+    float dz = vz_60 * mult;
+    const float h_len = std::sqrt(dx * dx + dz * dz);
+    constexpr float kMaxHorizReach = 2.5f;
+    constexpr float kMaxVertReach  = 1.5f;
+    if (h_len > kMaxHorizReach && h_len > 1e-6f) {
+        const float s = kMaxHorizReach / h_len;
+        dx *= s;
+        dz *= s;
+    }
+    dy = std::clamp(dy, -kMaxVertReach, kMaxVertReach);
+    if (out_dx) *out_dx = dx;
+    if (out_dy) *out_dy = dy;
+    if (out_dz) *out_dz = dz;
+    return true;
+}
+
+void FpsActiveKickTracker::on_kick_move(uint32_t mc_va, uint64_t flip_gen, float dt,
+                                        float vx_60, float vy_60, float vz_60)
+{
+    if (mc_va == 0u || !std::isfinite(dt) || dt <= 0.0f) return;
+    const bool continuing = (kick_mc_va == mc_va && flip_gen >= kick_gen &&
+                             (flip_gen - kick_gen) <= 2ull);
+    kick_mc_va = mc_va;
+    kick_gen   = flip_gen;
+    kick_dt    = dt;
+    const float live_h = std::sqrt(vx_60 * vx_60 + vz_60 * vz_60);
+    const float prev_h = continuing ? std::sqrt(kick_vx_60 * kick_vx_60 + kick_vz_60 * kick_vz_60) : 0.0f;
+    if (!continuing || live_h >= prev_h * 0.5f || hold_ticks <= 0) {
+        kick_vx_60 = vx_60;
+        kick_vy_60 = vy_60;
+        kick_vz_60 = vz_60;
+        hold_ticks = 6;
+    } else {
+        --hold_ticks;
+    }
+}
+
+void FpsActiveKickTracker::on_post_update(uint32_t mc_va, uint64_t flip_gen, float dt,
+                                          float vx_60, float vy_60, float vz_60)
+{
+    last_post_mc_va = mc_va;
+    if (mc_va == 0u || mc_va != kick_mc_va || flip_gen != kick_gen) return;
+    if (std::isfinite(dt) && dt > 0.0f) kick_dt = dt;
+    const float live_h = std::sqrt(vx_60 * vx_60 + vz_60 * vz_60);
+    const float prev_h = std::sqrt(kick_vx_60 * kick_vx_60 + kick_vz_60 * kick_vz_60);
+    if (live_h >= prev_h * 0.5f || hold_ticks <= 0) {
+        kick_vx_60 = vx_60;
+        kick_vy_60 = vy_60;
+        kick_vz_60 = vz_60;
+        hold_ticks = 6;
+    }
+}
+
+bool FpsActiveKickTracker::query_reach(uint64_t flip_gen,
+                                       float* out_dx, float* out_dy, float* out_dz) const
+{
+    if (kick_mc_va == 0u || last_post_mc_va != kick_mc_va || kick_gen != flip_gen) {
+        return false;
+    }
+    return fps_kick_reach_compensation(kick_vx_60, kick_vy_60, kick_vz_60, kick_dt,
+                                       out_dx, out_dy, out_dz);
+}
+
+void FpsActiveKickTracker::reset()
+{
+    *this = FpsActiveKickTracker{};
+}
+
 bool FpsDamageDelayTracker::should_suppress_decrement(uint32_t obj_va, int32_t cur_delay,
                                                       float dt, bool fps60_active,
                                                       float* out_prev_accum)
@@ -446,10 +565,12 @@ constexpr uint32_t kAddrSkipSetFlipMode    = 0x011AC518u;
  *  - 0x00A8B6F0 (AcMoveCtrl::PostUpdate, virtual): calls VerticalIntegrate
  *    (func_00A847C8) whose single-step explicit Euler vertical air drag
  *    (vy *= 1 - c*dt*60 when ay < 0) under-damps above 30 FPS. */
-constexpr uint32_t kAddrMoveCtrlPostUpdate = 0x00A8B6F0u;
-constexpr uint32_t kAddrMoveCtrlKickMove   = 0x00A8C4D8u;
-constexpr uint32_t kAddrBodyColEntry       = 0x00B01680u;
-constexpr uint32_t kAddrDamageObjUpdate    = 0x00C895E0u;
+constexpr uint32_t kAddrMoveCtrlApproach    = 0x00A88120u;
+constexpr uint32_t kAddrMoveCtrlPostUpdate  = 0x00A8B6F0u;
+constexpr uint32_t kAddrMoveCtrlKickMove    = 0x00A8C4D8u;
+constexpr uint32_t kAddrBodyColEntry        = 0x00B01680u;
+constexpr uint32_t kAddrDamageObjSetXform   = 0x00299108u;
+constexpr uint32_t kAddrDamageObjUpdate     = 0x00C895E0u;
 constexpr uint32_t kAddrOwParamRateGetter  = 0x001FDD08u;
 constexpr uint32_t kVtOwParam              = 0x01B541C0u;
 constexpr uint32_t kAddrAcBehaviorTimerSet = 0x00B7C194u;
@@ -820,6 +941,32 @@ void hook_skip_flip(ppu_context* ctx)
     handle_flip(ctx, g_skip_tracker, 0x10u, "FrameSkipFlip", func_011ABD60);
 }
 
+thread_local FpsActiveKickTracker t_active_kick;
+
+void hook_move_ctrl_approach(ppu_context* ctx)
+{
+    /* AcMoveCtrl::vt[+0x80] (0x00A88120) computes denom = (*(this+0x38) * 60) / dt,
+     * halving lateral approach/homing stick gain at 60 FPS. Temporarily present
+     * dt = 1/30 during the call so approach gain matches vanilla 30 FPS. */
+    const uint32_t mc_va = static_cast<uint32_t>(ctx->gpr[4]);
+    bool patched = false;
+    uint32_t saved_dt_bits = 0u;
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(mc_va)) {
+        saved_dt_bits = vm_read32(mc_va + 0x1ECu);
+        float dt = 0.0f;
+        std::memcpy(&dt, &saved_dt_bits, sizeof(dt));
+        if (std::isfinite(dt) && dt > 0.0f && dt < kDt30Threshold) {
+            vm_write_f32(mc_va + 0x1ECu, 1.0f / 30.0f);
+            patched = true;
+        }
+    }
+    func_00A88120(ctx);
+    fps_drain_trampoline(ctx);
+    if (patched) {
+        vm_write32(mc_va + 0x1ECu, saved_dt_bits);
+    }
+}
+
 void hook_move_ctrl_post_update(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[4]);
@@ -844,17 +991,60 @@ void hook_move_ctrl_post_update(ppu_context* ctx)
         vm_write32(this_va + 0x1A4u, saved_drag_bits);
     }
     if (vm_base && valid_guest_ptr(this_va)) {
+        const float dt = vm_read_f32(this_va + 0x1ECu);
+        const float vx = vm_read_f32(this_va + 0x260u);
+        const float vy = vm_read_f32(this_va + 0x264u);
+        const float vz = vm_read_f32(this_va + 0x268u);
+        t_active_kick.on_post_update(this_va, g_flip_gen.load(std::memory_order_relaxed),
+                                     dt, vx, vy, vz);
         devtools_record_move_ctrl(
             this_va,
-            vm_read_f32(this_va + 0x1ECu),
-            vm_read_f32(this_va + 0x260u),
-            vm_read_f32(this_va + 0x264u),
-            vm_read_f32(this_va + 0x268u),
+            dt, vx, vy, vz,
             vm_read_f32(this_va + 0x1E8u),
             vm_read_f32(this_va + 0x21Cu),
             vm_read_f32(this_va + 0x284u),
             vm_read_f32(this_va + 0x1A4u),
             vm_read_f32(this_va + 0x1CCu));
+    }
+}
+
+void hook_damage_obj_set_transform(ppu_context* ctx)
+{
+    const uint32_t xf_va = static_cast<uint32_t>(ctx->gpr[4]);
+    bool shifted = false;
+    uint32_t saved_xyz[3]{};
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(xf_va)) {
+        float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+        if (t_active_kick.query_reach(g_flip_gen.load(std::memory_order_relaxed), &dx, &dy, &dz)) {
+            saved_xyz[0] = vm_read32(xf_va + 0x00u);
+            saved_xyz[1] = vm_read32(xf_va + 0x04u);
+            saved_xyz[2] = vm_read32(xf_va + 0x08u);
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            std::memcpy(&px, &saved_xyz[0], 4);
+            std::memcpy(&py, &saved_xyz[1], 4);
+            std::memcpy(&pz, &saved_xyz[2], 4);
+            if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
+                vm_write_f32(xf_va + 0x00u, px + dx);
+                vm_write_f32(xf_va + 0x04u, py + dy);
+                vm_write_f32(xf_va + 0x08u, pz + dz);
+                shifted = true;
+                if (fps_trace_enabled()) {
+                    static uint32_t s_kd_n = 0u;
+                    if (++s_kd_n <= 40u || (s_kd_n % 30u) == 0u) {
+                        std::fprintf(stderr,
+                            "[acv-fps-kick-dmg] #%u shift=(%+.2f,%+.2f,%+.2f) dt=%.4f\n",
+                            s_kd_n, dx, dy, dz, t_active_kick.kick_dt);
+                    }
+                }
+            }
+        }
+    }
+    func_00299108(ctx);
+    fps_drain_trampoline(ctx);
+    if (shifted) {
+        vm_write32(xf_va + 0x00u, saved_xyz[0]);
+        vm_write32(xf_va + 0x04u, saved_xyz[1]);
+        vm_write32(xf_va + 0x08u, saved_xyz[2]);
     }
 }
 
@@ -1169,6 +1359,8 @@ void hook_kick_move_trace(ppu_context* ctx)
     const float gscale  = vm_read_f32(this_va + 0x284u);
     const float drag    = vm_read_f32(this_va + 0x1A4u);
     const float extra_y = vm_read_f32(this_va + 0x1CCu);
+    t_active_kick.on_kick_move(this_va, g_flip_gen.load(std::memory_order_relaxed),
+                               dt, vx, vy, vz);
     devtools_record_kick(this_va, dt, vx, vy, vz, ay, vcap, gscale, drag, extra_y);
     if (!fps_trace_enabled()) return;
     static uint32_t s_log_n = 0u;
@@ -1189,11 +1381,33 @@ void hook_body_col_trace(ppu_context* ctx)
     const uint32_t sp_entry = static_cast<uint32_t>(ctx->gpr[1]);
     const bool can_probe_stk = vm_base && (sp_entry >= 0xD0000460u) && ((sp_entry & 0xFu) == 0u);
     const uint32_t vclose_ea = can_probe_stk ? (sp_entry - 0x460u + 0x33Cu) : 0u;
+    uint32_t body_va = 0u;
+    float vx0 = 0.0f, vy0 = 0.0f, vz0 = 0.0f;
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(col_va)) {
+        const uint32_t b = vm_read32(col_va + 0x8u);
+        if (valid_guest_ptr(b)) {
+            body_va = b;
+            vx0 = vm_read_f32(body_va + 0x60u);
+            vy0 = vm_read_f32(body_va + 0x64u);
+            vz0 = vm_read_f32(body_va + 0x68u);
+        }
+    }
     if (vclose_ea) {
         vm_write32(vclose_ea, 0u);
     }
     func_00B01680(ctx);
     fps_drain_trampoline(ctx);
+    if (body_va != 0u) {
+        const float vx1 = vm_read_f32(body_va + 0x60u);
+        const float vy1 = vm_read_f32(body_va + 0x64u);
+        const float vz1 = vm_read_f32(body_va + 0x68u);
+        const float s = fps_bodycol_tangential_scale(vx0, vy0, vz0, vx1, vy1, vz1, get_live_frame_dt());
+        if (s > 1.0001f) {
+            vm_write_f32(body_va + 0x60u, vx1 * s);
+            vm_write_f32(body_va + 0x64u, vy1 * s);
+            vm_write_f32(body_va + 0x68u, vz1 * s);
+        }
+    }
     if (!vclose_ea) return;
     const float v_close = vm_read_f32(vclose_ea);
     if (std::isfinite(v_close) && v_close > 0.01f && v_close < 5000.0f) {
@@ -1214,7 +1428,9 @@ void fps_install_hooks()
     ppu_register_function(kAddrDefaultSetFlipMode, hook_default_set_flip_mode);
     ppu_register_function(kAddrSkipFlip,           hook_skip_flip);
     ppu_register_function(kAddrSkipSetFlipMode,    hook_skip_set_flip_mode);
+    ppu_register_function(kAddrMoveCtrlApproach,   hook_move_ctrl_approach);
     ppu_register_function(kAddrMoveCtrlPostUpdate, hook_move_ctrl_post_update);
+    ppu_register_function(kAddrDamageObjSetXform,  hook_damage_obj_set_transform);
     ppu_register_function(kAddrDamageObjUpdate,    hook_damage_obj_update);
     ppu_register_function(kAddrOwParamRateGetter,  hook_ow_param_rate_getter);
     ppu_register_function(kAddrAcBehaviorTimerSet, hook_ac_behavior_timer_set);

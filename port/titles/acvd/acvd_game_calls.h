@@ -40,6 +40,7 @@
 
 /* Verified BLUS31194 v01.02 direct lifted PPU functions hooked or called by port/titles/acvd/ */
 #define ACVD_DIRECT_GAME_CALLS(X) \
+    X(002E3790) /* DamageObj::SetTransform virtual (vt[+0x58], 60 FPS Kick reach parity) */ \
     X(0031DAE8) /* AcAiContext::Update (UNAC/AC AI +0x2C0 frame countdown) */ \
     X(0033465C) /* AiSubCtrl::Update (UNAC/AI +0x100 frame countdown) */ \
     X(003363F4) /* OwParamRateGetter (vtbl 0x01CCCD90 +0x0C) */ \
@@ -75,10 +76,13 @@
     X(00A5B7C0) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
     X(00A81500) /* WorldVisibilityTester::FrustumCullBvh (BVH frustum culler) */ \
     X(00A81EC0) /* WorldVisibilityTester::Update virtual (vtbl 0x01CC9460 +0x08) */ \
+    X(00A8EFE0) /* AcMoveCtrl::vt[+0x80] approach stick (60 FPS O(1/dt) denominator fix) */ \
     X(00A9227C) /* AcMoveCtrl::PostUpdate (explicit-Euler vertical drag) */ \
+    X(00A93020) /* AcMoveCtrl::KickMove virtual (60 FPS Kick reach tracker + trace) */ \
     X(00A943C0) /* SubMoveCtrl direct wrapper #4 (+0xC0 countdown) */ \
     X(00A946F0) /* SubMoveCtrl direct wrapper #3 (+0xC0 countdown) */ \
     X(00A9C0FC) /* SubMoveCtrl::Update (+0xC0 frame countdown) */ \
+    X(00AF68D0) /* AcBodyColListener::OnCollision (60 FPS tangential contact braking fix) */ \
     X(00B61FB0) /* AcBehaviorTimerSet (+0xDA8 = 3 frame timer) */ \
     X(00B97610) /* EnemyBladeUpdate1 (+0x540 frame countdown) */ \
     X(00B979C8) /* EnemyBladeWrap0 (+0x540 frame countdown) */ \

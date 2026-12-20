@@ -33,7 +33,11 @@ constexpr uint32_t kAddrDefaultSetFlipMode = 0x01493B68u;
 constexpr uint32_t kAddrSkipFlip           = 0x014940A0u;
 constexpr uint32_t kAddrSkipSetFlipMode    = 0x0149493Cu;
 
+constexpr uint32_t kAddrMoveCtrlApproach   = 0x00A8EFE0u; /* AcMoveCtrl::vt[+0x80] approach stick */
 constexpr uint32_t kAddrMoveCtrlPostUpdate = 0x00A9227Cu; /* AcMoveCtrl::PostUpdate (r4=this) */
+constexpr uint32_t kAddrMoveCtrlKickMove   = 0x00A93020u; /* AcMoveCtrl::KickMove (r3=this) */
+constexpr uint32_t kAddrBodyColEntry       = 0x00AF68D0u; /* AcBodyColListener::OnCollision */
+constexpr uint32_t kAddrDamageObjSetXform  = 0x002E3790u; /* DamageObj::SetTransform (vt[+0x58]) */
 constexpr uint32_t kAddrDamageObjUpdate    = 0x00C948C8u; /* DamageObj::Update (+0x2AA int8 delay) */
 constexpr uint32_t kAddrOwParamRateGetter  = 0x003363F4u; /* OwParam::GetRate (vt 0x01CCCD90 +0xC) */
 constexpr uint32_t kVtOwParam              = 0x01CCCD90u;
@@ -477,6 +481,55 @@ void pace_i32_countdown_hook(ppu_context* ctx, uint32_t field_ea, float dt, void
     }
 }
 
+thread_local acv::FpsActiveKickTracker t_active_kick;
+
+void hook_move_ctrl_approach(ppu_context* ctx)
+{
+    /* AcMoveCtrl::vt[+0x80] (0x00A8EFE0) computes denom = (*(this+0x38) * 60) / dt,
+     * halving lateral approach/homing stick gain at 60 FPS. */
+    const uint32_t mc_va = static_cast<uint32_t>(ctx->gpr[4]);
+    bool patched = false;
+    uint32_t saved_dt_bits = 0u;
+    if (is_compensating_30fps() && vm_base && valid_guest_ptr(mc_va)) {
+        saved_dt_bits = vm_read32(mc_va + 0x1ECu);
+        float dt = 0.0f;
+        std::memcpy(&dt, &saved_dt_bits, sizeof(dt));
+        if (std::isfinite(dt) && dt > 0.0f && dt < kDt30Threshold) {
+            vm_write_f32(mc_va + 0x1ECu, 1.0f / 30.0f);
+            patched = true;
+        }
+    }
+    ACVD_LIFTED_FN(00A8EFE0)(ctx);
+    drain_trampoline(ctx);
+    if (patched) {
+        vm_write32(mc_va + 0x1ECu, saved_dt_bits);
+    }
+}
+
+void hook_move_ctrl_kick_move(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    ACVD_LIFTED_FN(00A93020)(ctx);
+    drain_trampoline(ctx);
+    if (!vm_base || !valid_guest_ptr(this_va)) return;
+    const float dt = vm_read_f32(this_va + 0x1ECu);
+    const float vx = vm_read_f32(this_va + 0x260u);
+    const float vy = vm_read_f32(this_va + 0x264u);
+    const float vz = vm_read_f32(this_va + 0x268u);
+    t_active_kick.on_kick_move(this_va, g_flip_gen.load(std::memory_order_relaxed),
+                               dt, vx, vy, vz);
+    if (fps_trace_enabled()) {
+        static uint32_t s_log_n = 0u;
+        if (++s_log_n <= 120u || (s_log_n % 30u) == 0u) {
+            std::fprintf(stderr,
+                "[acvd-fps-kick] #%u 60=%d dt=%.4f ay=%.4f v=(%.2f,%.2f,%.2f) drag=%.4f\n",
+                s_log_n, acv::fps_is_60fps_active() ? 1 : 0, dt,
+                vm_read_f32(this_va + 0x1E8u), vx, vy, vz,
+                vm_read_f32(this_va + 0x1A4u));
+        }
+    }
+}
+
 void hook_move_ctrl_post_update(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[4]);
@@ -502,17 +555,98 @@ void hook_move_ctrl_post_update(ppu_context* ctx)
         vm_write32(this_va + 0x1A4u, saved_drag_bits);
     }
     if (vm_base && valid_guest_ptr(this_va)) {
+        const float dt = vm_read_f32(this_va + 0x1ECu);
+        const float vx = vm_read_f32(this_va + 0x260u);
+        const float vy = vm_read_f32(this_va + 0x264u);
+        const float vz = vm_read_f32(this_va + 0x268u);
+        t_active_kick.on_post_update(this_va, g_flip_gen.load(std::memory_order_relaxed),
+                                     dt, vx, vy, vz);
         acvd::devtools_record_move_ctrl(
             this_va,
-            vm_read_f32(this_va + 0x1ECu),
-            vm_read_f32(this_va + 0x260u),
-            vm_read_f32(this_va + 0x264u),
-            vm_read_f32(this_va + 0x268u),
+            dt, vx, vy, vz,
             vm_read_f32(this_va + 0x1E8u),
             vm_read_f32(this_va + 0x21Cu),
             vm_read_f32(this_va + 0x284u),
             vm_read_f32(this_va + 0x1A4u),
             vm_read_f32(this_va + 0x1CCu));
+    }
+}
+
+void hook_damage_obj_set_transform(ppu_context* ctx)
+{
+    const uint32_t xf_va = static_cast<uint32_t>(ctx->gpr[4]);
+    bool shifted = false;
+    uint32_t saved_xyz[3]{};
+    if (is_compensating_30fps() && vm_base && valid_guest_ptr(xf_va)) {
+        float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+        if (t_active_kick.query_reach(g_flip_gen.load(std::memory_order_relaxed), &dx, &dy, &dz)) {
+            saved_xyz[0] = vm_read32(xf_va + 0x00u);
+            saved_xyz[1] = vm_read32(xf_va + 0x04u);
+            saved_xyz[2] = vm_read32(xf_va + 0x08u);
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            std::memcpy(&px, &saved_xyz[0], 4);
+            std::memcpy(&py, &saved_xyz[1], 4);
+            std::memcpy(&pz, &saved_xyz[2], 4);
+            if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
+                vm_write_f32(xf_va + 0x00u, px + dx);
+                vm_write_f32(xf_va + 0x04u, py + dy);
+                vm_write_f32(xf_va + 0x08u, pz + dz);
+                shifted = true;
+                if (fps_trace_enabled()) {
+                    static uint32_t s_kd_n = 0u;
+                    if (++s_kd_n <= 40u || (s_kd_n % 30u) == 0u) {
+                        std::fprintf(stderr,
+                            "[acvd-fps-kick-dmg] #%u shift=(%+.2f,%+.2f,%+.2f) dt=%.4f\n",
+                            s_kd_n, dx, dy, dz, t_active_kick.kick_dt);
+                    }
+                }
+            }
+        }
+    }
+    ACVD_LIFTED_FN(002E3790)(ctx);
+    drain_trampoline(ctx);
+    if (shifted) {
+        vm_write32(xf_va + 0x00u, saved_xyz[0]);
+        vm_write32(xf_va + 0x04u, saved_xyz[1]);
+        vm_write32(xf_va + 0x08u, saved_xyz[2]);
+    }
+}
+
+void hook_body_col_entry(ppu_context* ctx)
+{
+    const uint32_t col_va = static_cast<uint32_t>(ctx->gpr[3]);
+    uint32_t body_va = 0u;
+    float vx0 = 0.0f, vy0 = 0.0f, vz0 = 0.0f;
+    if (is_compensating_30fps() && vm_base && valid_guest_ptr(col_va)) {
+        const uint32_t b = vm_read32(col_va + 0x8u);
+        if (valid_guest_ptr(b)) {
+            body_va = b;
+            vx0 = vm_read_f32(body_va + 0x60u);
+            vy0 = vm_read_f32(body_va + 0x64u);
+            vz0 = vm_read_f32(body_va + 0x68u);
+        }
+    }
+    ACVD_LIFTED_FN(00AF68D0)(ctx);
+    drain_trampoline(ctx);
+    if (body_va != 0u) {
+        const float vx1 = vm_read_f32(body_va + 0x60u);
+        const float vy1 = vm_read_f32(body_va + 0x64u);
+        const float vz1 = vm_read_f32(body_va + 0x68u);
+        const float s = acv::fps_bodycol_tangential_scale(
+            vx0, vy0, vz0, vx1, vy1, vz1, live_frame_dt());
+        if (s > 1.0001f) {
+            vm_write_f32(body_va + 0x60u, vx1 * s);
+            vm_write_f32(body_va + 0x64u, vy1 * s);
+            vm_write_f32(body_va + 0x68u, vz1 * s);
+            if (fps_trace_enabled()) {
+                static uint32_t s_bc_n = 0u;
+                if (++s_bc_n <= 40u || (s_bc_n % 30u) == 0u) {
+                    std::fprintf(stderr,
+                        "[acvd-fps-col-brake] #%u body=0x%08X scale=%.3f\n",
+                        s_bc_n, body_va, s);
+                }
+            }
+        }
     }
 }
 
@@ -848,7 +982,11 @@ void fps_install_hooks()
     ppu_register_function(kAddrDefaultSetFlipMode, hook_default_set_flip_mode);
     ppu_register_function(kAddrSkipFlip,           hook_skip_flip);
     ppu_register_function(kAddrSkipSetFlipMode,    hook_skip_set_flip_mode);
+    ppu_register_function(kAddrMoveCtrlApproach,   hook_move_ctrl_approach);
     ppu_register_function(kAddrMoveCtrlPostUpdate, hook_move_ctrl_post_update);
+    ppu_register_function(kAddrMoveCtrlKickMove,   hook_move_ctrl_kick_move);
+    ppu_register_function(kAddrBodyColEntry,       hook_body_col_entry);
+    ppu_register_function(kAddrDamageObjSetXform,  hook_damage_obj_set_transform);
     ppu_register_function(kAddrDamageObjUpdate,    hook_damage_obj_update);
     ppu_register_function(kAddrOwParamRateGetter,  hook_ow_param_rate_getter);
     ppu_register_function(kAddrAcBehaviorTimerSet, hook_ac_behavior_timer_set);

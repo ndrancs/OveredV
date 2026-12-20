@@ -687,10 +687,61 @@ unsigned choose_lr_stepper_pad_bit(float vx, float left_x, float right_x)
     const float mid  = 0.5f * (left_x + right_x);
     if (vx < left_x - 24.0f) {
         /* Compact ON/OFF / Type toggles flip cleanly when clicking the label;
-         * wide volume/brightness bars focus-only when clicking the label. */
-        return (span >= 250.0f) ? 0u : 0x0020u /* Right */;
+         * wide volume/brightness bars (>= 400 px span) focus-only when clicking the label,
+         * while text-enum steppers (e.g. ACV Setting 229 px, ACVD Setting2 326 px) cycle Right. */
+        return (span >= 400.0f) ? 0u : 0x0020u /* Right */;
     }
     return (vx < mid) ? 0x0080u /* Left */ : 0x0020u /* Right */;
+}
+
+bool match_sibling_lr_subdlg(float btn_l, float btn_t, float btn_r, float btn_b,
+                             const SiblingLrSubdlg* sibs, int count,
+                             float* out_left_x, float* out_right_x)
+{
+    if (!sibs || count <= 0) return false;
+    if (!std::isfinite(btn_l) || !std::isfinite(btn_t) ||
+        !std::isfinite(btn_r) || !std::isfinite(btn_b)) {
+        return false;
+    }
+    const float bcx = 0.5f * (btn_l + btn_r);
+    const float bcy = 0.5f * (btn_t + btn_b);
+    for (int i = 0; i < count; ++i) {
+        const SiblingLrSubdlg& s = sibs[i];
+        const float sh = s.bottom - s.top;
+        if (sh <= 0.0f || sh > 64.0f) continue;
+        if (bcx < s.left - 4.0f || bcx > s.right + 4.0f) continue;
+        if (bcy < s.top  - 4.0f || bcy > s.bottom + 4.0f) continue;
+        if (std::fabs(btn_l - s.left)  > 24.0f) continue;
+        if (std::fabs(btn_r - s.right) > 24.0f) continue;
+        if (out_left_x)  *out_left_x  = s.arrow_left_x;
+        if (out_right_x) *out_right_x = s.arrow_right_x;
+        return true;
+    }
+    return false;
+}
+
+bool match_sibling_lr_arrows(float btn_l, float btn_t, float btn_r, float btn_b,
+                             const UiSubRect* arrows, int count,
+                             float* out_left_x, float* out_right_x)
+{
+    if (!arrows || count < 2) return false;
+    const float row_h = btn_b - btn_t;
+    if (!std::isfinite(row_h) || row_h < 10.0f || row_h > 64.0f) return false;
+    UiSubRect local[24]{};
+    int n = 0;
+    for (int i = 0; i < count && n < 24; ++i) {
+        const UiSubRect& a = arrows[i];
+        const float acx = 0.5f * (a.left + a.right);
+        const float acy = 0.5f * (a.top + a.bottom);
+        if (acx < btn_l - 12.0f || acx > btn_r + 12.0f) continue;
+        if (acy < btn_t - 6.0f  || acy > btn_b + 6.0f)  continue;
+        local[n++] = UiSubRect{ a.left - btn_l, a.top - btn_t, a.right - btn_l, a.bottom - btn_t };
+    }
+    float local_l = 0.0f, local_r = 0.0f;
+    if (!detect_lr_stepper_arrows(local, n, row_h, &local_l, &local_r)) return false;
+    if (out_left_x)  *out_left_x  = btn_l + local_l;
+    if (out_right_x) *out_right_x = btn_l + local_r;
+    return true;
 }
 
 bool is_companion_strip_dialog(float dlg_w, float dlg_h)
@@ -2052,7 +2103,7 @@ struct ThreadSweepState {
     uint32_t cur_top_focused_dlg      = 0;
     bool     cur_has_active_emblem_sl = false;
     bool     prev_has_active_emblem_sl = false;
-    uint32_t seen_dlgs[64]{};
+    uint32_t seen_dlgs[256]{};
     int      seen_cnt                 = 0;
     /* Live DecalSetScene (vt=0x01B44E00) state for unified 10-slot + OK/Cancel mouse focus. */
     uint32_t decal_set_scene          = 0;
@@ -3707,7 +3758,7 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
     if (t_sweep.seen_cnt == 0) {
         t_sweep.sweep_start_us = t_now;
     }
-    if (t_sweep.seen_cnt < 64) {
+    if (t_sweep.seen_cnt < 256) {
         t_sweep.seen_dlgs[t_sweep.seen_cnt++] = dlg_va;
     }
 

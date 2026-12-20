@@ -404,13 +404,50 @@ void test_sliders_steppers_and_companion_strip()
     };
     assert(!acv::detect_lr_stepper_arrows(btn_shapes, 4, 33.0f, &lx, &rx));
 
-    /* Stepper click direction: wide volume bar vs compact ON/OFF toggle */
-    assert(acv::choose_lr_stepper_pad_bit(200.0f, 590.0f, 1065.0f) == 0u);      /* label click on wide bar = focus only */
+    /* Stepper click direction: wide volume bar (>=400px) vs text-enum steppers (<400px) */
+    assert(acv::choose_lr_stepper_pad_bit(200.0f, 590.0f, 1065.0f) == 0u);      /* label click on wide bar (span=475) = focus only */
     assert(acv::choose_lr_stepper_pad_bit(590.0f, 590.0f, 1065.0f) == 0x0080u); /* left arrow / left half = Left */
     assert(acv::choose_lr_stepper_pad_bit(900.0f, 590.0f, 1065.0f) == 0x0020u); /* right half = Right */
     assert(acv::choose_lr_stepper_pad_bit(200.0f, 511.0f, 672.0f)  == 0x0020u); /* label click on compact toggle = flip */
     assert(acv::choose_lr_stepper_pad_bit(515.0f, 511.0f, 672.0f)  == 0x0080u); /* left side of toggle = Left */
     assert(acv::choose_lr_stepper_pad_bit(665.0f, 511.0f, 672.0f)  == 0x0020u); /* right side of toggle = Right */
+
+    /* ACVD AC Test Setting2_ボタン (560x40, Cursol_arrow1/2 at 219..545, virtual 579..905, span=326):
+     * shap=Null @TargetButton / @RestartButton paired with sibling Static sub-dialog, while
+     * @UnacButton (over Setting3_ボタン with no arrows) must NOT match! */
+    {
+        const acv::UiSubRect vd_set2[] = {
+            { 0, 0, 560, 40 },
+            { 214, 12, 224, 29 }, /* Cursol_arrow1 (cx=219) */
+            { 540, 12, 550, 29 }, /* Cursol_arrow2 (cx=545) */
+        };
+        assert(acv::detect_lr_stepper_arrows(vd_set2, 3, 40.0f, &lx, &rx));
+        assert(std::fabs(lx - 219.0f) < 0.1f && std::fabs(rx - 545.0f) < 0.1f);
+
+        const acv::SiblingLrSubdlg sibs[] = {
+            { 360.0f, 167.0f, 920.0f, 207.0f, 579.0f, 905.0f }, /* Setting2_ボタン1 (@TargetButton) */
+            { 360.0f, 493.0f, 920.0f, 533.0f, 579.0f, 905.0f }, /* Setting2_ボタン2 (@RestartButton) */
+        };
+        float slx = 0.0f, srx = 0.0f;
+        assert(acv::match_sibling_lr_subdlg(367.0f, 175.0f, 913.0f, 199.0f, sibs, 2, &slx, &srx));
+        assert(std::fabs(slx - 579.0f) < 0.1f && std::fabs(srx - 905.0f) < 0.1f);
+        assert(acv::match_sibling_lr_subdlg(367.0f, 501.0f, 913.0f, 525.0f, sibs, 2, &slx, &srx));
+        assert(!acv::match_sibling_lr_subdlg(367.0f, 223.0f, 913.0f, 247.0f, sibs, 2, &slx, &srx)); /* @UnacButton */
+
+        /* Click behavior on Setting2_ボタン (span=326 < 400): label cycles Right, left=Left, right=Right */
+        assert(acv::choose_lr_stepper_pad_bit(420.0f, 579.0f, 905.0f) == 0x0020u);
+        assert(acv::choose_lr_stepper_pad_bit(600.0f, 579.0f, 905.0f) == 0x0080u);
+        assert(acv::choose_lr_stepper_pad_bit(860.0f, 579.0f, 905.0f) == 0x0020u);
+
+        /* Direct sibling arrow sprites inside same dialog (e.g. @Unac_Settings @Voice row) */
+        const acv::UiSubRect direct_arrows[] = {
+            { 600.0f, 306.0f, 610.0f, 322.0f },
+            { 762.0f, 306.0f, 772.0f, 322.0f },
+        };
+        assert(acv::match_sibling_lr_arrows(400.0f, 300.0f, 780.0f, 328.0f, direct_arrows, 2, &slx, &srx));
+        assert(std::fabs(slx - 605.0f) < 0.1f && std::fabs(srx - 767.0f) < 0.1f);
+        assert(!acv::match_sibling_lr_arrows(400.0f, 360.0f, 780.0f, 388.0f, direct_arrows, 2, &slx, &srx));
+    }
 
     /* Companion strip dialog filter (Screen Settings 462x27 swatch bar vs full/popup dialogs) */
     assert(acv::is_companion_strip_dialog(462.0f, 27.0f));

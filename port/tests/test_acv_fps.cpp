@@ -192,6 +192,73 @@ int main()
         }
     }
 
+    /* AcBodyColListener tangential contact-braking parity (ACV 0x00B01680 / ACVD 0x00AF68D0). */
+    {
+        /* Oblique graze against wall normal (-1, 0, 0): v0 = (10, 0, 10) -> v_t = (0, 0, 10).
+         * With 50% braking per tick, 2 ticks at 60 FPS and 4 ticks at 120 FPS must both
+         * match 1 tick at 30 FPS (vz = 5.0), and never exceed pre-contact tangential speed. */
+        const float dt60  = 1.0f / 60.0f;
+        const float dt120 = 1.0f / 120.0f;
+        assert(std::fabs(acv::fps_bodycol_tangential_scale(10.0f, 0.0f, 10.0f, 0.0f, 0.0f, 5.0f, 1.0f / 30.0f) - 1.0f) < 1e-6f);
+        /* Pure normal projection with 0% braking (v1 = (0,0,10)) -> scale == 1.0 */
+        assert(std::fabs(acv::fps_bodycol_tangential_scale(10.0f, 0.0f, 10.0f, 0.0f, 0.0f, 10.0f, dt60) - 1.0f) < 1e-6f);
+        /* Reversal/bounce -> scale == 1.0 */
+        assert(std::fabs(acv::fps_bodycol_tangential_scale(0.0f, 0.0f, 10.0f, 0.0f, 0.0f, -5.0f, dt60) - 1.0f) < 1e-6f);
+        /* 2 ticks at 60 FPS match 1 tick at 30 FPS */
+        float vx = 10.0f, vy = 0.0f, vz = 10.0f;
+        for (int i = 0; i < 2; ++i) {
+            float nx = 0.0f, ny = 0.0f, nz = vz * 0.5f;
+            float s = acv::fps_bodycol_tangential_scale(vx, vy, vz, nx, ny, nz, dt60);
+            assert(s > 1.4f && s < 1.43f);
+            vx = nx * s; vy = ny * s; vz = nz * s;
+            assert(std::fabs(vx) < 1e-6f); /* normal stays zero */
+        }
+        assert(std::fabs(vz - 5.0f) < 1e-4f);
+        /* 4 ticks at 120 FPS match 1 tick at 30 FPS */
+        vx = 10.0f; vy = 0.0f; vz = 10.0f;
+        for (int i = 0; i < 4; ++i) {
+            float nx = 0.0f, ny = 0.0f, nz = vz * 0.5f;
+            float s = acv::fps_bodycol_tangential_scale(vx, vy, vz, nx, ny, nz, dt120);
+            vx = nx * s; vy = ny * s; vz = nz * s;
+        }
+        assert(std::fabs(vz - 5.0f) < 1e-4f);
+    }
+
+    /* Boost Charge (Kick) single-frame BodyCol penetration reach parity (ACV & ACVD). */
+    {
+        float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+        const float v100_60 = 100.0f / 60.0f; /* 100 m/s in per-1/60s units */
+        /* 30 FPS -> no compensation */
+        assert(!acv::fps_kick_reach_compensation(0.0f, 0.0f, v100_60, 1.0f / 30.0f, &dx, &dy, &dz));
+        /* Slow speed (< 10 m/s) -> no compensation */
+        assert(!acv::fps_kick_reach_compensation(0.0f, 0.0f, 5.0f / 60.0f, 1.0f / 60.0f, &dx, &dy, &dz));
+        /* 60 FPS @ 100 m/s -> +1.6667 m (restoring 1.67 + 1.67 = 3.33 m = 30 FPS reach) */
+        assert(acv::fps_kick_reach_compensation(0.0f, 0.0f, v100_60, 1.0f / 60.0f, &dx, &dy, &dz));
+        assert(std::fabs(dz - (100.0f / 60.0f)) < 1e-3f && std::fabs(dx) < 1e-6f);
+        /* 120 FPS @ 100 m/s -> +2.50 m (clamped at 2.5 m) */
+        assert(acv::fps_kick_reach_compensation(0.0f, 0.0f, v100_60, 1.0f / 120.0f, &dx, &dy, &dz));
+        assert(std::fabs(dz - 2.5f) < 1e-3f);
+
+        /* ActiveKickTracker: pairs KickMove -> PostUpdate -> DamageObj::SetTransform on same AC,
+         * retains pre-contact velocity when Tank BodyCol stops AC mid-kick, and rejects other ACs. */
+        acv::FpsActiveKickTracker kt{};
+        kt.on_kick_move(0x31001000u, 100ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
+        kt.on_post_update(0x31001000u, 100ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
+        assert(kt.query_reach(100ull, &dx, &dy, &dz));
+        assert(std::fabs(dz - (100.0f / 60.0f)) < 1e-3f);
+        /* Sustained contact tick 101: BodyCol zeroed live velocity, KickMove still active -> retains reach */
+        kt.on_kick_move(0x31001000u, 101ull, 1.0f / 60.0f, 0.0f, 0.0f, 0.05f);
+        kt.on_post_update(0x31001000u, 101ull, 1.0f / 60.0f, 0.0f, 0.0f, 0.05f);
+        assert(kt.query_reach(101ull, &dx, &dy, &dz));
+        assert(std::fabs(dz - (100.0f / 60.0f)) < 1e-3f);
+        /* Other AC runs PostUpdate on tick 101 -> must NOT borrow kicking AC's reach! */
+        kt.on_post_update(0x31002000u, 101ull, 1.0f / 60.0f, 0.0f, 0.0f, 0.0f);
+        assert(!kt.query_reach(101ull, &dx, &dy, &dz));
+        /* Next tick without KickMove -> expires immediately */
+        kt.on_post_update(0x31001000u, 102ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
+        assert(!kt.query_reach(102ull, &dx, &dy, &dz));
+    }
+
     /* DamageObj 2-frame activation delay pacer: 66.7ms (4 ticks) at 60 FPS vs 2 ticks at 30 FPS. */
     {
         acv::FpsDamageDelayTracker dt{};

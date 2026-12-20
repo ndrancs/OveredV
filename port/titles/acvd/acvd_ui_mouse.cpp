@@ -925,12 +925,13 @@ struct UiMouseState {
 };
 
 struct ThreadSweepState {
-    uint32_t active_dlg_va  = 0;
-    uint64_t sweep_start_us = 0;
-    uint32_t prev_top_dlg   = 0;
-    uint32_t cur_top_dlg    = 0;
-    uint32_t seen_dlgs[64]{};
-    int      seen_cnt       = 0;
+    uint32_t active_dlg_va       = 0;
+    uint64_t sweep_start_us      = 0;
+    uint32_t prev_top_dlg        = 0;
+    uint32_t cur_top_dlg         = 0;
+    uint32_t cur_top_focused_dlg = 0;
+    uint32_t seen_dlgs[256]{};
+    int      seen_cnt            = 0;
 };
 
 thread_local ThreadSweepState t_sweep;
@@ -1173,10 +1174,15 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
     const uint32_t focused_obj = vm_read32(dlg_va + 0x74u);
     const size_t   start_count = out.size();
 
-    /* Pass 1: collect direct focusable children of this dialog first. */
-    std::vector<uint32_t> sub_dialogs;
-    std::vector<bool>     direct_orphan_cand;
-    std::vector<bool>     direct_has_subdlg;
+    /* Pass 1: collect direct focusable children of this dialog first, plus any sibling
+     * non-focusable Static sub-dialogs / arrow sprites paired with shap=Null stepper rows
+     * (e.g. ACVD AC Test @Setting_ACTEST / @Setting_CBT_ACTEST / @Setting_AITEST). */
+    std::vector<uint32_t>        sub_dialogs;
+    std::vector<SiblingLrSubdlg> sibling_lr_subdlgs;
+    std::vector<UiSubRect>       sibling_arrow_rects;
+    std::vector<bool>            direct_orphan_cand;
+    std::vector<bool>            direct_has_subdlg;
+    std::vector<bool>            direct_is_sub_button;
     for (int32_t i = 0; i < children_cnt; i++) {
         const uint32_t obj_va = vm_read32(children_ptr + static_cast<uint32_t>(i) * 4u);
         if (!valid_guest_ptr(obj_va)) continue;
@@ -1189,7 +1195,26 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
         }
 
         /* Ask the object itself via vtable[+0x40] (CanFocus — same check SetFocus uses). */
-        if (!call_guest_can_focus(ctx, obj_va)) continue;
+        if (!call_guest_can_focus(ctx, obj_va)) {
+            float rl = 0.0f, rt = 0.0f, rr = 0.0f, rb = 0.0f;
+            if (call_guest_get_rect(ctx, obj_va, &rl, &rt, &rr, &rb)) {
+                const float sl = xf.tx + rl * xf.sx;
+                const float st = xf.ty + rt * xf.sy;
+                const float sr = xf.tx + rr * xf.sx;
+                const float sb = xf.ty + rb * xf.sy;
+                const float sw = sr - sl;
+                const float sh = sb - st;
+                if (sub_dlg != 0u && sub_dlg != dlg_va && sh >= 12.0f && sh <= 64.0f && sw >= 60.0f) {
+                    float alx = 0.0f, arx = 0.0f;
+                    if (inspect_subdlg_lr_stepper(ctx, sub_dlg, xf, sh, &alx, &arx)) {
+                        sibling_lr_subdlgs.push_back(SiblingLrSubdlg{ sl, st, sr, sb, alx, arx });
+                    }
+                } else if (sub_dlg == 0u && sw >= 5.0f && sw <= 16.0f && sh >= 8.0f && sh <= 20.0f) {
+                    sibling_arrow_rects.push_back(UiSubRect{ sl, st, sr, sb });
+                }
+            }
+            continue;
+        }
 
         const int32_t obj_id     = static_cast<int32_t>(vm_read32(obj_va + 0x04u));
         const bool    is_focused = (obj_va == focused_obj);
@@ -1204,6 +1229,7 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
                 if (out.size() > before_sub) {
                     direct_orphan_cand.resize(out.size() - start_count, false);
                     direct_has_subdlg.resize(out.size() - start_count, false);
+                    direct_is_sub_button.resize(out.size() - start_count, false);
                     continue;
                 }
             }
@@ -1253,6 +1279,7 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
             out.push_back(h);
             direct_orphan_cand.push_back(false);
             direct_has_subdlg.push_back(false);
+            direct_is_sub_button.push_back(false);
             continue;
         }
 
@@ -1320,6 +1347,7 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
                                   is_hcarousel, view_locked)) {
                 direct_orphan_cand.resize(out.size() - start_count, false);
                 direct_has_subdlg.resize(out.size() - start_count, false);
+                direct_is_sub_button.resize(out.size() - start_count, false);
                 continue;
             }
         }
@@ -1354,6 +1382,33 @@ void collect_dialog_widgets_rec(ppu_context* ctx, uint32_t dlg_va, const DialogA
         out.push_back(h);
         direct_orphan_cand.push_back(orphan_cand);
         direct_has_subdlg.push_back(has_sd);
+        direct_is_sub_button.push_back(ovt == kVtSubButton);
+    }
+
+    /* Pair shap=Null CMenuButton rows with sibling Static LR-stepper sub-dialogs (e.g. ACVD
+     * AC Test Setting2_ボタン) or sibling arrow sprites (@WeaponBuyConfirmNew, @Unac_Settings). */
+    if (!sibling_lr_subdlgs.empty() || sibling_arrow_rects.size() >= 2) {
+        const size_t direct_cnt = out.size() - start_count;
+        for (size_t idx = 0; idx < direct_cnt; ++idx) {
+            UiWidgetHit& h = out[start_count + idx];
+            if (!direct_is_sub_button[idx] || direct_has_subdlg[idx] || h.is_lr_stepper) continue;
+            float alx = 0.0f, arx = 0.0f;
+            if ((!sibling_lr_subdlgs.empty() &&
+                 match_sibling_lr_subdlg(h.left, h.top, h.right, h.bottom,
+                                         sibling_lr_subdlgs.data(),
+                                         static_cast<int>(sibling_lr_subdlgs.size()),
+                                         &alx, &arx)) ||
+                (sibling_arrow_rects.size() >= 2 &&
+                 match_sibling_lr_arrows(h.left, h.top, h.right, h.bottom,
+                                         sibling_arrow_rects.data(),
+                                         static_cast<int>(sibling_arrow_rects.size()),
+                                         &alx, &arx))) {
+                h.is_lr_stepper = true;
+                h.lr_left_x     = alx;
+                h.lr_right_x    = arx;
+                direct_orphan_cand[idx] = false;
+            }
+        }
     }
 
     /* Filter unlinked decorative labels that sit strictly inside a real sub_dlg-backed button
@@ -2217,10 +2272,11 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
     constexpr uint64_t kStaleSweepUs    = 120000ull;
     if (t_sweep.seen_cnt > 0 &&
         (t_now < t_sweep.sweep_start_us || (t_now - t_sweep.sweep_start_us) >= kStaleSweepUs)) {
-        t_sweep.prev_top_dlg   = 0u;
-        t_sweep.cur_top_dlg    = 0u;
-        t_sweep.seen_cnt       = 0;
-        t_sweep.sweep_start_us = t_now;
+        t_sweep.prev_top_dlg        = 0u;
+        t_sweep.cur_top_dlg         = 0u;
+        t_sweep.cur_top_focused_dlg = 0u;
+        t_sweep.seen_cnt            = 0;
+        t_sweep.sweep_start_us      = t_now;
     }
 
     bool already_seen = false;
@@ -2232,14 +2288,17 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
     }
     if (already_seen) {
         if (t_now >= t_sweep.sweep_start_us && (t_now - t_sweep.sweep_start_us) >= kMinSweepWrapUs) {
-            if (t_sweep.cur_top_dlg != 0u) {
+            if (t_sweep.cur_top_focused_dlg != 0u) {
+                t_sweep.prev_top_dlg = t_sweep.cur_top_focused_dlg;
+            } else if (t_sweep.cur_top_dlg != 0u) {
                 t_sweep.prev_top_dlg = t_sweep.cur_top_dlg;
             } else {
                 t_sweep.prev_top_dlg = 0u;
             }
-            t_sweep.cur_top_dlg    = 0u;
-            t_sweep.seen_cnt       = 0;
-            t_sweep.sweep_start_us = t_now;
+            t_sweep.cur_top_dlg         = 0u;
+            t_sweep.cur_top_focused_dlg = 0u;
+            t_sweep.seen_cnt            = 0;
+            t_sweep.sweep_start_us      = t_now;
         } else {
             return;
         }
@@ -2247,7 +2306,7 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
     if (t_sweep.seen_cnt == 0) {
         t_sweep.sweep_start_us = t_now;
     }
-    if (t_sweep.seen_cnt < 64) {
+    if (t_sweep.seen_cnt < 256) {
         t_sweep.seen_dlgs[t_sweep.seen_cnt++] = dlg_va;
     }
 
@@ -2268,6 +2327,12 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
     }
 
     t_sweep.cur_top_dlg = dlg_va;
+    const bool dlg_has_focus = (vm_read32(dlg_va + 0x74u) != 0u) ||
+                               std::any_of(widgets.begin(), widgets.end(),
+                                           [](const UiWidgetHit& w) { return w.focused; });
+    if (dlg_has_focus) {
+        t_sweep.cur_top_focused_dlg = dlg_va;
+    }
     g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
     g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
     g_ui_mouse.menu_active.store(true, std::memory_order_release);
