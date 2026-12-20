@@ -1,5 +1,4 @@
-From: OveredV <overedv@overed.link>
-Subject: [PATCH] cellSaveData: add read-only PS3_SAVEDATA_IMPORT_ROOT fallback and real statGet.sizeKB
+cellSaveData: add read-only PS3_SAVEDATA_IMPORT_ROOT fallback and real statGet.sizeKB
 
 Supports cross-title save transfer (e.g. Armored Core V -> Armored Core: Verdict Day)
 by resolving missing load directories from PS3_SAVEDATA_IMPORT_ROOT strictly read-only
