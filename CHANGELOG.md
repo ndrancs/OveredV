@@ -3,6 +3,26 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.7.1-beta] - 2026-12-21
+
+### Armored Core: Verdict Day (`ALPHA 2` Singleplayer QoL + 60 FPS) & Shared ACV/ACVD Fixes
+- **Armored Core: Verdict Day (`BLUS31194` v01.02) — Alpha 2 Singleplayer QoL (`port/titles/acvd/`, `port/acv_menu.cpp`):**
+  - **Dynamic-`dt` 30 / 60 FPS Gameplay & UNAC/AI Physics Parity (`port/titles/acvd/acvd_fps.{h,cpp}`):** Full 60 FPS flip-controller override with dynamic-`dt` Havok step, vertical air drag, blade swept-capsule hitshape guard, tangential collision braking, Overed Weapon decay/charge pacing, camera follow smoothing, menu auto-repeat scaling, and UNAC/AI 30 Hz countdown pacing.
+  - **Native 16:10 / 21:9 / 32:9 Ultrawide, Custom FOV & Occlusion Cull Fixes (`port/titles/acvd/acvd_camera.{h,cpp}`, `port/titles/acvd/acvd_ppu_hooks.c`):** Fixed deferred render-thread 3D aspect stretching (`0x00A321F0`), widened scene/world/garage frustum culling, fixed ultrawide/FOV/60 FPS occlusion geometry flicker (`0x00A37D78`, `0x011E4830`, `0x011E4214`), and centered the Welcome Screen `"Start Game"` / `"Loading..."` prompts.
+  - **KB+M Mouse Menus, Dynamic Glyphs, Visual Clarity & DevTools (`port/titles/acvd/acvd_ui_mouse.{h,cpp}`, `port/acv_glyphs.cpp`, `port/acv_visual_clarity.cpp`, `port/titles/acvd/acvd_devtools.{h,cpp}`):** Full mouse navigation across ACVD menus (including Mission Select crosshair tracking, AC Test settings, Workshop drag-to-orbit, and Emblem/Decal editors), dynamic KB+M / PlayStation / Xbox / Steam Deck prompts, Scan Mode / distortion visual clarity toggles, and offline DevTools.
+  - **Hub 3D ACVD Preview, Logo & Save/UNAC Tools (`port/acv_ac_loadout.cpp`, `port/acv_flver_loader.cpp`, `port/acv_save_*.cpp`, `port/acv_share_codes.cpp`):** Added live 3D garage-posed ACVD preview and ACVD Hub logo, fixed Return-to-Launcher preserving `OVEREDV_DATA_DIR`, and extended Save Profiles, Backups, `+ PVP-READY CLONE`, and `OVAC1-`/`OVEM1-` share codes to ACVD.
+  - **Read-Only Armored Core V → Verdict Day Save Transfer (`patches/0132`, `port/acv_menu.cpp`, `port/acv_config.cpp`):** Added `PS3_SAVEDATA_IMPORT_ROOT` read-only fallback in `cellSaveData` with real `statGet.sizeKB` computation so ACVD can natively import your ACV save without copying or mutating ACV files.
+- **60 FPS Boost Charge (Kick) Parity Fix — Both ACV & ACVD (`port/acv_fps.{h,cpp}`, `port/titles/acvd/acvd_fps.cpp`, `port/tests/test_acv_fps.cpp`):**
+  - Fixed 60 FPS kicks (especially Medium Bipeds vs Tanks) missing targets that hit reliably on 30 FPS: `KickAction::Update` (`0x00AC5E80` ACV / `0x00AC06E0` ACVD) lost 2 frames of TAE ID 15 (`[40.0..46.0]`) lead across State 0/1 entry and exited 16.7 ms early at 60 FPS, leaving 0 active Kick `DamageObj` frames. Restored exact 30 FPS `max_dur` exit timing + safe TAE phase lead (guarded against skipping events) and tightened `DamageObj::SetTransform` kick-reach compensation to only touch the kicking AC's melee hitbox (never enemy projectiles).
+- **RSX D3D12 Workshop Cubemap Bloom & Emblem Thumbnail Fixes (`patches/0131`, `patches/0133`, `patches/0134`):**
+  - Fixed blinding cyan/pink/white AC bloom in ACVD Workshop after visiting `DesignScene` / `Select Emblem` (fixed `s_down_srv` per-frame-parity slot sizing, cubemap sampler cache key & disabled forced anisotropy on cubemaps, invalidated `cur_bf_valid` after `cube_sync_from_offrt`, tightened `rt_writeback_store` alias/face-mip checksum guards so VRAM reuse drops stale cubemaps, and ranked `off_rt_find_for_tex` by newest `color_write_gen`).
+  - Fixed blank imported ACV emblem thumbnails in ACVD via pitch-aware NV3089 destination OffRT ranking (`patches/0133`).
+- **Module Rebuild Notes:**
+  - **Armored Core V:** No game module rebuild required for `v0.6.0`–`v0.7.0` users (`spu_schema=5`, `abi=4` unchanged).
+  - **Armored Core: Verdict Day:** Existing Alpha 1 (`v0.7.0-beta`) builds continue to run as-is; users playing at **21:9 / 32:9 Ultrawide** can optionally run **Maintenance → Force Rebuild** under ACVD to pick up the 3 new ultrawide frustum-culling native PPU hooks (`acvd_ppu_hooks.c`).
+
+---
+
 ## [v0.7.0-beta] - 2026-12-20
 
 ### Unified Multi-Title Hub: Armored Core V (`BETA`) + Armored Core: Verdict Day (`ALPHA 1` Singleplayer)
