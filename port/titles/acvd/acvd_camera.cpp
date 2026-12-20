@@ -42,6 +42,7 @@ constexpr uint32_t kAddrSceneDispatchT2  = 0x00A5B938u; /* r5=0 + tail-jump thun
 constexpr uint32_t kAddrSceneClearCombat = 0x00A06B40u; /* pure virtual: combat GetClearColor inside func_00A31C50 */
 constexpr uint32_t kAddrSceneClearGarage = 0x0065CCB0u; /* pure virtual: garage GetClearColor inside func_00A31C50 */
 constexpr uint32_t kAddrDeferredCamSetup = 0x00A321F0u; /* pure virtual: deferred render-thread camera/viewport setup */
+constexpr uint32_t kAddrOccBuild         = 0x00A37D78u; /* pure virtual: occlusion depth-pass frustum build (01183ECC+01183C38) */
 constexpr uint32_t kAddrOccUpdate        = 0x00A38350u; /* pure virtual: occlusion query buffer rebuild */
 constexpr uint32_t kAddrOccUpdateThunk   = 0x00A3834Cu;
 constexpr uint32_t kAddrOccUpdate2       = 0x00A39510u; /* pure virtual: occlusion query buffer rebuild #2 */
@@ -53,6 +54,8 @@ constexpr uint32_t kAddrFriendEmblemCoop = 0x00681440u; /* pure virtual: Mission
 constexpr uint32_t kAddrFriendEmblemVs   = 0x006A2408u; /* pure virtual: VsFE_Player Friend AC Emblem/Arrow */
 constexpr uint32_t kAddrCombatCsmSplit   = 0x00A3A580u; /* pure virtual: combat CSM shadow cascade splitter */
 constexpr uint32_t kVtblSniperModeHud    = 0x01C9ACA0u; /* ACV_SniperMode: full-screen black scope mask */
+constexpr uint32_t kAddrAuxOccRestore    = 0x011E4214u; /* pure virtual: auxiliary caller of func_01183C38 */
+constexpr uint32_t kAddrAuxOccBuild      = 0x011E4830u; /* pure virtual: auxiliary caller of func_01183ECC */
 constexpr uint32_t kAddrAuxOccRebuild    = 0x011E4F20u; /* pure virtual: auxiliary caller of func_011840E4 */
 constexpr uint32_t kLrSetNearFarCaller   = 0x00F69264u; /* SetNearFar (0x00F69214) -> SetCamera (0x00F68C04) */
 constexpr uint32_t kLrSetViewportCaller  = 0x010CD21Cu; /* Viewport/Scissor pass (func_00F696C8 -> SetCamera) */
@@ -139,15 +142,15 @@ void trace_cull_hook(const char* name, uint32_t occ_mgr, uint32_t render_ctx,
 {
     if (!camera_trace_enabled()) return;
     static std::mutex s_mtx;
-    static const char* s_names[12]{};
-    static int s_counts[12]{};
+    static const char* s_names[16]{};
+    static int s_counts[16]{};
     static int s_num = 0;
     std::lock_guard<std::mutex> lk(s_mtx);
     int slot = -1;
     for (int i = 0; i < s_num; ++i) {
         if (s_names[i] == name) { slot = i; break; }
     }
-    if (slot < 0 && s_num < 12) {
+    if (slot < 0 && s_num < 16) {
         slot = s_num++;
         s_names[slot] = name;
         s_counts[slot] = 0;
@@ -354,9 +357,13 @@ void run_scene_cull_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(
 
     const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
     {
-        /* Keep occ_mgr+0x30C at its hardware occlusion target width (512 for 512x288):
-         * mutating +0x30C to 461 on 16:10 misaligns the 512-wide Z-buffer stride and
-         * causes massive occlusion holes + a vertical seam at x=90% (461/512). */
+        /* Scale occ_mgr+0x30C (512 -> target_ar*288) across ALL occlusion frustum builders
+         * (func_01183ECC depth raster pass AND func_011840E4 query/cull test pass). Both
+         * functions only feed +0x30C/+0x310 to DLFrustum::BuildPerspective while the RSX
+         * 512x288 occlusion surface stays fixed, so NDC [-1,+1] matches 1:1 with target_ar
+         * on 16:10, 21:9, and 32:9 with zero ultrawide edge flicker and zero 16:10 seam. */
+        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
                                        occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
@@ -400,7 +407,10 @@ void hook_aux_occ_11e4f20(ppu_context* ctx)
     const uint32_t this_obj   = static_cast<uint32_t>(ctx->gpr[3]);
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
     const uint32_t occ_mgr    = valid_guest_ptr(this_obj) ? vm_read32(this_obj + 0xB40u) : 0u;
+    const uint32_t occ_w_orig = valid_guest_ptr(occ_mgr) ? vm_read32(occ_mgr + 0x30Cu) : 0u;
     {
+        ScopedGuestCullWidth sc_occ30c(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x30Cu : 0u,
+                                       valid_guest_ptr(occ_mgr) ? occ_mgr + 0x310u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ230(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x230u : 0u,
                                        valid_guest_ptr(occ_mgr) ? occ_mgr + 0x234u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ2d0(valid_guest_ptr(occ_mgr) ? occ_mgr + 0x2D0u : 0u,
@@ -410,6 +420,93 @@ void hook_aux_occ_11e4f20(ppu_context* ctx)
         ACVD_LIFTED_FN(011E4F20)(ctx);
         drain_trampoline(ctx);
     }
+    const uint32_t occ_w_new = valid_guest_ptr(occ_mgr)
+        ? acv::camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar)
+        : 0u;
+    trace_cull_hook("11E4F20", occ_mgr, render_ctx, target_ar, 0.0f, 0.0f, occ_w_orig, occ_w_new);
+}
+
+uint32_t resolve_aux_occ_mgr(uint32_t this_obj)
+{
+    if (!valid_guest_ptr(this_obj)) return 0u;
+    const uint32_t idx = vm_read32(this_obj + 0x19Cu);
+    if (idx >= 16u) return 0u;
+    const uint32_t occ_mgr = vm_read32(this_obj + 0x194u + idx * 4u);
+    return valid_guest_ptr(occ_mgr) ? occ_mgr : 0u;
+}
+
+void hook_aux_occ_11e4830(ppu_context* ctx)
+{
+    const float target_ar     = effective_target_aspect();
+    const uint32_t this_obj   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t occ_mgr    = resolve_aux_occ_mgr(this_obj);
+    const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
+                                       occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
+                                       occ_mgr ? occ_mgr + 0x2D4u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
+                                     valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+        ACVD_LIFTED_FN(011E4830)(ctx);
+        drain_trampoline(ctx);
+    }
+    const uint32_t occ_w_new = occ_mgr
+        ? acv::camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar)
+        : 0u;
+    trace_cull_hook("11E4830", occ_mgr, render_ctx, target_ar, 0.0f, 0.0f, occ_w_orig, occ_w_new);
+}
+
+void hook_aux_occ_11e4214(ppu_context* ctx)
+{
+    const float target_ar     = effective_target_aspect();
+    const uint32_t this_obj   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t occ_mgr    = resolve_aux_occ_mgr(this_obj);
+    const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
+                                       occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
+                                       occ_mgr ? occ_mgr + 0x2D4u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
+                                     valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+        ACVD_LIFTED_FN(011E4214)(ctx);
+        drain_trampoline(ctx);
+    }
+    const uint32_t occ_w_new = occ_mgr
+        ? acv::camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar)
+        : 0u;
+    trace_cull_hook("11E4214", occ_mgr, render_ctx, target_ar, 0.0f, 0.0f, occ_w_orig, occ_w_new);
+}
+
+void hook_occ_build_a37d78(ppu_context* ctx)
+{
+    const float target_ar     = effective_target_aspect();
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[4]);
+    const uint32_t occ_mgr    = resolve_occ_mgr_entry(-1);
+    const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
+    {
+        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
+                                       occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
+        ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
+                                       occ_mgr ? occ_mgr + 0x2D4u : 0u, target_ar);
+        ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
+                                     valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+        ACVD_LIFTED_FN(00A37D78)(ctx);
+        drain_trampoline(ctx);
+    }
+    const uint32_t occ_w_new = occ_mgr
+        ? acv::camera_compute_cull_width(occ_w_orig, vm_read32(occ_mgr + 0x310u), target_ar)
+        : 0u;
+    trace_cull_hook("A37D78", occ_mgr, render_ctx, target_ar, 0.0f, 0.0f, occ_w_orig, occ_w_new);
 }
 
 void run_occ_update_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(ppu_context*))
@@ -420,6 +517,8 @@ void run_occ_update_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(
     const uint32_t occ_mgr    = resolve_occ_mgr_entry(slot_idx);
     const uint32_t occ_w_orig = occ_mgr ? vm_read32(occ_mgr + 0x30Cu) : 0u;
     {
+        ScopedGuestCullWidth sc_occ30c(occ_mgr ? occ_mgr + 0x30Cu : 0u,
+                                       occ_mgr ? occ_mgr + 0x310u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ230(occ_mgr ? occ_mgr + 0x230u : 0u,
                                        occ_mgr ? occ_mgr + 0x234u : 0u, target_ar);
         ScopedGuestCullWidth sc_occ2d0(occ_mgr ? occ_mgr + 0x2D0u : 0u,
@@ -791,6 +890,7 @@ void camera_install_hooks()
     ppu_register_function(kAddrSceneClearCombat, hook_scene_clear_combat);
     ppu_register_function(kAddrSceneClearGarage, hook_scene_clear_garage);
     ppu_register_function(kAddrDeferredCamSetup, hook_deferred_cam_a321f0);
+    ppu_register_function(kAddrOccBuild,         hook_occ_build_a37d78);
     ppu_register_function(kAddrOccUpdate,        hook_occ_update_a38350);
     ppu_register_function(kAddrOccUpdateThunk,   hook_occ_update_a38350);
     ppu_register_function(kAddrOccUpdate2,       hook_occ_update_a39510);
@@ -799,6 +899,8 @@ void camera_install_hooks()
     ppu_register_function(kAddrFriendEmblemCoop, hook_friend_emblem_coop_681440);
     ppu_register_function(kAddrFriendEmblemVs,   hook_friend_emblem_vs_6a2408);
     ppu_register_function(kAddrCombatCsmSplit,   hook_combat_csm_a3a580);
+    ppu_register_function(kAddrAuxOccRestore,    hook_aux_occ_11e4214);
+    ppu_register_function(kAddrAuxOccBuild,      hook_aux_occ_11e4830);
     ppu_register_function(kAddrAuxOccRebuild,    hook_aux_occ_11e4f20);
     acv::camera_sync_backend_ui_letterbox();
 }

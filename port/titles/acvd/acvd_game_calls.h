@@ -67,6 +67,7 @@
     X(00A17E10) /* Ingame HUD render pass pure virtual */ \
     X(00A18408) /* CamCtrl::Update (brackets 0.20f camera lerp) */ \
     X(00A321F0) /* Deferred render-thread scene camera/viewport setup virtual (vtbl 0x01CC8298 +0x08) */ \
+    X(00A37D78) /* Occlusion depth-pass frustum builder/restorer virtual (vtbl 0x01CC84E8) */ \
     X(00A38350) /* Occlusion query buffer update virtual entrypoint */ \
     X(00A39510) /* Occlusion query buffer update #2 virtual entrypoint */ \
     X(00A3A580) /* Combat CSM shadow cascade splitter virtual */ \
@@ -92,6 +93,8 @@
     X(011487C8) /* CamFollowUpdate1 (0.20f / 0.90f lerp) */ \
     X(011489A0) /* CamFollowUpdate2 (0.20f / 0.90f lerp) */ \
     X(01148BE4) /* CamFollowUpdate3 (0.20f / 0.90f lerp) */ \
+    X(011E4214) /* Auxiliary occlusion frustum restorer virtual (vtbl 0x01CF72B4 -> 01183C38) */ \
+    X(011E4830) /* Auxiliary occlusion depth-pass frustum builder virtual (vtbl 0x01CF72B0 -> 01183ECC) */ \
     X(011E4F20) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \
     X(012C55D4) /* CMenuManager::Update per-frame subobject virtual */ \
     X(014938A0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
