@@ -2195,9 +2195,11 @@ void on_scene_dialog_seen(ppu_context* ctx, uint32_t dlg_va)
         return;
     }
 
-    /* WorldMissionMapDialog is owned exclusively by process_mission_map_pre_update() while its
-     * tactical cursor is active, so scene-dialog sweep must not overwrite its node cache or pulses. */
-    if (kVtWorldMissionMapDialog != 0u && vm_read32(dlg_va) == kVtWorldMissionMapDialog) {
+    /* While WorldMissionMapDialog's tactical cursor is active (cur_enabled && cur_visible
+     * && !modal_active), it owns mouse motion and clicks exclusively so neither itself nor
+     * companion/underlying scene dialogs (such as the 7-widget CMenuDialog on Select Mission)
+     * can steal move_seq or overwrite its node cache and freeze the crosshair. */
+    {
         const uint64_t map_us = g_ui_mouse.last_mission_map_us.load(std::memory_order_acquire);
         if (map_us != 0u && t_now >= map_us && (t_now - map_us) < 120000ull) {
             return;
@@ -2415,8 +2417,17 @@ void process_mission_map_pre_update(uint32_t dlg_va)
 
     g_ui_mouse.last_widget_us.store(t_now, std::memory_order_release);
     g_ui_mouse.last_tick_us.store(t_now, std::memory_order_release);
-    g_ui_mouse.last_mission_map_us.store(t_now, std::memory_order_release);
+    const uint64_t prev_map_us = g_ui_mouse.last_mission_map_us.exchange(t_now, std::memory_order_acq_rel);
     g_ui_mouse.menu_active.store(true, std::memory_order_release);
+    if (trace_enabled() && (prev_map_us == 0u || t_now < prev_map_us || (t_now - prev_map_us) >= 1000000ull)) {
+        std::printf("[ACV-UiMouse] WorldMissionMapDialog active dlg=0x%08X nodes=%d area=(%.0f,%.0f)-(%.0f,%.0f) cur=(%.1f,%.1f)\n",
+                    dlg_va, valid_nodes,
+                    static_cast<double>(area_l), static_cast<double>(area_t),
+                    static_cast<double>(area_r), static_cast<double>(area_b),
+                    static_cast<double>(vm_read_f32(dlg_va + 0x180u)),
+                    static_cast<double>(vm_read_f32(dlg_va + 0x184u)));
+        std::fflush(stdout);
+    }
 
     if (!g_ui_mouse.enabled.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(g_ui_mouse.mtx);

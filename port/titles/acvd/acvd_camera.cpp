@@ -41,6 +41,7 @@ constexpr uint32_t kAddrSceneDispatchT1  = 0x00A5B934u; /* tail-jump thunk -> fu
 constexpr uint32_t kAddrSceneDispatchT2  = 0x00A5B938u; /* r5=0 + tail-jump thunk -> func_00A5B7C0 */
 constexpr uint32_t kAddrSceneClearCombat = 0x00A06B40u; /* pure virtual: combat GetClearColor inside func_00A31C50 */
 constexpr uint32_t kAddrSceneClearGarage = 0x0065CCB0u; /* pure virtual: garage GetClearColor inside func_00A31C50 */
+constexpr uint32_t kAddrDeferredCamSetup = 0x00A321F0u; /* pure virtual: deferred render-thread camera/viewport setup */
 constexpr uint32_t kAddrOccUpdate        = 0x00A38350u; /* pure virtual: occlusion query buffer rebuild */
 constexpr uint32_t kAddrOccUpdateThunk   = 0x00A3834Cu;
 constexpr uint32_t kAddrOccUpdate2       = 0x00A39510u; /* pure virtual: occlusion query buffer rebuild #2 */
@@ -701,6 +702,83 @@ void hook_scene_clear_garage(ppu_context* ctx)
     run_scene_clear_color_with_aspect(ctx, "65CCB0", ACVD_LIFTED_FN(0065CCB0));
 }
 
+/* Deferred render-thread camera setup (vtbl 0x01CC8298 +0x08, consumes func_00A31FB4's
+ * 0x60-byte camera packet): when [render_ctx + 0x99C] == 0, it first binds the 1280x720
+ * RSX hardware viewport via func_01A53514({0,0,pkt+0x4C,pkt+0x50}) and immediately calls
+ * DLFrustum::BuildPerspective(render_ctx+0x3D0, pkt, 1280, 720, fov, near, far, lod) —
+ * clobbering render_ctx+0x3D0's 3D projection matrix back to 16:9 on the deferred render
+ * thread right before the main opaque/transparent scene draws!
+ * Letting the original run preserves the exact 1280x720 hardware viewport (zero 16:10 clip),
+ * and rebuilding render_ctx+0x3D0 afterwards aligns the actual GPU 3D projection matrix to
+ * target_ar (16:10 / 21:9 / 32:9, including live F10 aspect switches). */
+void hook_deferred_cam_a321f0(ppu_context* ctx)
+{
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
+    const uint32_t pkt        = static_cast<uint32_t>(ctx->gpr[6]);
+    const bool took_cam_branch =
+        valid_guest_ptr(render_ctx) &&
+        (vm_read32(render_ctx + 0x99Cu) == 0u) &&
+        valid_guest_ptr(pkt);
+
+    ACVD_LIFTED_FN(00A321F0)(ctx);
+    drain_trampoline(ctx);
+
+    if (!took_cam_branch) return;
+
+    const float target_ar = effective_target_aspect();
+    const uint32_t cur_w  = vm_read32(pkt + 0x4Cu);
+    const uint32_t cur_h  = vm_read32(pkt + 0x50u);
+    if (cur_w < 160u || cur_w > 16384u || cur_h < 120u || cur_h > 4320u) return;
+
+    const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
+    if (buf_ar < 1.15f || buf_ar > 3.70f) return;
+
+    const float ar_before = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
+    if (std::isfinite(ar_before) && std::fabs(ar_before - target_ar) <= 0.01f) {
+        return;
+    }
+
+    const float fov    = bits_to_float(vm_read32(pkt + 0x40u));
+    const float near_z = bits_to_float(vm_read32(pkt + 0x44u));
+    const float far_z  = bits_to_float(vm_read32(pkt + 0x48u));
+    const float lod_s  = bits_to_float(vm_read32(pkt + 0x54u));
+    if (!std::isfinite(fov) || fov <= 0.01f || fov > 3.1f ||
+        !std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
+        return;
+    }
+
+    const uint32_t new_w = static_cast<uint32_t>(
+        std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
+                   16.0, 16384.0));
+
+    ppu_context sub = *ctx;
+    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+    sub.gpr[2] = kTocFrustumBuild;
+    sub.gpr[3] = render_ctx + kRctxFrustumOff;
+    sub.gpr[4] = pkt;
+    sub.gpr[8] = new_w;
+    sub.gpr[9] = cur_h;
+    sub.fpr[1] = static_cast<double>(fov);
+    sub.fpr[2] = static_cast<double>(near_z);
+    sub.fpr[3] = static_cast<double>(far_z);
+    sub.fpr[4] = std::isfinite(lod_s) && lod_s > 0.0f ? static_cast<double>(lod_s) : 1.0;
+    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+    ACVD_LIFTED_FN(00F91088)(&sub);
+    drain_trampoline(&sub);
+
+    /* Keep hardware framebuffer pixel width (1280) at render_ctx+0x41C while retaining
+     * the rebuilt target-aspect P/invP/VP/invVP/frustum planes and +0x490 aspect. */
+    vm_write32(render_ctx + kRctxWidthOff, cur_w);
+
+    const uint32_t written_ar_bits = vm_read32(render_ctx + kRctxAspectOff);
+    const float ar_after = bits_to_float(written_ar_bits);
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mtx);
+        g_aspect_cache.record_write(render_ctx + kRctxAspectOff, written_ar_bits, kNativeAspect);
+    }
+    trace_cull_hook("A321F0", 0u, render_ctx, target_ar, ar_before, ar_after, cur_w, new_w);
+}
+
 } // namespace
 
 void camera_install_hooks()
@@ -712,6 +790,7 @@ void camera_install_hooks()
     ppu_register_function(kAddrSceneDispatchT2,  hook_scene_dispatch_a5b938);
     ppu_register_function(kAddrSceneClearCombat, hook_scene_clear_combat);
     ppu_register_function(kAddrSceneClearGarage, hook_scene_clear_garage);
+    ppu_register_function(kAddrDeferredCamSetup, hook_deferred_cam_a321f0);
     ppu_register_function(kAddrOccUpdate,        hook_occ_update_a38350);
     ppu_register_function(kAddrOccUpdateThunk,   hook_occ_update_a38350);
     ppu_register_function(kAddrOccUpdate2,       hook_occ_update_a39510);

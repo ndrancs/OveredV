@@ -66,6 +66,7 @@
     X(00A13424) /* IngameWorldImpl frustum sync virtual (world_obj + 0x1150) */ \
     X(00A17E10) /* Ingame HUD render pass pure virtual */ \
     X(00A18408) /* CamCtrl::Update (brackets 0.20f camera lerp) */ \
+    X(00A321F0) /* Deferred render-thread scene camera/viewport setup virtual (vtbl 0x01CC8298 +0x08) */ \
     X(00A38350) /* Occlusion query buffer update virtual entrypoint */ \
     X(00A39510) /* Occlusion query buffer update #2 virtual entrypoint */ \
     X(00A3A580) /* Combat CSM shadow cascade splitter virtual */ \

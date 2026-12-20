@@ -355,6 +355,9 @@ struct MenuState {
     int                 acv_logo_h     = 0;
     int                 tex_acv_full   = 0;
     int                 tex_acvd_head  = 0;
+    int                 tex_acvd_logo  = 0;
+    int                 acvd_logo_w    = 0;
+    int                 acvd_logo_h    = 0;
     int                 tex_acvd_full  = 0;
     int                 tex_v_chevron  = 0;
     int                 v_chevron_w    = 0;
@@ -605,6 +608,19 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
 
         /* Build an explicit envp snapshot instead of mutating environ via setenv/unsetenv
          * while worker threads may still be reading getenv(). */
+        const bool hub_mode_argv = (args.size() <= 1u || (!args[1].empty() && args[1][0] == '-'));
+        const bool drop_title_launch_env = hub_mode_argv && !skip_menu;
+        const char* env_dd_raw = std::getenv("OVEREDV_DATA_DIR");
+        const std::string env_dd = env_dd_raw ? std::string(env_dd_raw) : std::string();
+        const char* env_pm_raw = std::getenv("OVEREDV_PORTABLE_MODE");
+        const std::string custom_ov = acv::maint::read_custom_data_dir_override();
+        /* Drop OVEREDV_DATA_DIR only when AppRun/launcher auto-populated it (OVEREDV_PORTABLE_MODE
+         * present) or when Storage & Maintenance migrated to a different custom data dir.
+         * Keep explicit caller-provided OVEREDV_DATA_DIR intact across Return to Launcher! */
+        const bool drop_data_dir_env =
+            (env_pm_raw && env_pm_raw[0]) ||
+            (!custom_ov.empty() && !env_dd.empty() && custom_ov != env_dd);
+
         std::vector<std::string> env_store;
         auto should_drop = [&](const std::string& kv) -> bool {
             const size_t eq = kv.find('=');
@@ -615,10 +631,20 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
                 k == "PS3_NP_ONLINE_ID" || k == "ACV_NET_MODE" || k == "ACV_SERVER_PROTO" ||
                 k == "ACV_SERVER_HOST" || k == "ACV_SERVER_PORT" || k == "RSX_SCALE" || k == "RSX_AA" ||
                 k == "RSX_OUTFILTER" || k == "RSX_ANISO" || k == "ACV_60FPS" || k == "ACV_SP_60FPS" ||
-                k == "VKD3D_VULKAN_DEVICE" || k == "RSX_GPU_ADAPTER" || k == "OVEREDV_DATA_DIR" ||
+                k == "VKD3D_VULKAN_DEVICE" || k == "RSX_GPU_ADAPTER" ||
                 k == "OVEREDV_PORTABLE_MODE" || k == "OVEREDV_SAFE_MODE")
                 return true;
-            if (!default_savedata_dir.empty() &&
+            if (drop_data_dir_env && k == "OVEREDV_DATA_DIR") return true;
+            if (drop_title_launch_env &&
+                (k == "OVERED_TITLE" || k == "PS3_GAME_MODULE" || k == "ACV_EBOOT" ||
+                 k == "PS3_VFS_ROOT" || k == "PS3_HDD0_ROOT" || k == "PS3_HDD1_ROOT" ||
+                 k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT" ||
+                 k == "PS3_SHADER_CACHE" || k == "PS3_NP_COMM_ID" || k == "PS3_NP_SERVICE_ID" ||
+                 k == "PS3_NP_PRESENCE_TITLE" || k == "PS3_NP_PRESENCE_COMMENT" ||
+                 k == "SPURS_ROUND_NOTIFY_SKIP" || k == "PS3_LIBSRE_IMAGE" ||
+                 k == "PS3_LIBSPURS_JQ_IMAGE" || k == "PS3_RIF_KEY" || k == "PS3_TITLE"))
+                return true;
+            if (!drop_title_launch_env && !default_savedata_dir.empty() &&
                 (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
             if (clear_launcher_pad_keys && (k == "PAD_KEYS" || k == "ACV_LAUNCHER_PAD_KEYS")) return true;
             if (k == "ACV_LAUNCHER_PAD_MAP" ||
@@ -635,7 +661,7 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
                 if (!should_drop(kv)) env_store.push_back(std::move(kv));
             }
         }
-        if (!default_savedata_dir.empty()) {
+        if (!drop_title_launch_env && !default_savedata_dir.empty()) {
             env_store.push_back("PS3_SAVEDATA_ROOT=" + default_savedata_dir);
             env_store.push_back("ACV_DEFAULT_SAVEDATA_ROOT=" + default_savedata_dir);
         }
@@ -7625,6 +7651,19 @@ void ensure_launcher_art_locked(AcvUiDraw* ui)
         g_menu.acv_logo_w = lw;
         g_menu.acv_logo_h = lh;
     }
+    std::string acvd_gd;
+    if (!paths.data_dir.empty()) {
+        acvd_gd = acv::setup::path_u8(acv::setup::u8_path(paths.data_dir) / "acvd" / "gamedata");
+    } else if (g_menu.cfg.save_title_is_acvd && !g_menu.cfg.gamedata_root.empty()) {
+        acvd_gd = g_menu.cfg.gamedata_root;
+    }
+    int vdlw = 0, vdlh = 0;
+    if (acv::load_official_acvd_logo_rgba8(vdlw, vdlh, rgba, acvd_gd, paths.app_dir) &&
+        vdlw > 0 && vdlh > 0 && rgba.size() == static_cast<size_t>(vdlw) * static_cast<size_t>(vdlh) * 4u) {
+        g_menu.tex_acvd_logo = acv_ui_tex_upload_rgba8(ui, 9, static_cast<unsigned>(vdlw), static_cast<unsigned>(vdlh), rgba.data());
+        g_menu.acvd_logo_w = vdlw;
+        g_menu.acvd_logo_h = vdlh;
+    }
     int vw = 0, vh = 0;
     if (acv::load_official_acv_logo_rgba8(true, vw, vh, rgba, acv_gd, paths.app_dir) &&
         vw > 0 && vh > 0 && rgba.size() == static_cast<size_t>(vw) * static_cast<size_t>(vh) * 4u) {
@@ -8858,26 +8897,45 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
             sd.rect(x_acvd + 16.0f, ly, card_w - 32.0f, 1.0f, 0x24425428u);
         }
 
-        /* Clean-room Verdict Day emblem & centered title typography (dimmed behind live 3D AC when loaded) */
+        /* Official Armored Core: Verdict Day logo centered in the card body (mirroring Card 1),
+         * falling back to clean-room emblem + typography when no BLUS31194 ICON0.PNG is present. */
         const float body_h = card_h - 46.0f;
-        const float cy_mid = card_y + body_h * 0.5f;
         const bool  has_vd_3d_head = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_head > 0;
-        draw_v_chevron(sd, x_acvd + card_w * 0.5f, cy_mid - 66.0f, 1.65f, false,
-                       has_vd_3d_head ? (hov ? 0xFFA244A8u : 0xE88A2E88u)
-                                      : (hov ? 0xFFA244FFu : vd_ember));
-        const char* t_vd1 = "ARMORED CORE";
-        const char* t_vd2 = "VERDICT DAY";
-        const char* t_vd3 = "BLUS31194 v01.02  //  SINGLEPLAYER ALPHA";
-        const float tw1 = acv_ui_text_width(t_vd1, 1.24f);
-        const float tw2 = acv_ui_text_width(t_vd2, 1.46f);
-        const float tw3 = acv_ui_text_width(t_vd3, 0.72f);
-        sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 16.0f, 1.24f,
-                has_vd_3d_head ? 0xB8D4E498u : (hov ? 0xE6F6FFFFu : 0xB8D4E4EEu), t_vd1);
-        sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 41.0f, 1.46f, 0x04070AB0u, t_vd2);
-        sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 40.0f, 1.46f,
-                has_vd_3d_head ? 0x4CE2FFB8u : (hov ? 0xFFFFFFFFu : vd_ice), t_vd2);
-        if (!has_vd_3d_head) {
-            sd.text(x_acvd + (card_w - tw3) * 0.5f, cy_mid + 74.0f, 0.72f, 0x8BA6B8CCu, t_vd3);
+        if (g_menu.tex_acvd_logo > 0 && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
+            const float aspect = static_cast<float>(g_menu.acvd_logo_w) / static_cast<float>(g_menu.acvd_logo_h);
+            float logo_h = 198.0f;
+            float logo_w = logo_h * aspect;
+            const float max_w = card_w - 32.0f;
+            if (logo_w > max_w) {
+                logo_w = max_w;
+                logo_h = logo_w / aspect;
+            }
+            const float lx = x_acvd + (card_w - logo_w) * 0.5f;
+            const float ly = card_y + (body_h - logo_h) * 0.5f + 4.0f;
+            const uint32_t logo_tint = has_vd_3d_head
+                ? (hov ? 0xFFF4F0E8u : 0xEFE4DFD4u)
+                : (hov ? 0xFFFFFFFFu : 0xF5EFECEEu);
+            sd.image(g_menu.tex_acvd_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB8u);
+            sd.image(g_menu.tex_acvd_logo, lx, ly, logo_w, logo_h, logo_tint);
+        } else {
+            const float cy_mid = card_y + body_h * 0.5f;
+            draw_v_chevron(sd, x_acvd + card_w * 0.5f, cy_mid - 66.0f, 1.65f, false,
+                           has_vd_3d_head ? (hov ? 0xFFA244A8u : 0xE88A2E88u)
+                                          : (hov ? 0xFFA244FFu : vd_ember));
+            const char* t_vd1 = "ARMORED CORE";
+            const char* t_vd2 = "VERDICT DAY";
+            const char* t_vd3 = "BLUS31194 v01.02  //  SINGLEPLAYER ALPHA";
+            const float tw1 = acv_ui_text_width(t_vd1, 1.24f);
+            const float tw2 = acv_ui_text_width(t_vd2, 1.46f);
+            const float tw3 = acv_ui_text_width(t_vd3, 0.72f);
+            sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 16.0f, 1.24f,
+                    has_vd_3d_head ? 0xB8D4E498u : (hov ? 0xE6F6FFFFu : 0xB8D4E4EEu), t_vd1);
+            sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 41.0f, 1.46f, 0x04070AB0u, t_vd2);
+            sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 40.0f, 1.46f,
+                    has_vd_3d_head ? 0x4CE2FFB8u : (hov ? 0xFFFFFFFFu : vd_ice), t_vd2);
+            if (!has_vd_3d_head) {
+                sd.text(x_acvd + (card_w - tw3) * 0.5f, cy_mid + 74.0f, 0.72f, 0x8BA6B8CCu, t_vd3);
+            }
         }
         /* Composite player's live 3D ACVD AC bust centered over the card body */
         if (has_vd_3d_head) {
@@ -12689,6 +12747,9 @@ void overlay_release(void* /*user*/)
     g_menu.acv_logo_h = 0;
     g_menu.tex_acv_full = 0;
     g_menu.tex_acvd_head = 0;
+    g_menu.tex_acvd_logo = 0;
+    g_menu.acvd_logo_w = 0;
+    g_menu.acvd_logo_h = 0;
     g_menu.tex_acvd_full = 0;
     g_menu.tex_v_chevron = 0;
     g_menu.v_chevron_w = 0;

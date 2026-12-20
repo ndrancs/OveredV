@@ -53,4 +53,12 @@ bool load_official_acv_logo_rgba8(bool v_only,
                                   const std::string& gamedata_root = {},
                                   const std::string& app_dir = {});
 
+/* Load the official Armored Core: Verdict Day logo from the player's own BLUS31194
+ * disc dump or 01.02 update (PS3_GAME/ICON0.PNG / dev_hdd0/game/BLUS31194/ICON0.PNG),
+ * cleanly color-keyed over transparency with its 1px PS3 border stripped. */
+bool load_official_acvd_logo_rgba8(int& out_w, int& out_h,
+                                   std::vector<uint8_t>& out_rgba,
+                                   const std::string& acvd_gamedata_root = {},
+                                   const std::string& app_dir = {});
+
 } // namespace acv

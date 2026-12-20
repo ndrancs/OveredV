@@ -1020,6 +1020,45 @@ bool key_white_logo_crop(const uint8_t* src_rgba, unsigned src_w, unsigned src_h
     return true;
 }
 
+bool key_color_logo_crop(const uint8_t* src_rgba, unsigned src_w, unsigned src_h,
+                         unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                         float min_floor,
+                         int& out_w, int& out_h, std::vector<uint8_t>& out_rgba)
+{
+    if (!src_rgba || x1 <= x0 || y1 <= y0 || x1 > src_w || y1 > src_h) return false;
+    const unsigned cw = x1 - x0;
+    const unsigned ch = y1 - y0;
+    out_rgba.assign(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4u, 0u);
+    const float opaque_at = std::max(min_floor + 40.0f, 118.0f);
+    const float inv_span  = 1.0f / (opaque_at - min_floor);
+    size_t lit_px = 0;
+    for (unsigned y = 0; y < ch; ++y) {
+        const unsigned sy = y0 + y;
+        for (unsigned x = 0; x < cw; ++x) {
+            const uint8_t* sp = src_rgba + (static_cast<size_t>(sy) * src_w + (x0 + x)) * 4u;
+            const float peak = static_cast<float>(std::max({sp[0], sp[1], sp[2]}));
+            float a = std::clamp((peak - min_floor) * inv_span, 0.0f, 1.0f);
+            if (a < 0.02f) a = 0.0f;
+            uint8_t* dp = out_rgba.data() + (static_cast<size_t>(y) * cw + x) * 4u;
+            if (a > 0.0f) {
+                const float inv_a = 1.0f / a;
+                dp[0] = static_cast<uint8_t>(std::clamp(static_cast<float>(sp[0]) * inv_a + 0.5f, 0.0f, 255.0f));
+                dp[1] = static_cast<uint8_t>(std::clamp(static_cast<float>(sp[1]) * inv_a + 0.5f, 0.0f, 255.0f));
+                dp[2] = static_cast<uint8_t>(std::clamp(static_cast<float>(sp[2]) * inv_a + 0.5f, 0.0f, 255.0f));
+                dp[3] = static_cast<uint8_t>(std::clamp(a * 255.0f + 0.5f, 0.0f, 255.0f));
+                if (dp[3] > 200u) ++lit_px;
+            }
+        }
+    }
+    if (lit_px < 100u) {
+        out_rgba.clear();
+        return false;
+    }
+    out_w = static_cast<int>(cw);
+    out_h = static_cast<int>(ch);
+    return true;
+}
+
 bool try_extract_nowload_04_logo(const fs::path& bnd_path, bool v_only,
                                  int& out_w, int& out_h, std::vector<uint8_t>& out_rgba)
 {
@@ -1148,6 +1187,73 @@ bool load_official_acv_logo_rgba8(bool v_only,
         stbi_image_free(pix);
         if (ok) return true;
     }
+#endif
+    return false;
+}
+
+bool load_official_acvd_logo_rgba8(int& out_w, int& out_h,
+                                   std::vector<uint8_t>& out_rgba,
+                                   const std::string& acvd_gamedata_root,
+                                   const std::string& app_dir)
+{
+    out_w = 0;
+    out_h = 0;
+    out_rgba.clear();
+
+#ifndef ACV_EMBLEM_TEX_NO_STBI
+    std::vector<fs::path> icon_cands;
+    auto push_icon = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!p.empty() && fs::is_regular_file(p, ec)) {
+            for (const auto& ex : icon_cands) {
+                if (ex == p) return;
+            }
+            icon_cands.push_back(p);
+        }
+    };
+
+    const fs::path vd_usr = discover_acvd_usrdir(acvd_gamedata_root, app_dir);
+    if (!vd_usr.empty()) {
+        push_icon(vd_usr.parent_path() / "ICON0.PNG");
+        push_icon(vd_usr / "saveicon" / "icon_gameprogress.png");
+    }
+    if (!acvd_gamedata_root.empty()) {
+        const fs::path gd(reinterpret_cast<const char8_t*>(acvd_gamedata_root.c_str()));
+        push_icon(gd / "dev_hdd0" / "game" / "BLUS31194" / "ICON0.PNG");
+        push_icon(gd / "PS3_GAME" / "ICON0.PNG");
+    }
+    if (const char* env_dd = std::getenv("OVEREDV_DATA_DIR"); env_dd && env_dd[0]) {
+        const fs::path dd(reinterpret_cast<const char8_t*>(env_dd));
+        push_icon(dd / "acvd" / "gamedata" / "dev_hdd0" / "game" / "BLUS31194" / "ICON0.PNG");
+        push_icon(dd / "acvd" / "gamedata" / "PS3_GAME" / "ICON0.PNG");
+    }
+    push_icon(fs::path("acvd") / "gamedata" / "dev_hdd0" / "game" / "BLUS31194" / "ICON0.PNG");
+    push_icon(fs::path("acvd") / "gamedata" / "PS3_GAME" / "ICON0.PNG");
+
+    for (const auto& ic : icon_cands) {
+        std::ifstream f(ic, std::ios::binary | std::ios::ate);
+        if (!f) continue;
+        const std::streamoff sz = f.tellg();
+        if (sz < 256 || sz > 2 * 1024 * 1024) continue;
+        f.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
+        int iw = 0, ih = 0, ic_ch = 0;
+        unsigned char* pix = stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &iw, &ih, &ic_ch, 4);
+        if (!pix) continue;
+        bool ok = false;
+        if (iw == 320 && ih == 176) {
+            /* Strip the 1px outer grey border of PS3 BLUS31194 ICON0.PNG while preserving
+             * the crimson V + white ARMORED CORE VERDICT DAY colors over transparency. */
+            ok = key_color_logo_crop(pix, static_cast<unsigned>(iw), static_cast<unsigned>(ih),
+                                     4u, 4u, 316u, 172u, 10.0f, out_w, out_h, out_rgba);
+        }
+        stbi_image_free(pix);
+        if (ok) return true;
+    }
+#else
+    (void)acvd_gamedata_root;
+    (void)app_dir;
 #endif
     return false;
 }
