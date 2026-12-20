@@ -63,12 +63,27 @@ struct FpsTelemetryTracker {
 };
 
 /* Exact 30 FPS equivalent explicit-Euler vertical air drag coefficient for
- * AcMoveCtrl::VerticalIntegrate (func_00A847C4 loc_00A84B14).
- * At 30 FPS (dt*60 = 2.0), one frame multiplies vy by max(0, 1 - 2c).
- * At 60 FPS (dt*60 = 1.0), two frames multiply by (1 - c_eff)^2; solving
- * (1 - c_eff * dt * 60)^((1/30)/dt) = max(0, 1 - 2c) restores exact 30 FPS
- * vertical damping during upward/negative-accel kicks. */
+ * AcMoveCtrl::VerticalIntegrate (ACV 0x00A847C8 / ACVD 0x00A8B768).
+ * The guest computes drag = c * |vy| * dt * 60.0f and ONLY applies it when
+ * (drag < |vy|); otherwise it skips drag completely (no-op).
+ * At 30 FPS (dt*60 = 2.0):
+ *  - For c >= 0.50f (e.g. medium bipeds c = 0.70f), drag >= |vy| so vanilla
+ *    30 FPS retains 100% of vy (r30 = 1.0f); returns 0.0f at >30 FPS so dive
+ *    velocity is preserved bit-for-bit without float jitter wiping vy.
+ *  - For 0 < c < 0.50f, solving (1 - c_eff * dt * 60)^((1/30)/dt) = 1 - 2c
+ *    restores exact 30 FPS vertical damping during downward-accel kicks. */
 float fps_equivalent_euler_drag_60(float c, float dt);
+
+/* BladeBehavior swept-capsule HitShape 1/60s substepper dropout guard
+ * (ACV 0x00BB5910 / 0x00BB6158, ACVD 0x00B9E8CC / 0x00B9F114).
+ * When dt < 1/60 (e.g. 60.5 Hz jitter or 120+ FPS) and (accum + dt) < 1/60,
+ * the guest resets active capsules to 0 and its AABB to [+FLT_MAX, -FLT_MAX]
+ * and returns with n == 0, blinking melee/kick hitboxes out of broadphase for
+ * that frame. Raising accum temporarily so (bumped + dt) yields n == 1 emits
+ * one continuous swept capsule from prev_pos to cur_pos; reconcile restores
+ * (accum_pre + dt) on early-exit or zeroes the tiny epsilon after an n == 1 step. */
+bool  fps_blade_substep_bump(float accum, float dt, float* out_bumped_accum);
+float fps_blade_substep_reconcile(float accum_pre, float dt, float accum_post);
 
 /* Per-object 30 Hz frame-delay pacer (unit-tested standalone) for
  * DamageObj::Update (func_00C895E0, *(int8_t*)(obj + 0x29A)) and 30 Hz

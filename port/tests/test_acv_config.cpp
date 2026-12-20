@@ -2335,11 +2335,11 @@ static void test_acvd_title_save_scope_and_carryover(const fs::path& tmp)
     const fs::path acvd_gd = root / "acvd" / "gamedata";
     fs::create_directories(acv_gd / "savedata" / "BLUS30516GAMEDAT0C8");
     fs::create_directories(acv_gd / "savedata" / "BLUS30516PAINT014");
-    fs::create_directories(acv_gd / "savedata" / "BLUS30516DESDOC064");
+    fs::create_directories(acv_gd / "savedata" / "BLUS30516ASSMBLY064");
     fs::create_directories(acvd_gd / "savedata" / "BLUS31194GAME20C8");
     fs::create_directories(acvd_gd / "savedata" / "BLUS31194UNAC064");
 
-    /* Write synthetic ACV GPROG.DAT (0x38510) + PAINT + DESDOC */
+    /* Write synthetic ACV GPROG.DAT (0x38510) + PAINT + ASSMBLY064/DESDOC */
     {
         std::vector<uint8_t> gp(0x38510u, 0u);
         const char* nm = "Vespucci";
@@ -2353,13 +2353,14 @@ static void test_acvd_title_save_scope_and_carryover(const fs::path& tmp)
         out << "acv_paint";
     }
     {
-        std::ofstream out(acv_gd / "savedata" / "BLUS30516DESDOC064" / "DESDOC.DAT", std::ios::binary);
+        std::ofstream out(acv_gd / "savedata" / "BLUS30516ASSMBLY064" / "DESDOC.DAT", std::ios::binary);
         out << "acv_desdoc";
     }
 
     /* Write synthetic ACVD GPROG.DAT (0x16B38) + SETTING.DAT (pilot name) + UNAC */
     std::vector<uint8_t> vd_gp(0x16B38u, 0u);
-    vd_gp[0x14u + 3u] = 100u; /* online Au */
+    vd_gp[0x0Cu + 3u] = 0x01u; /* offline registered timestamp != 0 */
+    vd_gp[0x14u + 3u] = 100u;  /* online Au */
     vd_gp[0x18u + 2u] = 0x10u; /* offline Au = 4096 */
     {
         std::ofstream out(acvd_gd / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT", std::ios::binary);
@@ -2411,18 +2412,65 @@ static void test_acvd_title_save_scope_and_carryover(const fs::path& tmp)
     assert(reloaded.active_profile == "default");      /* ACV active_profile preserved! */
     assert(reloaded.acvd_active_profile == "vd_alt");  /* ACVD active profile persisted! */
 
-    /* 1-Click ACV -> ACVD carryover copies BLUS30516* only and NEVER touches BLUS31194* */
+    /* Legacy copy helper copies canonical BLUS30516ASSMBLY064 + GAMEDAT + PAINT without touching BLUS31194* */
     const auto acv_list = acv::list_acv_carryover_profiles(cfg);
     assert(acv_list.size() == 1);
     assert(acv_list[0].pilot_name == "Vespucci");
 
+    /* Registration & read-only virtual carryover inspection */
+    bool has_gp = false;
+    assert(acv::is_acvd_profile_registered((acvd_gd / "savedata").string(), &has_gp));
+    assert(has_gp);
+    has_gp = true;
+    assert(!acv::is_acvd_profile_registered((acvd_gd / "profiles" / "vd_alt").string(), &has_gp));
+    assert(!has_gp);
+
+    const auto st_reg = acv::inspect_acv_carryover_status(cfg, (acvd_gd / "savedata").string());
+    assert(st_reg.acvd_has_gprog && st_reg.acvd_registered);
+    assert(!st_reg.disabled && st_reg.has_acv_source);
+    assert(st_reg.has_acv_designs && st_reg.has_acv_paint);
+    assert(st_reg.source_profile_id == "default");
+
+    const auto st_fresh = acv::inspect_acv_carryover_status(cfg, (acvd_gd / "profiles" / "vd_alt").string());
+    assert(!st_fresh.acvd_has_gprog && !st_fresh.acvd_registered);
+    assert(st_fresh.has_acv_source && st_fresh.has_acv_designs && st_fresh.has_acv_paint);
+
+    /* Ensure PARAM.SFO metadata creation is non-destructive */
+    assert(acv::ensure_acv_import_slot_metadata((acv_gd / "savedata").string()));
+    assert(fs::is_regular_file(acv_gd / "savedata" / "BLUS30516GAMEDAT0C8" / "PARAM.SFO"));
+    assert(fs::is_regular_file(acv_gd / "savedata" / "BLUS30516ASSMBLY064" / "PARAM.SFO"));
+    assert(fs::is_regular_file(acv_gd / "savedata" / "BLUS30516PAINT014" / "PARAM.SFO"));
+
+    /* 1-click fresh VD profile creation for read-only ACV carryover copies ZERO BLUS30516* files */
+    std::string co_id;
+    assert(acv::create_acvd_profile_for_carryover(cfg, "default", &co_id, &err));
+    assert(!co_id.empty());
+    assert(cfg.acvd_active_profile == co_id);
+    assert(cfg.acvd_carryover_profile == "default");
+    assert(!fs::exists(acvd_gd / "profiles" / co_id / "BLUS30516GAMEDAT0C8"));
+    assert(!acv::is_acvd_profile_registered((acvd_gd / "profiles" / co_id).string()));
+
+    /* Disabled ("none") and INI round-trip of acvd_carryover_profile */
+    cfg.acvd_carryover_profile = "none";
+    const auto st_off = acv::inspect_acv_carryover_status(cfg, (acvd_gd / "profiles" / co_id).string());
+    assert(st_off.disabled && !st_off.has_acv_source);
+    assert(acv::config_save(cfg));
+    acv::LauncherConfig reloaded2{};
+    reloaded2.ini_path = cfg.ini_path;
+    reloaded2.gamedata_root = acv_gd.string();
+    reloaded2.default_savedata_dir = (acv_gd / "savedata").string();
+    reloaded2.profiles_root = (acv_gd / "profiles").string();
+    assert(acv::config_load(reloaded2));
+    assert(reloaded2.acvd_carryover_profile == "none");
+    cfg.acvd_carryover_profile = "default";
+
     acv::AcvToAcvdImportSummary sum{};
     assert(acv::import_acv_save_into_acvd_profile(acv_list[0].path, (acvd_gd / "savedata").string(), &sum, &err));
     assert(sum.folders_copied == 3);
-    assert(sum.files_copied == 3);
+    assert(sum.files_copied >= 3);
     assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
     assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS30516PAINT014" / "PAINT.DAT"));
-    assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS30516DESDOC064" / "DESDOC.DAT"));
+    assert(fs::is_regular_file(acvd_gd / "savedata" / "BLUS30516ASSMBLY064" / "DESDOC.DAT"));
     /* Verify ACVD GPROG.DAT & UNAC.DAT untouched */
     {
         std::ifstream in(acvd_gd / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT", std::ios::binary);

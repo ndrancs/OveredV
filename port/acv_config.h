@@ -172,6 +172,9 @@ struct LauncherConfig {
     std::string acv_profiles_root;
     std::string acv_active_profile = "default";
     std::string acvd_active_profile = "default";
+    // Selected ACV profile ID to expose read-only via PS3_SAVEDATA_IMPORT_ROOT when launching ACVD.
+    // "" = auto (follow acv_active_profile, falling back to first valid ACV save), "none" = disable.
+    std::string acvd_carryover_profile;
 
     // Active selections (persisted in acv_launcher.ini)
     std::string    active_profile = "default";
@@ -470,13 +473,48 @@ struct AcvToAcvdImportSummary {
     std::string pilot_name;
 };
 
+struct AcvCarryoverStatus {
+    bool        acvd_has_gprog = false;      // BLUS31194GAME20C8/GPROG.DAT exists
+    bool        acvd_registered = false;     // GPROG.DAT +0x0C (offline) or +0x04 (online) != 0
+    bool        disabled = false;            // cfg.acvd_carryover_profile == "none"
+    bool        has_acv_source = false;      // resolved ACV profile has valid BLUS30516GAMEDAT0C8/GPROG.DAT
+    bool        has_acv_designs = false;     // BLUS30516ASSMBLY064/DESDOC.DAT present
+    bool        has_acv_paint = false;       // BLUS30516PAINT014/PAINT.DAT present
+    std::string source_profile_id;           // "default" or custom ACV profile name
+    std::string source_display_name;         // Pilot/profile display label
+    std::string source_dir;                  // Host path passed to PS3_SAVEDATA_IMPORT_ROOT
+};
+
 // Enumerate ACV profiles (<data>/gamedata) that hold a valid BLUS30516GAMEDAT0C8/GPROG.DAT
 // suitable for ACVD's native Save Transfer / Carryover.
 std::vector<SaveProfileInfo> list_acv_carryover_profiles(const LauncherConfig& cfg);
 
-// Copy BLUS30516GAMEDAT0C8 (+ sibling BLUS30516PAINT014 / BLUS30516DESDOC*) from an ACV
+// True if <acvd_profile_dir>/BLUS31194GAME20C8/GPROG.DAT has already completed pilot
+// registration (+0x0C offline or +0x04 online timestamp != 0). BLUS31194 only prompts
+// for ACV Save Transfer once on a fresh unregistered profile.
+bool is_acvd_profile_registered(const std::string& acvd_profile_dir, bool* out_has_gprog = nullptr);
+
+// Resolve the active ACV -> ACVD read-only virtual import source and check whether the
+// target ACVD profile is fresh or already registered.
+AcvCarryoverStatus inspect_acv_carryover_status(const LauncherConfig& cfg,
+                                                const std::string& acvd_profile_dir);
+
+// Ensure each existing BLUS30516* slot folder (GAMEDAT0C8, ASSMBLY064, PAINT014) inside an
+// ACV profile has a PARAM.SFO so cellSaveData's dir_has_save() detects imported/restored saves.
+// Never overwrites an existing PARAM.SFO.
+bool ensure_acv_import_slot_metadata(const std::string& acv_profile_dir);
+
+// Create a brand-new empty ACVD profile (strictly pure — no BLUS30516* files copied into it),
+// switch active ACVD profile to it, and link cfg.acvd_carryover_profile to acv_profile_id so
+// launching ACVD triggers BLUS31194's native V -> VD Save Transfer prompt via PS3_SAVEDATA_IMPORT_ROOT.
+bool create_acvd_profile_for_carryover(LauncherConfig& cfg,
+                                       const std::string& acv_profile_id,
+                                       std::string* created_id_out = nullptr,
+                                       std::string* err = nullptr);
+
+// Copy BLUS30516GAMEDAT0C8 (+ sibling BLUS30516ASSMBLY064 / BLUS30516PAINT014) from an ACV
 // profile directory into an ACVD save profile directory without touching any BLUS31194*
-// folders so ACVD's in-game Transfer/Carryover immediately detects it.
+// folders (legacy copy path; prefer read-only virtual mount via PS3_SAVEDATA_IMPORT_ROOT).
 bool import_acv_save_into_acvd_profile(const std::string& acv_profile_dir,
                                        const std::string& acvd_profile_dir,
                                        AcvToAcvdImportSummary* out_summary = nullptr,

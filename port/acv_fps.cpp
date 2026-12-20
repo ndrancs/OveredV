@@ -186,6 +186,8 @@ FpsTelemetry FpsTelemetryTracker::snapshot() const
 }
 
 static constexpr float kDt30Threshold = (1.0f / 30.0f) - 1e-4f;
+static constexpr float kBladeStep60   = 1.0f / 60.0f; /* 0x3C888889 = 0.0166666675f */
+static constexpr float kBladeMargin   = 1e-5f;
 
 float fps_equivalent_euler_drag_60(float c, float dt)
 {
@@ -197,11 +199,51 @@ float fps_equivalent_euler_drag_60(float c, float dt)
     if (dt >= kDt30Threshold) {
         return c_clamped;
     }
-    const float r30 = std::max(0.0f, 1.0f - 2.0f * c_clamped);
-    const float r_step = (r30 > 0.0f) ? std::pow(r30, dt * 30.0f) : 0.0f;
+    /* Guest VerticalIntegrate (ACV 0x00A847C8 / ACVD 0x00A8B768) computes
+     *   drag = c * |vy| * dt * 60.0f
+     * and ONLY applies it when (drag < |vy|); otherwise it SKIPS drag completely (no-op).
+     * At 30 FPS (dt*60 = 2.0), any c >= 0.50f (e.g. medium bipeds c = 0.70f) yields
+     * drag >= |vy| and retains 100% of vy (r30 = 1.0f), NOT 0.0f. Return 0.0f so downward
+     * Boost Charge dive velocity is preserved bit-for-bit at 59.94/60/120+ FPS without
+     * float jitter triggering the strict (drag < |vy|) branch and wiping vy. */
+    const float r30 = 1.0f - 2.0f * c_clamped;
+    if (r30 <= 0.0f) {
+        return 0.0f;
+    }
+    const float r_step = std::pow(r30, dt * 30.0f);
     const float c_eff = (1.0f - r_step) / (dt * 60.0f);
     if (!std::isfinite(c_eff)) return c_clamped;
     return std::clamp(c_eff, 0.0f, 1.0f);
+}
+
+bool fps_blade_substep_bump(float accum, float dt, float* out_bumped_accum)
+{
+    if (out_bumped_accum) *out_bumped_accum = accum;
+    if (!std::isfinite(accum) || !std::isfinite(dt) || dt <= 0.0f || accum < 0.0f) {
+        return false;
+    }
+    const float target = kBladeStep60 + kBladeMargin;
+    if (dt >= target || (accum + dt) >= target) {
+        return false;
+    }
+    if (out_bumped_accum) {
+        *out_bumped_accum = target - dt;
+    }
+    return true;
+}
+
+float fps_blade_substep_reconcile(float accum_pre, float dt, float accum_post)
+{
+    if (!std::isfinite(accum_post)) {
+        return std::isfinite(accum_pre) ? accum_pre : 0.0f;
+    }
+    /* If guest took an early exit before subtracting 1*kBladeStep60, accum_post is
+     * still near (kBladeStep60 + kBladeMargin); restore the unbumped sum (accum_pre + dt). */
+    if (accum_post >= kBladeStep60 - 1e-4f) {
+        return accum_pre + dt;
+    }
+    /* Guest executed n == 1 swept capsule from prev_pos to cur_pos; clear tiny epsilon. */
+    return 0.0f;
 }
 
 bool FpsDamageDelayTracker::should_suppress_decrement(uint32_t obj_va, int32_t cur_delay,
@@ -421,6 +463,8 @@ constexpr uint32_t kAddrEnemyBladeWrap1    = 0x0102BA48u;
 constexpr uint32_t kAddrEnemyBladeWrap2    = 0x0102BAC4u;
 constexpr uint32_t kAddrEnemyBladeWrap3    = 0x0102BD74u;
 constexpr uint32_t kAddrEnemyBladeWrap4    = 0x0102BDF0u;
+constexpr uint32_t kAddrBladeHitShape1     = 0x00BB6120u;
+constexpr uint32_t kAddrBladeHitShape2     = 0x00BB6968u;
 constexpr uint32_t kAddrEnemyBehavUpdate   = 0x00BB943Cu;
 constexpr uint32_t kAddrEnemyWeaponTrig    = 0x00BE3134u;
 constexpr uint32_t kAddrEnemyBladeUpdate2  = 0x00C5CF18u;
@@ -1082,6 +1126,34 @@ void hook_cam_follow_update2(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, func
 void hook_cam_follow_update3(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, func_00DCA2FC); }
 void hook_cam_ctrl_update(ppu_context* ctx)    { bracket_cam_lerp_hook(ctx, func_00A0BF80); }
 
+void guard_blade_hitshape_substep(ppu_context* ctx, void (*orig)(ppu_context*))
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t arg_va  = static_cast<uint32_t>(ctx->gpr[4]);
+    bool bumped = false;
+    float accum_pre = 0.0f;
+    float dt = 0.0f;
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) && valid_guest_ptr(arg_va) &&
+        vm_read32(this_va + 0x28u) == 0u) {
+        accum_pre = vm_read_f32(this_va + 0x38u);
+        dt = vm_read_f32(arg_va + 0xE0u);
+        float accum_bumped = accum_pre;
+        if (fps_blade_substep_bump(accum_pre, dt, &accum_bumped)) {
+            vm_write_f32(this_va + 0x38u, accum_bumped);
+            bumped = true;
+        }
+    }
+    orig(ctx);
+    fps_drain_trampoline(ctx);
+    if (bumped) {
+        const float accum_post = vm_read_f32(this_va + 0x38u);
+        vm_write_f32(this_va + 0x38u, fps_blade_substep_reconcile(accum_pre, dt, accum_post));
+    }
+}
+
+void hook_blade_hitshape1(ppu_context* ctx) { guard_blade_hitshape_substep(ctx, func_00BB6120); }
+void hook_blade_hitshape2(ppu_context* ctx) { guard_blade_hitshape_substep(ctx, func_00BB6968); }
+
 void hook_kick_move_trace(ppu_context* ctx)
 {
     /* Capture incoming AcMoveCtrl* BEFORE calling func_00A8C4D8 (which overwrites r3 with return code 1). */
@@ -1158,6 +1230,8 @@ void fps_install_hooks()
     ppu_register_function(kAddrEnemyBladeWrap2,    hook_enemy_blade_wrap2);
     ppu_register_function(kAddrEnemyBladeWrap3,    hook_enemy_blade_wrap3);
     ppu_register_function(kAddrEnemyBladeWrap4,    hook_enemy_blade_wrap4);
+    ppu_register_function(kAddrBladeHitShape1,     hook_blade_hitshape1);
+    ppu_register_function(kAddrBladeHitShape2,     hook_blade_hitshape2);
     ppu_register_function(kAddrEnemyBladeUpdate2,  hook_enemy_blade_update2);
     ppu_register_function(kAddrCamFollowUpdate1,   hook_cam_follow_update1);
     ppu_register_function(kAddrCamFollowUpdate2,   hook_cam_follow_update2);

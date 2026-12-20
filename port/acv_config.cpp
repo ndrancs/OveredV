@@ -2755,14 +2755,169 @@ bool import_acv_save_into_acvd_profile(const std::string& acv_profile_dir,
         if (!it->is_directory(de) || it->is_symlink(de)) continue;
         const std::string nm = path_to_u8(it->path().filename());
         if (nm == "BLUS30516GAMEDAT0C8" || nm == "BLUS30516PAINT014") continue;
-        if (nm.rfind("BLUS30516DESDOC", 0) == 0 || nm.rfind("BLUS30516PAINT014", 0) == 0) {
+        if (nm.rfind("BLUS30516ASSMBLY064", 0) == 0 ||
+            nm.rfind("BLUS30516DESDOC", 0) == 0 ||
+            nm.rfind("BLUS30516PAINT014", 0) == 0) {
             if (!copy_acv_slot(nm)) {
                 if (err) *err = "Failed copying ACV companion schematic/paint folder: " + nm;
                 return false;
             }
         }
     }
+    ensure_acv_import_slot_metadata(acvd_profile_dir);
     if (out_summary) *out_summary = std::move(sum);
+    return true;
+}
+
+bool is_acvd_profile_registered(const std::string& acvd_profile_dir, bool* out_has_gprog)
+{
+    if (out_has_gprog) *out_has_gprog = false;
+    if (acvd_profile_dir.empty()) return false;
+    const fs::path gprog = u8_to_path(acvd_profile_dir) / "BLUS31194GAME20C8" / "GPROG.DAT";
+    std::error_code ec;
+    const auto st = fs::symlink_status(gprog, ec);
+    if (ec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_regular_file(st)) return false;
+    const auto sz = fs::file_size(gprog, ec);
+    if (ec || sz < 0x16B38u) return false;
+    if (out_has_gprog) *out_has_gprog = true;
+    std::ifstream in(gprog, std::ios::binary);
+    if (!in) return false;
+    uint8_t hdr[16] = {};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (in.gcount() < 16) return false;
+    auto be32 = [](const uint8_t* p) -> uint32_t {
+        return (static_cast<uint32_t>(p[0]) << 24) |
+               (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8)  |
+               static_cast<uint32_t>(p[3]);
+    };
+    /* BLUS31194 boot gate (0x008BE348 -> 0x008BED54 -> 0x00F43958):
+     * +0x04 = online pilot registration timestamp, +0x0C = offline registration timestamp. */
+    const uint32_t ts_online  = be32(hdr + 0x04);
+    const uint32_t ts_offline = be32(hdr + 0x0C);
+    return ts_offline != 0u || ts_online != 0u;
+}
+
+bool ensure_acv_import_slot_metadata(const std::string& acv_profile_dir)
+{
+    if (acv_profile_dir.empty()) return false;
+    const fs::path root = u8_to_path(acv_profile_dir);
+    std::error_code ec;
+    const auto rst = fs::symlink_status(root, ec);
+    if (ec || !fs::exists(rst) || fs::is_symlink(rst) || !fs::is_directory(rst)) return false;
+
+    struct SlotMeta { const char* dir; const char* dat; const char* subtitle; };
+    static constexpr SlotMeta kSlots[] = {
+        { "BLUS30516GAMEDAT0C8", "GPROG.DAT",  "Play Data" },
+        { "BLUS30516ASSMBLY064", "DESDOC.DAT", "AC Data" },
+        { "BLUS30516PAINT014",   "PAINT.DAT",  "Paint & Emblem Data" },
+    };
+    bool ok = true;
+    for (const auto& s : kSlots) {
+        const fs::path sdir = root / s.dir;
+        const auto dst = fs::symlink_status(sdir, ec);
+        if (ec || !fs::exists(dst) || fs::is_symlink(dst) || !fs::is_directory(dst)) continue;
+        const fs::path dat = sdir / s.dat;
+        const auto dat_st = fs::symlink_status(dat, ec);
+        if (ec || !fs::exists(dat_st) || fs::is_symlink(dat_st) || !fs::is_regular_file(dat_st)) continue;
+        const fs::path sfo = sdir / "PARAM.SFO";
+        const auto sfo_st = fs::symlink_status(sfo, ec);
+        if (!ec && fs::exists(sfo_st)) continue; /* never overwrite existing PARAM.SFO */
+        std::ofstream out(sfo, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            ok = false;
+            continue;
+        }
+        out << "TITLE=ARMORED CORE V\n"
+            << "SUB_TITLE=" << s.subtitle << "\n"
+            << "DETAIL=\n"
+            << "ATTRIBUTE=0\n"
+            << "LIST_PARAM=\n";
+        if (!out.good()) ok = false;
+    }
+    return ok;
+}
+
+AcvCarryoverStatus inspect_acv_carryover_status(const LauncherConfig& cfg,
+                                                const std::string& acvd_profile_dir)
+{
+    AcvCarryoverStatus st{};
+    st.acvd_registered = is_acvd_profile_registered(acvd_profile_dir, &st.acvd_has_gprog);
+
+    const std::string pref = to_lower_ascii(cfg.acvd_carryover_profile);
+    if (pref == "none" || pref == "off") {
+        st.disabled = true;
+        return st;
+    }
+
+    const auto acv_profs = list_acv_carryover_profiles(cfg);
+    if (acv_profs.empty()) return st;
+
+    const SaveProfileInfo* chosen = nullptr;
+    if (!cfg.acvd_carryover_profile.empty()) {
+        for (const auto& p : acv_profs) {
+            if (p.id == cfg.acvd_carryover_profile) { chosen = &p; break; }
+        }
+    }
+    if (!chosen && !cfg.acv_active_profile.empty()) {
+        for (const auto& p : acv_profs) {
+            if (p.id == cfg.acv_active_profile) { chosen = &p; break; }
+        }
+    }
+    if (!chosen) chosen = &acv_profs.front();
+
+    st.has_acv_source = true;
+    st.source_profile_id = chosen->id;
+    st.source_display_name = chosen->display_name;
+    st.source_dir = chosen->path;
+
+    auto has_regular_file = [](const fs::path& p) -> bool {
+        std::error_code ec;
+        const auto fst = fs::symlink_status(p, ec);
+        return !ec && fs::exists(fst) && !fs::is_symlink(fst) && fs::is_regular_file(fst) &&
+               fs::file_size(p, ec) > 0u && !ec;
+    };
+    const fs::path sroot = u8_to_path(chosen->path);
+    st.has_acv_designs = has_regular_file(sroot / "BLUS30516ASSMBLY064" / "DESDOC.DAT");
+    st.has_acv_paint   = has_regular_file(sroot / "BLUS30516PAINT014" / "PAINT.DAT");
+    return st;
+}
+
+bool create_acvd_profile_for_carryover(LauncherConfig& cfg,
+                                       const std::string& acv_profile_id,
+                                       std::string* created_id_out,
+                                       std::string* err)
+{
+    if (created_id_out) created_id_out->clear();
+    if (!cfg.save_title_is_acvd) {
+        if (err) *err = "ACV carryover profile creation requires ACVD save scope";
+        return false;
+    }
+    const auto acv_profs = list_acv_carryover_profiles(cfg);
+    const SaveProfileInfo* src = nullptr;
+    if (!acv_profile_id.empty()) {
+        for (const auto& p : acv_profs) {
+            if (p.id == acv_profile_id) { src = &p; break; }
+        }
+    }
+    if (!src && !acv_profs.empty()) src = &acv_profs.front();
+    if (!src) {
+        if (err) *err = "No valid Armored Core V (BLUS30516) save profile found";
+        return false;
+    }
+
+    const std::string base = !src->pilot_name.empty() ? src->pilot_name
+                           : (!src->id.empty() && src->id != "default" ? src->id : std::string("acv_import"));
+    const std::string new_name = make_unique_profile_name(cfg, base, "_vd");
+    if (!profile_create(cfg, new_name, err)) {
+        return false;
+    }
+    cfg.active_profile = new_name;
+    cfg.acvd_active_profile = new_name;
+    cfg.acvd_carryover_profile = src->id;
+    ensure_acv_import_slot_metadata(src->path);
+    profiles_refresh(cfg);
+    if (created_id_out) *created_id_out = new_name;
     return true;
 }
 
@@ -3398,16 +3553,19 @@ bool import_rpcs3_save_profile(LauncherConfig& cfg,
             if (err) *err = "Failed copying RPCS3 save files into new profile";
             return false;
         }
-        /* Copy optional companion schematic/emblem dirs (BLUS30516DESDOC*, BLUS30516PAINT014*) */
+        /* Copy optional companion schematic/emblem dirs (BLUS30516ASSMBLY064*, legacy BLUS30516DESDOC*, BLUS30516PAINT014*) */
         for (fs::directory_iterator it(src_root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
             std::error_code de;
             if (!it->is_directory(de) || it->is_symlink(de)) continue;
             const std::string nm = path_to_u8(it->path().filename());
             if (nm == "BLUS30516GAMEDAT0C8" || nm == "BLUS30516PAINT014") continue;
-            if (nm.rfind("BLUS30516DESDOC", 0) == 0 || nm.rfind("BLUS30516PAINT014", 0) == 0) {
+            if (nm.rfind("BLUS30516ASSMBLY064", 0) == 0 ||
+                nm.rfind("BLUS30516DESDOC", 0) == 0 ||
+                nm.rfind("BLUS30516PAINT014", 0) == 0) {
                 copy_slot_dir(nm.c_str());
             }
         }
+        ensure_acv_import_slot_metadata(path_to_u8(dst_dir));
     }
     profiles_refresh(cfg);
     cfg.active_profile = target_name;
@@ -3617,13 +3775,14 @@ bool restore_backup_as_new_profile(LauncherConfig& cfg,
                 return !cec;
             };
             if (!copy_companion(src.parent_path() / ("PAINT_" + suffix), "BLUS30516PAINT014", "PAINT.DAT") ||
-                !copy_companion(src.parent_path() / ("DESDOC_" + suffix), "BLUS30516DESDOC", "DESDOC.DAT")) {
+                !copy_companion(src.parent_path() / ("DESDOC_" + suffix), "BLUS30516ASSMBLY064", "DESDOC.DAT")) {
                 std::error_code rm_ec;
                 fs::remove_all(dst_dir, rm_ec);
                 if (err) *err = "Failed copying companion emblem/schematic snapshot";
                 return false;
             }
         }
+        ensure_acv_import_slot_metadata(path_to_u8(dst_dir));
         profiles_refresh(cfg);
         cfg.active_profile = dst_name;
         if (created_id_out) *created_id_out = dst_name;
@@ -4063,6 +4222,11 @@ bool config_load(LauncherConfig& cfg)
                 cfg.acvd_active_profile = val;
                 if (cfg.save_title_is_acvd) cfg.active_profile = val;
             }
+        } else if (key == "acvd_carryover_profile") {
+            const std::string lv = to_lower_ascii(val);
+            if (val.empty() || lv == "default" || lv == "none" || lv == "off" || validate_profile_name(val)) {
+                cfg.acvd_carryover_profile = (lv == "off") ? std::string("none") : val;
+            }
         } else if (key.rfind("world_bind.", 0) == 0) {
             const std::string bkey = to_lower_ascii(key.substr(11));
             const size_t at = bkey.find('@');
@@ -4421,6 +4585,9 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "active_profile=" << acv_prof_save << "\n";
     if (!acvd_prof_save.empty() && acvd_prof_save != "default") {
         oss << "acvd_active_profile=" << acvd_prof_save << "\n";
+    }
+    if (!cfg.acvd_carryover_profile.empty()) {
+        oss << "acvd_carryover_profile=" << cfg.acvd_carryover_profile << "\n";
     }
     oss << "net_mode=" << to_lower_ascii(ep.mode_tag) << "\n";
     oss << "active_server_idx=" << cfg.active_server_idx << "\n";

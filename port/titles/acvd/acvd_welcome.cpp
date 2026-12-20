@@ -84,6 +84,8 @@ constexpr uint32_t kVtBootMsgDesc       = 0x01CBE728u;
 constexpr uint32_t kVtWelcomeOwner      = 0x01CA8D08u;
 constexpr uint32_t kVtWelcomeNotice     = 0x01CA8DA0u;
 constexpr float    kLineGuideCenterDx   = -153.5f;     /* shifts [SPC] Start Game center 793.5 -> 640.0 */
+constexpr float    kPhaseMsgCenterDx    = -270.0f;     /* shifts right-aligned @PhaseMessage ("Loading...") center 910.0 -> 640.0 */
+constexpr float    kPhaseMsgCenteredL   = 705.0f + kPhaseMsgCenterDx; /* 435.0 */
 constexpr uint32_t kGuestAddrLimit      = 0xD0000000u;
 constexpr uint64_t kStackAddrLimit      = 0xE0000000ull; /* PS3 PPU stack lives in 0xD0000000..0xDFFFFFFF */
 constexpr size_t   kMaxWelcomeFmgScan   = 1024u * 1024u;
@@ -219,10 +221,15 @@ bool set_widget_rect(ppu_context* ctx, uint32_t obj_va, float l, float t, float 
     return true;
 }
 
-/* Center pilot.drb.dcx's bottom-bar "@LineGuide" ("[SPC] Start Game") when the left-column
- * PSN login progress ("@PhaseMessage") is hidden. Stock layout places "@LineGuide" at
- * (703, 609, 983, 659) to leave room for the login status on the left, leaving the prompt
- * +153.5 px right of center once ready to start. */
+/* Center pilot.drb.dcx's bottom-bar "@PhaseMessage" ("Loading...") and "@LineGuide"
+ * ("[SPC] Start Game") in strictly-offline mode. Stock layout puts both in the right
+ * column (705..985 and 703..983) to leave room for the left-column PSN login step
+ * ("@Step", 337..528), which stays blank offline:
+ *   - "@PhaseMessage" (DLG[13] -> child "@Message" 43..237, align 0x902 = right-aligned
+ *     to x=705+237=942 -> measured "Loading." bbox [879..941], center 910.0)
+ *     shifts by -270.0 px to (435.0..715.0, visual center ~640.0).
+ *   - "@LineGuide" (DLG[7] -> "[SPC] Start Game", visual center 793.5)
+ *     shifts by -153.5 px to (549.5..829.5, visual center 640.0) once loading finishes. */
 void center_welcome_line_guide(ppu_context* ctx, uint32_t owner_va)
 {
     if (env_is_one("ACV_WELCOME_STOCK") || !guest_range(owner_va, 0xE0u)) return;
@@ -237,6 +244,8 @@ void center_welcome_line_guide(ppu_context* ctx, uint32_t owner_va)
 
     uint32_t lg_va = 0u;
     float lg_l = 0.0f, lg_t = 0.0f, lg_r = 0.0f, lg_b = 0.0f;
+    uint32_t pm_va = 0u;
+    float pm_l = 0.0f, pm_t = 0.0f, pm_r = 0.0f, pm_b = 0.0f;
     bool phase_msg_visible = false;
 
     for (int32_t i = 0; i < children_cnt; ++i) {
@@ -249,15 +258,35 @@ void center_welcome_line_guide(ppu_context* ctx, uint32_t owner_va)
         const float h = b - t;
         /* Stock pilot.drb.dcx DLG[6] children:
          *   child[1] "@LineGuide"    = (703, 609, 983, 659) -> "[SPC] Start Game"
-         *   child[2] "@PhaseMessage" = (705, 609, 985, 659) -> PSN login progress (vis=0 once ready)
+         *   child[2] "@PhaseMessage" = (705, 609, 985, 659) -> "Loading..." / PSN login status
          *   child[4] "@Step"         = (337, 622, 528, 644) -> stays vis=1 with blank text offline */
         if (std::fabs(l - 703.0f) < 0.5f && std::fabs(t - 609.0f) < 0.5f &&
             std::fabs(w - 280.0f) < 1.0f && std::fabs(h - 50.0f) < 1.0f) {
             lg_va = obj;
             lg_l = l; lg_t = t; lg_r = r; lg_b = b;
-        } else if (vis && std::fabs(l - 705.0f) < 0.5f && std::fabs(t - 609.0f) < 0.5f &&
+        } else if ((std::fabs(l - 705.0f) < 0.5f || std::fabs(l - kPhaseMsgCenteredL) < 0.5f) &&
+                   std::fabs(t - 609.0f) < 0.5f &&
                    std::fabs(w - 280.0f) < 1.0f && std::fabs(h - 50.0f) < 1.0f) {
-            phase_msg_visible = true;
+            if (vis) phase_msg_visible = true;
+            if (std::fabs(l - 705.0f) < 0.5f) {
+                pm_va = obj;
+                pm_l = l; pm_t = t; pm_r = r; pm_b = b;
+            }
+        }
+    }
+
+    if (pm_va && phase_msg_visible && strictly_offline()) {
+        const float nl = pm_l + kPhaseMsgCenterDx;
+        const float nr = pm_r + kPhaseMsgCenterDx;
+        if (set_widget_rect(ctx, pm_va, nl, pm_t, nr, pm_b)) {
+            static uint32_t s_last_logged_pm = 0u;
+            if (s_last_logged_pm != pm_va) {
+                s_last_logged_pm = pm_va;
+                std::fprintf(stderr,
+                             "[acvd-welcome] centered @PhaseMessage rect (%.1f..%.1f -> %.1f..%.1f)\n",
+                             static_cast<double>(pm_l), static_cast<double>(pm_r),
+                             static_cast<double>(nl), static_cast<double>(nr));
+            }
         }
     }
 

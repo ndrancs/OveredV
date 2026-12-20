@@ -127,9 +127,69 @@ int main()
             assert(std::fabs(retain60 - retain30) < 1e-4f);
             assert(c60 > c);
         }
-        /* Strong drag (c >= 0.5 kills vy in 1 frame at 30 FPS) clamps c_eff to 1.0. */
-        assert(std::fabs(acv::fps_equivalent_euler_drag_60(0.50f, dt60) - 1.0f) < 1e-5f);
-        assert(std::fabs(acv::fps_equivalent_euler_drag_60(0.80f, dt60) - 1.0f) < 1e-5f);
+        /* Strong drag (c >= 0.50f, e.g. medium biped c = 0.70f): in guest VerticalIntegrate
+         * (ACV 0x00A847C8 / ACVD 0x00A8B768), drag = c * |vy| * dt * 60.0f is ONLY subtracted
+         * when strict (drag < |vy|); at 30 FPS (dt*60 = 2.0), drag >= |vy| skips drag completely
+         * (100% vy retained). c_eff MUST be 0.0f across all >30 FPS rates so downward Boost
+         * Charge kicks into low-profile tanks never have vy wiped by float jitter! */
+        const float kRates[] = { 31.0f, 45.0f, 59.0f, 59.94f, 60.0f, 60.01f, 60.5f, 120.0f, 240.0f };
+        for (float fps : kRates) {
+            const float dt = 1.0f / fps;
+            for (float c : { 0.50f, 0.70f, 0.80f, 1.0f }) {
+                const float c_eff = acv::fps_equivalent_euler_drag_60(c, dt);
+                assert(std::fabs(c_eff) < 1e-7f);
+                /* Exact guest VerticalIntegrate strict-< guard simulation on downward dive vy = -0.25f */
+                float vy = -0.25f;
+                const float drag = c_eff * std::fabs(vy) * dt * 60.0f;
+                if (vy < 0.0f && -drag > vy) vy += drag;
+                assert(vy == -0.25f);
+            }
+        }
+        /* Sanity check vanilla 30 FPS skip guard matches our simulated 100% retention */
+        {
+            float vy = -0.25f;
+            const float c_eff = acv::fps_equivalent_euler_drag_60(0.70f, dt30);
+            const float drag = c_eff * std::fabs(vy) * dt30 * 60.0f;
+            if (vy < 0.0f && -drag > vy) vy += drag;
+            assert(vy == -0.25f);
+        }
+    }
+
+    /* BladeBehavior swept-capsule HitShape 1/60s substepper dropout guard (ACV & ACVD). */
+    {
+        constexpr float kStep60 = 1.0f / 60.0f;
+        float bumped = 0.0f;
+        /* At 30 FPS or 59.94 FPS (dt > 1/60 + margin), no bump needed: n >= 1 naturally. */
+        assert(!acv::fps_blade_substep_bump(0.0f, 1.0f / 30.0f, &bumped));
+        assert(!acv::fps_blade_substep_bump(0.0f, 1.0f / 59.94f, &bumped));
+        /* At 60.0, 60.5, 120.0, 240.0 FPS with accum = 0, bump guarantees n == 1 (never 0 or 2). */
+        for (float fps : { 60.0f, 60.5f, 120.0f, 240.0f }) {
+            const float dt = 1.0f / fps;
+            float accum = 0.0f;
+            for (int tick = 0; tick < 8; ++tick) {
+                const float pre = accum;
+                bool did_bump = acv::fps_blade_substep_bump(pre, dt, &bumped);
+                assert(did_bump);
+                accum = bumped;
+                /* Exact guest float32 substep math (func_00BB5910 / func_00B9E8CC) */
+                accum = accum + dt;
+                const int n = static_cast<int>(accum / kStep60);
+                assert(n == 1);
+                accum = accum - static_cast<float>(n) * kStep60;
+                accum = acv::fps_blade_substep_reconcile(pre, dt, accum);
+                assert(accum == 0.0f);
+            }
+        }
+        /* Early-exit rollback path (e.g. func_00C91AB8 returned 0 before n-loop):
+         * guest leaves accum = bumped + dt >= kStep60, reconcile restores exact (pre + dt). */
+        {
+            const float pre = 0.002f;
+            const float dt  = 1.0f / 120.0f;
+            assert(acv::fps_blade_substep_bump(pre, dt, &bumped));
+            const float early_post = bumped + dt;
+            const float restored = acv::fps_blade_substep_reconcile(pre, dt, early_post);
+            assert(std::fabs(restored - (pre + dt)) < 1e-6f);
+        }
     }
 
     /* DamageObj 2-frame activation delay pacer: 66.7ms (4 ticks) at 60 FPS vs 2 ticks at 30 FPS. */

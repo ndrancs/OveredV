@@ -533,7 +533,7 @@ TITLE_SPECS: dict[str, dict] = {
         "dlc_rap_name": DLC_RAP_NAME,
         "dlc_game_dir": "",
         "save_dir_name": SAVE_DIR_NAME,
-        "save_sibling_prefixes": ("BLUS30516PAINT014", "BLUS30516DESDOC"),
+        "save_sibling_prefixes": ("BLUS30516PAINT014", "BLUS30516ASSMBLY064", "BLUS30516DESDOC"),
         "region_hints": {
             "BLES01440": " (Europe)",
             "BLJM60378": " (Japan)",
@@ -614,10 +614,14 @@ TITLE_SPECS: dict[str, dict] = {
         "data_subdir": "acvd",
         "module_stem": "overedvd_game",
         "paths_env_name": "acvd_paths.env",
-        "ppu_native_hooks": (),
+        "ppu_native_hooks": (
+            "0x01A64B14=acvd_hook_scene_cull_frustum",
+            "0x01A5AD34=acvd_hook_world_frustum_rebuild",
+            "0x01A55C34=acvd_hook_garage_frustum",
+        ),
         "spu_hooks_src": "port/titles/acvd/acvd_spu_hooks.c",
         "edge_hooks_src": "port/titles/acvd/acvd_edge_hooks.c",
-        "ppu_hooks_src": None,
+        "ppu_hooks_src": "port/titles/acvd/acvd_ppu_hooks.c",
         "spu_workloads_title": "acvd",
         "spu_fmod_elf": "spu_0003_at_01BA7A00",
         "spu_fmod_blocks": (

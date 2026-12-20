@@ -73,6 +73,8 @@
     X(00A3A580) /* Combat CSM shadow cascade splitter virtual */ \
     X(00A47A58) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
     X(00A5B7C0) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
+    X(00A81500) /* WorldVisibilityTester::FrustumCullBvh (BVH frustum culler) */ \
+    X(00A81EC0) /* WorldVisibilityTester::Update virtual (vtbl 0x01CC9460 +0x08) */ \
     X(00A9227C) /* AcMoveCtrl::PostUpdate (explicit-Euler vertical drag) */ \
     X(00A943C0) /* SubMoveCtrl direct wrapper #4 (+0xC0 countdown) */ \
     X(00A946F0) /* SubMoveCtrl direct wrapper #3 (+0xC0 countdown) */ \
@@ -80,6 +82,8 @@
     X(00B61FB0) /* AcBehaviorTimerSet (+0xDA8 = 3 frame timer) */ \
     X(00B97610) /* EnemyBladeUpdate1 (+0x540 frame countdown) */ \
     X(00B979C8) /* EnemyBladeWrap0 (+0x540 frame countdown) */ \
+    X(00B9F0D8) /* BladeBehavior swept-capsule HitShape #1 Update virtual (calls 00B9E8D0) */ \
+    X(00B9F920) /* BladeBehavior swept-capsule HitShape #2 Update virtual (calls 00B9F118) */ \
     X(00BA1888) /* EnemyBehavUpdate (+0x4F0 frame countdown) */ \
     X(00BECC20) /* EnemyWeaponTrig (+0x10 frame countdown) */ \
     X(00C6F4F8) /* EnemyBladeUpdate2 (+0xC frame countdown) */ \

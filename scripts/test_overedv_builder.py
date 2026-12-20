@@ -943,6 +943,7 @@ class TestOveredvBuilder(unittest.TestCase):
         self.assertIn("acv_ppu_hooks.c", port_files)
         self.assertIn("acvd_spu_hooks.c", port_files)
         self.assertIn("acvd_edge_hooks.c", port_files)
+        self.assertIn("acvd_ppu_hooks.c", port_files)
         self.assertIn("acvd_spu_table.json", script_files)
         for fn in sorted(port_files):
             self.assertIn(fn, appimage_sh, f"{fn} missing from scripts/build_appimage.sh staging list")

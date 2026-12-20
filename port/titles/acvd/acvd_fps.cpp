@@ -47,6 +47,8 @@ constexpr uint32_t kAddrEnemyBehavUpdate   = 0x00BA1888u; /* EnemyBehav::Update 
 constexpr uint32_t kAddrEnemyWeaponTrig    = 0x00BECC20u; /* EnemyWeaponTrig (+0x10 countdown) */
 constexpr uint32_t kAddrEnemyBladeUpdate1  = 0x00B97610u; /* EnemyBladeUpdate1 (+0x540 countdown) */
 constexpr uint32_t kAddrEnemyBladeWrap0    = 0x00B979C8u;
+constexpr uint32_t kAddrBladeHitShape1     = 0x00B9F0D8u; /* BladeBehavior swept-capsule HitShape #1 */
+constexpr uint32_t kAddrBladeHitShape2     = 0x00B9F920u; /* BladeBehavior swept-capsule HitShape #2 */
 constexpr uint32_t kAddrEnemyBladeUpdate2  = 0x00C6F4F8u; /* EnemyBladeUpdate2 (+0xC countdown) */
 constexpr uint32_t kAddrCamFollowUpdate1   = 0x011487C8u; /* CamFollowUpdate1 */
 constexpr uint32_t kAddrCamFollowUpdate2   = 0x011489A0u; /* CamFollowUpdate2 */
@@ -809,6 +811,34 @@ void hook_ai_sub_ctrl_update(ppu_context* ctx)
                             static_cast<float>(ctx->fpr[1]), ACVD_LIFTED_FN(0033465C));
 }
 
+void guard_blade_hitshape_substep(ppu_context* ctx, void (*orig)(ppu_context*))
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t arg_va  = static_cast<uint32_t>(ctx->gpr[4]);
+    bool bumped = false;
+    float accum_pre = 0.0f;
+    float dt = 0.0f;
+    if (is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) && valid_guest_ptr(arg_va) &&
+        vm_read32(this_va + 0x28u) == 0u) {
+        accum_pre = vm_read_f32(this_va + 0x38u);
+        dt = vm_read_f32(arg_va + 0xE0u);
+        float accum_bumped = accum_pre;
+        if (acv::fps_blade_substep_bump(accum_pre, dt, &accum_bumped)) {
+            vm_write_f32(this_va + 0x38u, accum_bumped);
+            bumped = true;
+        }
+    }
+    orig(ctx);
+    drain_trampoline(ctx);
+    if (bumped) {
+        const float accum_post = vm_read_f32(this_va + 0x38u);
+        vm_write_f32(this_va + 0x38u, acv::fps_blade_substep_reconcile(accum_pre, dt, accum_post));
+    }
+}
+
+void hook_blade_hitshape1(ppu_context* ctx) { guard_blade_hitshape_substep(ctx, ACVD_LIFTED_FN(00B9F0D8)); }
+void hook_blade_hitshape2(ppu_context* ctx) { guard_blade_hitshape_substep(ctx, ACVD_LIFTED_FN(00B9F920)); }
+
 } // namespace
 
 void fps_install_hooks()
@@ -831,6 +861,8 @@ void fps_install_hooks()
     ppu_register_function(kAddrEnemyWeaponTrig,    hook_enemy_weapon_trig);
     ppu_register_function(kAddrEnemyBladeUpdate1,  hook_enemy_blade_update1);
     ppu_register_function(kAddrEnemyBladeWrap0,    hook_enemy_blade_wrap0);
+    ppu_register_function(kAddrBladeHitShape1,     hook_blade_hitshape1);
+    ppu_register_function(kAddrBladeHitShape2,     hook_blade_hitshape2);
     ppu_register_function(kAddrEnemyBladeUpdate2,  hook_enemy_blade_update2);
     ppu_register_function(kAddrCamFollowUpdate1,   hook_cam_follow_update1);
     ppu_register_function(kAddrCamFollowUpdate2,   hook_cam_follow_update2);

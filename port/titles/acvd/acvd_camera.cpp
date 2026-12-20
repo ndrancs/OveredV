@@ -57,6 +57,8 @@ constexpr uint32_t kVtblSniperModeHud    = 0x01C9ACA0u; /* ACV_SniperMode: full-
 constexpr uint32_t kAddrAuxOccRestore    = 0x011E4214u; /* pure virtual: auxiliary caller of func_01183C38 */
 constexpr uint32_t kAddrAuxOccBuild      = 0x011E4830u; /* pure virtual: auxiliary caller of func_01183ECC */
 constexpr uint32_t kAddrAuxOccRebuild    = 0x011E4F20u; /* pure virtual: auxiliary caller of func_011840E4 */
+constexpr uint32_t kAddrWorldVisUpdate   = 0x00A81EC0u; /* pure virtual: WorldVisibilityTester::Update (vtbl 0x01CC9460 +0x08) */
+constexpr uint32_t kAddrWorldVisThunk    = 0x00A81EBCu; /* tail-jump thunk -> func_00A81EC0 */
 constexpr uint32_t kLrSetNearFarCaller   = 0x00F69264u; /* SetNearFar (0x00F69214) -> SetCamera (0x00F68C04) */
 constexpr uint32_t kLrSetViewportCaller  = 0x010CD21Cu; /* Viewport/Scissor pass (func_00F696C8 -> SetCamera) */
 constexpr uint32_t kTocFrustumBuild      = 0x01DDCDF0u; /* TOC (r2) of func_00F91088 (DLFrustum::BuildPerspective) */
@@ -68,8 +70,11 @@ constexpr uint32_t kRctxWidthOff         = 0x41Cu;
 constexpr uint32_t kRctxHeightOff        = 0x420u;
 constexpr uint32_t kRctxAspectOff        = 0x490u;
 constexpr uint32_t kCamScratchOffset     = 0x70000u;    /* unused 4 KB page under VM_HLE_INJECT_BASE */
-constexpr uint32_t kCamScratchSlotCount  = 32u;
-constexpr uint32_t kCamScratchSlotBytes  = 128u;        /* 32 * 128 = 4096 bytes */
+constexpr uint32_t kCamScratchPageBytes  = 0x1000u;     /* 4 KB total committed scratch page */
+constexpr uint32_t kCamScratchSlotCount  = 16u;         /* slots 0..15 occupy 0x000..0x7FF */
+constexpr uint32_t kCamScratchSlotBytes  = 128u;        /* 16 * 128 = 2048 bytes */
+constexpr uint32_t kCamAspectMailboxOff  = 0xFC0u;      /* 0x70FC0: { magic=0x41435644, target_ar_bits } for acvd_ppu_hooks.c */
+constexpr uint32_t kCamAspectMailboxMagic = 0x41435644u;
 
 std::mutex             g_cache_mtx;
 acv::CameraFloatCache  g_aspect_cache{};
@@ -120,20 +125,43 @@ uint32_t ensure_cam_scratch_base()
 {
     std::call_once(g_scratch_once, []() {
         const uint32_t ea = VM_HLE_INJECT_BASE + kCamScratchOffset;
-        const uint32_t sz = kCamScratchSlotCount * kCamScratchSlotBytes;
-        if (vm_commit(ea, sz) == CELL_OK) {
-            std::memset(vm_base + ea, 0, sz);
+        if (vm_commit(ea, kCamScratchPageBytes) == CELL_OK) {
+            std::memset(vm_base + ea, 0, kCamScratchPageBytes);
             g_scratch_base = ea;
+            /* Trigger one guest read so ppu_loader initializes g_vm_inl_rd_hole
+             * (= VM_HLE_INJECT_BASE + 0x2008) before freestanding PPU hooks run. */
+            (void)vm_read32(ea + kCamAspectMailboxOff);
         }
     });
     return g_scratch_base;
 }
 
+void publish_aspect_mailbox(float target_ar)
+{
+    const uint32_t base = ensure_cam_scratch_base();
+    if (!base) return;
+    const uint32_t mbox = base + kCamAspectMailboxOff;
+    vm_write32(mbox + 4u, float_to_bits(target_ar));
+    vm_write32(mbox + 0u, kCamAspectMailboxMagic);
+}
+
 inline float effective_target_aspect()
 {
-    return acv::camera_effective_target_aspect(
+    const float ar = acv::camera_effective_target_aspect(
         acv::camera_get_target_aspect(),
         acv::camera_any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
+    publish_aspect_mailbox(ar);
+    return ar;
+}
+
+bool world_zpass_occlusion_enabled()
+{
+    static int s_zpass = -1;
+    if (s_zpass < 0) {
+        const char* e = std::getenv("ACVD_WORLD_ZPASS_OCCLUSION");
+        s_zpass = (e && std::strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return s_zpass != 0;
 }
 
 void trace_cull_hook(const char* name, uint32_t occ_mgr, uint32_t render_ctx,
@@ -228,6 +256,7 @@ void hook_cam_desc_get_view(ppu_context* ctx)
 
     const bool  lock_16x9 = acv::camera_any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0);
     const float target_ar = acv::camera_effective_target_aspect(acv::camera_get_target_aspect(), lock_16x9);
+    publish_aspect_mailbox(target_ar);
     const bool  lock_fov  = lock_16x9 || acv::camera_is_online_locked();
     const int   fov_off   = lock_fov ? 0 : acv::camera_get_fov_offset();
     const auto  res       = acv::camera_compute_projection(orig_ar, orig_fv, target_ar, fov_off);
@@ -547,15 +576,15 @@ void hook_occ_update_a39510(ppu_context* ctx)
 void hook_world_frustum_a13424(ppu_context* ctx)
 {
     const uint32_t world_obj = static_cast<uint32_t>(ctx->gpr[3]);
+    /* Publish target_ar BEFORE func_00A13424 so the native PPU hook on 0x01A5AD34
+     * inside func_00A0F60C rebuilds world_obj+0x1150 at target_ar (preserving the
+     * already-patched FOV from SetCamera + world-cull margin) BEFORE
+     * world_scene->vtable[+0x44] executes at 0x00A1357C. */
+    const float target_ar = effective_target_aspect();
     ACVD_LIFTED_FN(00A13424)(ctx);
     drain_trampoline(ctx);
 
     if (!valid_guest_ptr(world_obj)) return;
-
-    const bool  lock_16x9 = acv::camera_any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0);
-    const float target_ar = acv::camera_effective_target_aspect(acv::camera_get_target_aspect(), lock_16x9);
-    const bool  lock_fov  = lock_16x9 || acv::camera_is_online_locked();
-    const int   fov_off   = lock_fov ? 0 : acv::camera_get_fov_offset();
 
     const uint32_t frustum = world_obj + 0x1150u;
     const uint32_t cur_w   = vm_read32(frustum + 0x4Cu);
@@ -564,23 +593,32 @@ void hook_world_frustum_a13424(ppu_context* ctx)
     const float    fov     = bits_to_float(vm_read32(frustum + 0x40u));
     const float    near_z  = bits_to_float(vm_read32(frustum + 0x44u));
     const float    far_z   = bits_to_float(vm_read32(frustum + 0x48u));
-    if (!std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
+    if (cur_w < 160u || cur_w > 16384u || cur_h < 120u || cur_h > 4320u ||
+        !std::isfinite(fov) || fov <= 0.01f || fov > 3.1f ||
+        !std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
         return;
     }
 
-    /* Use OveredV's full WorldFrustum computation so 16:10 (Steam Deck) expands vertical
-     * FOV alongside width=1152 instead of narrowing the horizontal cull frustum by ~10%. */
-    const auto wf = acv::camera_compute_world_frustum(cur_w, cur_h, cur_ar, fov, target_ar, fov_off);
-    if (!wf.modified) return;
+    /* Aspect-only safety net: func_00A0F60C already copied render_ctx+0x410 (which
+     * has both 16:10 Vert+ and custom fov_offset applied once by hook_cam_desc_get_view)
+     * plus the game's world-cull margin. Never re-apply fov_offset or Vert+ here, or
+     * +25 deg FOV compounds twice (70->95->120 deg) and causes world culling flicker. */
+    const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
+    if (buf_ar < 1.15f || buf_ar > 3.70f) return;
+    if (std::isfinite(cur_ar) && std::fabs(cur_ar - target_ar) <= 0.02f) return;
+
+    const uint32_t new_w = static_cast<uint32_t>(
+        std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
+                   16.0, 16384.0));
 
     ppu_context sub = *ctx;
     sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
     sub.gpr[2] = kTocFrustumBuild;
     sub.gpr[3] = frustum;
     sub.gpr[4] = frustum;
-    sub.gpr[8] = wf.width;
+    sub.gpr[8] = new_w;
     sub.gpr[9] = cur_h;
-    sub.fpr[1] = static_cast<double>(wf.fov_y_rad);
+    sub.fpr[1] = static_cast<double>(fov);
     sub.fpr[2] = static_cast<double>(near_z);
     sub.fpr[3] = static_cast<double>(far_z);
     sub.fpr[4] = 1.0;
@@ -588,7 +626,141 @@ void hook_world_frustum_a13424(ppu_context* ctx)
     ACVD_LIFTED_FN(00F91088)(&sub);
     drain_trampoline(&sub);
     trace_cull_hook("A13424", 0u, world_obj, target_ar, cur_ar,
-                    bits_to_float(vm_read32(frustum + 0xC0u)), cur_w, wf.width);
+                    bits_to_float(vm_read32(frustum + 0xC0u)), cur_w, new_w);
+}
+
+/* WorldVisibilityTester::Update (vtbl 0x01CC9460 +0x08, DRAWPHASE_OCCLUSION_QUERY 0x1B):
+ * Runs BVH frustum culling (func_00A81500) followed by ~133-box hardware RSX ZPASS
+ * occlusion queries (func_00A81D70 -> cellGcmGetReport + label 0x52).
+ * At 60 FPS, wide aspect ratios (21:9/32:9), and high FOV (+25 deg), multi-frame ZPASS
+ * latency causes two geometry-flicker bugs:
+ *   1) func_00A819FC / func_00A7FEFC time out after wait_frames > 5 and force 0 pixels
+ *      -> VISB_OCCLUDED (1) / VISB_PARENT_OCCLUDED (2), popping buildings/terrain out.
+ *   2) Stale depth-buffer ZPASS results from 1-3 frames earlier arrive after rapid 60 FPS
+ *      camera turns and cull now-visible world BVH chunks for several frames.
+ * Keeping exact BVH frustum culling against the target-aspect/FOV render_ctx+0x3D0 and
+ * marking frustum-visible nodes VISB_VISIBLE (3) eliminates all temporal occlusion
+ * flicker and removes 133 ZPASS draw+readback stalls per frame while leaving sun-flare
+ * ZPASS probes (report 7) untouched. Set ACVD_WORLD_ZPASS_OCCLUSION=1 to restore stock. */
+void hook_world_vis_a81ec0(ppu_context* ctx)
+{
+    const uint32_t this_obj   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
+    const float    target_ar  = effective_target_aspect();
+
+    if (!valid_guest_ptr(this_obj) || !valid_guest_ptr(render_ctx)) {
+        ACVD_LIFTED_FN(00A81EC0)(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+
+    /* Ensure render_ctx+0x3D0 has target_ar (preserving framebuffer width 1280) so
+     * BVH frustum culling (func_00A81500) covers the full 16:10 / 21:9 / 32:9 view. */
+    const uint32_t cur_w = vm_read32(render_ctx + kRctxWidthOff);
+    const uint32_t cur_h = vm_read32(render_ctx + kRctxHeightOff);
+    const float    ar_before = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
+    if (cur_w >= 160u && cur_w <= 16384u && cur_h >= 120u && cur_h <= 4320u) {
+        const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
+        if (buf_ar >= 1.15f && buf_ar <= 3.70f &&
+            (!std::isfinite(ar_before) || std::fabs(ar_before - target_ar) > 0.01f)) {
+            const float fov    = bits_to_float(vm_read32(render_ctx + kRctxFovOff));
+            const float near_z = bits_to_float(vm_read32(render_ctx + kRctxNearOff));
+            const float far_z  = bits_to_float(vm_read32(render_ctx + kRctxFarOff));
+            if (std::isfinite(fov) && fov > 0.01f && fov < 3.1f &&
+                std::isfinite(near_z) && std::isfinite(far_z) && far_z > near_z) {
+                const uint32_t new_w = static_cast<uint32_t>(
+                    std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
+                               16.0, 16384.0));
+                ppu_context sub = *ctx;
+                sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+                sub.gpr[2] = kTocFrustumBuild;
+                sub.gpr[3] = render_ctx + kRctxFrustumOff;
+                sub.gpr[4] = render_ctx + kRctxFrustumOff;
+                sub.gpr[8] = new_w;
+                sub.gpr[9] = cur_h;
+                sub.fpr[1] = static_cast<double>(fov);
+                sub.fpr[2] = static_cast<double>(near_z);
+                sub.fpr[3] = static_cast<double>(far_z);
+                sub.fpr[4] = 1.0;
+                vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+                ACVD_LIFTED_FN(00F91088)(&sub);
+                drain_trampoline(&sub);
+                vm_write32(render_ctx + kRctxWidthOff, cur_w);
+            }
+        }
+    }
+
+    if (world_zpass_occlusion_enabled()) {
+        ACVD_LIFTED_FN(00A81EC0)(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+
+    /* Keep prev_cam_pos (+0x20..+0x2C) updated identically to func_00A81EC0. */
+    vm_write32(this_obj + 0x20u, vm_read32(render_ctx + 0x510u));
+    vm_write32(this_obj + 0x24u, vm_read32(render_ctx + 0x514u));
+    vm_write32(this_obj + 0x28u, vm_read32(render_ctx + 0x518u));
+    vm_write32(this_obj + 0x2Cu, float_to_bits(1.0f));
+
+    const uint32_t root = vm_read32(this_obj + 0x0Cu);
+    if (!valid_guest_ptr(root)) return;
+
+    /* Run exact game BVH frustum culling against render_ctx + 0x3D0. */
+    ppu_context sub = *ctx;
+    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+    sub.gpr[3] = root;
+    sub.gpr[4] = render_ctx + kRctxFrustumOff;
+    sub.gpr[5] = 1ull;
+    ACVD_LIFTED_FN(00A81500)(&sub);
+    drain_trampoline(&sub);
+
+    /* Promote all frustum-visible BVH nodes (state != VISB_OUT_OF_SIGHT) to
+     * VISB_VISIBLE (3) without issuing temporal ZPASS occlusion queries. */
+    constexpr uint32_t kStackCap = 4096u;
+    constexpr uint32_t kMaxNodes = 16384u;
+    uint32_t stack[kStackCap];
+    uint32_t sp = 0u;
+    stack[sp++] = root;
+    uint32_t visited = 0u;
+    uint32_t visible = 0u;
+    uint32_t culled  = 0u;
+
+    while (sp > 0u && visited < kMaxNodes) {
+        const uint32_t node = stack[--sp];
+        visited++;
+        const uint32_t state = vm_read32(node + 0x1Cu);
+        if (state == 0u) {
+            culled++;
+            continue;
+        }
+        visible++;
+        if (state != 3u) {
+            vm_write32(node + 0x1Cu, 3u);
+        }
+        const int16_t child_cnt = static_cast<int16_t>(vm_read16(node + 0x04u));
+        const uint32_t child_arr = vm_read32(node + 0x00u);
+        if (child_cnt > 0 && child_cnt <= 256 && valid_guest_ptr(child_arr)) {
+            for (int32_t i = 0; i < child_cnt && sp < kStackCap; ++i) {
+                const uint32_t child = vm_read32(child_arr + static_cast<uint32_t>(i) * 4u);
+                if (valid_guest_ptr(child)) {
+                    stack[sp++] = child;
+                }
+            }
+        }
+    }
+
+    if (camera_trace_enabled()) {
+        static std::atomic<int> s_vis_log{0};
+        const int n = s_vis_log.fetch_add(1, std::memory_order_relaxed);
+        if (n < 12 || (n % 1000) == 0) {
+            std::fprintf(stderr,
+                "[ACVD-Camera-Vis] #%05d rctx=0x%08X ar=%.4f->%.4f target=%.4f nodes=%u vis=%u culled=%u\n",
+                n, render_ctx,
+                static_cast<double>(ar_before),
+                static_cast<double>(bits_to_float(vm_read32(render_ctx + kRctxAspectOff))),
+                static_cast<double>(target_ar), visited, visible, culled);
+        }
+    }
 }
 
 void hook_combat_csm_a3a580(ppu_context* ctx)
@@ -902,7 +1074,10 @@ void camera_install_hooks()
     ppu_register_function(kAddrAuxOccRestore,    hook_aux_occ_11e4214);
     ppu_register_function(kAddrAuxOccBuild,      hook_aux_occ_11e4830);
     ppu_register_function(kAddrAuxOccRebuild,    hook_aux_occ_11e4f20);
+    ppu_register_function(kAddrWorldVisUpdate,   hook_world_vis_a81ec0);
+    ppu_register_function(kAddrWorldVisThunk,    hook_world_vis_a81ec0);
     acv::camera_sync_backend_ui_letterbox();
+    (void)effective_target_aspect();
 }
 
 } // namespace acvd

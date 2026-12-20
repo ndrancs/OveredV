@@ -85,6 +85,8 @@
     X(00B7C194) /* AcBehavior +0xDC4 3-frame timer setter virtual (60 FPS 3->6 window) */ \
     X(00BAD7D8) /* Enemy/Blade behavior Update virtual (60 FPS +0x4EC countdown pacer) */ \
     X(00BADBE8) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BAD7D8, +0x4EC) */ \
+    X(00BB6120) /* BladeBehavior swept-capsule HitShape #1 Update virtual (vt 0x01B5AC40 +0x08) */ \
+    X(00BB6968) /* BladeBehavior swept-capsule HitShape #2 Update virtual (vt 0x01B5ACA8 +0x08) */ \
     X(00BB943C) /* Enemy behavior Update virtual (60 FPS +0x49C countdown pacer) */ \
     X(00BE3134) /* Enemy/Weapon 2-frame trigger Update virtual (60 FPS +0x10 countdown pacer) */ \
     X(00C5CF18) /* Enemy/Blade behavior Update virtual (60 FPS +0xC countdown pacer) */ \
@@ -206,6 +208,8 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00B7C194 acv_game_calls::f_00B7C194
 #define func_00BAD7D8 acv_game_calls::f_00BAD7D8
 #define func_00BADBE8 acv_game_calls::f_00BADBE8
+#define func_00BB6120 acv_game_calls::f_00BB6120
+#define func_00BB6968 acv_game_calls::f_00BB6968
 #define func_00BB943C acv_game_calls::f_00BB943C
 #define func_00BE3134 acv_game_calls::f_00BE3134
 #define func_00C5CF18 acv_game_calls::f_00C5CF18

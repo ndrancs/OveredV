@@ -1,0 +1,107 @@
+From: OveredV <overedv@overed.link>
+Subject: [PATCH] cellSaveData: add read-only PS3_SAVEDATA_IMPORT_ROOT fallback and real statGet.sizeKB
+
+Supports cross-title save transfer (e.g. Armored Core V -> Armored Core: Verdict Day)
+by resolving missing load directories from PS3_SAVEDATA_IMPORT_ROOT strictly read-only
+without copying or mutating files, and computes real statGet.sizeKB from enumerated files.
+
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -107,10 +107,14 @@
+  * -----------------------------------------------------------------------*/
+ 
+ static char s_save_root[1024] = "./gamedata/dev_hdd0/home/00000001/savedata";
++static char s_import_root[1024] = "";
+ 
+ /* PS3_SAVEDATA_ROOT: the host dir holding the save folders, instead of the default above (which is relative
+- * to the working directory). Two copies of a title run side by side each need their own. Read once, by the
+- * two functions that use the root, before the first path is built. */
++ * to the working directory). Two copies of a title run side by side each need their own.
++ * PS3_SAVEDATA_IMPORT_ROOT: optional read-only fallback savedata root searched ONLY on load operations
++ * when the requested directory is absent in PS3_SAVEDATA_ROOT (e.g., cross-title save transfer where a
++ * sequel probes an earlier title's save directories without copying or modifying them). Read once, by the
++ * path builders, before the first path is built. */
+ static void save_root_init(void)
+ {
+     savedata_lock();
+@@ -119,6 +123,8 @@
+         done = 1;
+         const char* e = getenv("PS3_SAVEDATA_ROOT");
+         if (e && *e) snprintf(s_save_root, sizeof(s_save_root), "%s", e);
++        const char* imp = getenv("PS3_SAVEDATA_IMPORT_ROOT");
++        if (imp && *imp) snprintf(s_import_root, sizeof(s_import_root), "%s", imp);
+     }
+     savedata_unlock();
+ }
+@@ -190,6 +196,19 @@
+ #endif
+ }
+ 
++static int build_import_save_path(char* buf, size_t buf_size, const char* dirName)
++{
++    save_root_init();
++    if (!s_import_root[0]) return 0;
++    snprintf(buf, buf_size, "%s/%s", s_import_root, dirName);
++#ifdef _WIN32
++    for (char* p = buf; *p; p++) {
++        if (*p == '/') *p = '\\';
++    }
++#endif
++    return 1;
++}
++
+ /* The generic HLE adapter passes PPC register values raw, so string args
+  * arrive as GUEST addresses (< 4GB). Translate to a host pointer once at
+  * the entry point; the internal helpers all expect host char*. */
+@@ -953,9 +972,20 @@
+     build_save_path(save_path, sizeof(save_path), dirName);
+ 
+     int is_new = !dir_has_save(save_path);
++    int from_import = 0;
++    if (!is_save && is_new) {
++        char import_path[1024];
++        if (build_import_save_path(import_path, sizeof(import_path), dirName) &&
++            dir_has_save(import_path)) {
++            snprintf(save_path, sizeof(save_path), "%s", import_path);
++            is_new = 0;
++            from_import = 1;
++        }
++    }
+ 
+-    printf("[cellSaveData] %s dir='%s' (new=%d)\n",
+-           is_save ? "SAVE" : "LOAD", dirName, is_new);
++    printf("[cellSaveData] %s dir='%s' (new=%d%s)\n",
++           is_save ? "SAVE" : "LOAD", dirName, is_new,
++           from_import ? ", ro-import" : "");
+ 
+     /* If loading and directory doesn't exist, it's not an error -
+        the stat callback will see isNewData=1 and can handle it */
+@@ -1010,7 +1040,13 @@
+     statGet.fileListNum = fileNum < file_list_max ? fileNum : file_list_max;
+     statGet.fileList = fileList;
+     statGet.bind = 0;
+-    statGet.sizeKB = 0;
++    {
++        u64 total_kb = 0;
++        for (u32 i = 0; i < statGet.fileListNum; i++) {
++            total_kb += (fileList[i].st_size + 1023ull) / 1024ull;
++        }
++        statGet.sizeKB = (s32)(total_kb > 0x7FFFFFFFull ? 0x7FFFFFFFull : total_kb);
++    }
+     statGet.sysSizeKB = 0;
+ 
+     /* Call stat callback */
+@@ -1059,6 +1095,12 @@
+             cbResult.result = dispatch_func_file((u32)(uintptr_t)funcFile,
+                                                  &callback_userdata, exc_size, &fileSet);
+             if (cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) break;
++            if (from_import && fileSet.fileOperation != CELL_SAVEDATA_FILEOP_READ) {
++                printf("[cellSaveData] blocked non-read op=%u on read-only import dir '%s'\n",
++                       fileSet.fileOperation, dirName);
++                free(fileList);
++                return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
++            }
+             s32 exc = process_file_op(save_path, &fileSet);
+             printf("[cellSaveData] file op=%u type=%u name='%s' off=%u size=%u buf=%u -> %d\n",
+                    fileSet.fileOperation, fileSet.fileType,

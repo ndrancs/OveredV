@@ -638,12 +638,14 @@ void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bo
             if (drop_title_launch_env &&
                 (k == "OVERED_TITLE" || k == "PS3_GAME_MODULE" || k == "ACV_EBOOT" ||
                  k == "PS3_VFS_ROOT" || k == "PS3_HDD0_ROOT" || k == "PS3_HDD1_ROOT" ||
-                 k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT" ||
+                 k == "PS3_SAVEDATA_ROOT" || k == "PS3_SAVEDATA_IMPORT_ROOT" ||
+                 k == "ACV_DEFAULT_SAVEDATA_ROOT" ||
                  k == "PS3_SHADER_CACHE" || k == "PS3_NP_COMM_ID" || k == "PS3_NP_SERVICE_ID" ||
                  k == "PS3_NP_PRESENCE_TITLE" || k == "PS3_NP_PRESENCE_COMMENT" ||
                  k == "SPURS_ROUND_NOTIFY_SKIP" || k == "PS3_LIBSRE_IMAGE" ||
                  k == "PS3_LIBSPURS_JQ_IMAGE" || k == "PS3_RIF_KEY" || k == "PS3_TITLE"))
                 return true;
+            if (!skip_menu && k == "PS3_SAVEDATA_IMPORT_ROOT") return true;
             if (!drop_title_launch_env && !default_savedata_dir.empty() &&
                 (k == "PS3_SAVEDATA_ROOT" || k == "ACV_DEFAULT_SAVEDATA_ROOT")) return true;
             if (clear_launcher_pad_keys && (k == "PAD_KEYS" || k == "ACV_LAUNCHER_PAD_KEYS")) return true;
@@ -898,14 +900,35 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
         std::filesystem::create_directories(gd / "dev_hdd0", ec);
         std::filesystem::create_directories(gd / "dev_hdd1", ec);
         std::filesystem::path save_root = gd / "savedata";
-        if (is_acvd && g_menu.cfg.save_title_is_acvd) {
-            const std::string prof_dir = acv::active_profile_savedata_dir(g_menu.cfg);
-            if (!prof_dir.empty()) save_root = acv::setup::u8_path(prof_dir);
+        if (is_acvd) {
+            if (g_menu.cfg.save_title_is_acvd) {
+                const std::string prof_dir = acv::active_profile_savedata_dir(g_menu.cfg);
+                if (!prof_dir.empty()) save_root = acv::setup::u8_path(prof_dir);
+            } else if (!g_menu.cfg.acvd_active_profile.empty() &&
+                       g_menu.cfg.acvd_active_profile != "default") {
+                const auto cand = gd / "profiles" / acv::setup::u8_path(g_menu.cfg.acvd_active_profile);
+                if (std::filesystem::is_directory(cand, ec)) save_root = cand;
+            }
         }
         std::filesystem::create_directories(save_root, ec);
         if (is_acvd || !std::getenv("PS3_HDD0_ROOT"))     ps3_setenv("PS3_HDD0_ROOT", acv::setup::path_u8(gd / "dev_hdd0").c_str());
         if (is_acvd || !std::getenv("PS3_HDD1_ROOT"))     ps3_setenv("PS3_HDD1_ROOT", acv::setup::path_u8(gd / "dev_hdd1").c_str());
         if (is_acvd || !std::getenv("PS3_SAVEDATA_ROOT")) ps3_setenv("PS3_SAVEDATA_ROOT", acv::setup::path_u8(save_root).c_str());
+        if (is_acvd) {
+            const char* cur_imp = std::getenv("PS3_SAVEDATA_IMPORT_ROOT");
+            if (!cur_imp || !*cur_imp) {
+                const auto st = acv::inspect_acv_carryover_status(g_menu.cfg, acv::setup::path_u8(save_root));
+                if (!st.disabled && st.has_acv_source && !st.source_dir.empty()) {
+                    acv::ensure_acv_import_slot_metadata(st.source_dir);
+                    ps3_setenv("PS3_SAVEDATA_IMPORT_ROOT", st.source_dir.c_str());
+                    std::fprintf(stderr,
+                        "[ACV-Menu] ACV -> ACVD read-only virtual save transfer mounted: '%s' (%s, acvd_registered=%d)\n",
+                        st.source_profile_id.c_str(), st.source_dir.c_str(), st.acvd_registered ? 1 : 0);
+                }
+            }
+        } else {
+            ps3_setenv("PS3_SAVEDATA_IMPORT_ROOT", "");
+        }
     }
     if (!r.data_dir.empty() && (is_acvd || !std::getenv("PS3_SHADER_CACHE"))) {
         const auto sc = acv::setup::u8_path(r.data_dir) / "shader_cache";
@@ -4484,20 +4507,40 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         }
         g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
         if (g_menu.acv_carryover_cache.empty()) {
-            set_status_locked("No Armored Core V (BLUS30516) save found to import into Verdict Day.", true);
+            set_status_locked("No Armored Core V (BLUS30516) save found locally to transfer into Verdict Day.", true);
             break;
         }
         if (param == 1) {
+            /* Cycle through all discovered ACV profiles + "none" (Off), persisting to INI. */
             const int n = static_cast<int>(g_menu.acv_carryover_cache.size());
-            g_menu.acv_carryover_idx = (g_menu.acv_carryover_idx + 1) % n;
-            const auto& src = g_menu.acv_carryover_cache[static_cast<size_t>(g_menu.acv_carryover_idx)];
-            set_status_locked("Carryover source ACV save: " + src.display_name +
-                              " (" + std::to_string(src.money_au) + " Au)");
+            int cur = -1;
+            if (g_menu.cfg.acvd_carryover_profile == "none") {
+                cur = n;
+            } else if (!g_menu.cfg.acvd_carryover_profile.empty()) {
+                for (int i = 0; i < n; ++i) {
+                    if (g_menu.acv_carryover_cache[static_cast<size_t>(i)].id == g_menu.cfg.acvd_carryover_profile) {
+                        cur = i;
+                        break;
+                    }
+                }
+            }
+            if (cur < 0) cur = 0;
+            const int next = (cur + 1) % (n + 1);
+            if (next == n) {
+                g_menu.cfg.acvd_carryover_profile = "none";
+                save_config_locked();
+                set_status_locked("ACV -> ACVD save transfer set to Off (Verdict Day will not read ACV saves).");
+            } else {
+                g_menu.acv_carryover_idx = next;
+                const auto& src = g_menu.acv_carryover_cache[static_cast<size_t>(next)];
+                g_menu.cfg.acvd_carryover_profile = src.id;
+                save_config_locked();
+                set_status_locked("ACV -> ACVD read-only source: " + src.display_name +
+                                  " (" + std::to_string(src.money_au) + " Au)");
+            }
             break;
         }
-        const int ci = std::clamp(g_menu.acv_carryover_idx, 0,
-                                  static_cast<int>(g_menu.acv_carryover_cache.size()) - 1);
-        const auto& src_acv = g_menu.acv_carryover_cache[static_cast<size_t>(ci)];
+
         int pidx = g_menu.selected_profile_row;
         if (pidx < 0 || pidx >= static_cast<int>(g_menu.cfg.profiles.size())) {
             pidx = acv::active_profile_index(g_menu.cfg);
@@ -4505,17 +4548,44 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const std::string dst_dir = (pidx >= 0 && pidx < static_cast<int>(g_menu.cfg.profiles.size()))
             ? g_menu.cfg.profiles[static_cast<size_t>(pidx)].path
             : acv::active_profile_savedata_dir(g_menu.cfg);
-        acv::AcvToAcvdImportSummary sum{};
-        std::string err;
-        if (acv::import_acv_save_into_acvd_profile(src_acv.path, dst_dir, &sum, &err)) {
-            acv::profiles_refresh(g_menu.cfg);
-            set_status_locked("Staged ACV save '" + src_acv.display_name + "' (" +
-                              std::to_string(sum.folders_copied) + " folder" +
-                              (sum.folders_copied == 1 ? "" : "s") + ", " +
-                              std::to_string(sum.files_copied) +
-                              " files) -> launch Verdict Day to trigger in-game ACV carryover!");
+
+        auto st = acv::inspect_acv_carryover_status(g_menu.cfg, dst_dir);
+        if (st.disabled) {
+            /* Re-enable with the first available ACV profile. */
+            const auto& first = g_menu.acv_carryover_cache[0];
+            g_menu.acv_carryover_idx = 0;
+            g_menu.cfg.acvd_carryover_profile = first.id;
+            save_config_locked();
+            set_status_locked("Enabled read-only ACV -> ACVD transfer from '" + first.display_name + "'.");
+            break;
+        }
+        if (!st.has_acv_source || st.source_dir.empty()) {
+            set_status_locked("No Armored Core V (BLUS30516) save found locally to transfer.", true);
+            break;
+        }
+
+        if (st.acvd_registered) {
+            std::string created_id;
+            std::string err;
+            if (acv::create_acvd_profile_for_carryover(g_menu.cfg, st.source_profile_id, &created_id, &err)) {
+                g_menu.selected_profile_row = acv::active_profile_index(g_menu.cfg);
+                save_config_locked();
+                set_status_locked("Created fresh Verdict Day profile '" + created_id +
+                                  "' linked read-only to ACV '" + st.source_display_name +
+                                  "' -> launch Verdict Day to trigger Save Transfer!");
+            } else {
+                set_status_locked("Could not create Verdict Day carryover profile: " + err, true);
+            }
         } else {
-            set_status_locked("ACV -> ACVD transfer failed: " + err, true);
+            acv::ensure_acv_import_slot_metadata(st.source_dir);
+            g_menu.cfg.acvd_carryover_profile = st.source_profile_id;
+            save_config_locked();
+            std::string slots = "Play";
+            if (st.has_acv_designs) slots += " + AC";
+            if (st.has_acv_paint)   slots += " + Paint";
+            set_status_locked("Read-only ACV transfer ready (" + slots + " from '" +
+                              st.source_display_name +
+                              "') -> launch Verdict Day to trigger native Save Transfer!");
         }
         break;
     }
@@ -8435,30 +8505,44 @@ void draw_preboot_save_manager_body_locked(const DrawCtx& d, float px, float pw,
             d.acv_button(cx + bw3 + 8.0f,   b2y + 118.0f, bw3, 28.0f, "COPY UNAC",   ACT_COPY_UNAC_CODE,   0, 0, 0.78f, 17);
             d.acv_button(cx + (bw3 + 8)*2,  b2y + 118.0f, bw3, 28.0f, "PASTE UNAC",  ACT_PASTE_UNAC_CODE,  0, 0, 0.78f, 17);
 
-            /* 1-Click ACV -> ACVD Save Transfer */
+            /* Read-Only Virtual ACV -> ACVD Save Transfer */
             const float b3y = b2y + 152.0f;
-            d.text(cx, b3y, 0.76f, kColTitleOrange, "ARMORED CORE V -> VERDICT DAY SAVE TRANSFER", cw);
+            d.text(cx, b3y, 0.74f, kColTitleOrange, "ARMORED CORE V -> VERDICT DAY SAVE TRANSFER (READ-ONLY)", cw);
             if (!g_menu.acv_carryover_cache.empty()) {
-                const int ci = std::clamp(g_menu.acv_carryover_idx, 0,
-                                          static_cast<int>(g_menu.acv_carryover_cache.size()) - 1);
-                const auto& src_acv = g_menu.acv_carryover_cache[static_cast<size_t>(ci)];
-                if (g_menu.acv_carryover_cache.size() > 1) {
-                    const float pick_w = 186.0f;
-                    const std::string pick_lbl = "< ACV: " + src_acv.display_name + " >";
-                    d.acv_button(cx, b3y + 18.0f, pick_w, 30.0f, pick_lbl.c_str(),
-                                 ACT_IMPORT_ACV_TO_ACVD, 1, 0, 0.74f, 18);
-                    d.acv_button(cx + pick_w + 8.0f, b3y + 18.0f, cw - pick_w - 8.0f, 30.0f,
-                                 "IMPORT ACV SAVE -> ACVD",
-                                 ACT_IMPORT_ACV_TO_ACVD, 0, 1, 0.80f, 18);
+                const auto st = acv::inspect_acv_carryover_status(c, selp.path);
+                const float pick_w = 212.0f;
+                const std::string pick_lbl = st.disabled
+                    ? std::string("< ACV: Off >")
+                    : ("< ACV: " + (st.source_display_name.empty() ? std::string("Auto") : st.source_display_name) + " >");
+                d.acv_button(cx, b3y + 16.0f, pick_w, 28.0f, pick_lbl.c_str(),
+                             ACT_IMPORT_ACV_TO_ACVD, 1, 0, 0.72f, 18);
+                if (st.disabled) {
+                    d.acv_button(cx + pick_w + 8.0f, b3y + 16.0f, cw - pick_w - 8.0f, 28.0f,
+                                 "ENABLE ACV CARRYOVER",
+                                 ACT_IMPORT_ACV_TO_ACVD, 0, 0, 0.76f, 18);
+                    d.text(cx, b3y + 48.0f, 0.70f, kOlDim,
+                           "Transfer Off - Verdict Day will not read local Armored Core V saves.", cw);
+                } else if (st.acvd_registered) {
+                    d.acv_button(cx + pick_w + 8.0f, b3y + 16.0f, cw - pick_w - 8.0f, 28.0f,
+                                 "+ NEW VD PROFILE WITH ACV",
+                                 ACT_IMPORT_ACV_TO_ACVD, 0, 1, 0.76f, 18);
+                    d.text(cx, b3y + 48.0f, 0.70f, kColTextDim,
+                           "Pilot already registered; VD only prompts for ACV transfer on a fresh save.", cw);
                 } else {
-                    const std::string btn_lbl = "IMPORT ACV SAVE (" + src_acv.display_name + ") -> ACVD";
-                    d.acv_button(cx, b3y + 18.0f, cw, 30.0f, btn_lbl.c_str(),
-                                 ACT_IMPORT_ACV_TO_ACVD, 0, 1, 0.80f, 18);
+                    std::string slots = "Play";
+                    if (st.has_acv_designs) slots += "+AC";
+                    if (st.has_acv_paint)   slots += "+Paint";
+                    const std::string rdy_lbl = "READY ON LAUNCH (" + slots + ")";
+                    d.acv_button(cx + pick_w + 8.0f, b3y + 16.0f, cw - pick_w - 8.0f, 28.0f,
+                                 rdy_lbl.c_str(),
+                                 ACT_IMPORT_ACV_TO_ACVD, 0, 1, 0.74f, 18);
+                    d.text(cx, b3y + 48.0f, 0.70f, kColCyan,
+                           "Fresh VD profile: ACV save auto-mounted read-only on launch (never modified).", cw);
                 }
             } else {
-                d.rect(cx, b3y + 18.0f, cw, 30.0f, 0x090F16CCu);
-                d.border(cx, b3y + 18.0f, cw, 30.0f, 1.0f, 0x263848CCu);
-                d.text(cx + 12.0f, b3y + 26.0f, 0.76f, kOlDim,
+                d.rect(cx, b3y + 16.0f, cw, 30.0f, 0x090F16CCu);
+                d.border(cx, b3y + 16.0f, cw, 30.0f, 1.0f, 0x263848CCu);
+                d.text(cx + 12.0f, b3y + 24.0f, 0.76f, kOlDim,
                        "No Armored Core V (BLUS30516) save found locally to transfer.",
                        cw - 24.0f);
             }

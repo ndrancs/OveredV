@@ -688,7 +688,8 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
             const std::string dn = path_to_u8_world(entry.path().filename());
             if (paint_bytes.empty() && dn.rfind("BLUS30516PAINT014", 0) == 0) {
                 read_companion(entry.path() / "PAINT.DAT", paint_bytes);
-            } else if (desdoc_bytes.empty() && dn.rfind("BLUS30516DESDOC", 0) == 0) {
+            } else if (desdoc_bytes.empty() &&
+                       (dn.rfind("BLUS30516ASSMBLY064", 0) == 0 || dn.rfind("BLUS30516DESDOC", 0) == 0)) {
                 read_companion(entry.path() / "DESDOC.DAT", desdoc_bytes);
             }
         }

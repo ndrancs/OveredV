@@ -129,7 +129,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0130) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0132) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -155,6 +155,9 @@ jobs:
           /tmp/test_acv_hooks_nofma
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_spu_hooks.c -o /tmp/acvd_spu_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_edge_hooks.c -o /tmp/acvd_edge_hooks.o
+          clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/ppu -c port/titles/acvd/acvd_ppu_hooks.c -o /tmp/acvd_ppu_hooks.o
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/runtime/ppu port/tests/test_acvd_ppu_hooks.c port/titles/acvd/acvd_ppu_hooks.c -o /tmp/test_acvd_ppu_hooks
+          /tmp/test_acvd_ppu_hooks
           clang -std=gnu17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_jq_native.c -lpthread -o /tmp/test_acv_jq_native
           ACV_JQ_NATIVE_SLEEP=1 /tmp/test_acv_jq_native
           ACV_JQ_NATIVE_SLEEP=0 /tmp/test_acv_jq_native
@@ -342,6 +345,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_spu_hooks.c check failed" }
           & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/spu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/titles/acvd/acvd_edge_hooks.c /Fo:acvd_edge_hooks_win.obj
           if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_edge_hooks.c check failed" }
+          & $clangCl --target=x86_64-pc-windows-msvc /nologo -DDS_NO_SHADOW_STACK -DPS3_GAME_FREESTANDING -Ips3recomp/include/ps3emu/game_libc -Ips3recomp/include -Ips3recomp/runtime/ppu -Iport /X /GS- /w /FIps3recomp/include/ps3emu/game_freestanding.h /std:c17 /clang:-O3 /clang:-msse4.1 /c port/titles/acvd/acvd_ppu_hooks.c /Fo:acvd_ppu_hooks_win.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl freestanding acvd_ppu_hooks.c check failed" }
 
       - name: Run Python test suites on Windows
         run: |
