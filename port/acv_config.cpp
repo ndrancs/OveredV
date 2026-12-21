@@ -3367,8 +3367,14 @@ std::vector<Rpcs3SaveCandidate> discover_rpcs3_saves(const LauncherConfig& cfg,
     if (!extra_rpcs3_dir.empty()) {
         fs::path hint = u8_to_path(extra_rpcs3_dir);
         std::error_code hec;
-        if (fs::is_regular_file(hint, hec)) hint = hint.parent_path();
+        if (fs::is_regular_file(hint, hec)) {
+            const fs::path app_home = u8_to_path(extra_rpcs3_dir + ".home");
+            push_root(app_home / ".config" / "rpcs3");
+            push_root(app_home);
+            hint = hint.parent_path();
+        }
         push_root(hint);
+        push_root(hint / ".config" / "rpcs3");
     }
     if (const char* env_r = std::getenv("RPCS3_DIR"); env_r && env_r[0]) {
         push_root(u8_to_path(env_r));

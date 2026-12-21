@@ -1137,17 +1137,21 @@ void start_setup_browse_locked(int action_id)
         } else if (action_id == ACT_SETUP_BROWSE_ISO) {
             const std::string prompt = std::string("Select Decrypted ") + bdesc.display_name + " ISO";
             res = acv::setup::pick_os_path_native(hwnd, true, prompt.c_str(),
-                                                  "*.iso *.ISO|PS3 ISO Image",
+                                                  "PS3 ISO Image (*.iso *.ISO);;All Files (*)",
                                                   "PS3 ISO Image | *.iso *.ISO",
                                                   L"PS3 ISO Image (*.iso)\0*.iso\0All Files (*.*)\0*.*\0");
         } else if (action_id == ACT_SETUP_BROWSE_UPDATE) {
             const std::string prompt = std::string("Select Update ") + bdesc.update_version + " PKG, EBOOT.BIN, or EBOOT.elf";
             res = acv::setup::pick_os_path_native(hwnd, true, prompt.c_str(),
-                                                  "*.pkg *.BIN *.elf *.ELF|Update PKG / EBOOT",
-                                                  "Update PKG / EBOOT | *.pkg *.BIN *.elf *.ELF",
+                                                  "Update PKG / EBOOT (*.pkg *.PKG *.BIN *.bin *.elf *.ELF);;All Files (*)",
+                                                  "Update PKG / EBOOT | *.pkg *.PKG *.BIN *.bin *.elf *.ELF",
                                                   L"Update / EBOOT (*.pkg;*.bin;*.elf)\0*.pkg;*.bin;*.elf\0All Files (*.*)\0*.*\0");
         } else if (action_id == ACT_SETUP_BROWSE_RPCS3) {
-            res = acv::setup::pick_os_path_native(hwnd, false, "Select RPCS3 Folder or Config Directory");
+            res = acv::setup::pick_os_path_native(hwnd, true,
+                                                  "Select RPCS3 Emulator (rpcs3.AppImage / rpcs3 / rpcs3.exe)",
+                                                  "RPCS3 (*.AppImage *.appimage *rpcs3* *RPCS3*);;All Files (*)",
+                                                  "RPCS3 Executable | *.AppImage *.appimage *rpcs3* *RPCS3*",
+                                                  L"RPCS3 Executable (rpcs3.exe)\0*rpcs3*.exe;*.exe\0All Files (*.*)\0*.*\0");
         } else if (action_id == ACT_SETUP_BROWSE_FW) {
             res = acv::setup::pick_os_path_native(hwnd, false, "Select PS3 dev_flash or Firmware Folder");
         } else if (action_id == ACT_SETUP_CHANGE_DATA_DIR) {
@@ -1156,7 +1160,7 @@ void start_setup_browse_locked(int action_id)
             res = acv::setup::pick_os_path_native(hwnd, false, "Select Empty Destination Folder for OveredV Data");
         } else if (action_id == ACT_MAINT_IMPORT_SETTINGS) {
             res = acv::setup::pick_os_path_native(hwnd, true, "Select Exported OveredV Settings (.ini)",
-                                                  "*.ini *.INI|OveredV Settings INI",
+                                                  "OveredV Settings INI (*.ini *.INI);;All Files (*)",
                                                   "OveredV Settings INI | *.ini *.INI",
                                                   L"OveredV Settings (*.ini)\0*.ini\0All Files (*.*)\0*.*\0");
         }

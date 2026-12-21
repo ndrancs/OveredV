@@ -65,7 +65,7 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, multi-title
 
 ---
 
-## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.8.1-beta` & Remaining Follow-Ups
+## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.8.2-beta` & Remaining Follow-Ups
 
 1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.6.6-beta`):**
    - Hardened Windows atomic `GPROG.DAT` writes (`MoveFileExW`), Force Upload pre-flight validation, unified `LaunchPlan` save routing, HTTPS enforcement, `RSX_AA`/tpg-bank/ultrawide polish, 4-quadrant FCS reticle fix, `VP_GPU_FETCH` bounds guards, Steam Deck 16:10 frustum fix, Decal depth/projection & `NV3089` emblem/AC Data/CORE bake fixes, damage screen distortion (`#9`), Launcher emblem layer order, `64×64` sub-rect emblem refresh, Matching2 bin-attr stride & World backup hardening, and torn 128B/256B MFC PUT DMA ordering.

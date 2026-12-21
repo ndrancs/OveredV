@@ -3,6 +3,18 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.8.2-beta] - 2026-12-21
+
+### Hotfix: Inline Hub "Browse RPCS3" AppImage Picker & KDE `kdialog` Filters
+- **Fixed "Browse RPCS3" Hiding `.AppImage` / Executable Files (`port/acv_menu.cpp`, `port/overedv_setup_gui.cpp`):**
+  - Inline Hub Setup's **Browse RPCS3** button (`ACT_SETUP_BROWSE_RPCS3`) previously opened a directory-only dialog (`pick_file = false`), preventing users from selecting `rpcs3-*.AppImage`, `rpcs3`, or `rpcs3.exe`. Switched to a file picker with case-insensitive RPCS3 executable filters + `All Files (*)`.
+  - Fixed all inline Hub Linux `kdialog` filter strings (`ISO`, `Update / EBOOT`, `RPCS3`, `Import Settings`) to use Qt `QFileDialog::setNameFilter` syntax (`Label (globs);;All Files (*)`) instead of legacy KDE4 `|` syntax.
+- **Portable RPCS3 `.AppImage.home` Auto-Discovery (`scripts/overedv_builder.py`, `port/acv_config.cpp`):**
+  - Selecting an RPCS3 `.AppImage` now also searches its sibling `<AppImage>.home/.config/rpcs3` and parent directory so `dev_flash`, `BLUS31194_DLC`, and RPCS3 saves are detected automatically alongside the AppImage.
+- **No game module rebuild required** for existing `v0.6.0`–`v0.8.1` ACV or `v0.7.0`–`v0.8.1` ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
 ## [v0.8.1-beta] - 2026-12-21
 
 ### Pre-M4 Full-Sweep Security, Save Safety, Multi-Title Isolation & RSX/ACVD Hardening

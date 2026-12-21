@@ -632,7 +632,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (BLUS30516) & Verdict Day (BLUS31194)  |  Clean-room local build");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.8.1-beta"
+#  define OVEREDV_VERSION_STR "v0.8.2-beta"
 #endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
@@ -2423,8 +2423,8 @@ int main(int argc, char** argv)
             apply_pick(pick_os_path(
                 win, true,
                 "Select RPCS3 Emulator (rpcs3.AppImage / rpcs3 / rpcs3.exe)",
-                "RPCS3 (*.AppImage *rpcs3*);;All Files (*)",
-                "RPCS3 Executable | *.AppImage *rpcs3*",
+                "RPCS3 (*.AppImage *.appimage *rpcs3* *RPCS3*);;All Files (*)",
+                "RPCS3 Executable | *.AppImage *.appimage *rpcs3* *RPCS3*",
                 L"RPCS3 Executable (rpcs3.exe)\0*rpcs3*.exe;*.exe\0All Files (*.*)\0*.*\0"),
                 app.override_rpcs3);
         } else if (act == ACT_CHANGE_DATA_DIR) {

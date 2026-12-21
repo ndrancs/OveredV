@@ -268,7 +268,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.8.1",
+            "-U", "OveredV-Setup/0.8.2",
             "-O", dl_tmp.name,
             url,
         ]
@@ -280,7 +280,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.8.1",
+            "-A", "OveredV-Setup/0.8.2",
             "-o", dl_tmp.name,
             url,
         ]
@@ -380,7 +380,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.8.1"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.8.2"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -1067,7 +1067,7 @@ def ensure_update_pkg(
                         else:
                             req = urllib.request.Request(
                                 pkg_url,
-                                headers={"User-Agent": "OveredV-Setup/0.8.1"},
+                                headers={"User-Agent": "OveredV-Setup/0.8.2"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
@@ -2148,12 +2148,24 @@ def scan_environment(
 
     rpcs3_dirs = find_rpcs3_dirs(search_roots)
     # Feed user-browsed --rpcs3 / --firmware parents into rpcs3_dirs so portable Windows
-    # RPCS3 folders auto-detect dev_flash/, game updates, saves, and rpcs3.exe right beside them.
+    # RPCS3 folders and Linux .AppImage.home layouts auto-detect dev_flash/, game updates,
+    # saves, and the RPCS3 executable right beside them.
     extra_user_rd: list[Path] = []
     if rpcs3_bin and not rpcs3_bin.startswith("flatpak:"):
         rp_p = Path(rpcs3_bin)
         if rp_p.is_file():
-            extra_user_rd.append(rp_p.parent)
+            app_home = Path(str(rp_p) + ".home")
+            for cand in (app_home / ".config" / "rpcs3", app_home, rp_p.parent):
+                if cand.is_dir():
+                    extra_user_rd.append(cand)
+            if rp_p.parent.is_dir():
+                for m in rp_p.parent.glob("rpcs3*.AppImage.home/.config/rpcs3"):
+                    if m.is_dir():
+                        extra_user_rd.append(m)
+        elif rp_p.is_dir():
+            for cand in (rp_p / ".config" / "rpcs3", rp_p):
+                if cand.is_dir():
+                    extra_user_rd.append(cand)
     if firmware_dir:
         fw_p = Path(firmware_dir)
         for anc in (fw_p, fw_p.parent, fw_p.parent.parent):

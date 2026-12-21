@@ -1256,6 +1256,41 @@ class TestOveredvBuilder(unittest.TestCase):
             # Second run must be idempotent (0 newly derived)
             self.assertEqual(ob.stage_dlc_dir_and_rifkeys(dlc_src, dlc_dst, exdata, [rap_file]), 0)
 
+    def test_browse_rpcs3_appimage_picker_and_home_discovery(self) -> None:
+        # 1. Inline Hub Browse RPCS3 must open a file picker (pick_file=true) with
+        #    Qt kdialog filter syntax so .AppImage executables are selectable.
+        menu_src = (ROOT / "port" / "acv_menu.cpp").read_text(encoding="utf-8")
+        idx = menu_src.find("action_id == ACT_SETUP_BROWSE_RPCS3")
+        self.assertGreater(idx, 0)
+        snippet = menu_src[idx:idx + 500]
+        self.assertIn("pick_os_path_native(hwnd, true,", snippet)
+        self.assertIn("*.AppImage", snippet)
+        self.assertIn(";;All Files (*)", snippet)
+
+        # 2. Passing an explicit RPCS3 .AppImage to scan_system() must keep that binary
+        #    and also search its sibling <AppImage>.home/.config/rpcs3 for dev_flash/saves.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            app_dir = root / "emulators"
+            app_dir.mkdir()
+            appimage = app_dir / "rpcs3-v0.0.43-linux64.AppImage"
+            appimage.write_bytes(b"#!/bin/sh\n")
+            if os.name != "nt":
+                appimage.chmod(0o755)
+            portable_cfg = Path(str(appimage) + ".home") / ".config" / "rpcs3"
+            (portable_cfg / "dev_flash" / "sys" / "external").mkdir(parents=True)
+
+            info = ob.scan_environment(
+                data_dir,
+                ROOT,
+                rpcs3_bin=str(appimage),
+                title="acvd",
+            )
+            self.assertEqual(info["rpcs3"]["binary"], str(appimage))
+            self.assertIn(str(portable_cfg.resolve()), [str(Path(d).resolve()) for d in info["rpcs3"]["dirs"]])
+
 
 if __name__ == "__main__":
     unittest.main()
