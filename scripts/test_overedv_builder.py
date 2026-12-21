@@ -1301,7 +1301,12 @@ class TestOveredvBuilder(unittest.TestCase):
             )
             rpcs3_dirs_auto = ob.find_rpcs3_dirs([data_dir / "acvd", data_dir])
             self.assertIn(str(portable_cfg.resolve()), [str(Path(d).resolve()) for d in rpcs3_dirs_auto])
-            self.assertEqual(ob.find_rpcs3_binary(rpcs3_dirs_auto), str(appimage))
+            if os.name == "nt":
+                win_exe = app_dir / "rpcs3.exe"
+                win_exe.write_bytes(b"MZ")
+                self.assertEqual(ob.find_rpcs3_binary(rpcs3_dirs_auto), str(win_exe))
+            else:
+                self.assertEqual(ob.find_rpcs3_binary(rpcs3_dirs_auto), str(appimage))
 
 
 if __name__ == "__main__":
