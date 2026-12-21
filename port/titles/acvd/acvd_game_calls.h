@@ -104,6 +104,8 @@
     X(011487C8) /* CamFollowUpdate1 (0.20f / 0.90f lerp) */ \
     X(011489A0) /* CamFollowUpdate2 (0.20f / 0.90f lerp) */ \
     X(01148BE4) /* CamFollowUpdate3 (0.20f / 0.90f lerp) */ \
+    X(011BB57C) /* CMfcObject DLRuntimeClass singleton deleting dtor (vt_CMfcObject+0x1C OOB guard) */ \
+    X(011BB5C0) /* CMfcObject DLRuntimeClass singleton complete dtor (vt_CMfcObject+0x18 OOB guard) */ \
     X(011E4214) /* Auxiliary occlusion frustum restorer virtual (vtbl 0x01CF72B4 -> 01183C38) */ \
     X(011E4830) /* Auxiliary occlusion depth-pass frustum builder virtual (vtbl 0x01CF72B0 -> 01183ECC) */ \
     X(011E4F20) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \

@@ -246,6 +246,7 @@ set(OVERED_ACV_SOURCES
     acv_camera.cpp
     acv_decal_fix.cpp
     acv_devtools.cpp
+    acv_entity_safety.cpp
     acv_fps.cpp
     acv_mo_sync.cpp
     acv_welcome.cpp

@@ -15,6 +15,7 @@
 #ifndef ACV_FPS_UNIT_TEST
 #  include "ps3emu/ppu_lift.h"
 #  include "acv_devtools.h"
+#  include "acv_entity_safety.h"
 #  include "acv_game_calls.h"
 extern "C" {
 extern uint8_t* vm_base;
@@ -1232,13 +1233,25 @@ void hook_damage_obj_update(ppu_context* ctx)
 {
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     const float dt = static_cast<float>(ctx->fpr[1]);
+    uint32_t prev_owner_ref = 0u;
+    if (vm_base && valid_guest_ptr(obj_va)) {
+        entity_safety_acv_damage_pre(obj_va, &prev_owner_ref);
+    }
     if (!fps_is_compensating_30fps() || !vm_base || !valid_guest_ptr(obj_va)) {
         func_00C895E0(ctx);
+        fps_drain_trampoline(ctx);
+        if (prev_owner_ref != 0u) {
+            entity_safety_acv_damage_post(obj_va, prev_owner_ref);
+        }
         return;
     }
     const int8_t pre_delay = static_cast<int8_t>(vm_read8(obj_va + 0x29Au));
     if (pre_delay <= 0 || pre_delay >= 127) {
         func_00C895E0(ctx);
+        fps_drain_trampoline(ctx);
+        if (prev_owner_ref != 0u) {
+            entity_safety_acv_damage_post(obj_va, prev_owner_ref);
+        }
         return;
     }
     bool suppress = false;
@@ -1252,6 +1265,9 @@ void hook_damage_obj_update(ppu_context* ctx)
     }
     func_00C895E0(ctx);
     fps_drain_trampoline(ctx);
+    if (prev_owner_ref != 0u) {
+        entity_safety_acv_damage_post(obj_va, prev_owner_ref);
+    }
     const int8_t post_delay = static_cast<int8_t>(vm_read8(obj_va + 0x29Au));
     if (suppress && post_delay == pre_delay + 1) {
         /* Early-exit path did not decrement; restore exact pre-call value & roll back accumulator. */

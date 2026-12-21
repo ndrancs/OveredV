@@ -110,6 +110,8 @@
     X(0102BDF0) /* Enemy/Blade behavior Update wrapper virtual (direct-calls 00BAD7D8, +0x4EC) */ \
     X(0102FD9C) /* Sub-MoveCtrl Update wrapper virtual (direct-calls 00A92F9C, +0x170) */ \
     X(0102FFC8) /* Sub-MoveCtrl Update wrapper virtual (direct-calls 00A92F9C, +0x170) */ \
+    X(010A3048) /* CMfcObject DLRuntimeClass singleton deleting dtor (vt_CMfcObject+0x1C OOB guard) */ \
+    X(010A3098) /* CMfcObject DLRuntimeClass singleton complete dtor (vt_CMfcObject+0x18 OOB guard) */ \
     X(010D3640) /* Auxiliary occlusion frustum rebuild virtual entrypoint */ \
     X(0117ABE0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
     X(0117AE68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
@@ -237,6 +239,8 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_0102BDF0 acv_game_calls::f_0102BDF0
 #define func_0102FD9C acv_game_calls::f_0102FD9C
 #define func_0102FFC8 acv_game_calls::f_0102FFC8
+#define func_010A3048 acv_game_calls::f_010A3048
+#define func_010A3098 acv_game_calls::f_010A3098
 #define func_010D3640 acv_game_calls::f_010D3640
 #define func_0117ABE0 acv_game_calls::f_0117ABE0
 #define func_0117AE68 acv_game_calls::f_0117AE68

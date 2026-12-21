@@ -19,6 +19,7 @@
 #include "acv_camera.h"
 #include "acv_decal_fix.h"
 #include "acv_devtools.h"
+#include "acv_entity_safety.h"
 #include "acv_fps.h"
 #include "acv_glyphs.h"
 #include "acv_jpgenc.h"
@@ -81,6 +82,7 @@ void ps3_title_options_init(void)
         acv::camera_install_hooks();
         acv::decal_fix_install_hooks();
         acv::devtools_install_hooks();
+        acv::entity_safety_install_hooks();
         acv::fps_install_hooks();
         acv::mo_sync_install_hooks();
         acv::ui_mouse_install_hooks();

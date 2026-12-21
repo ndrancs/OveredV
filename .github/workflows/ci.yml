@@ -71,6 +71,8 @@ jobs:
           /tmp/test_acv_camera
           clang++ $FLAGS -DACV_DECAL_FIX_UNIT_TEST port/tests/test_acv_decal_fix.cpp port/acv_decal_fix.cpp -o /tmp/test_acv_decal_fix
           /tmp/test_acv_decal_fix
+          clang++ $FLAGS -pthread -DACV_ENTITY_SAFETY_UNIT_TEST port/tests/test_acv_entity_safety.cpp port/acv_entity_safety.cpp -o /tmp/test_acv_entity_safety
+          /tmp/test_acv_entity_safety
           clang++ $FLAGS -DACV_DEVTOOLS_UNIT_TEST port/tests/test_acv_devtools.cpp port/acv_devtools.cpp -o /tmp/test_acv_devtools
           /tmp/test_acv_devtools
           clang++ $FLAGS -DACVD_DEVTOOLS_UNIT_TEST port/tests/test_acvd_devtools.cpp port/titles/acvd/acvd_devtools.cpp -o /tmp/test_acvd_devtools
@@ -232,6 +234,8 @@ jobs:
           Run-Checked .\test_acv_camera.exe @()
           Run-Checked cl ($flags + @("/DACV_DECAL_FIX_UNIT_TEST", "port/tests/test_acv_decal_fix.cpp", "port/acv_decal_fix.cpp", "/Fe:test_acv_decal_fix.exe"))
           Run-Checked .\test_acv_decal_fix.exe @()
+          Run-Checked cl ($flags + @("/WX", "/DACV_ENTITY_SAFETY_UNIT_TEST", "port/tests/test_acv_entity_safety.cpp", "port/acv_entity_safety.cpp", "/Fe:test_acv_entity_safety.exe"))
+          Run-Checked .\test_acv_entity_safety.exe @()
           Run-Checked cl ($flags + @("/DACV_DEVTOOLS_UNIT_TEST", "port/tests/test_acv_devtools.cpp", "port/acv_devtools.cpp", "/Fe:test_acv_devtools.exe"))
           Run-Checked .\test_acv_devtools.exe @()
           Run-Checked cl ($flags + @("/DACVD_DEVTOOLS_UNIT_TEST", "port/tests/test_acvd_devtools.cpp", "port/titles/acvd/acvd_devtools.cpp", "/Fe:test_acvd_devtools.exe"))

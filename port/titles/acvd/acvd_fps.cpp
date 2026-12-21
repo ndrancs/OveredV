@@ -1,6 +1,7 @@
 #include "acvd_fps.h"
 
 #ifdef PS3_GAME_SPLIT
+#include "acv_entity_safety.h"
 #include "acv_fps.h"
 #include "acvd_devtools.h"
 #include "acvd_game_calls.h"
@@ -799,15 +800,25 @@ void hook_damage_obj_update(ppu_context* ctx)
 {
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     const float dt = static_cast<float>(ctx->fpr[1]);
+    uint32_t prev_owner_ref = 0u;
+    if (vm_base && valid_guest_ptr(obj_va)) {
+        acv::entity_safety_acvd_damage_pre(obj_va, &prev_owner_ref);
+    }
     if (!is_compensating_30fps() || !vm_base || !valid_guest_ptr(obj_va)) {
         ACVD_LIFTED_FN(00C948C8)(ctx);
         drain_trampoline(ctx);
+        if (prev_owner_ref != 0u) {
+            acv::entity_safety_acvd_damage_post(obj_va, prev_owner_ref);
+        }
         return;
     }
     const int8_t pre_delay = static_cast<int8_t>(vm_read8(obj_va + 0x2AAu));
     if (pre_delay <= 0 || pre_delay >= 127) {
         ACVD_LIFTED_FN(00C948C8)(ctx);
         drain_trampoline(ctx);
+        if (prev_owner_ref != 0u) {
+            acv::entity_safety_acvd_damage_post(obj_va, prev_owner_ref);
+        }
         return;
     }
     bool suppress = false;
@@ -821,6 +832,9 @@ void hook_damage_obj_update(ppu_context* ctx)
     }
     ACVD_LIFTED_FN(00C948C8)(ctx);
     drain_trampoline(ctx);
+    if (prev_owner_ref != 0u) {
+        acv::entity_safety_acvd_damage_post(obj_va, prev_owner_ref);
+    }
     const int8_t post_delay = static_cast<int8_t>(vm_read8(obj_va + 0x2AAu));
     if (suppress && post_delay == pre_delay + 1) {
         vm_write8(obj_va + 0x2AAu, static_cast<uint8_t>(pre_delay));

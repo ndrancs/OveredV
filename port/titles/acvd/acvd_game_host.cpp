@@ -8,6 +8,7 @@
 #include "acvd_game_calls.h"
 #include "acvd_ui_mouse.h"
 #include "acvd_welcome.h"
+#include "acv_entity_safety.h"
 #include "acv_glyphs.h"
 #include "acv_mo_sync.h"
 #include "acv_visual_clarity.h"
@@ -73,6 +74,7 @@ void install_acvd_hooks()
 {
     acvd::welcome_install_hooks();
     acvd::devtools_install_hooks();
+    acv::entity_safety_acvd_install_hooks();
     acvd::fps_install_hooks();
     acvd::camera_install_hooks();
     acv::visual_clarity_install_hooks();
