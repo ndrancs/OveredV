@@ -268,7 +268,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.8.0",
+            "-U", "OveredV-Setup/0.8.1",
             "-O", dl_tmp.name,
             url,
         ]
@@ -280,7 +280,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.8.0",
+            "-A", "OveredV-Setup/0.8.1",
             "-o", dl_tmp.name,
             url,
         ]
@@ -380,7 +380,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.8.0"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.8.1"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -1067,7 +1067,7 @@ def ensure_update_pkg(
                         else:
                             req = urllib.request.Request(
                                 pkg_url,
-                                headers={"User-Agent": "OveredV-Setup/0.8.0"},
+                                headers={"User-Agent": "OveredV-Setup/0.8.1"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
@@ -3495,13 +3495,16 @@ def stage_dlc_dir_and_rifkeys(
         if rif_path.parent.is_symlink():
             continue
         try:
-            if rif_path.is_file() and rif_path.stat().st_size == 16:
+            if not rif_path.is_symlink() and rif_path.is_file() and rif_path.stat().st_size == 16:
                 continue
             rap_bytes = rap_path.read_bytes()
             if len(rap_bytes) != 16:
                 continue
             rif_key = rap2rifkey.rap_to_rif(rap_bytes)
-            fd = os.open(str(rif_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            if rif_path.is_symlink():
+                rif_path.unlink()
+            open_flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(rif_path), open_flags, 0o600)
             try:
                 os.write(fd, rif_key)
             finally:
@@ -4106,11 +4109,15 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     em.emit("step", index=6, total=total_steps, name="Finalizing Setup",
             detail="Writing local configuration and manifest...")
     env_kv = {
+        "OVERED_TITLE": title_key,
         "PS3_VFS_ROOT": vfs_root_final,
         "ACV_EBOOT": str(eboot_elf),
         "PS3_GAME_MODULE": str(game_mod),
         "PS3_LIBSRE_IMAGE": str(work / "libsre" / "libsre_image.bin"),
         "PS3_LIBSPURS_JQ_IMAGE": str(work / "libspurs_jq" / "libspurs_jq_image.bin"),
+        "PS3_NP_COMM_ID": "NPWR04749_00" if title_key == "acvd" else "NPWR03050_00",
+        "PS3_NP_SERVICE_ID": "UP0700-BLUS31194_00" if title_key == "acvd" else "UP0700-BLUS30516_00",
+        "PS3_NP_PRESENCE_TITLE": display_name,
     }
     if info["firmware"]["dev_flash"]:
         env_kv["PS3_DEV_FLASH"] = info["firmware"]["dev_flash"]

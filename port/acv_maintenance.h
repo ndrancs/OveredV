@@ -1484,84 +1484,100 @@ inline MaintenanceResult export_all_saves_backup_zip(const std::string& data_dir
     namespace fs = std::filesystem;
     MaintenanceResult res;
     const fs::path dd = detail::u8_to_path(data_dir_u8);
-    const fs::path gd = dd / "gamedata";
     std::error_code ec;
     std::vector<detail::ZipEntryIn> entries;
     bool had_save_root = false;
 
-    for (const char* sub : {"savedata", "profiles"}) {
-        const fs::path base = gd / sub;
-        if (!fs::is_directory(base, ec) || detail::is_reparse_or_symlink(base)) continue;
-        had_save_root = true;
-        std::error_code it_ec;
-        for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::none, it_ec);
-             !it_ec && it != fs::recursive_directory_iterator(); it.increment(it_ec)) {
-            const fs::path cur = it->path();
-            if (detail::is_reparse_or_symlink(cur)) {
-                it.disable_recursion_pending();
-                continue;
-            }
-            std::error_code st_ec;
-            if (it->is_directory(st_ec)) {
-                if (st_ec) {
-                    res.message = "Save backup failed inspecting directory: " + st_ec.message();
+    struct SaveRootSpec {
+        fs::path    gd;
+        const char* zip_prefix;
+    };
+    const SaveRootSpec roots[] = {
+        { dd / "gamedata",          "" },
+        { dd / "acvd" / "gamedata", "acvd/" },
+    };
+
+    for (const auto& root : roots) {
+        if (!fs::is_directory(root.gd, ec) || detail::is_reparse_or_symlink(root.gd)) continue;
+        for (const char* sub : {"savedata", "profiles"}) {
+            const fs::path base = root.gd / sub;
+            if (!fs::is_directory(base, ec) || detail::is_reparse_or_symlink(base)) continue;
+            had_save_root = true;
+            std::error_code it_ec;
+            for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::none, it_ec);
+                 !it_ec && it != fs::recursive_directory_iterator(); it.increment(it_ec)) {
+                const fs::path cur = it->path();
+                if (detail::is_reparse_or_symlink(cur)) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                std::error_code st_ec;
+                if (it->is_directory(st_ec)) {
+                    if (st_ec) {
+                        res.message = "Save backup failed inspecting directory: " + st_ec.message();
+                        return res;
+                    }
+                    continue;
+                }
+                if (!it->is_regular_file(st_ec) || st_ec) {
+                    res.message = "Save backup failed: unreadable or unsupported entry under " +
+                                  std::string(root.zip_prefix) + std::string(sub);
                     return res;
                 }
-                continue;
-            }
-            if (!it->is_regular_file(st_ec) || st_ec) {
-                res.message = "Save backup failed: unreadable or unsupported entry under " + std::string(sub);
-                return res;
-            }
-            const fs::path rel = fs::relative(cur, gd, ec);
-            if (ec) {
-                res.message = "Save backup failed computing relative path: " + ec.message();
-                return res;
-            }
-            std::string rel_s = detail::path_to_u8(rel);
-            std::replace(rel_s.begin(), rel_s.end(), '\\', '/');
-            std::error_code sz_ec;
-            const uint64_t expected_sz = fs::file_size(cur, sz_ec);
-            if (sz_ec || expected_sz > 256ull * 1024ull * 1024ull) {
-                res.message = "Could not stat save file for backup: " + rel_s;
-                return res;
-            }
-            std::ifstream in(cur, std::ios::binary);
-            if (!in) {
-                res.message = "Could not open save file for backup: " + rel_s;
-                return res;
-            }
-            detail::ZipEntryIn ze;
-            ze.name = rel_s;
-            ze.bytes.resize(static_cast<size_t>(expected_sz));
-            if (expected_sz > 0) {
-                in.read(reinterpret_cast<char*>(ze.bytes.data()), static_cast<std::streamsize>(expected_sz));
-                if (static_cast<uint64_t>(in.gcount()) != expected_sz) {
-                    res.message = "Short read while backing up save file: " + rel_s;
+                const fs::path rel = fs::relative(cur, root.gd, ec);
+                if (ec) {
+                    res.message = "Save backup failed computing relative path: " + ec.message();
+                    return res;
+                }
+                std::string rel_s = std::string(root.zip_prefix) + detail::path_to_u8(rel);
+                std::replace(rel_s.begin(), rel_s.end(), '\\', '/');
+                std::error_code sz_ec;
+                const uint64_t expected_sz = fs::file_size(cur, sz_ec);
+                if (sz_ec || expected_sz > 256ull * 1024ull * 1024ull) {
+                    res.message = "Could not stat save file for backup: " + rel_s;
+                    return res;
+                }
+                std::ifstream in(cur, std::ios::binary);
+                if (!in) {
+                    res.message = "Could not open save file for backup: " + rel_s;
+                    return res;
+                }
+                detail::ZipEntryIn ze;
+                ze.name = rel_s;
+                ze.bytes.resize(static_cast<size_t>(expected_sz));
+                if (expected_sz > 0) {
+                    in.read(reinterpret_cast<char*>(ze.bytes.data()), static_cast<std::streamsize>(expected_sz));
+                    if (static_cast<uint64_t>(in.gcount()) != expected_sz) {
+                        res.message = "Short read while backing up save file: " + rel_s;
+                        return res;
+                    }
+                }
+                res.bytes_affected += ze.bytes.size();
+                entries.push_back(std::move(ze));
+                if (entries.size() > 65535u) {
+                    res.message = "Save backup aborted: too many files (>65535) for standard ZIP";
                     return res;
                 }
             }
-            res.bytes_affected += ze.bytes.size();
-            entries.push_back(std::move(ze));
-            if (entries.size() > 65535u) {
-                res.message = "Save backup aborted: too many files (>65535) for standard ZIP";
+            if (it_ec) {
+                res.message = "Save backup aborted due to directory read error in " +
+                              std::string(root.zip_prefix) + std::string(sub) + ": " + it_ec.message();
                 return res;
             }
-        }
-        if (it_ec) {
-            res.message = "Save backup aborted due to directory read error in " + std::string(sub) + ": " + it_ec.message();
-            return res;
         }
     }
     if (entries.empty()) {
         if (had_save_root) {
             // Confirm directories really contain no non-empty files before claiming empty.
-            for (const char* sub : {"savedata", "profiles"}) {
-                const fs::path base = gd / sub;
-                std::error_code eec;
-                if (fs::is_directory(base, eec) && !fs::is_empty(base, eec)) {
-                    res.message = "Save backup aborted: " + std::string(sub) + " is non-empty but yielded 0 readable files.";
-                    return res;
+            for (const auto& root : roots) {
+                for (const char* sub : {"savedata", "profiles"}) {
+                    const fs::path base = root.gd / sub;
+                    std::error_code eec;
+                    if (fs::is_directory(base, eec) && !fs::is_empty(base, eec)) {
+                        res.message = "Save backup aborted: " + std::string(root.zip_prefix) +
+                                      std::string(sub) + " is non-empty but yielded 0 readable files.";
+                        return res;
+                    }
                 }
             }
         }
@@ -1621,6 +1637,50 @@ inline MaintenanceResult uninstall_overedv_data(const std::string& data_dir_u8,
     }
 
     const fs::path dd = detail::u8_to_path(data_dir_u8);
+    // Detect portable/shared folder mode (e.g., ~/Games/portable.txt or legacy sibling)
+    // so generic top-level folder names ("tools", "work", "setup", "support") are only
+    // removed when they actually contain OveredV-managed markers.
+    bool shared_portable_dir = false;
+    if (!opts.portable_app_dir.empty()) {
+        std::error_code pec;
+        const fs::path norm_dd = fs::weakly_canonical(dd, pec);
+        const fs::path norm_app = fs::weakly_canonical(detail::u8_to_path(opts.portable_app_dir), pec);
+        if (!pec && !norm_dd.empty() && norm_dd == norm_app) {
+            shared_portable_dir = true;
+        }
+    }
+    auto generic_dir_has_overedv_marker = [&](const char* name) -> bool {
+        if (!shared_portable_dir) return true;
+        std::error_code mec;
+        const fs::path p = dd / name;
+        if (!fs::is_directory(p, mec) || detail::is_reparse_or_symlink(p)) return false;
+        if (std::strcmp(name, "tools") == 0) {
+            return fs::exists(p / "python", mec) || fs::exists(p / "llvm", mec) ||
+                   fs::exists(p / "clang", mec) || fs::exists(p / "vkd3d", mec) ||
+                   fs::exists(p / ".tools_ready", mec);
+        }
+        if (std::strcmp(name, "work") == 0) {
+            return fs::exists(p / "game", mec) || fs::exists(p / "libsre", mec) ||
+                   fs::exists(p / "libspurs_jq", mec) || fs::exists(p / "spu", mec);
+        }
+        if (std::strcmp(name, "setup") == 0) {
+            return fs::exists(p / "build.log", mec) || fs::exists(p / "cache", mec) ||
+                   fs::exists(p / "unlock", mec);
+        }
+        if (std::strcmp(name, "support") == 0) {
+            bool has_support_zip = false;
+            for (const auto& entry : fs::directory_iterator(p, mec)) {
+                const std::string fn = detail::path_to_u8(entry.path().filename());
+                if (fn.rfind("OveredV_Support_", 0) == 0 && fn.size() > 4 && fn.substr(fn.size() - 4) == ".zip") {
+                    has_support_zip = true;
+                } else {
+                    return false; // unrelated user files inside shared support/ dir
+                }
+            }
+            return has_support_zip;
+        }
+        return true;
+    };
     // 2. Remove OveredV managed runtime/build/tool/cache/log artifacts
     //    (leave .overedv_instance.lock intact if currently held by caller; never silently wipe user PS3_GAME disc dumps).
     for (const char* top : {"tools", "work", "shader_cache", "setup", "support", "update_stage",
@@ -1629,6 +1689,11 @@ inline MaintenanceResult uninstall_overedv_data(const std::string& data_dir_u8,
                             "overedv.log", "overedv.prev.log",
                             "session_active.marker", "session_active.lock",
                             ".overedv_build.lock", ".bootstrap.lock"}) {
+        if ((std::strcmp(top, "tools") == 0 || std::strcmp(top, "work") == 0 ||
+             std::strcmp(top, "setup") == 0 || std::strcmp(top, "support") == 0) &&
+            !generic_dir_has_overedv_marker(top)) {
+            continue;
+        }
         detail::remove_tree_safe(dd / top, res.files_affected, res.bytes_affected);
     }
 

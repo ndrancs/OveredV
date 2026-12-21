@@ -1752,8 +1752,9 @@ int acv_jqn_rsx_parked(spu_context* ctx);   /* host, acv_jq_native.c */
 static inline uint32_t edge_vm_be32(uint32_t ea)
 {
     extern uint8_t* vm_base;
-    const uint8_t* p = vm_base + ea;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    if (!vm_base) return 0u;
+    const uint32_t raw = __atomic_load_n((const uint32_t*)(vm_base + ea), __ATOMIC_ACQUIRE);
+    return __builtin_bswap32(raw);
 }
 
 static int acv_edge_ring_wait_on(void)
@@ -1781,9 +1782,12 @@ static int edge_ring_wait_impl(spu_context* ctx)
      * caller (0x0A078, the PUTLLUC path) has a compare mask there. Nothing below the refresh
      * may depend on it: a job that came in that way with the RSX parked on its hole used to
      * miss the test further down and wait for ever (a frozen picture, about 1 start in 50). */
+    extern uint8_t* vm_base;
     const uint32_t ea = r[90]._u32[0];
     const uint32_t start = r[15]._u32[0], end = r[16]._u32[0];
-    if (ea >= 0x10000u && ea < 0xD0000000u && !(ea & 127u) &&
+    /* Restrict speculative r[90] ring-record dereference to committed main RAM (< 0x30000000u)
+     * so PUTLLUC compare masks in r[90] can never fault on uncommitted address space. */
+    if (vm_base && ea >= 0x10000u && ea < 0x30000000u && !(ea & 127u) &&
         edge_vm_be32(ea) == start && edge_vm_be32(ea + 8u) == end) {
         const uint32_t cur = edge_vm_be32(ea + 12u);
         if (cur != r[13]._u32[0] && cur >= start && cur <= end) {
@@ -1799,7 +1803,8 @@ static int edge_ring_wait_impl(spu_context* ctx)
         const unsigned long long cur_n = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
         if (say && (cur_n & (cur_n - 1)) == 0) {
             const uint32_t lbl_ea = r[24]._u32[0];
-            const uint32_t lbl_val = (lbl_ea >= 0x10000u && lbl_ea < 0xE0000000u) ? edge_vm_be32(lbl_ea) : 0u;
+            const uint32_t lbl_val = (vm_base && lbl_ea >= 0x10000u && lbl_ea <= 0xDFFFFFFCu && !(lbl_ea & 3u))
+                                         ? edge_vm_be32(lbl_ea) : 0u;
             fprintf(stderr, "[edge-ring] RSX parked on a waiting job (call site 0x%05X): ring free up to 0x%08X, label 0x%08X at 0x%08X, want 0x%X (%llu)\n",
                     r[0]._u32[0] & 0x3FFFFu, bound, lbl_val, lbl_ea, r[19]._u32[0] - start, cur_n);
         }

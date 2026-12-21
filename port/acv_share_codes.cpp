@@ -312,6 +312,7 @@ AcBuild extract_build(const Bytes &g) {
         clean_design(b);
         return b;
     }
+    require(g.size() == 0x38510u, "Not an ACV GPROG.DAT");
     require_valid_gprog(g);
     AcBuild b;
     std::copy_n(g.begin() + 0x1d098, 192, b.names.begin());
@@ -358,6 +359,7 @@ void apply_build(Bytes &g, const AcBuild &b) {
         g.swap(work);
         return;
     }
+    require(g.size() == 0x38510u, "Not an ACV GPROG.DAT");
     require_valid_gprog(g);
     validate_build(b);
     Bytes work = g;
@@ -517,6 +519,7 @@ bool read_equipped_emblem(const Bytes &b, ShareEmblem *out, std::string *err) {
             check_acvd_design_bytes(b);
             std::copy_n(b.begin() + acvd_emblem_off, e.size(), e.begin());
         } else {
+            require(b.size() == 0x38510u, "Not an ACV GPROG.DAT");
             require_valid_gprog(b);
             std::copy_n(b.begin() + emblem_off, e.size(), e.begin());
         }
@@ -532,6 +535,7 @@ bool write_equipped_emblem(Bytes &b, const ShareEmblem &e, std::string *err) {
             std::copy(v.begin(), v.end(), copy.begin() + acvd_emblem_off);
             check_acvd_design_bytes(copy);
         } else {
+            require(b.size() == 0x38510u, "Not an ACV GPROG.DAT");
             require_valid_gprog(b);
             std::copy(v.begin(), v.end(), copy.begin() + emblem_off);
             std::copy(v.begin(), v.end(), copy.begin() + secondary_emblem_off);

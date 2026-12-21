@@ -1187,10 +1187,14 @@ SocialSnapshot social_get_snapshot()
 std::string social_format_room_share_text(const SocialRoomSnapshot& room, const std::string& self_id,
                                           const std::string& server_host, int server_port)
 {
-    const std::string host = server_host.empty() ? "v.overed.link" : server_host;
+    const char* env_t = std::getenv("OVERED_TITLE");
+    const bool is_acvd = env_t && (to_lower_ascii(env_t) == "acvd" || to_lower_ascii(env_t) == "vd" ||
+                                   to_lower_ascii(env_t) == "blus31194");
+    const std::string host = server_host.empty() ? (is_acvd ? "vd.overed.link" : "v.overed.link") : server_host;
     const int port = server_port > 0 ? server_port : 36100;
     std::ostringstream oss;
-    oss << "OveredV Free Battle | Server: " << host << ":" << port;
+    oss << (is_acvd ? "OveredV (ACVD) Online" : "OveredV (ACV) Free Battle")
+        << " | Server: " << host << ":" << port;
     if (room.in_room) {
         oss << " | Room #" << room.room_id << " (" << room.members.size() << "/"
             << static_cast<unsigned>(room.max_members) << ")";

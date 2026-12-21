@@ -129,6 +129,7 @@ std::atomic<float>      g_live_dt{1.0f / 30.0f};
 std::atomic<int32_t>    g_native_mode{0};
 std::atomic<float>      g_measured_fps{0.0f};
 std::atomic<uint64_t>   g_flip_gen{0};
+std::mutex                g_tracker_mtx;
 acv::FpsControllerTracker g_default_tracker{};
 acv::FpsControllerTracker g_skip_tracker{};
 uint64_t g_fps_window_start_us = 0;
@@ -163,6 +164,11 @@ inline void drain_trampoline(ppu_context* ctx)
 inline bool valid_guest_ptr(uint32_t ea)
 {
     return ea >= 0x00010000u && ea < 0xD0000000u && (ea & 3u) == 0u;
+}
+
+inline bool valid_guest_or_stack_ptr(uint32_t ea)
+{
+    return ea >= 0x00010000u && ea < 0xE0000000u && (ea & 3u) == 0u;
 }
 
 inline float vm_read_f32(uint32_t ea)
@@ -285,7 +291,7 @@ void sync_runtime_patches(bool compensate_req, float live_dt)
         std::isfinite(live_dt) && live_dt > 0.0f ? live_dt : (1.0f / 30.0f),
         acv::FpsDtEstimator::kMinDt, 1.0f / 30.0f);
 
-    sync_pad_repeat_locked(en60, eff_dt);
+    sync_pad_repeat_locked(eff_comp, eff_dt);
 
     static bool  s_last_comp = false;
     static float s_last_dt   = 0.0f;
@@ -356,25 +362,28 @@ void record_flip_sample(const char* kind, int32_t native_mode, uint32_t eff_inte
     }
     g_live_dt.store(dt, std::memory_order_release);
 
-    if (g_fps_window_start_us == 0 || t < g_fps_window_start_us) {
-        g_fps_window_start_us = t;
-        g_fps_window_frames   = 1;
-        acv::fps_publish_title_state(g_measured_fps.load(std::memory_order_acquire), native_mode, dt);
-        return;
-    }
-    g_fps_window_frames++;
-    const uint64_t elapsed = t - g_fps_window_start_us;
-    if (elapsed >= 1000000ull) {
-        const float fps = static_cast<float>(g_fps_window_frames) * 1000000.0f /
-                          static_cast<float>(elapsed);
-        g_measured_fps.store(fps, std::memory_order_release);
-        if (fps_trace_enabled()) {
-            std::fprintf(stderr, "[acvd-fps] %s measured=%.1f fps (native_mode=%d eff_vblanks=%u fps60=%d dt=%.4f)\n",
-                         kind, fps, native_mode, eff_interval,
-                         acv::fps_is_60fps_active() ? 1 : 0, dt);
+    {
+        std::lock_guard<std::mutex> tlk(g_tracker_mtx);
+        if (g_fps_window_start_us == 0 || t < g_fps_window_start_us) {
+            g_fps_window_start_us = t;
+            g_fps_window_frames   = 1;
+            acv::fps_publish_title_state(g_measured_fps.load(std::memory_order_acquire), native_mode, dt);
+            return;
         }
-        g_fps_window_start_us = t;
-        g_fps_window_frames   = 0;
+        g_fps_window_frames++;
+        const uint64_t elapsed = t - g_fps_window_start_us;
+        if (elapsed >= 1000000ull) {
+            const float fps = static_cast<float>(g_fps_window_frames) * 1000000.0f /
+                              static_cast<float>(elapsed);
+            g_measured_fps.store(fps, std::memory_order_release);
+            if (fps_trace_enabled()) {
+                std::fprintf(stderr, "[acvd-fps] %s measured=%.1f fps (native_mode=%d eff_vblanks=%u fps60=%d dt=%.4f)\n",
+                             kind, fps, native_mode, eff_interval,
+                             acv::fps_is_60fps_active() ? 1 : 0, dt);
+            }
+            g_fps_window_start_us = t;
+            g_fps_window_frames   = 0;
+        }
     }
     acv::fps_publish_title_state(g_measured_fps.load(std::memory_order_acquire), native_mode, dt);
 }
@@ -385,7 +394,11 @@ void handle_set_flip_mode(ppu_context* ctx, acv::FpsControllerTracker& tracker, 
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     const int32_t  req    = static_cast<int32_t>(ctx->gpr[4]);
     const bool     en60   = acv::fps_is_60fps_active();
-    const int32_t  eff    = tracker.on_set_flip_mode(obj_va, req, en60);
+    int32_t        eff    = req;
+    {
+        std::lock_guard<std::mutex> tlk(g_tracker_mtx);
+        eff = tracker.on_set_flip_mode(obj_va, req, en60);
+    }
 
     g_native_mode.store(req, std::memory_order_release);
     const float dt = g_live_dt.load(std::memory_order_acquire);
@@ -411,7 +424,11 @@ void handle_flip(ppu_context* ctx, acv::FpsControllerTracker& tracker, uint32_t 
     const uint64_t flip_gen = g_flip_gen.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     if (valid_guest_ptr(obj_va)) {
         cur_iv = vm_read32(obj_va + interval_off);
-        const uint32_t want_iv = tracker.on_flip(obj_va, cur_iv, en60, &native_mode);
+        uint32_t want_iv = 0u;
+        {
+            std::lock_guard<std::mutex> tlk(g_tracker_mtx);
+            want_iv = tracker.on_flip(obj_va, cur_iv, en60, &native_mode);
+        }
         g_native_mode.store(native_mode, std::memory_order_release);
         if (want_iv != 0u && cur_iv != want_iv) {
             vm_write32(obj_va + interval_off, want_iv);
@@ -588,7 +605,7 @@ void dispatch_damage_obj_set_transform(ppu_context* ctx, void (*orig)(ppu_contex
     bool shifted = false;
     uint32_t saved_xyz[3]{};
     const uint64_t fgen = g_flip_gen.load(std::memory_order_relaxed);
-    if (is_compensating_30fps() && vm_base && valid_guest_ptr(xf_va) && valid_guest_ptr(dmg_va)) {
+    if (is_compensating_30fps() && vm_base && valid_guest_or_stack_ptr(xf_va) && valid_guest_ptr(dmg_va)) {
         float dx = 0.0f, dy = 0.0f, dz = 0.0f;
         if (t_active_kick.query_reach(fgen, &dx, &dy, &dz)) {
             const uint32_t bullet_id = vm_read32(dmg_va + 0x274u);
@@ -720,7 +737,7 @@ void hook_kick_action_update(ppu_context* ctx)
     if (tae_in != 0u && deficit > 0.0f) {
         const uint32_t post_st = vm_read32(this_va + 0x10u);
         const bool is_st0_exit  = (pre_st == 0u && post_st == 1u);
-        const bool is_st1_entry = (pre_st == 1u && pre_el == 0.0f);
+        const bool is_st1_entry = (pre_st == 1u && post_st == 1u && pre_el == 0.0f);
         if (is_st0_exit || is_st1_entry) {
             const float cur_t = vm_read_f32(tae_in + 0x0Cu);
             const float add_t = acv::fps_kick_tae_phase_nudge(cur_t, dt);
@@ -842,7 +859,7 @@ void hook_ac_behavior_timer_set(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
     const uint32_t arg_va  = static_cast<uint32_t>(ctx->gpr[4]);
-    const uint32_t in_val  = (vm_base && valid_guest_ptr(arg_va)) ? vm_read32(arg_va) : 0u;
+    const uint32_t in_val  = (vm_base && valid_guest_or_stack_ptr(arg_va)) ? vm_read32(arg_va) : 0u;
     ACVD_LIFTED_FN(00B61FB0)(ctx);
     drain_trampoline(ctx);
     if (in_val != 0u && is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) &&
@@ -1080,7 +1097,7 @@ void guard_blade_hitshape_substep(ppu_context* ctx, void (*orig)(ppu_context*))
     bool bumped = false;
     float accum_pre = 0.0f;
     float dt = 0.0f;
-    if (is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) && valid_guest_ptr(arg_va) &&
+    if (is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) && valid_guest_or_stack_ptr(arg_va) &&
         vm_read32(this_va + 0x28u) == 0u) {
         accum_pre = vm_read_f32(this_va + 0x38u);
         dt = vm_read_f32(arg_va + 0xE0u);

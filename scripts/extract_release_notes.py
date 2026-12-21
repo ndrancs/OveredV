@@ -25,8 +25,8 @@ FOOTER_TEMPLATE = """\
 - **Windows 10 / 11 (x64, DirectX 12):** Download **`OveredV-win64.zip`**, extract it, and double-click **`OveredV.exe`**.
 
 ### First-Time Setup & Updating
-- **Updating from a previous OveredV release:** Simply replace your `OveredV-x86_64.AppImage` (or `OveredV-win64.zip` folder). Your compiled game module (`overedv_game.so` / `.dll`), saves, and shader cache stay intact unless a release explicitly notes a rebuild.
-- **First-time setup:** Launch OveredV to open the **Overed Hub**, click **Armored Core V** for inline Setup, point it at your own legally dumped PS3 copy of **Armored Core V (`BLUS30516` US)** + **PS3 firmware** (auto-detected if RPCS3 is installed; official **Update `01.03`** and portable build tools download automatically), and click **BUILD GAME** (pass `--setup` anytime to re-open Setup).
+- **Updating from a previous OveredV release:** Simply replace your `OveredV-x86_64.AppImage` (or `OveredV-win64.zip` folder). Your compiled game modules (`overedv_game.so`/`.dll` and `acvd/overedvd_game.so`/`.dll`), saves, and shader cache stay intact unless a release explicitly notes a rebuild.
+- **First-time setup:** Launch OveredV to open the **Overed Hub**, click **Armored Core V** (`BLUS30516` US, auto-updates to `01.03`) and/or **Armored Core: Verdict Day** (`BLUS31194` US, auto-updates to `01.02`) for inline Setup, point it at your own legally dumped PS3 copy + **PS3 firmware** (auto-detected if RPCS3 is installed; official updates and portable build tools download automatically), and click **BUILD GAME** (pass `--setup` anytime to re-open Setup).
 
 ### Clean-Room Notice
 These release binaries contain **zero copyrighted game files, game code, encryption keys, or Sony PS3 firmware**.

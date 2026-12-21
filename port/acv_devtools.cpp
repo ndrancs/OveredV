@@ -444,19 +444,45 @@ bool env_truthy(const char* name)
     return v && v[0] && v[0] != '0' && !iequals_ascii(v, "false") && !iequals_ascii(v, "off");
 }
 
+// Fail-closed online anti-cheat lock: combines launcher fps_is_online_locked() with
+// direct environment checks so CLI/headless launches bypassing acv_menu.cpp remain locked.
+bool is_devtools_online_locked()
+{
+    if (fps_is_online_locked()) return true;
+    if (env_truthy("PS3_NET_ONLINE") || env_truthy("PS3_RPCN_ENABLE")) return true;
+    const char* nm = std::getenv("ACV_NET_MODE");
+    if (nm && nm[0] && !iequals_ascii(nm, "offline")) return true;
+    const char* rs = std::getenv("RPCN_SERVER");
+    if (rs && rs[0]) return true;
+    const char* ps = std::getenv("PSNR_SERVER");
+    if (ps && ps[0]) return true;
+    const char* ws = std::getenv("ACV_WORLD_SERVER");
+    if (ws && ws[0]) return true;
+    return false;
+}
+
 void hook_scr_is_menu_debug(ppu_context* ctx)
 {
-    const bool allow = !fps_is_online_locked() &&
+    const bool allow = !is_devtools_online_locked() &&
                        g_dev.menu_debug_enabled.load(std::memory_order_acquire);
     ctx->gpr[3] = allow ? 1ull : 0ull;
 }
 
-void apply_init_scene_override()
+void apply_init_scene_override(bool online_locked)
 {
     const char* raw = std::getenv("ACV_INIT_SCENE");
     if (!raw || !raw[0] || !vm_base) return;
+    if (online_locked) {
+        std::fprintf(stderr, "[acv-devtools] ACV_INIT_SCENE blocked in online session\n");
+        return;
+    }
 
     const char* resolved = devtools_resolve_init_scene(raw);
+    if (!resolved && !env_truthy("ACV_DEV_ALLOW_RAW_SCENE")) {
+        std::fprintf(stderr, "[acv-devtools] ACV_INIT_SCENE='%s' unrecognized (set ACV_DEV_ALLOW_RAW_SCENE=1 offline to force)\n",
+                     raw);
+        return;
+    }
     const char* scene = resolved ? resolved : raw;
     const size_t n = std::strlen(scene);
     if (n == 0u || n > kMaxInitSceneChars) {
@@ -480,9 +506,13 @@ void apply_init_scene_override()
     std::fflush(stdout);
 }
 
-void apply_viewer_ini_redirects()
+void apply_viewer_ini_redirects(bool online_locked)
 {
     if (!env_truthy("ACV_DEV_VIEWER_INI") || !vm_base) return;
+    if (online_locked) {
+        std::fprintf(stderr, "[acv-devtools] ACV_DEV_VIEWER_INI blocked in online session\n");
+        return;
+    }
     static const char kOrigMap[]     = "viewer:/MapList.ini";
     static const char kNewMap[]      = "/app_home/map.ini";
     static const char kOrigMission[] = "viewer:/missionlist.ini";
@@ -654,8 +684,9 @@ void devtools_prework()
     if (g_dev.prework_done.load(std::memory_order_acquire)) return;
     g_dev.prework_done.store(true, std::memory_order_release);
 
-    apply_init_scene_override();
-    apply_viewer_ini_redirects();
+    const bool online_locked = is_devtools_online_locked();
+    apply_init_scene_override(online_locked);
+    apply_viewer_ini_redirects(online_locked);
 
     if (const char* flags_env = std::getenv("ACV_DEBUG_FLAGS"); flags_env && flags_env[0]) {
         std::vector<std::string> unknown;
@@ -716,6 +747,7 @@ void devtools_on_flip(bool online_locked, bool fps60_active, float measured_fps,
     /* Fast exit when no devtools features are active. */
     if (!g_dev.prework_done.load(std::memory_order_acquire)) return;
 
+    online_locked = online_locked || is_devtools_online_locked();
     const uint64_t now = dev_now_ms();
     bool should_sleep_pause = false;
     std::string emit_json;
@@ -771,7 +803,7 @@ void devtools_on_flip(bool online_locked, bool fps60_active, float measured_fps,
     /* Host-side frame-step pause loop (offline only; polls live cmd file to resume/step). */
     while (should_sleep_pause) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        const bool now_online = fps_is_online_locked();
+        const bool now_online = is_devtools_online_locked();
         std::lock_guard<std::mutex> lk(g_dev.mtx);
         poll_cmd_file_locked(dev_now_ms(), now_online);
         sync_debug_flags_locked(now_online);

@@ -1,0 +1,176 @@
+RSX D3D12 NV3089 HOST_BUFFER isolation, HDR-promoted blit bpp, and cube linear TPG
+
+1. Preserve HOST_BUFFER && is_nv3089_tex isolation across off_rt_find_for_tex()
+   fallback, pre-pass LW_RECORD_SLOT, and the _lw_off fast-path.
+2. Use guest sr->gdxgi (not HDR-promoted sr->dxgi) for NV3089 dst_bpp and
+   destination OffRT format matching, routing sr->dxgi != dst->dxgi through
+   off_rt_blit_scaled() so HDR-promoted FP16->RGBA8 blits never drop.
+3. Gate linear cubemap mips on rsx_mips_on(), cover cube_lin_mips in both
+   rsx_tex_tpg_span() and late_tex_hash(), and fix FP16/FP32 bpp in TPG span.
+
+---
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -9511,7 +9511,7 @@
+     mip_lv[0].w = w; mip_lv[0].h = h; mip_lv[0].offset = 0; mip_lv[0].tl = tl;
+     u32 want_mips = 1u;
+     const int is_pot = (w >= 1u && h >= 1u && (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u);
+-    const int cube_lin_mips = (cube && (fmt & 0x20u) && !dxt && mips > 1u && is_pot);
++    const int cube_lin_mips = (rsx_mips_on() && cube && (fmt & 0x20u) && !dxt && mips > 1u && is_pot);
+     const u32 cube_lin_pitch = cube_lin_mips ? (pitch_in ? pitch_in : tl.row_bytes) : 0u;
+     if (cube_lin_mips) {
+         const u32 cand = rsx_cube_lin_mip_chain(fmt, w, h, mips, cube_lin_pitch, mip_lv);
+@@ -10415,7 +10415,18 @@
+     u32 up_face = tl.face_bytes;
+     const int dxt = tl.compressed;
+     const int is_pot = (w >= 1u && h >= 1u && (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u);
+-    if (rsx_mips_on() && mips > 1u && !(fmt & 0x20u) && is_pot && (!dxt || (w >= 4u && h >= 4u))) {
++    if (rsx_mips_on() && dr->tex[u].cube && (fmt & 0x20u) && !dxt && mips > 1u && is_pot) {
++        rsx_tex_level mip_lv[RSX_MAX_TEXTURE_LEVELS];
++        const u32 lin_pitch = dr->tex[u].pitch ? dr->tex[u].pitch : tl.row_bytes;
++        const u32 cand = rsx_cube_lin_mip_chain(fmt, w, h, mips, lin_pitch, mip_lv);
++        if (cand > 1u) {
++            const u32 chain_bytes = mip_lv[cand - 1u].offset + mip_lv[cand - 1u].tl.face_bytes;
++            const u32 fstride = (chain_bytes + 127u) & ~127u;
++            const u64 cs = 5ull * (u64)fstride + (u64)chain_bytes;
++            if (cs <= 0xFFFFFFFFull && tex_mip_span_ok(dr->tex[u].off, cs))
++                return tex_csum(vm_base + dr->tex[u].off, (u32)cs) | 1u;
++        }
++    } else if (rsx_mips_on() && mips > 1u && !(fmt & 0x20u) && is_pot && (!dxt || (w >= 4u && h >= 4u))) {
+         rsx_tex_level mip_lv[RSX_MAX_TEXTURE_LEVELS];
+         const u32 cand = rsx_texture_mip_chain(fmt, w, h, mips, 0, mip_lv);
+         if (cand > 1u) {
+@@ -10682,6 +10693,21 @@
+     const u32 bf = fmt & 0x9Fu;
+     const int dxt = (bf == 0x86u || bf == 0x87u || bf == 0x88u);
+     const int is_pot = (w >= 1u && h >= 1u && (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u);
++    if (rsx_mips_on() && cube && (fmt & 0x20u) && !dxt && mips > 1u && is_pot) {
++        rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++        rsx_tex_layout tl0;
++        rsx_texture_layout_pitched(fmt, w, h, pitch, &tl0);
++        const u32 lin_pitch = pitch ? pitch : tl0.row_bytes;
++        const u32 cand = rsx_cube_lin_mip_chain(fmt, w, h, mips, lin_pitch, lv);
++        if (cand > 1u) {
++            const u32 chain_bytes = lv[cand - 1u].offset + lv[cand - 1u].tl.face_bytes;
++            const u32 fstride = (chain_bytes + 127u) & ~127u;
++            u64 span = (u64)fstride * 6ull;
++            if (span < 4096ull) span = 4096ull;
++            if (span > (16ull << 20)) span = 16ull << 20;
++            return span;
++        }
++    }
+     if (rsx_mips_on() && mips > 1u && !(fmt & 0x20u) && is_pot &&
+         (!dxt || (w >= 4u && h >= 4u))) {
+         rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+@@ -10714,7 +10740,10 @@
+         if (span > (16ull << 20)) span = 16ull << 20;
+         return span;
+     }
+-    const u64 bpp = (bf == 0x81u) ? 1ull : ((bf == 0x82u || bf == 0x83u || bf == 0x84u || bf == 0x8Bu) ? 2ull : 4ull);
++    const u64 bpp = (bf == 0x81u) ? 1ull
++                  : ((bf == 0x82u || bf == 0x83u || bf == 0x84u || bf == 0x8Bu) ? 2ull
++                  : ((bf == 0x9Au) ? 8ull
++                  : ((bf == 0x9Bu) ? 16ull : 4ull)));
+     const u64 min_row = ww * bpp;
+     row = (pitch > min_row) ? (u64)pitch : min_row;
+     u64 span = row * hh * (cube ? 6ull : 1ull);
+@@ -11647,10 +11676,21 @@
+     u64 gen_exact_used = 0, gen_exact_any = 0;
+     u64 gen_sub_used = 0, gen_sub_any = 0;
+     u64 gen_dim_used = 0, gen_dim_any = 0;
++    int best_any_used = -1, best_any_unused = -1;
++    u64 gen_any_used = 0, gen_any_unused = 0;
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || r->off != off) continue;
+         if (r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER && r->is_nv3089_tex) continue;
++        if (r->used) {
++            if (best_any_used < 0 || r->color_write_gen >= gen_any_used) {
++                best_any_used = i; gen_any_used = r->color_write_gen;
++            }
++        } else {
++            if (best_any_unused < 0 || r->color_write_gen >= gen_any_unused) {
++                best_any_unused = i; gen_any_unused = r->color_write_gen;
++            }
++        }
+         int fmt_ok = (r->gdxgi == (u32)want || r->dxgi == (u32)want);
+         if (r->w == w && r->h == h) {
+             if (fmt_ok) {
+@@ -11694,7 +11734,8 @@
+     if (best_sub_any >= 0)    return best_sub_any;
+     if (best_dim_used >= 0)   return best_dim_used;
+     if (best_dim_any >= 0)    return best_dim_any;
+-    return off_rt_find(off);
++    if (best_any_used >= 0)   return best_any_used;
++    return best_any_unused;
+ }
+ 
+ /* Depth surfaces, one per guest zeta offset. RSX keeps depth in memory like
+@@ -16681,7 +16722,8 @@
+                 sr->used = 1;
+                 const u32 dst_gfmt = (sr->gfmt & 0xFFu) ? ((sr->gfmt & 0xFFu) | 0x100u) : 0x105u;
+                 const int want_host = (dr->rt_dma[0] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+-                const u32 dst_bpp = rt_guest_bpp((u32)sr->dxgi) ? rt_guest_bpp((u32)sr->dxgi) : 4u;
++                const u32 src_g_dxgi = sr->gdxgi ? sr->gdxgi : (u32)sr->dxgi;
++                const u32 dst_bpp = rt_guest_bpp(src_g_dxgi) ? rt_guest_bpp(src_g_dxgi) : 4u;
+                 const int has_dst_pitch = (dr->rt_pitch[0] >= dst_bpp &&
+                                            dr->rt_pitch[0] <= 4096u * dst_bpp &&
+                                            (dr->rt_pitch[0] % dst_bpp) == 0u);
+@@ -16699,7 +16741,8 @@
+                 u64 best_dgen = 0;
+                 for (int _i = 0; _i < MAX_OFF_RTS; _i++) {
+                     const OffRT* r = &s_d3d.off_rt[_i];
+-                    if (!r->res || r->off != dr->rt_off || r->dxgi != sr->dxgi) continue;
++                    const u32 r_g_dxgi = r->gdxgi ? r->gdxgi : (u32)r->dxgi;
++                    if (!r->res || r->off != dr->rt_off || r_g_dxgi != src_g_dxgi) continue;
+                     if (r->gdma && ((r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) != want_host))
+                         continue;
+                     /* Linear NV3089 blits with an explicit pitch stride must not
+@@ -16864,10 +16907,15 @@
+             }
+             if ((dr->is_clear == 1 && dr->ctgt && (dr->clr_flags & 0xF0u)) || dr->is_clear == 2) {
+                 if (dr->rt_slot >= 0 && dr->rt_slot < MAX_OFF_RTS && s_d3d.off_rt[dr->rt_slot].res) {
++                    const OffRT* _crr = &s_d3d.off_rt[dr->rt_slot];
++                    const int _skip_host_nv = (dr->is_clear == 2 &&
++                                               _crr->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER &&
++                                               _crr->is_nv3089_tex);
+                     D3D12_RECT _cr;
+-                    if (dr->is_clear == 2 ||
+-                        rsx_clear_rect_for_surface(dr, s_d3d.off_rt[dr->rt_slot].w, s_d3d.off_rt[dr->rt_slot].h,
+-                                                   s_d3d.off_rt[dr->rt_slot].hw, s_d3d.off_rt[dr->rt_slot].hh, &_cr) >= 0)
++                    if (!_skip_host_nv &&
++                        (dr->is_clear == 2 ||
++                         rsx_clear_rect_for_surface(dr, _crr->w, _crr->h,
++                                                    _crr->hw, _crr->hh, &_cr) >= 0))
+                         LW_RECORD_SLOT(dr->rt_slot);
+                 }
+                 for (int _m = 0; _m < 3; _m++) {
+@@ -17131,6 +17179,7 @@
+                                 int _s = _lw_slot[_k];
+                                 OffRT* _r = (_s >= 0 && _s < MAX_OFF_RTS) ? &s_d3d.off_rt[_s] : NULL;
+                                 if (_r && _r->res &&
++                                    !(_r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER && _r->is_nv3089_tex) &&
+                                     (_r->gdxgi == (u32)_want || _r->dxgi == (u32)_want) &&
+                                     _r->h == dr->tex[_u].h) {
+                                     rt = _s;
+@@ -17599,7 +17648,9 @@
+                     if (ss >= 0 && ds >= 0 && ss != ds) {
+                         OffRT* sr  = &s_d3d.off_rt[ss];
+                         OffRT* dst = &s_d3d.off_rt[ds];
+-                        if (sr->res && dst->res && sr->dxgi == dst->dxgi &&
++                        const u32 sr_g = sr->gdxgi ? sr->gdxgi : (u32)sr->dxgi;
++                        const u32 ds_g = dst->gdxgi ? dst->gdxgi : (u32)dst->dxgi;
++                        if (sr->res && dst->res && sr_g == ds_g &&
+                             sr->w && sr->h && dst->w && dst->h) {
+                             u32 sx = dr->vp_x * sr->hw / sr->w;
+                             u32 sy = dr->vp_y * sr->hh / sr->h;
+@@ -17616,7 +17667,7 @@
+                                 if (dy + dst_sh > dst->hh) dst_sh = dst->hh - dy;
+                                 if (sw > 0 && sh > 0 && dst_sw > 0 && dst_sh > 0) {
+                                     int did_scaled = 0;
+-                                    if (sw != dst_sw || sh != dst_sh) {
++                                    if (sw != dst_sw || sh != dst_sh || sr->dxgi != dst->dxgi) {
+                                         did_scaled = off_rt_blit_scaled(
+                                             ss, ds, sx, sy, sw, sh, dx, dy, dst_sw, dst_sh);
+                                         if (did_scaled) {

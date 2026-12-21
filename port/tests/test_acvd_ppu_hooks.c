@@ -112,6 +112,17 @@ int main(void)
     assert(acvd_hook_garage_frustum(&ctx) == 0);
     assert(ctx.gpr[8] == 1152u);
 
+    /* 7. Bounds hardening: wrap-around hole and near-0xE0000000 frustum must safely no-op */
+    g_vm_inl_rd_hole = 0xFFFF2008u;
+    ctx.gpr[8] = 1280u;
+    ctx.gpr[9] = 720u;
+    assert(acvd_hook_scene_cull_frustum(&ctx) == 0);
+    assert(ctx.gpr[8] == 1280u);
+    g_vm_inl_rd_hole = kHleBase + 0x2008u;
+
+    ctx.gpr[3] = 0xDFFFFFB0u; /* +0x50 would overflow 0xE0000000 */
+    assert(acvd_hook_world_frustum_rebuild(&ctx) == 0);
+
     free(vm_base);
     printf("ALL ACVD PPU HOOKS TESTS PASSED!\n");
     return 0;

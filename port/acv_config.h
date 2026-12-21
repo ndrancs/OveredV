@@ -446,6 +446,9 @@ const char* mouse_gamma_desc(int gamma_100);
 int step_preset_int(int cur, const int* steps, int count, int dir);
 // Competitive Online Ruleset gate: currently false unless cfg.competitive_rules_locked is armed
 // (all options remain user-togglable until formal community/server rulesets are introduced).
+// True whenever any online session is active (World, OVERED, Independent, Custom, or PS3_NET_ONLINE).
+// Always locks offline-only DevTools anti-cheat gates regardless of competitive_rules_locked.
+bool is_online_session(const LauncherConfig& cfg);
 bool is_competitive_online(const LauncherConfig& cfg);
 // Effective 60 FPS gameplay mode (user-togglable; locked to 30 FPS only under competitive rules).
 bool effective_60fps(const LauncherConfig& cfg);

@@ -1,6 +1,6 @@
 # OveredV — Vanilla+ Roadmap & Engineering Plan
 
-This document tracks the planned **Vanilla+** features, 60 FPS work, and self-hostable online/community infrastructure for **OveredV** (*Armored Core V* `BLUS30516` v01.03 static recompilation).
+This document tracks the planned **Vanilla+** features, 60 FPS work, multi-title expansion, and self-hostable online/community infrastructure for **OveredV** (*Armored Core V* `BLUS30516` v01.03 & *Armored Core: Verdict Day* `BLUS31194` v01.02 static recompilation).
 
 ### Design Principles
 - **Clean-room & zero game assets:** Every feature lives in `port/`, `scripts/`, `patches/`, or the standalone [`OveredLink`](https://github.com/shameless-vibecoder/OveredLink) server repo — zero copyrighted game/firmware bytes are redistributed.
@@ -65,7 +65,7 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
 
 ---
 
-## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.8.0-beta` & Remaining Follow-Ups
+## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.8.1-beta` & Remaining Follow-Ups
 
 1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.6.6-beta`):**
    - Hardened Windows atomic `GPROG.DAT` writes (`MoveFileExW`), Force Upload pre-flight validation, unified `LaunchPlan` save routing, HTTPS enforcement, `RSX_AA`/tpg-bank/ultrawide polish, 4-quadrant FCS reticle fix, `VP_GPU_FETCH` bounds guards, Steam Deck 16:10 frustum fix, Decal depth/projection & `NV3089` emblem/AC Data/CORE bake fixes, damage screen distortion (`#9`), Launcher emblem layer order, `64×64` sub-rect emblem refresh, Matching2 bin-attr stride & World backup hardening, and torn 128B/256B MFC PUT DMA ordering.
@@ -73,5 +73,7 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, and self-ho
    - Replaced the external first-run setup handoff with an inline 4-box setup flow directly inside the Overed Hub (`ISO / Disc`, `Update 01.03`, `RPCS3 / Save Import`, `Firmware`) → live build progress → `Sign In to OVERED` / `Play Independent`, plus unified Backups & Restore, Emblem/Decal KB+M canvas & native top-bar `ShortKeyGuide`, snappy Shop/Assembly `GridCtrlEx` jumps, customizable-part `< Type >` stepper, and Team Chat mouse navigation.
 3. **True 60 FPS Performance Overhaul (Offline & Online) — SHIPPED (`v0.6.0-beta` .. `v0.6.1-beta`, `patches/0109..0124`, `spu_schema=5`):**
    - Shipped 7 waves of RSX, PPU lifter, SPU runtime, EdgeGeometry AVX2, VPJ/FIFO batching, 4-cascade scissored shadow clears, 30,720-entry SRV window cache (eliminating the 4,096-draw cliff & Overed Boost hitches), sparse VP CB upload, jump-park fast spin, combat shadow atlas scaling & Windows hybrid P-core soft preference (`#10`), and unlocked dynamic-`dt` 60 FPS physics both offline and online (keeping DevTools/FOV/Visual Clarity competitive locks intact).
-4. **Remaining Follow-Ups:**
-   - Iterative micro-optimizations toward even tighter high-combat frame-time floors, 30 FPS Laser Blades in Mercenary Registration live trace, optional Competitive/Ranked room ruleset preset, and Layer 1 (`overed-core`) extraction + thin multi-title Hub split (see [`docs/hub-architecture.md`](hub-architecture.md)).
+4. **Unified Multi-Title ACVD Integration & Pre-M4 Hardening — SHIPPED (`v0.7.0-beta` .. `v0.8.1-beta`, `patches/0127..0136`):**
+   - Integrated **Armored Core: Verdict Day (`BLUS31194` v01.02 `ALPHA`)** into the unified Overed Hub with singleplayer dynamic-`dt` 60 FPS (including ACV/ACVD Boost Charge kick parity), Ultrawide + FOV + cull/flicker fixes, KB+M menus & dynamic glyphs, live 3D preview, read-only ACV → ACVD save import, Workshop bloom & imported emblem fixes, Online Free Battle / Co-op / Hardcore Leaderboards / RPCS3 Crossplay via `v.overed.link` & `vd.overed.link`, and full Pre-M4 multi-agent security, backup/uninstall, TLS, RSX, and concurrency hardening.
+5. **Remaining Follow-Ups:**
+   - **Phase M4:** Armored Core: Verdict Day **Verdict War World Mode** (`:50011/:50012` on `vd.overed.link`) plus iterative frame-time micro-optimizations and optional Competitive/Ranked room ruleset presets.

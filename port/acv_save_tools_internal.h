@@ -102,19 +102,27 @@ inline std::string unique_suffix() {
     return std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()) +
            "." + std::to_string(seq.fetch_add(1));
 }
+inline std::string path_u8(const fs::path &p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+}
 inline void check_ancestors(const fs::path &p) {
     fs::path abs = fs::absolute(p).lexically_normal();
     fs::path walk = abs.root_path();
     if (!walk.empty()) {
         auto st = fs::symlink_status(walk);
-        require(fs::is_directory(st) && !fs::is_symlink(st), "Unsafe directory: " + walk.string());
+        if (!(fs::is_directory(st) && !fs::is_symlink(st))) {
+            require(false, "Unsafe directory: " + path_u8(walk));
+        }
     }
     for (const auto &part : abs.relative_path()) {
         if (part.empty() || part == ".")
             continue;
         walk /= part;
         auto st = fs::symlink_status(walk);
-        require(fs::is_directory(st) && !fs::is_symlink(st), "Unsafe directory: " + walk.string());
+        if (!(fs::is_directory(st) && !fs::is_symlink(st))) {
+            require(false, "Unsafe directory: " + path_u8(walk));
+        }
 #ifdef _WIN32
         DWORD attr = GetFileAttributesW(walk.c_str());
         require(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT),
@@ -153,7 +161,8 @@ inline Bytes read_file(const fs::path &p, uint64_t limit) {
 #ifndef _WIN32
     Fd parent(open_dir(p.parent_path().empty() ? fs::path(".") : p.parent_path()));
     Fd fd(openat(parent.n, p.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-    require(fd.n >= 0, "Cannot read file: " + p.string());
+    if (fd.n < 0)
+        require(false, "Cannot read file: " + path_u8(p));
     struct stat st{};
     require(fstat(fd.n, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
                 uint64_t(st.st_size) <= limit,
@@ -202,7 +211,8 @@ inline void write_exclusive(const fs::path &p, std::span<const uint8_t> b) {
     Fd parent(open_dir(p.parent_path().empty() ? fs::path(".") : p.parent_path()));
     Fd fd(openat(parent.n, p.filename().c_str(),
                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-    require(fd.n >= 0, "Cannot exclusively create file: " + p.string());
+    if (fd.n < 0)
+        require(false, "Cannot exclusively create file: " + path_u8(p));
     struct Cleanup {
         int parent;
         fs::path name;

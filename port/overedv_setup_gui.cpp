@@ -630,9 +630,9 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 36, 1.46f, kColTitleOrange, "OVEREDV");
     font.draw(204, 42, 0.94f, kColText, "// SETUP & RECOMPILER");
     font.draw(100, 66, 0.84f, kColTextDim,
-              "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
+              "Armored Core V (BLUS30516) & Verdict Day (BLUS31194)  |  Clean-room local build");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.8.0-beta"
+#  define OVEREDV_VERSION_STR "v0.8.1-beta"
 #endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
@@ -1655,6 +1655,12 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
     if (restart_title && *restart_title) {
         SetEnvironmentVariableW(L"OVERED_TITLE", restart_title);
     }
+    // Clear OVEREDV_DATA_DIR unless portable mode is explicitly active, so data-dir
+    // migration takes effect immediately on restart instead of sticking to the old dir.
+    const std::string pm = env_u8("OVEREDV_PORTABLE_MODE");
+    if (pm.empty() || pm == "standard" || pm == "custom") {
+        SetEnvironmentVariableW(L"OVEREDV_DATA_DIR", nullptr);
+    }
     SetEnvironmentVariableW(L"ACV_SKIP_MENU", skip_menu ? L"1" : L"0");
     SetEnvironmentVariableW(L"ACV_INTERNAL_REEXEC", L"1");
     if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, exe_dir.c_str(), &si,
@@ -1698,19 +1704,34 @@ int win_launch_host(const std::filesystem::path& host_exe,
     fs::create_directories(data_dir / "shader_cache", ec);
 
     const bool deferred_hub = (env_u8("OVEREDV_SETUP_ONLY") == "1");
-    const bool is_acvd_launch = (env_u8("OVERED_TITLE") == "acvd") ||
-                                (env_map.count("OVERED_TITLE") && env_map.at("OVERED_TITLE") == "acvd");
+    const std::string env_title = env_u8("OVERED_TITLE");
+    const std::string map_title = env_map.count("OVERED_TITLE") ? env_map.at("OVERED_TITLE") : "";
+    const bool is_acvd_launch =
+        (overed::title_id_from_key(env_title.c_str()) == overed::TitleId::Acvd) ||
+        (overed::title_id_from_key(map_title.c_str()) == overed::TitleId::Acvd);
+    const fs::path title_root = is_acvd_launch ? (data_dir / "acvd") : data_dir;
+    const fs::path title_gd   = title_root / "gamedata";
+    fs::create_directories(title_gd / "dev_hdd0", ec);
+    fs::create_directories(title_gd / "dev_hdd1", ec);
+    fs::create_directories(title_gd / "savedata", ec);
+    fs::create_directories(title_root / "shader_cache", ec);
     for (const auto& kv : env_map) set_ev(kv.first.c_str(), kv.second);
     set_ev("LC_NUMERIC", "C");
     if (!deferred_hub) {
-        set_ev_default("PS3_HDD0_ROOT", wide_to_utf8((gd / "dev_hdd0").wstring()));
-        set_ev_default("PS3_HDD1_ROOT", wide_to_utf8((gd / "dev_hdd1").wstring()));
-        set_ev_default("PS3_SAVEDATA_ROOT", wide_to_utf8((gd / "savedata").wstring()));
+        const auto& tdesc = overed::title_descriptor(
+            is_acvd_launch ? overed::TitleId::Acvd : overed::TitleId::Acv);
+        set_ev_default("PS3_HDD0_ROOT", wide_to_utf8((title_gd / "dev_hdd0").wstring()));
+        set_ev_default("PS3_HDD1_ROOT", wide_to_utf8((title_gd / "dev_hdd1").wstring()));
+        set_ev_default("PS3_SAVEDATA_ROOT", wide_to_utf8((title_gd / "savedata").wstring()));
+        set_ev_default("PS3_NP_COMM_ID", tdesc.np_comm_id);
+        set_ev_default("PS3_NP_SERVICE_ID", tdesc.np_service_id);
+        set_ev_default("PS3_NP_PRESENCE_TITLE", tdesc.presence_title);
         set_ev_default("PS3_TITLE", is_acvd_launch ? "OveredV - Armored Core: Verdict Day [ALPHA]"
                                                    : "OveredV - Armored Core V");
         set_ev_default("SPURS_ROUND_NOTIFY_SKIP",
                        is_acvd_launch ? "48859180,01E28F80,01E29000,01E29080"
                                       : "40459180,01D7A980,01D7AA00");
+        set_ev_default("PS3_SHADER_CACHE", wide_to_utf8((title_root / "shader_cache").wstring()));
     } else {
         /* Deferred multi-title Hub: never pre-bind ACV's game module/VFS/EBOOT so picking
          * either Armored Core V or Armored Core: Verdict Day boots directly in-process. */
@@ -1721,8 +1742,8 @@ int win_launch_host(const std::filesystem::path& host_exe,
             SetEnvironmentVariableW(key, nullptr);
         }
         set_ev_default("PS3_TITLE", "OveredV");
+        set_ev_default("PS3_SHADER_CACHE", wide_to_utf8((data_dir / "shader_cache").wstring()));
     }
-    set_ev_default("PS3_SHADER_CACHE", wide_to_utf8((data_dir / "shader_cache").wstring()));
     if (fs::is_directory(gd / "dev_flash", ec)) {
         set_ev_default("PS3_DEV_FLASH", wide_to_utf8((gd / "dev_flash").wstring()));
     }
@@ -2008,13 +2029,17 @@ int main(int argc, char** argv)
 #ifdef _WIN32
     paths.app_dir = exe_dir;
     paths.standard_dir = path_u8(u8_path(env_u8("LOCALAPPDATA")) / "OveredV");
-    paths.legacy_sibling = fs::is_regular_file(u8_path(exe_dir) / "overedv_game.dll", path_ec);
+    paths.legacy_sibling = fs::is_regular_file(u8_path(exe_dir) / "overedv_game.dll", path_ec) ||
+                           fs::is_regular_file(u8_path(exe_dir) / "acvd" / "overedvd_game.dll", path_ec);
 #else
     const std::string image = env_u8("APPIMAGE");
     fs::path executable = image.empty() ? fs::read_symlink("/proc/self/exe", path_ec) : fs::canonical(u8_path(image), path_ec);
     paths.app_dir = path_u8(executable.parent_path());
     const auto appdir = u8_path(paths.app_dir);
-    paths.legacy_sibling = fs::is_regular_file(appdir / "overedv_game.so", path_ec) || fs::is_regular_file(appdir / "gamedata/acv_paths.env", path_ec);
+    paths.legacy_sibling = fs::is_regular_file(appdir / "overedv_game.so", path_ec) ||
+                           fs::is_regular_file(appdir / "gamedata/acv_paths.env", path_ec) ||
+                           fs::is_regular_file(appdir / "acvd/overedvd_game.so", path_ec) ||
+                           fs::is_regular_file(appdir / "acvd/gamedata/acvd_paths.env", path_ec);
     const std::string xdg = env_u8("XDG_DATA_HOME");
     std::string home = env_u8("APPIMAGE_ORIGINAL_HOME");
     if (home.empty()) home = env_u8("HOME");
@@ -2143,11 +2168,18 @@ int main(int argc, char** argv)
     if (has_win_host && !legacy_setup && screenshot_path.empty()) {
         std::map<std::string, std::string> env_map;
         const std::filesystem::path dd(utf8_to_wide(app.data_dir));
-        const bool is_acvd_req = (env_u8("OVERED_TITLE") == "acvd");
+        const bool is_acvd_req = (overed::title_id_from_key(env_u8("OVERED_TITLE").c_str()) == overed::TitleId::Acvd);
         const bool no_ui_req = !env_u8("PS3_NO_USER_INPUT").empty() && env_u8("PS3_NO_USER_INPUT") != "0";
         bool explicit_elf_arg = false;
-        for (const auto& a : game_args) {
-            if (!a.empty() && a[0] != '-') {
+        for (size_t i = 0; i < game_args.size(); ++i) {
+            const auto& a = game_args[i];
+            if (a.empty()) continue;
+            if (a == "--psnr" || a == "--rpcn" || a == "--username" || a == "--world" ||
+                a == "--world-pubkey" || a == "--profile" || a == "--title" || a == "--data-dir") {
+                ++i; // skip flag value token
+                continue;
+            }
+            if (a[0] != '-') {
                 explicit_elf_arg = true;
                 break;
             }

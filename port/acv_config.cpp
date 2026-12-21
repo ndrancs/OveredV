@@ -2134,11 +2134,16 @@ int step_preset_int(int cur, const int* steps, int count, int dir)
     return steps[0];
 }
 
+bool is_online_session(const LauncherConfig& cfg)
+{
+    if (cfg.online_without_psnr) return true;
+    return active_server_endpoint(cfg).mode != NetMode::Offline;
+}
+
 bool is_competitive_online(const LauncherConfig& cfg)
 {
     if (!cfg.competitive_rules_locked) return false;
-    if (cfg.online_without_psnr) return true;
-    return active_server_endpoint(cfg).mode != NetMode::Offline;
+    return is_online_session(cfg);
 }
 
 bool effective_60fps(const LauncherConfig& cfg)
@@ -2512,7 +2517,9 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
             if (parse_port_strict(spec.substr(colon + 1), 1, 65535, pv)) port = pv;
         }
         if (validate_server_host(host)) {
-            if (to_lower_ascii(host) == "v.overed.link" && port == 31313) {
+            std::string hlow = to_lower_ascii(host);
+            while (!hlow.empty() && hlow.back() == '.') hlow.pop_back();
+            if ((hlow == "v.overed.link" || hlow == "vd.overed.link") && port == 31313) {
                 cfg.active_server_idx = static_cast<int>(NetMode::Overed);
             } else {
                 cfg.custom_server_host = host;
@@ -2541,7 +2548,9 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
             }
         }
         if (validate_server_host(host)) {
-            if (to_lower_ascii(host) == "v.overed.link" && port == 36100) {
+            std::string hlow = to_lower_ascii(host);
+            while (!hlow.empty() && hlow.back() == '.') hlow.pop_back();
+            if ((hlow == "v.overed.link" || hlow == "vd.overed.link") && port == 36100) {
                 cfg.active_server_idx = static_cast<int>(NetMode::Independent);
             } else {
                 cfg.custom_server_host = host;
@@ -2823,17 +2832,17 @@ bool ensure_acv_import_slot_metadata(const std::string& acv_profile_dir)
         const fs::path sfo = sdir / "PARAM.SFO";
         const auto sfo_st = fs::symlink_status(sfo, ec);
         if (!ec && fs::exists(sfo_st)) continue; /* never overwrite existing PARAM.SFO */
-        std::ofstream out(sfo, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            ok = false;
-            continue;
-        }
-        out << "TITLE=ARMORED CORE V\n"
+        std::ostringstream oss;
+        oss << "TITLE=ARMORED CORE V\n"
             << "SUB_TITLE=" << s.subtitle << "\n"
             << "DETAIL=\n"
             << "ATTRIBUTE=0\n"
             << "LIST_PARAM=\n";
-        if (!out.good()) ok = false;
+        std::string werr;
+        if (!write_file_atomic(path_to_u8(sfo), oss.str(), &werr)) {
+            ok = false;
+            continue;
+        }
     }
     return ok;
 }
@@ -4739,8 +4748,11 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
 
 void config_apply_env(const LauncherConfig& cfg)
 {
-    if (!cfg.default_savedata_dir.empty()) {
-        ps3_setenv("ACV_DEFAULT_SAVEDATA_ROOT", cfg.default_savedata_dir.c_str());
+    const std::string& acv_root = !cfg.acv_default_savedata_dir.empty()
+                                      ? cfg.acv_default_savedata_dir
+                                      : cfg.default_savedata_dir;
+    if (!acv_root.empty()) {
+        ps3_setenv("ACV_DEFAULT_SAVEDATA_ROOT", acv_root.c_str());
     }
     int pidx = active_profile_index(cfg);
     if (pidx >= 0 && pidx < static_cast<int>(cfg.profiles.size())) {
@@ -4945,15 +4957,17 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("PS3_MAIN_STACK_SIZE", "0x80000");
     }
 
-    const std::string world_account = cfg.world_mode ? active_world_account(cfg) : "";
+    const bool world_allowed = !cfg.save_title_is_acvd;
+    const bool eff_world_mode = cfg.world_mode && world_allowed;
+    const std::string world_account = eff_world_mode ? active_world_account(cfg) : "";
     ps3_setenv("ACV_WORLD_ACCOUNT", world_account.c_str());
 
     if (!cfg.user_world_override) {
-        if (cfg.world_mode && ep.mode == NetMode::Overed) {
+        if (eff_world_mode && ep.mode == NetMode::Overed) {
             ps3_setenv("ACV_WORLD_SERVER", "v.overed.link:50017");
             ps3_setenv("ACV_WORLD_PUBKEY", "builtin:overed");
             ps3_setenv("ACV_LAUNCHER_WORLD", "1");
-        } else if (cfg.world_mode && ep.mode == NetMode::Custom) {
+        } else if (eff_world_mode && ep.mode == NetMode::Custom) {
             const std::string whost = validate_server_host(cfg.world_server_host)
                                           ? cfg.world_server_host
                                           : ep.host;

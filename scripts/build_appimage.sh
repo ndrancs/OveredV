@@ -398,7 +398,7 @@ for p in appdir.rglob("*"):
     if not p.is_file():
         continue
     name = p.name.lower()
-    if name.startswith("overedv_game.") or name == ".git":
+    if name.startswith(("overedv_game.", "overedvd_game.")) or name == ".git":
         sys.exit(f"ERROR: Clean-room violation in AppDir: {p}")
     if p.suffix.lower() in forbidden_ext:
         sys.exit(f"ERROR: Unexpected binary/game artifact in AppDir: {p}")
@@ -514,8 +514,8 @@ cat > "$APPDIR/OveredV.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=OveredV
-GenericName=Armored Core V Static Recompilation
-Comment=All-in-one setup wizard and native PC static recompilation of Armored Core V (BLUS30516 v01.03)
+GenericName=Armored Core V & Verdict Day Static Recompilation
+Comment=All-in-one setup wizard and native PC static recompilation of Armored Core V (BLUS30516 v01.03) & Verdict Day (BLUS31194 v01.02)
 Exec=OveredV
 Icon=overedv
 Categories=Game;ActionGame;
@@ -645,7 +645,7 @@ elif [ -n "$APPIMAGE_HOME" ]; then
     else
         DATA_BASE="$APPIMAGE_HOME/OveredV"
     fi
-elif [ -f "$HOST_DIR/overedv_game.so" ] || [ -f "$HOST_DIR/gamedata/acv_paths.env" ]; then
+elif [ -f "$HOST_DIR/overedv_game.so" ] || [ -f "$HOST_DIR/gamedata/acv_paths.env" ] || [ -f "$HOST_DIR/acvd/overedvd_game.so" ] || [ -f "$HOST_DIR/acvd/gamedata/acvd_paths.env" ]; then
     DATA_BASE="$HOST_DIR"; PORTABLE_MODE=legacy_sibling
 elif [ -n "$CUSTOM_DATA" ]; then
     if mkdir -p "$CUSTOM_DATA" 2>/dev/null; then
@@ -816,15 +816,30 @@ resolve_game_paths() {
 
     # 4. PS3_VFS_ROOT (parent dir of PS3_GAME/)
     if [ -z "${PS3_VFS_ROOT:-}" ] || [ ! -d "${PS3_VFS_ROOT}/PS3_GAME" ]; then
-        for cand in \
-            "$DATA_DIR" \
-            "$TITLE_HOST/gamedata" \
-            "$TITLE_HOST/game" \
-            "$TITLE_HOST" \
-            "$TITLE_PWD/gamedata" \
-            "${RPCS3_DIR:+$RPCS3_DIR/games/Armored Core V}" \
-            "${RPCS3_DIR:+$RPCS3_DIR/games/BLUS30516}" \
-            "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/disc/BLUS30516}"; do
+        if [ "$IS_ACVD_REQ" = "1" ]; then
+            _VFS_CANDS=(
+                "$DATA_DIR"
+                "$TITLE_HOST/gamedata"
+                "$TITLE_HOST/game"
+                "$TITLE_HOST"
+                "$TITLE_PWD/gamedata"
+                "${RPCS3_DIR:+$RPCS3_DIR/games/Armored Core Verdict Day}"
+                "${RPCS3_DIR:+$RPCS3_DIR/games/BLUS31194}"
+                "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/disc/BLUS31194}"
+            )
+        else
+            _VFS_CANDS=(
+                "$DATA_DIR"
+                "$TITLE_HOST/gamedata"
+                "$TITLE_HOST/game"
+                "$TITLE_HOST"
+                "$TITLE_PWD/gamedata"
+                "${RPCS3_DIR:+$RPCS3_DIR/games/Armored Core V}"
+                "${RPCS3_DIR:+$RPCS3_DIR/games/BLUS30516}"
+                "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/disc/BLUS30516}"
+            )
+        fi
+        for cand in "${_VFS_CANDS[@]}"; do
             if [ -n "$cand" ] && [ -d "$cand/PS3_GAME" ]; then
                 PS3_VFS_ROOT="$cand"
                 break
@@ -881,6 +896,11 @@ is_ready_to_play() {
     if [ -r "$mf" ]; then
         grep -Eq '"abi"[[:space:]]*:[[:space:]]*4(,|\}|[[:space:]]|$)' "$mf" || return 1
         grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*5(,|\}|[[:space:]]|$)' "$mf" || return 1
+        if [ "$IS_ACVD_REQ" = "1" ]; then
+            grep -Eq '"title_id"[[:space:]]*:[[:space:]]*"BLUS31194"' "$mf" || return 1
+        elif grep -Eq '"title_id"[[:space:]]*:' "$mf"; then
+            grep -Eq '"title_id"[[:space:]]*:[[:space:]]*"BLUS30516"' "$mf" || return 1
+        fi
     fi
     return 0
 }
@@ -908,8 +928,15 @@ if [ "$LEGACY_SETUP" = "1" ]; then
 fi
 
 EXPLICIT_ELF_ARG=0
+_SKIP_NEXT_VAL=0
 for _ga in "${GAME_ARGS[@]}"; do
+    if [ "$_SKIP_NEXT_VAL" = "1" ]; then
+        _SKIP_NEXT_VAL=0
+        continue
+    fi
     case "$_ga" in
+        --psnr|--rpcn|--username|--world|--world-pubkey|--profile|--title|--data-dir)
+            _SKIP_NEXT_VAL=1 ;;
         -*) ;;
         *) EXPLICIT_ELF_ARG=1; break ;;
     esac
@@ -942,19 +969,27 @@ if [ "$SETUP_DEFERRED" != "1" ]; then
     export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DATA_DIR/dev_hdd1}"
     export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DATA_DIR/savedata}"
     if [ "$IS_ACVD_REQ" = "1" ]; then
+        export PS3_NP_COMM_ID="${PS3_NP_COMM_ID:-NPWR04749_00}"
+        export PS3_NP_SERVICE_ID="${PS3_NP_SERVICE_ID:-UP0700-BLUS31194_00}"
+        export PS3_NP_PRESENCE_TITLE="${PS3_NP_PRESENCE_TITLE:-Armored Core: Verdict Day}"
         export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core: Verdict Day [ALPHA]}"
         export SPURS_ROUND_NOTIFY_SKIP="${SPURS_ROUND_NOTIFY_SKIP-48859180,01E28F80,01E29000,01E29080}"
+        export PS3_SHADER_CACHE="${PS3_SHADER_CACHE:-$TITLE_BASE/shader_cache}"
     else
+        export PS3_NP_COMM_ID="${PS3_NP_COMM_ID:-NPWR03050_00}"
+        export PS3_NP_SERVICE_ID="${PS3_NP_SERVICE_ID:-UP0700-BLUS30516_00}"
+        export PS3_NP_PRESENCE_TITLE="${PS3_NP_PRESENCE_TITLE:-Armored Core V}"
         export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core V}"
         export SPURS_ROUND_NOTIFY_SKIP="${SPURS_ROUND_NOTIFY_SKIP-40459180,01D7A980,01D7AA00}"
+        export PS3_SHADER_CACHE="${PS3_SHADER_CACHE:-$DATA_BASE/shader_cache}"
     fi
 else
     # Deferred multi-title Hub: let the Hub select ACV or ACVD before loading any game module.
     unset PS3_GAME_MODULE ACV_EBOOT PS3_VFS_ROOT PS3_LIBSRE_IMAGE PS3_LIBSPURS_JQ_IMAGE \
           PS3_HDD0_ROOT PS3_HDD1_ROOT PS3_SAVEDATA_ROOT SPURS_ROUND_NOTIFY_SKIP
     export PS3_TITLE="${PS3_TITLE:-OveredV}"
+    export PS3_SHADER_CACHE="${PS3_SHADER_CACHE:-$DATA_BASE/shader_cache}"
 fi
-export PS3_SHADER_CACHE="${PS3_SHADER_CACHE:-$DATA_BASE/shader_cache}"
 if [ -n "${PS3_DEV_FLASH:-}" ]; then
     export PS3_DEV_FLASH
 fi
@@ -1035,7 +1070,7 @@ if [ ! -t 1 ] && [ -z "${OVEREDV_STDOUT:-}" ]; then
         fi
     fi
 fi
-if [ "$SETUP_DEFERRED" = "1" ] || [ -z "${EBOOT:-}" ]; then
+if [ "$SETUP_DEFERRED" = "1" ] || [ "$EXPLICIT_ELF_ARG" = "1" ] || [ -z "${EBOOT:-}" ]; then
     exec "$HERE/usr/bin/OveredV" "${GAME_ARGS[@]}"
 else
     exec "$HERE/usr/bin/OveredV" "$EBOOT" "${GAME_ARGS[@]}"

@@ -136,13 +136,27 @@ uint32_t ensure_cam_scratch_base()
     return g_scratch_base;
 }
 
+inline uint32_t bswap32_u(uint32_t v)
+{
+    return ((v & 0x000000FFu) << 24) |
+           ((v & 0x0000FF00u) << 8)  |
+           ((v & 0x00FF0000u) >> 8)  |
+           ((v & 0xFF000000u) >> 24);
+}
+
 void publish_aspect_mailbox(float target_ar)
 {
     const uint32_t base = ensure_cam_scratch_base();
-    if (!base) return;
+    if (!base || !vm_base) return;
     const uint32_t mbox = base + kCamAspectMailboxOff;
-    vm_write32(mbox + 4u, float_to_bits(target_ar));
-    vm_write32(mbox + 0u, kCamAspectMailboxMagic);
+    /* Pack BE(magic) in low 32 bits [mbox+0..3] and BE(ar_bits) in high 32 bits [mbox+4..7]
+     * and publish with a single 8-byte aligned atomic store so freestanding PPU hooks on
+     * concurrent threads never observe torn magic/aspect reads. */
+    const uint64_t packed =
+        static_cast<uint64_t>(bswap32_u(kCamAspectMailboxMagic)) |
+        (static_cast<uint64_t>(bswap32_u(float_to_bits(target_ar))) << 32);
+    auto* dst = reinterpret_cast<std::atomic<uint64_t>*>(vm_base + mbox);
+    dst->store(packed, std::memory_order_release);
 }
 
 inline float effective_target_aspect()
@@ -152,6 +166,11 @@ inline float effective_target_aspect()
         acv::camera_any_16x9_lock_active() || (rsx_d3d12_ui_letterbox_active() != 0));
     publish_aspect_mailbox(ar);
     return ar;
+}
+
+void sync_aspect_mailbox_from_host()
+{
+    (void)effective_target_aspect();
 }
 
 bool world_zpass_occlusion_enabled()
@@ -334,34 +353,85 @@ void hook_cam_desc_get_view(ppu_context* ctx)
 uint32_t resolve_occ_mgr_entry(int32_t explicit_idx)
 {
     const uint32_t idx = (explicit_idx >= 0) ? static_cast<uint32_t>(explicit_idx) : vm_read32(kAddrOccIdx);
-    if (idx > 64u) return 0u;
+    /* Static OccMgr .bss array at 0x01FDAA30 holds exactly 4 slots (stride 0x350 -> 0x01FDB770). */
+    if (idx >= 4u) return 0u;
     const uint32_t occ_mgr = kAddrOccBase + idx * 0x350u;
     return valid_guest_ptr(occ_mgr) ? occ_mgr : 0u;
 }
 
-struct ScopedGuestCullWidth {
+/* Refcounted & mutex-serialized cull-width guard so nested/cross-thread guards on
+ * render_ctx+0x41C or occ_mgr+{0x30C,0x230,0x2D0} capture orig_w only on depth 0->1
+ * and restore orig_w only on depth 1->0 (never leaking a scaled 1152/2560 width). */
+struct CullWidthEntry {
     uint32_t ea     = 0u;
     uint32_t orig_w = 0u;
+    int      depth  = 0;
+};
+std::mutex g_cull_width_mtx;
+std::mutex g_rctx_frustum_mtx;
+constexpr size_t kCullWidthTableCap = 32u;
+CullWidthEntry g_cull_width_table[kCullWidthTableCap]{};
+
+uint32_t read_unscaled_guest_width(uint32_t w_ea)
+{
+    std::lock_guard<std::mutex> lk(g_cull_width_mtx);
+    for (const auto& e : g_cull_width_table) {
+        if (e.depth > 0 && e.ea == w_ea) {
+            return e.orig_w;
+        }
+    }
+    return vm_read32(w_ea);
+}
+
+struct ScopedGuestCullWidth {
+    uint32_t ea     = 0u;
     bool     active = false;
 
     ScopedGuestCullWidth(uint32_t w_ea, uint32_t h_ea, float target_ar)
     {
         if (!valid_guest_ptr(w_ea) || !valid_guest_ptr(h_ea)) return;
-        const uint32_t ow = vm_read32(w_ea);
-        const uint32_t oh = vm_read32(h_ea);
-        const uint32_t nw = acv::camera_compute_cull_width(ow, oh, target_ar);
-        if (nw != ow) {
-            ea     = w_ea;
-            orig_w = ow;
-            active = true;
-            vm_write32(ea, nw);
+        std::lock_guard<std::mutex> lk(g_cull_width_mtx);
+        CullWidthEntry* slot = nullptr;
+        CullWidthEntry* free_slot = nullptr;
+        for (auto& e : g_cull_width_table) {
+            if (e.depth > 0 && e.ea == w_ea) {
+                slot = &e;
+                break;
+            }
+            if (e.depth == 0 && !free_slot) {
+                free_slot = &e;
+            }
         }
+        const uint32_t orig_w = slot ? slot->orig_w : vm_read32(w_ea);
+        const uint32_t oh     = vm_read32(h_ea);
+        const uint32_t nw     = acv::camera_compute_cull_width(orig_w, oh, target_ar);
+        if (nw == orig_w) return;
+        if (!slot) {
+            if (!free_slot) return;
+            slot = free_slot;
+            slot->ea     = w_ea;
+            slot->orig_w = orig_w;
+            slot->depth  = 0;
+        }
+        slot->depth++;
+        ea     = w_ea;
+        active = true;
+        vm_write32(w_ea, nw);
     }
 
     ~ScopedGuestCullWidth()
     {
-        if (active) {
-            vm_write32(ea, orig_w);
+        if (!active) return;
+        std::lock_guard<std::mutex> lk(g_cull_width_mtx);
+        for (auto& e : g_cull_width_table) {
+            if (e.depth > 0 && e.ea == ea) {
+                if (--e.depth == 0) {
+                    vm_write32(ea, e.orig_w);
+                    e.ea = 0u;
+                    e.orig_w = 0u;
+                }
+                break;
+            }
         }
     }
 };
@@ -459,7 +529,8 @@ uint32_t resolve_aux_occ_mgr(uint32_t this_obj)
 {
     if (!valid_guest_ptr(this_obj)) return 0u;
     const uint32_t idx = vm_read32(this_obj + 0x19Cu);
-    if (idx >= 16u) return 0u;
+    /* Pointer array at +0x194 has exactly 2 slots (+0x194, +0x198); +0x19C holds idx itself. */
+    if (idx >= 2u) return 0u;
     const uint32_t occ_mgr = vm_read32(this_obj + 0x194u + idx * 4u);
     return valid_guest_ptr(occ_mgr) ? occ_mgr : 0u;
 }
@@ -656,36 +727,40 @@ void hook_world_vis_a81ec0(ppu_context* ctx)
 
     /* Ensure render_ctx+0x3D0 has target_ar (preserving framebuffer width 1280) so
      * BVH frustum culling (func_00A81500) covers the full 16:10 / 21:9 / 32:9 view. */
-    const uint32_t cur_w = vm_read32(render_ctx + kRctxWidthOff);
-    const uint32_t cur_h = vm_read32(render_ctx + kRctxHeightOff);
-    const float    ar_before = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
-    if (cur_w >= 160u && cur_w <= 16384u && cur_h >= 120u && cur_h <= 4320u) {
-        const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
-        if (buf_ar >= 1.15f && buf_ar <= 3.70f &&
-            (!std::isfinite(ar_before) || std::fabs(ar_before - target_ar) > 0.01f)) {
-            const float fov    = bits_to_float(vm_read32(render_ctx + kRctxFovOff));
-            const float near_z = bits_to_float(vm_read32(render_ctx + kRctxNearOff));
-            const float far_z  = bits_to_float(vm_read32(render_ctx + kRctxFarOff));
-            if (std::isfinite(fov) && fov > 0.01f && fov < 3.1f &&
-                std::isfinite(near_z) && std::isfinite(far_z) && far_z > near_z) {
-                const uint32_t new_w = static_cast<uint32_t>(
-                    std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
-                               16.0, 16384.0));
-                ppu_context sub = *ctx;
-                sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
-                sub.gpr[2] = kTocFrustumBuild;
-                sub.gpr[3] = render_ctx + kRctxFrustumOff;
-                sub.gpr[4] = render_ctx + kRctxFrustumOff;
-                sub.gpr[8] = new_w;
-                sub.gpr[9] = cur_h;
-                sub.fpr[1] = static_cast<double>(fov);
-                sub.fpr[2] = static_cast<double>(near_z);
-                sub.fpr[3] = static_cast<double>(far_z);
-                sub.fpr[4] = 1.0;
-                vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
-                ACVD_LIFTED_FN(00F91088)(&sub);
-                drain_trampoline(&sub);
-                vm_write32(render_ctx + kRctxWidthOff, cur_w);
+    float ar_before = 0.0f;
+    {
+        std::lock_guard<std::mutex> flk(g_rctx_frustum_mtx);
+        const uint32_t cur_w = read_unscaled_guest_width(render_ctx + kRctxWidthOff);
+        const uint32_t cur_h = vm_read32(render_ctx + kRctxHeightOff);
+        ar_before = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
+        if (cur_w >= 160u && cur_w <= 16384u && cur_h >= 120u && cur_h <= 4320u) {
+            const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
+            if (buf_ar >= 1.15f && buf_ar <= 3.70f &&
+                (!std::isfinite(ar_before) || std::fabs(ar_before - target_ar) > 0.01f)) {
+                const float fov    = bits_to_float(vm_read32(render_ctx + kRctxFovOff));
+                const float near_z = bits_to_float(vm_read32(render_ctx + kRctxNearOff));
+                const float far_z  = bits_to_float(vm_read32(render_ctx + kRctxFarOff));
+                if (std::isfinite(fov) && fov > 0.01f && fov < 3.1f &&
+                    std::isfinite(near_z) && std::isfinite(far_z) && far_z > near_z) {
+                    const uint32_t new_w = static_cast<uint32_t>(
+                        std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
+                                   16.0, 16384.0));
+                    ppu_context sub = *ctx;
+                    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+                    sub.gpr[2] = kTocFrustumBuild;
+                    sub.gpr[3] = render_ctx + kRctxFrustumOff;
+                    sub.gpr[4] = render_ctx + kRctxFrustumOff;
+                    sub.gpr[8] = new_w;
+                    sub.gpr[9] = cur_h;
+                    sub.fpr[1] = static_cast<double>(fov);
+                    sub.fpr[2] = static_cast<double>(near_z);
+                    sub.fpr[3] = static_cast<double>(far_z);
+                    sub.fpr[4] = 1.0;
+                    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+                    ACVD_LIFTED_FN(00F91088)(&sub);
+                    drain_trampoline(&sub);
+                    vm_write32(render_ctx + kRctxWidthOff, cur_w);
+                }
             }
         }
     }
@@ -910,55 +985,61 @@ void run_scene_clear_color_with_aspect(ppu_context* ctx, const char* tag, void (
     if (!from_a059b8 && !from_a31c50) return;
 
     const float target_ar = effective_target_aspect();
-    const uint32_t cur_w  = vm_read32(render_ctx + kRctxWidthOff);
-    const uint32_t cur_h  = vm_read32(render_ctx + kRctxHeightOff);
-    if (cur_w < 160u || cur_w > 16384u || cur_h < 120u || cur_h > 4320u) return;
-
-    const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
-    /* Only touch viewport-shaped camera frustums (16:10..32:9), never 1:1 shadow/cubemap passes. */
-    if (buf_ar < 1.15f || buf_ar > 3.70f) return;
-
-    const float ar_before = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
-    const uint32_t new_w  = static_cast<uint32_t>(
-        std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
-                   16.0, 16384.0));
-    if (std::isfinite(ar_before) && std::fabs(ar_before - target_ar) <= 0.01f) {
-        return;
-    }
-
-    const uint32_t fov_bits = vm_read32(render_ctx + kRctxFovOff);
-    /* NOTE: Do NOT mutate pkt+0x4C inside queue_holder->+0x18 (func_00A31FB4's deferred
-     * render command packet): BLUS31194 uses pkt+0x4C as the RSX hardware viewport width
-     * for the main opaque color pass (rt=0x01EE0000). Changing it from 1280 to 1152 on
-     * 16:10 forces vp=0,0,1152x720 against the 1280x720 Z-prepass! */
     (void)queue_holder;
 
-    ppu_context sub = *ctx;
-    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
-    sub.gpr[2] = kTocFrustumBuild;
-    sub.gpr[3] = render_ctx + kRctxFrustumOff;
-    sub.gpr[4] = render_ctx + kRctxFrustumOff;
-    sub.gpr[8] = new_w;
-    sub.gpr[9] = cur_h;
-    sub.fpr[1] = static_cast<double>(bits_to_float(fov_bits));
-    sub.fpr[2] = static_cast<double>(bits_to_float(vm_read32(render_ctx + kRctxNearOff)));
-    sub.fpr[3] = static_cast<double>(bits_to_float(vm_read32(render_ctx + kRctxFarOff)));
-    sub.fpr[4] = 1.0;
-    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
-    ACVD_LIFTED_FN(00F91088)(&sub);
-    drain_trampoline(&sub);
-
-    /* Preserve the real framebuffer pixel width (1280) at render_ctx+0x41C while keeping
-     * the rebuilt target-aspect P/invP/VP/invVP/frustum planes and +0x490 aspect intact.
-     * func_00A059B8 copies +0x41C into SceneCameraParam+0x6C (screen_w); leaving 1152 there
-     * on 16:10 clips depth/screen-space passes at x=1152 (90% of the 1280 framebuffer). */
-    vm_write32(render_ctx + kRctxWidthOff, cur_w);
-
-    const uint32_t written_ar_bits = vm_read32(render_ctx + kRctxAspectOff);
-    const float ar_after = bits_to_float(written_ar_bits);
+    float ar_before = 0.0f;
+    float ar_after = 0.0f;
+    uint32_t cur_w = 0u;
+    uint32_t new_w = 0u;
     {
-        std::lock_guard<std::mutex> lk(g_cache_mtx);
-        g_aspect_cache.record_write(render_ctx + kRctxAspectOff, written_ar_bits, kNativeAspect);
+        std::lock_guard<std::mutex> flk(g_rctx_frustum_mtx);
+        cur_w = read_unscaled_guest_width(render_ctx + kRctxWidthOff);
+        const uint32_t cur_h = vm_read32(render_ctx + kRctxHeightOff);
+        if (cur_w < 160u || cur_w > 16384u || cur_h < 120u || cur_h > 4320u) return;
+
+        const float buf_ar = static_cast<float>(cur_w) / static_cast<float>(cur_h);
+        /* Only touch viewport-shaped camera frustums (16:10..32:9), never 1:1 shadow/cubemap passes. */
+        if (buf_ar < 1.15f || buf_ar > 3.70f) return;
+
+        ar_before = bits_to_float(vm_read32(render_ctx + kRctxAspectOff));
+        new_w = static_cast<uint32_t>(
+            std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
+                       16.0, 16384.0));
+        if (std::isfinite(ar_before) && std::fabs(ar_before - target_ar) <= 0.01f) {
+            return;
+        }
+
+        const float fov    = bits_to_float(vm_read32(render_ctx + kRctxFovOff));
+        const float near_z = bits_to_float(vm_read32(render_ctx + kRctxNearOff));
+        const float far_z  = bits_to_float(vm_read32(render_ctx + kRctxFarOff));
+        if (!std::isfinite(fov) || fov <= 0.01f || fov > 3.1f ||
+            !std::isfinite(near_z) || !std::isfinite(far_z) || far_z <= near_z) {
+            return;
+        }
+
+        ppu_context sub = *ctx;
+        sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+        sub.gpr[2] = kTocFrustumBuild;
+        sub.gpr[3] = render_ctx + kRctxFrustumOff;
+        sub.gpr[4] = render_ctx + kRctxFrustumOff;
+        sub.gpr[8] = new_w;
+        sub.gpr[9] = cur_h;
+        sub.fpr[1] = static_cast<double>(fov);
+        sub.fpr[2] = static_cast<double>(near_z);
+        sub.fpr[3] = static_cast<double>(far_z);
+        sub.fpr[4] = 1.0;
+        vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+        ACVD_LIFTED_FN(00F91088)(&sub);
+        drain_trampoline(&sub);
+
+        vm_write32(render_ctx + kRctxWidthOff, cur_w);
+
+        const uint32_t written_ar_bits = vm_read32(render_ctx + kRctxAspectOff);
+        ar_after = bits_to_float(written_ar_bits);
+        {
+            std::lock_guard<std::mutex> lk(g_cache_mtx);
+            g_aspect_cache.record_write(render_ctx + kRctxAspectOff, written_ar_bits, kNativeAspect);
+        }
     }
     trace_cull_hook(from_a059b8 ? "A059B8" : tag, 0u, render_ctx, target_ar, ar_before, ar_after, cur_w, new_w);
 }
@@ -1022,30 +1103,34 @@ void hook_deferred_cam_a321f0(ppu_context* ctx)
         std::clamp(std::round(static_cast<double>(cur_h) * static_cast<double>(target_ar)),
                    16.0, 16384.0));
 
-    ppu_context sub = *ctx;
-    sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
-    sub.gpr[2] = kTocFrustumBuild;
-    sub.gpr[3] = render_ctx + kRctxFrustumOff;
-    sub.gpr[4] = pkt;
-    sub.gpr[8] = new_w;
-    sub.gpr[9] = cur_h;
-    sub.fpr[1] = static_cast<double>(fov);
-    sub.fpr[2] = static_cast<double>(near_z);
-    sub.fpr[3] = static_cast<double>(far_z);
-    sub.fpr[4] = std::isfinite(lod_s) && lod_s > 0.0f ? static_cast<double>(lod_s) : 1.0;
-    vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
-    ACVD_LIFTED_FN(00F91088)(&sub);
-    drain_trampoline(&sub);
-
-    /* Keep hardware framebuffer pixel width (1280) at render_ctx+0x41C while retaining
-     * the rebuilt target-aspect P/invP/VP/invVP/frustum planes and +0x490 aspect. */
-    vm_write32(render_ctx + kRctxWidthOff, cur_w);
-
-    const uint32_t written_ar_bits = vm_read32(render_ctx + kRctxAspectOff);
-    const float ar_after = bits_to_float(written_ar_bits);
+    float ar_after = ar_before;
     {
-        std::lock_guard<std::mutex> lk(g_cache_mtx);
-        g_aspect_cache.record_write(render_ctx + kRctxAspectOff, written_ar_bits, kNativeAspect);
+        std::lock_guard<std::mutex> flk(g_rctx_frustum_mtx);
+        ppu_context sub = *ctx;
+        sub.gpr[1] = (ctx->gpr[1] - 0x100ull) & ~0xFull;
+        sub.gpr[2] = kTocFrustumBuild;
+        sub.gpr[3] = render_ctx + kRctxFrustumOff;
+        sub.gpr[4] = pkt;
+        sub.gpr[8] = new_w;
+        sub.gpr[9] = cur_h;
+        sub.fpr[1] = static_cast<double>(fov);
+        sub.fpr[2] = static_cast<double>(near_z);
+        sub.fpr[3] = static_cast<double>(far_z);
+        sub.fpr[4] = std::isfinite(lod_s) && lod_s > 0.0f ? static_cast<double>(lod_s) : 1.0;
+        vm_write64(static_cast<uint32_t>(sub.gpr[1] + 0x70u), 0ull);
+        ACVD_LIFTED_FN(00F91088)(&sub);
+        drain_trampoline(&sub);
+
+        /* Keep hardware framebuffer pixel width (1280) at render_ctx+0x41C while retaining
+         * the rebuilt target-aspect P/invP/VP/invVP/frustum planes and +0x490 aspect. */
+        vm_write32(render_ctx + kRctxWidthOff, cur_w);
+
+        const uint32_t written_ar_bits = vm_read32(render_ctx + kRctxAspectOff);
+        ar_after = bits_to_float(written_ar_bits);
+        {
+            std::lock_guard<std::mutex> lk(g_cache_mtx);
+            g_aspect_cache.record_write(render_ctx + kRctxAspectOff, written_ar_bits, kNativeAspect);
+        }
     }
     trace_cull_hook("A321F0", 0u, render_ctx, target_ar, ar_before, ar_after, cur_w, new_w);
 }
@@ -1054,6 +1139,12 @@ void hook_deferred_cam_a321f0(ppu_context* ctx)
 
 void camera_install_hooks()
 {
+    /* Pre-commit and zero the shared aspect mailbox page BEFORE PPU threads run so
+     * freestanding hooks (acvd_ppu_hooks.c) can never read an uncommitted page. */
+    (void)ensure_cam_scratch_base();
+    (void)effective_target_aspect();
+    acv::camera_register_title_sync(sync_aspect_mailbox_from_host);
+
     ppu_register_function(kAddrCamDescGetView,   hook_cam_desc_get_view);
     ppu_register_function(kAddrSceneCullMain,    hook_scene_cull_a47a58);
     ppu_register_function(kAddrSceneDispatch,    hook_scene_dispatch_a5b7c0);

@@ -7,15 +7,26 @@ body:
     attributes:
       value: |
         Thanks for reporting an issue! Please note:
-        - OveredV only supports the **US PlayStation 3 release (`BLUS30516`) with Update `01.03`**.
-        - **Never upload** game files, `EBOOT.BIN`/`EBOOT.elf`, `overedv_game.so`/`overedv_game.dll`, firmware `.sprx`/`.prx`, or `.rap` files.
+        - OveredV supports the **US PlayStation 3 releases**: **Armored Core V (`BLUS30516`, Update `01.03`)** and **Armored Core: Verdict Day (`BLUS31194`, Update `01.02`)**.
+        - **Never upload** game files, `EBOOT.BIN`/`EBOOT.elf`, `overedv_game.*`/`overedvd_game.*`, firmware `.sprx`/`.prx`, or `.rap` files.
+
+  - type: dropdown
+    id: title
+    attributes:
+      label: Title
+      options:
+        - "Armored Core V (BLUS30516)"
+        - "Armored Core: Verdict Day (BLUS31194)"
+        - "Overed Hub / Setup / Both"
+    validations:
+      required: true
 
   - type: input
     id: version
     attributes:
       label: OveredV Version
-      description: Release tag or git commit (e.g. `v0.8.0-beta`)
-      placeholder: "v0.8.0-beta"
+      description: Release tag or git commit (e.g. `v0.8.1-beta`)
+      placeholder: "v0.8.1-beta"
     validations:
       required: true
 

@@ -415,9 +415,19 @@ inline bool any_16x9_lock_active()
            g_cutscene_letterbox.load(std::memory_order_acquire);
 }
 
+std::atomic<void(*)()> g_title_sync_cb{nullptr};
+
+inline void notify_title_camera_sync()
+{
+    if (auto cb = g_title_sync_cb.load(std::memory_order_acquire)) {
+        cb();
+    }
+}
+
 inline void sync_backend_ui_letterbox()
 {
     rsx_d3d12_set_ui_letterbox(any_16x9_lock_active() ? 1 : 0);
+    notify_title_camera_sync();
 }
 std::atomic<int>   g_fov_offset{0};
 std::atomic<bool>  g_fov_online_locked{false};
@@ -1108,12 +1118,15 @@ void camera_set_config(AspectMode mode, int fov_offset_deg, bool user_rsx_aspect
                             ? 0
                             : clamp_fov_offset(fov_offset_deg);
     g_fov_offset.store(eff_fov, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(g_cam_cfg_mtx);
-    g_mode = mode;
-    g_user_rsx_override = user_rsx_aspect_override;
-    /* Force re-sync of RSX_ASPECT even if config_apply_env just reset it on launch. */
-    g_rsx_spec_initialized = false;
-    sync_aspect_locked();
+    {
+        std::lock_guard<std::mutex> lk(g_cam_cfg_mtx);
+        g_mode = mode;
+        g_user_rsx_override = user_rsx_aspect_override;
+        /* Force re-sync of RSX_ASPECT even if config_apply_env just reset it on launch. */
+        g_rsx_spec_initialized = false;
+        sync_aspect_locked();
+    }
+    notify_title_camera_sync();
 }
 
 void camera_set_online_locked(bool locked)
@@ -1132,11 +1145,14 @@ bool camera_is_online_locked()
 void camera_update_window_size(unsigned win_w, unsigned win_h)
 {
     if (win_w == 0u || win_h == 0u) return;
-    std::lock_guard<std::mutex> lk(g_cam_cfg_mtx);
-    if (win_w == g_win_w && win_h == g_win_h && g_rsx_spec_initialized) return;
-    g_win_w = win_w;
-    g_win_h = win_h;
-    sync_aspect_locked();
+    {
+        std::lock_guard<std::mutex> lk(g_cam_cfg_mtx);
+        if (win_w == g_win_w && win_h == g_win_h && g_rsx_spec_initialized) return;
+        g_win_w = win_w;
+        g_win_h = win_h;
+        sync_aspect_locked();
+    }
+    notify_title_camera_sync();
 }
 
 float camera_get_last_orig_fov_deg()
@@ -1199,6 +1215,11 @@ void camera_sync_backend_ui_letterbox()
     sync_backend_ui_letterbox();
 }
 
+void camera_register_title_sync(void (*cb)())
+{
+    g_title_sync_cb.store(cb, std::memory_order_release);
+}
+
 #else
 
 void  camera_install_hooks() {}
@@ -1216,6 +1237,7 @@ bool  camera_any_16x9_lock_active() { return false; }
 void  camera_publish_orig_fov_deg(float) {}
 void  camera_set_runtime_letterbox(bool, bool) {}
 void  camera_sync_backend_ui_letterbox() {}
+void  camera_register_title_sync(void (*)()) {}
 
 #endif /* ACV_CAMERA_UNIT_TEST */
 

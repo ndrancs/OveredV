@@ -548,6 +548,7 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         cfg.reticle_style = acv::ReticleStyle::FcsBox;
         cfg.reticle_opacity = 85;
         assert(!acv::is_competitive_online(cfg));
+        assert(!acv::is_online_session(cfg));
         assert(acv::effective_60fps(cfg));
         assert(acv::effective_fov_offset(cfg) == 15);
         assert(acv::effective_scan_tint(cfg) == 3);
@@ -555,6 +556,9 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
 
         cfg.active_server_idx = 1;
         assert(!acv::is_competitive_online(cfg));
+        /* P0 anti-cheat guard: is_online_session() MUST be true in every online mode even when
+         * optional competitive_rules_locked is false! */
+        assert(acv::is_online_session(cfg));
         assert(acv::effective_60fps(cfg));
         assert(acv::effective_fov_offset(cfg) == 15);
         assert(acv::effective_scan_tint(cfg) == 3);
@@ -562,6 +566,22 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         acv::config_apply_env(cfg);
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
+
+        /* Pre-M4 guard: ACVD active save title must export ACV root to ACV_DEFAULT_SAVEDATA_ROOT
+         * (preventing acvd/acvd nesting on restart) and must clear ACV_WORLD_* even if world_mode=true. */
+        {
+            acv::LauncherConfig vd_cfg = cfg;
+            vd_cfg.acv_default_savedata_dir = "/tmp/test_root/gamedata/savedata";
+            vd_cfg.default_savedata_dir = "/tmp/test_root/acvd/gamedata/savedata";
+            vd_cfg.save_title_is_acvd = true;
+            vd_cfg.world_mode = true;
+            vd_cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+            acv::config_apply_env(vd_cfg);
+            assert(g_set_env["ACV_DEFAULT_SAVEDATA_ROOT"] == "/tmp/test_root/gamedata/savedata");
+            assert(g_set_env["ACV_WORLD_SERVER"].empty());
+            assert(g_set_env["ACV_WORLD_PUBKEY"].empty());
+            assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
+        }
 
         /* Future competitive ruleset gate enforces FOV/Scan/Reticle locks cleanly when armed,
          * while keeping 60 FPS (with dynamic-dt physics parity) unlocked online. */

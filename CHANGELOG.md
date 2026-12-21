@@ -3,6 +3,24 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.8.1-beta] - 2026-12-21
+
+### Pre-M4 Full-Sweep Security, Save Safety, Multi-Title Isolation & RSX/ACVD Hardening
+- **Online Anti-Cheat & DevTools Fail-Closed Locks (`port/acv_config.{h,cpp}`, `port/acv_menu.cpp`, `port/acv_devtools.cpp`, `port/titles/acvd/acvd_devtools.cpp`):**
+  - Separated `is_online_session()` from optional `is_competitive_online()` so **DevTools** and online session locks stay enforced across **every** online mode (OVERED, Independent, and Custom/LAN) for both Armored Core V and Armored Core: Verdict Day, backed by independent fail-closed online environment checks inside every devtools hook.
+- **Multi-Title Save Backup & Uninstall Safety (`port/acv_maintenance.h`, `port/acv_config.cpp`, `port/acv_save_tools_internal.h`, `port/acv_share_codes.cpp`):**
+  - **Backup All Saves (`.zip`)** now backs up **both** Armored Core V (`gamedata/{savedata,profiles}`) and Armored Core: Verdict Day (`acvd/gamedata/{savedata,profiles}` under `acvd/` in the archive).
+  - Portable uninstall now requires OveredV-specific markers before deleting generic sibling directories (`tools/`, `work/`, `setup/`, `support/`), carryover `PARAM.SFO` writes are atomic, `.rifkey` writes reject symlinks, save scanning uses lazy UTF-8 traversal, and ACV share-code buffers are bounds-guarded.
+- **Multi-Title Launcher, Wrapper & Online/TLS Hardening (`patches/0135`, `port/acv_menu.cpp`, `port/overedv_setup_gui.cpp`, `scripts/build_appimage.sh`, `scripts/overedv_builder.py`, `.github/workflows/release.yml`):**
+  - Derived ACVD default RPCN `service_id` (`UP0700-BLUS31194_00`) and presence title from `NPWR04749_00`, enforced TLS certificate verification on `vd.overed.link` (and trailing-dot FQDNs), and scoped `CAST_MULTICAST_TEAM` to matching local room teammates.
+  - Eliminated Hub ACVD→ACV environment leakage (`HDD0`/`HDD1`/`SAVEDATA`/`SHADER_CACHE`/`RIF_KEY`), gated ACVD World Mode across all launcher/CLI entry paths until Phase M4, fixed Windows supervised ACVD restart & `OVEREDV_DATA_DIR` relaunch hygiene, fixed Linux `AppRun` flag parsing & explicit ELF/ACVD VFS fallback, and extended clean-room release scanners to reject both `overedv_game.*` and `overedvd_game.*`.
+- **RSX HDR / Cubemap & ACVD Runtime Stability (`patches/0136`, `port/titles/acvd/`, `port/acv_fps.cpp`, `port/acv_jq_native.c`, `port/acv_input.cpp`):**
+  - Preserved `NV3089` `HOST_BUFFER` isolation, routed guest-vs-host HDR format conversion cleanly through `off_rt_blit_scaled()`, and fixed cubemap linear mip gating & FP16/FP32 TPG hazard spans.
+  - Hardened ACVD camera/PPU hooks (bounded occlusion tables, refcounted frustum mutex, atomic 64-bit pre-committed mailbox, live title-switch sync), FPS tracker concurrency + ACVD `eff_comp` pad repeat sync + guest stack bounds, SPU/EdgeGeometry/JobQueue native bounds & atomics, and cursor-hide atomic sync.
+- **No game module rebuild required** for existing `v0.6.0`–`v0.8.0` ACV or `v0.7.0`–`v0.8.0` ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
 ## [v0.8.0-beta] - 2026-12-21
 
 ### Phase M3: Armored Core: Verdict Day Online Free Battle, Co-op & RPCS3 Crossplay

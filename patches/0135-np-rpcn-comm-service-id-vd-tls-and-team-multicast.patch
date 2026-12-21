@@ -1,0 +1,104 @@
+Multi-title RPCN service_id derivation, vd.overed.link TLS pin, and team multicast
+
+1. Derive default OVRL service_id and presence title from active s_comm_id
+   (NPWR04749_00 -> UP0700-BLUS31194_00 / Armored Core: Verdict Day) whenever
+   PS3_NP_SERVICE_ID / PS3_NP_PRESENCE_TITLE are unset.
+2. Enforce TLS certificate verification (insecure_tls = 0) for vd.overed.link
+   (and trailing-dot FQDNs) alongside v.overed.link and overed.link.
+3. Scope sceNpMatching2SendRoomMessage CAST_MULTICAST_TEAM strictly to local
+   room members matching destination team_id instead of room broadcast.
+
+---
+diff --git a/libs/network/rpcn/np_rpcn.c b/libs/network/rpcn/np_rpcn.c
+--- a/libs/network/rpcn/np_rpcn.c
++++ b/libs/network/rpcn/np_rpcn.c
+@@ -203,6 +203,8 @@
+     char             names[32][17];
+ } r_pending;
+ 
++static char              s_comm_id[13] = "NPWR03050_00";
++
+ static const char* np_rpcn_default_comm_id(void)
+ {
+     const char* e = getenv("PS3_NP_COMM_ID");
+@@ -211,12 +213,16 @@
+ static const char* np_rpcn_default_service_id(void)
+ {
+     const char* e = getenv("PS3_NP_SERVICE_ID");
+-    return (e && e[0] && strlen(e) < 24u) ? e : "UP0700-BLUS30516_00";
++    if (e && e[0] && strlen(e) < 24u) return e;
++    if (strcmp(s_comm_id, "NPWR04749_00") == 0) return "UP0700-BLUS31194_00";
++    return "UP0700-BLUS30516_00";
+ }
+ static const char* np_rpcn_presence_title(void)
+ {
+     const char* e = getenv("PS3_NP_PRESENCE_TITLE");
+-    return (e && e[0]) ? e : "Armored Core V";
++    if (e && e[0]) return e;
++    if (strcmp(s_comm_id, "NPWR04749_00") == 0) return "Armored Core: Verdict Day";
++    return "Armored Core V";
+ }
+ static const char* np_rpcn_presence_comment(void)
+ {
+@@ -227,7 +233,6 @@
+ static rpcn_client*      s_cli = NULL;
+ static int               s_connecting = 0;
+ static uint64_t          s_last_connect_fail_ms = 0;
+-static char              s_comm_id[13] = "NPWR03050_00";
+ static char              s_self_npid[17] = "";
+ static char              s_cred_user[32] = "";
+ static char              s_cred_pass[96] = "";
+@@ -1536,9 +1541,18 @@
+     }
+     const char* insec = getenv("RPCN_INSECURE_TLS");
+     int insecure_tls  = (insec && insec[0] == '1') ? 1 : 0;
+-    /* Never allow disabling TLS certificate verification for official OVERED server. */
+-    if (eq_ci(host, "v.overed.link") || eq_ci(host, "overed.link")) {
+-        insecure_tls = 0;
++    /* Never allow disabling TLS certificate verification for official OVERED servers
++     * (including trailing-dot FQDNs like "vd.overed.link."). */
++    {
++        char host_norm[128];
++        snprintf(host_norm, sizeof(host_norm), "%s", host);
++        size_t hlen = strlen(host_norm);
++        while (hlen > 0u && host_norm[hlen - 1u] == '.') host_norm[--hlen] = '\0';
++        if (eq_ci(host_norm, "v.overed.link") ||
++            eq_ci(host_norm, "vd.overed.link") ||
++            eq_ci(host_norm, "overed.link")) {
++            insecure_tls = 0;
++        }
+     }
+ 
+     if (!user_buf[0] || !pass_buf[0]) {
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -2095,7 +2095,27 @@
+     else if (cast == CAST_MULTICAST) {
+         u32 ids = vm_read32(req + 12), n = vm_read32(req + 16);
+         for (u32 i = 0; i < n && nt < MEMBER_MAX && ids; i++) targets[nt++] = vm_read16(ids + i * 2);
+-    } else targets[nt++] = 0;   /* broadcast / team: everyone */
++    } else if (cast == CAST_MULTICAST_TEAM) {
++        u8 team_id = vm_read8(req + 12);
++        m2_room* rm = ctx_find_room(c, room);
++        if (rm) {
++            for (int i = 0; i < rm->n && nt < MEMBER_MAX; i++) {
++                if (rm->m[i].team_id == team_id && rm->m[i].id != rm->me) {
++                    targets[nt++] = rm->m[i].id;
++                }
++            }
++        }
++        if (nt == 0) {
++            /* No matching teammates in local room roster: report success locally
++             * without leaking team-scoped traffic to opposing-team members. */
++            u8 empty[12];
++            u8* p = psnr_put64(empty, room);
++            p = psnr_put16(p, 0);
++            (void)psnr_put16(p, 0);
++            if (reqId) vm_write32(reqId, s_next_req++);
++            return CELL_OK;
++        }
++    } else targets[nt++] = 0;   /* broadcast: everyone */
+ 
+     u8* body = (u8*)malloc(len + 12);
+     s32 r = CELL_OK;

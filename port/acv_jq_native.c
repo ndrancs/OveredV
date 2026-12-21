@@ -36,6 +36,10 @@
 
 #include "spu_context.h"
 
+#ifndef VM_HLE_INJECT_BASE
+#define VM_HLE_INJECT_BASE 0x20000000u
+#endif
+
 extern uint8_t* vm_base;
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 typedef void (*jqn_fn)(spu_context*);
@@ -61,6 +65,7 @@ extern jqn_fn spu_lookup(uint32_t addr, int image_id);
 static uint32_t s_bin_ea   = JQN_BIN_EA;
 static uint32_t s_bin_size = JQN_BIN_SIZE;
 static uint32_t s_io_ls    = JQN_IO_LS;
+static int      s_is_acvd  = 0;
 
 static int jqn_str_has_ci(const char* hay, const char* needle)
 {
@@ -91,6 +96,7 @@ static void jqn_select_title_params(void)
         jqn_str_has_ci(t, "verdict day") ||
         ((t[0] == 'v' || t[0] == 'V') && (t[1] == 'd' || t[1] == 'D') && t[2] == '\0')
     );
+    s_is_acvd = is_acvd ? 1 : 0;
     if (is_acvd) {
         s_bin_ea   = JQN_ACVD_BIN_EA;
         s_bin_size = JQN_ACVD_BIN_SIZE;
@@ -699,10 +705,15 @@ int acv_jqn_submit(const uint8_t* desc, uint32_t size)
     uint32_t top;
     if (size != JQN_DESC_SIZE || !jqn_desc_ok(desc, &top)) {
         const unsigned long long n = __atomic_add_fetch(&s_declined, 1, __ATOMIC_RELAXED);
-        if (n <= 8)
-            fprintf(stderr, "[acv-jqn] declined a push: size=%u bin=0x%08X binsize=0x%X list=%u io=0x%X out=0x%X\n",
-                    size, jqn_be32(desc + 4), (unsigned)jqn_be16(desc + 8) << 4, (unsigned)jqn_be16(desc + 10),
-                    jqn_be32(desc + 0x14), jqn_be32(desc + 0x18));
+        if (n <= 8) {
+            if (desc && size >= 0x1Cu) {
+                fprintf(stderr, "[acv-jqn] declined a push: size=%u bin=0x%08X binsize=0x%X list=%u io=0x%X out=0x%X\n",
+                        size, jqn_be32(desc + 4), (unsigned)jqn_be16(desc + 8) << 4, (unsigned)jqn_be16(desc + 10),
+                        jqn_be32(desc + 0x14), jqn_be32(desc + 0x18));
+            } else {
+                fprintf(stderr, "[acv-jqn] declined a push: size=%u (too small to decode)\n", size);
+            }
+        }
         return 0;
     }
     if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) >= s_depth) {
@@ -905,12 +916,25 @@ static void jqn_watchdog_main(void)
                     __atomic_load_n(&s_since_drain, __ATOMIC_RELAXED), s_max_since_drain,
                     __atomic_load_n(&s_full, __ATOMIC_RELAXED), done);
             { extern uint8_t* vm_base; extern uint32_t g_gcm_park_ea;
-              const uint8_t* r = vm_base + 0x020F0E80u;   /* Edge's ring record in this build */
-              fprintf(stderr, "[acv-jqn]  RSX parked at %08X; ring %08X..%08X write %08X label %08X cached %08X; "
-                      "ring turn %u, lock %d, holding %d%d%d%d\n",
-                      __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE), jqn_be32(r), jqn_be32(r + 8), jqn_be32(r + 12),
-                      jqn_be32(vm_base + 0x20000860u), jqn_be32(r + 0x18), __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE),
-                      __atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE), s_w[0].holding, s_w[1].holding, s_w[2].holding, s_w[3].holding); }
+              char hold_buf[JQN_MAX_THREADS + 1];
+              int hn = s_mode < JQN_MAX_THREADS ? s_mode : JQN_MAX_THREADS;
+              if (hn < 0) hn = 0;
+              for (int hi = 0; hi < hn; hi++) hold_buf[hi] = s_w[hi].holding ? '1' : '0';
+              hold_buf[hn] = '\0';
+              if (!s_is_acvd && vm_base) {
+                  const uint8_t* r = vm_base + 0x020F0E80u;   /* ACV BLUS30516 Edge ring record */
+                  const uint32_t lbl_val = jqn_be32(vm_base + VM_HLE_INJECT_BASE + 0x860u);
+                  fprintf(stderr, "[acv-jqn]  RSX parked at %08X; ring %08X..%08X write %08X label %08X cached %08X; "
+                          "ring turn %u, lock %d, holding %s\n",
+                          __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE), jqn_be32(r), jqn_be32(r + 8), jqn_be32(r + 12),
+                          lbl_val, jqn_be32(r + 0x18), __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE),
+                          __atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE), hold_buf);
+              } else {
+                  fprintf(stderr, "[acv-jqn]  RSX parked at %08X; ring turn %u, lock %d, holding %s\n",
+                          __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE),
+                          __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE),
+                          __atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE), hold_buf);
+              } }
             for (int t = 0; t < s_mode && t < JQN_MAX_THREADS; t++) {
                 const spu_context* c = __atomic_load_n(&s_w[t].ctx, __ATOMIC_ACQUIRE);
                 if (!c) continue;

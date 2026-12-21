@@ -327,6 +327,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_hooks failed" }
           .\test_acv_hooks.exe
           if ($LASTEXITCODE -ne 0) { throw "test_acv_hooks failed" }
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/ppu port/tests/test_acvd_ppu_hooks.c port/titles/acvd/acvd_ppu_hooks.c /Fe:test_acvd_ppu_hooks.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acvd_ppu_hooks failed" }
+          .\test_acvd_ppu_hooks.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_acvd_ppu_hooks failed" }
           & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/libs/network port/tests/test_acv_rpcn.c ps3recomp/libs/network/rpcn/rpcn.c ws2_32.lib /Fe:test_acv_rpcn.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_rpcn failed" }
           .\test_acv_rpcn.exe
@@ -353,4 +357,12 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           python -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ps3recomp/tools/test_ppu_jumptables.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ps3recomp/tools/test_ppu_vmx_helpers.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ps3recomp/tools/test_ppu_stack_stores.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ps3recomp/tools/test_ppu_setjmp.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

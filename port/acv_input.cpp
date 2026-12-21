@@ -2894,7 +2894,8 @@ int input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long*
         return 1;
     }
     if (msg == kMsgAcvSyncCursorVisible) {
-        host_set_cursor_hidden_impl(hwnd, lp != 0 ? 1 : 0);
+        (void)lp;
+        host_set_cursor_hidden_impl(hwnd, g_cursor_hidden_fast.load(std::memory_order_acquire) ? 1 : 0);
         return 1;
     }
     if (host_no_user_input()) return 0;

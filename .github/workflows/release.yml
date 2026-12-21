@@ -519,17 +519,18 @@ jobs:
 
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md "$stage\"
           @'
-          OveredV - Armored Core V (BLUS30516 v01.03) Static Recompilation
-          ================================================================
+          OveredV - Armored Core V & Verdict Day Static Recompilation
+          ===========================================================
 
           HOW TO PLAY (Windows 10 / 11, x64):
             1. Extract this entire zip folder somewhere writable (e.g. C:\Games\OveredV).
             2. Double-click OveredV.exe to open the Overed Hub.
-            3. Click Armored Core V to open inline Setup, point at your own PS3 copy of
-               Armored Core V (BLUS30516) + PS3 firmware, and click BUILD GAME.
-               (Update 01.03 and portable build tools download automatically on first run —
+            3. Click Armored Core V (BLUS30516, auto-updates to 01.03) and/or Armored Core:
+               Verdict Day (BLUS31194, auto-updates to 01.02) to open inline Setup, point at
+               your own legal PS3 disc dump + PS3 firmware, and click BUILD GAME.
+               (Official updates and portable build tools download automatically on first run —
                no Python or C++ compiler install needed.)
-            4. Once built, sign in to OVERED or launch Independent directly from the Hub.
+            4. Once built, sign in to OVERED or launch Independent / Offline directly from the Hub.
 
           TIPS:
             - Press ESC (or hold Start+Select on controller / F1) in-game to change resolution (720p-4K), AA, upscaling, and controls.
@@ -547,7 +548,7 @@ jobs:
           for p in root.rglob("*"):
               if not p.is_file():
                   continue
-              if p.name.lower().startswith("overedv_game.") or p.suffix.lower() in forbidden_ext:
+              if p.name.lower().startswith(("overedv_game.", "overedvd_game.")) or p.suffix.lower() in forbidden_ext:
                   sys.exit(f"Clean-room violation in Windows bundle: {p}")
           host = root / "bin/OveredV-Host.exe"
           mb = host.stat().st_size / (1024 * 1024)

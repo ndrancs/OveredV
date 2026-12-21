@@ -13,21 +13,21 @@
 
 OveredV is a clean-room static recompilation of *Armored Core V* and *Armored Core: Verdict Day* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.8.0-beta`**
+**Current release:** **`v0.8.1-beta`**
 - **Armored Core V (`BETA`, US `BLUS30516` v01.03 only):** Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, 60 FPS (offline & online, including Boost Charge kick parity), Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable.
 - **Armored Core: Verdict Day (`ALPHA`, US `BLUS31194` v01.02 only):** **Online Free Battle, Co-op, Hardcore Leaderboards & OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink) (`v.overed.link` / `vd.overed.link`), plus singleplayer dynamic-`dt` 30/60 FPS, 16:10/21:9/32:9 Ultrawide + FOV, KB+M mouse menus & dynamic glyphs, live 3D Hub preview, read-only ACV → ACVD save import, Workshop bloom & imported emblem thumbnail fixes, and native 6-thread EdgeGeometry pool. *(Verdict War World Mode coming in Phase M4.)*
 
 ## Quick Start
 
-No terminal, Python, or C++ compiler install required — Setup downloads portable build tools and official **Update `01.03`** automatically.
+No terminal, Python, or C++ compiler install required — Setup downloads portable build tools and official updates (**`01.03`** for ACV, **`01.02`** for ACVD) automatically.
 
 1. Download the latest build from [Releases](https://github.com/shameless-vibecoder/OveredV/releases/latest):
    - **Linux / Steam Deck:** `OveredV-x86_64.AppImage` (mark executable and run)
    - **Windows 10/11 (x64, DX12):** `OveredV-win64.zip` (extract and run `OveredV.exe`)
-2. Open the **Overed Hub** and click **Armored Core V** to run inline Setup — point it at your legal `BLUS30516` dump (`PS3_GAME/` folder or decrypted `.iso` / `.dec.iso`) and PS3 firmware (`dev_flash/` — auto-detected from RPCS3), and optionally import any RPCS3 save.
-3. Click **Build Game** once to compile your local game module. Once built, sign in to **OVERED** (World Mode / Crossplay) or launch **Independent** directly from the Hub (or enable *Skip Launcher* to boot straight in; use **Setup / Game Files** or `--setup` anytime to reconfigure).
+2. Open the **Overed Hub** and click **Armored Core V** or **Armored Core: Verdict Day** to run inline Setup — point it at your legal `BLUS30516` and/or `BLUS31194` dump (`PS3_GAME/` folder or decrypted `.iso` / `.dec.iso`) and PS3 firmware (`dev_flash/` — auto-detected from RPCS3), and optionally import any RPCS3 save.
+3. Click **Build Game** once to compile your local game module. Once built, sign in to **OVERED** (Crossplay / ACV World Mode / ACVD Free Battle & Co-op) or launch **Independent** / **Offline** directly from the Hub (or enable *Skip Launcher* to boot straight in; use **Setup / Game Files** or `--setup` anytime to reconfigure).
 
-**Requirements:** Your own `BLUS30516` (US) PS3 dump, PS3 firmware (`libsre.sprx` + `libspurs_jq.sprx`), **RPCS3** for one-time decryption (skipped if your files are already decrypted), and a 64-bit x86-64 PC with Vulkan 1.1+ (Linux) or DirectX 12 (Windows).
+**Requirements:** Your own `BLUS30516` (ACV US) and/or `BLUS31194` (ACVD US) PS3 dump, PS3 firmware (`libsre.sprx` + `libspurs_jq.sprx`), **RPCS3** for one-time decryption (skipped if your files are already decrypted), and a 64-bit x86-64 PC with Vulkan 1.1+ (Linux) or DirectX 12 (Windows).
 
 ## Highlights
 
@@ -43,8 +43,8 @@ No terminal, Python, or C++ compiler install required — Setup downloads portab
 
 | Platform | Data & Saves | Logs | Portable Mode |
 |---|---|---|---|
-| **Linux** | `~/.local/share/OveredV/gamedata/savedata/` | `overedv.log` · `setup/build.log` | Create empty `OveredV-x86_64.AppImage.home/` next to AppImage |
-| **Windows** | `%LOCALAPPDATA%\OveredV\gamedata\savedata\` | `overedv.log` · `setup\build.log` | Create empty `portable.txt` next to `OveredV.exe` |
+| **Linux** | `~/.local/share/OveredV/{gamedata,acvd/gamedata}/savedata/` | `overedv.log` · `setup/build.log` | Create empty `portable.txt` (or legacy `.home/`) next to AppImage |
+| **Windows** | `%LOCALAPPDATA%\OveredV\{gamedata,acvd\gamedata}\savedata\` | `overedv.log` · `setup\build.log` | Create empty `portable.txt` next to `OveredV.exe` |
 
 - **Linux FUSE blocked:** run `APPIMAGE_EXTRACT_AND_RUN=1 ./OveredV-x86_64.AppImage`.
 - **Windows SmartScreen:** unsigned beta builds trigger SmartScreen (*More info → Run anyway*).
@@ -54,6 +54,7 @@ No terminal, Python, or C++ compiler install required — Setup downloads portab
 
 - [`CHANGELOG.md`](CHANGELOG.md) — Release notes
 - [`docs/setup-guide.md`](docs/setup-guide.md) — Building from source, CLI flags, RPCS3 crossplay & save editor
+- [`docs/hub-architecture.md`](docs/hub-architecture.md) — Unified ACV + ACVD multi-title Hub architecture
 - [`docs/03-boot-status.md`](docs/03-boot-status.md) — Compatibility & technical notes
 
-Original code, scripts, and patches are licensed under [MIT](LICENSE) (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp), inspired by [Soulbrandt](https://github.com/JonathanDC64/Soulbrandt). *Armored Core V* is a trademark of FromSoftware, Inc. and Bandai Namco Entertainment; OveredV is an unaffiliated fan project.
+Original code, scripts, and patches are licensed under [MIT](LICENSE) (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp), inspired by [Soulbrandt](https://github.com/JonathanDC64/Soulbrandt). *Armored Core V* and *Armored Core: Verdict Day* are trademarks of FromSoftware, Inc. and Bandai Namco Entertainment; OveredV is an unaffiliated fan project.

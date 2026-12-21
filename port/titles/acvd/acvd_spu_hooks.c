@@ -317,6 +317,21 @@ static inline int acv_jq_push_would_eagain(const uint8_t* p, uint32_t size)
     return head == tail;                     /* full   -> 0x80410A01 EAGAIN */
 }
 
+static inline int acv_jq_port_accepts_native(const uint8_t* p, uint32_t size)
+{
+    const uint32_t w4 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x10u), __ATOMIC_ACQUIRE));
+    const uint32_t w5 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x14u), __ATOMIC_ACQUIRE));
+    const uint32_t w6 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x18u), __ATOMIC_ACQUIRE));
+    const uint32_t w7 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x1Cu), __ATOMIC_ACQUIRE));
+    const uint8_t  lock = (uint8_t)((w5 >> 8) & 0xFFu);
+    const uint16_t max_sz = (uint16_t)(w7 & 0xFFFFu);
+    if (w6 == 0u) return 0;                  /* closed -> 0x80410A09 */
+    if (size > (uint32_t)max_sz) return 0;   /* inval  -> 0x80410A02 */
+    if (lock != 0u) return 0;                /* busy   -> 0x80410A0A */
+    if (w4 > 0x0FFFFFFEu) return 0;          /* busy   -> 0x80410A0A */
+    return 1;
+}
+
 int acv_hook_jq_push(spu_context* ctx)
 {
     if (!acv_jq_backoff_on() || !vm_base) return 0;
@@ -329,7 +344,8 @@ int acv_hook_jq_push(spu_context* ctx)
     if (job_ls == 0u || (job_ls & 15u) != 0u) return 0;
     if ((size != 64u && (size & 127u) != 0u) || size > 1023u) return 0;
     if (tag > 15u || dma_tag > 31u) return 0;
-    if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u) {
+    if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u &&
+        eal <= 0xDFFFFF00u && acv_jq_port_accepts_native(vm_base + eal, size)) {
         /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
         int r = acv_jqn_submit(ctx->ls + job_ls, size);
         if (r == 2) {
@@ -751,7 +767,7 @@ ACV_INLINE int acv_ring_fetch_take(spu_context* ctx, acv_fetched* f, int lazy, a
     const u128 old_line = acv_ls_get128(ctx->ls, ACV_LINE_LS);
     const u128 state = acv_ls_get128(ctx->ls, ACV_STATE_LS);
     const uint32_t line_ea = old_line._u32[3] & ~127u;
-    if (line_ea < 0x10000u) return 0;
+    if (line_ea < 0x10000u || line_ea > 0xDFFFFF80u) return 0;
 
     const int known = (mode == 1) && (old_line._u32[0] != state._u32[0]);
     if (!known && acv_be32(vm_base + line_ea) == state._u32[0] &&
@@ -991,7 +1007,7 @@ static inline int acv_loop_plan_cmd(const uint8_t* ls, uint32_t sp, acv_loop_pla
     if (p->has_get) {
         if (p->get_size < 16u || p->get_size > 16384u) return 0;
         if ((p->get_lsa | p->get_eal | p->get_size) & 15u) return 0;
-        if (p->get_eal < 0x10000u) return 0;
+        if (p->get_eal < 0x10000u || p->get_eal > 0xE0000000u - p->get_size) return 0;
         if (!acv_range_safe(p->get_lsa, p->get_size, sp)) return 0;
     }
     return 1;

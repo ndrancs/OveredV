@@ -473,6 +473,51 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
     std::printf("  [PASS] test_png_writer_verify_shortcuts_rollback_and_ini_io\n");
 }
 
+static void test_acvd_save_backup_and_portable_uninstall_safety(const fs::path& root)
+{
+    // 1. P0 guard: ACVD-only install MUST back up acvd/gamedata/{savedata,profiles} before uninstall deletes them!
+    const fs::path vd_only = root / "vd_only_install";
+    const fs::path vd_zip  = root / "vd_only_backup.zip";
+    fs::create_directories(vd_only / "acvd" / "gamedata" / "savedata" / "BLUS31194GAMEDAT");
+    write_text(vd_only / "acvd" / "build_manifest.json", "{\"abi\":4,\"spu_schema\":5}\n");
+    write_text(vd_only / "acvd" / "gamedata" / "savedata" / "BLUS31194GAMEDAT" / "GPROG.DAT", "ACVD_SAVE_PAYLOAD_1234");
+
+    acv::maint::UninstallOptions uopts;
+    uopts.keep_saves = false;
+    uopts.export_saves_zip_path = acv::maint::detail::path_to_u8(vd_zip);
+    auto ures = acv::maint::uninstall_overedv_data(acv::maint::detail::path_to_u8(vd_only), uopts);
+    assert(ures.ok);
+    assert(fs::is_regular_file(vd_zip));
+    {
+        std::ifstream in(vd_zip, std::ios::binary);
+        std::string z((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(z.find("acvd/savedata/BLUS31194GAMEDAT/GPROG.DAT") != std::string::npos);
+        assert(z.find("ACVD_SAVE_PAYLOAD_1234") != std::string::npos);
+    }
+    assert(!fs::exists(vd_only / "acvd" / "gamedata" / "savedata"));
+
+    // 2. P1 guard: Portable uninstall inside a shared folder (dd == portable_app_dir) MUST NOT
+    //    delete unrelated user tools/ or work/ folders lacking OveredV markers!
+    const fs::path shared_dir = root / "shared_games_folder";
+    fs::create_directories(shared_dir / "tools");
+    fs::create_directories(shared_dir / "work");
+    write_text(shared_dir / "tools" / "my_unrelated_tool.txt", "keep_me_1");
+    write_text(shared_dir / "work" / "my_unrelated_project.txt", "keep_me_2");
+    write_text(shared_dir / "overedv.log", "log\n");
+    write_text(shared_dir / "build_manifest.json", "{\"abi\":4}\n");
+
+    acv::maint::UninstallOptions popts;
+    popts.keep_saves = true;
+    popts.portable_app_dir = acv::maint::detail::path_to_u8(shared_dir);
+    auto pres = acv::maint::uninstall_overedv_data(acv::maint::detail::path_to_u8(shared_dir), popts);
+    assert(pres.ok);
+    assert(fs::is_regular_file(shared_dir / "tools" / "my_unrelated_tool.txt"));
+    assert(fs::is_regular_file(shared_dir / "work" / "my_unrelated_project.txt"));
+    assert(!fs::exists(shared_dir / "build_manifest.json"));
+
+    std::printf("  [PASS] test_acvd_save_backup_and_portable_uninstall_safety\n");
+}
+
 int main()
 {
     std::printf("Running ACV maintenance, uninstall & single-instance tests...\n");
@@ -487,6 +532,7 @@ int main()
     test_support_bundle_export_scrubs_secrets(root);
     test_migrate_and_uninstall(root);
     test_png_writer_verify_shortcuts_rollback_and_ini_io(root);
+    test_acvd_save_backup_and_portable_uninstall_safety(root);
 
     fs::remove_all(root, ec);
     std::printf("ALL ACV MAINTENANCE TESTS PASSED!\n");

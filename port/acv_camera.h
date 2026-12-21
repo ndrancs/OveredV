@@ -146,5 +146,6 @@ bool  camera_any_16x9_lock_active();
 void  camera_publish_orig_fov_deg(float fov_deg);
 void  camera_set_runtime_letterbox(bool sniper_active, bool cutscene_active);
 void  camera_sync_backend_ui_letterbox();
+void  camera_register_title_sync(void (*cb)());
 
 } // namespace acv
