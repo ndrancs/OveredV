@@ -1573,6 +1573,139 @@ void test_decoration_canvas_mouse_gestures()
     std::printf("  [PASS] test_decoration_canvas_mouse_gestures\n");
 }
 
+void test_smart_cursor_hiding()
+{
+    /* 1. Pure truth-table checks for compute_cursor_should_hide().
+     *    Args: (overlay_visible, kbm_enabled, mouse_look, mouse_menus, captured, menu_active, in_3d) */
+    /* Hub / ESC / F1 overlay ALWAYS shows cursor regardless of KB+M or mouse-look settings. */
+    assert(!acv::compute_cursor_should_hide(true, false, false, false, false, false, false));
+    assert(!acv::compute_cursor_should_hide(true, false, true,  true,  true,  false, true));
+    assert(!acv::compute_cursor_should_hide(true, true,  false, true,  false, false, true));
+    assert(!acv::compute_cursor_should_hide(true, true,  true,  true,  true,  false, true));
+
+    /* KB+M Controls OFF -> hide cursor everywhere in-game (menus, garage, 3D gameplay). */
+    assert(acv::compute_cursor_should_hide(false, false, false, false, false, false, false));
+    assert(acv::compute_cursor_should_hide(false, false, false, true,  false, true,  false));
+    assert(acv::compute_cursor_should_hide(false, false, true,  true,  false, false, true));
+
+    /* KB+M ON + Mouse-Look OFF -> hide in active 3D gameplay, show in Garage/menus/Pause. */
+    assert(!acv::compute_cursor_should_hide(false, true, false, true,  false, false, false)); /* Garage / loading */
+    assert(!acv::compute_cursor_should_hide(false, true, false, true,  false, true,  false)); /* Garage DRB menu */
+    assert(!acv::compute_cursor_should_hide(false, true, false, true,  false, true,  true));  /* In-game Pause menu */
+    assert( acv::compute_cursor_should_hide(false, true, false, true,  false, false, true));  /* Active 3D combat */
+    /* Even if mouse_menus is OFF, 3D gameplay hides cursor while non-3D screens show it. */
+    assert( acv::compute_cursor_should_hide(false, true, false, false, false, true,  true));
+    assert(!acv::compute_cursor_should_hide(false, true, false, false, false, false, false));
+
+    /* KB+M ON + Mouse-Look ON -> show when uncaptured, hide when captured. */
+    assert(!acv::compute_cursor_should_hide(false, true, true,  true,  false, false, false));
+    assert(!acv::compute_cursor_should_hide(false, true, true,  true,  false, false, true));
+    assert( acv::compute_cursor_should_hide(false, true, true,  true,  true,  false, true));
+
+    /* 2. Stateful InputController integration with edge-triggered ops.set_cursor_hidden. */
+    g_mock = MockHost{};
+    static int s_hide_calls = 0;
+    static int s_last_hidden = -1;
+    static bool s_menu_active = false;
+    static bool s_in_3d = false;
+    s_hide_calls = 0;
+    s_last_hidden = -1;
+    s_menu_active = false;
+    s_in_3d = false;
+
+    acv::InputHostOps ops = make_ops();
+    ops.set_cursor_hidden = [](void*, int hide) -> int {
+        s_hide_calls++;
+        s_last_hidden = hide;
+        return 0;
+    };
+    ops.ui_menu_active = []() -> bool { return s_menu_active; };
+    ops.query_lock_sight = [](acv::CameraSightSample* out) -> bool {
+        if (!s_in_3d) return false;
+        if (out) {
+            out->active = true;
+        }
+        return true;
+    };
+
+    void* hwnd = reinterpret_cast<void*>(0x4444);
+    acv::InputController ic(ops);
+
+    /* Case A: KB+M Controls = OFF -> hidden in-game, visible in Hub/Overlay, hidden again on resume. */
+    acv::MouseLookConfig cfg{};
+    cfg.enabled = false;
+    cfg.mouse_look = false;
+    cfg.mouse_menus = true;
+    ic.set_config(cfg);
+    assert(ic.cursor_hidden() && s_last_hidden == 1 && s_hide_calls == 1);
+
+    /* Repeated poll ticks with unchanged state do not spam set_cursor_hidden. */
+    g_mock.clock_us += 16000;
+    ic.poll_pad_hook();
+    assert(ic.cursor_hidden() && s_hide_calls == 1);
+
+    /* Opening Hub / ESC / F1 menu reveals the cursor immediately. */
+    ic.set_overlay_visible(true, hwnd);
+    assert(!ic.cursor_hidden() && s_last_hidden == 0 && s_hide_calls == 2);
+
+    /* Closing Hub / ESC / F1 menu hides it again immediately. */
+    ic.set_overlay_visible(false, hwnd);
+    assert(ic.cursor_hidden() && s_last_hidden == 1 && s_hide_calls == 3);
+
+    /* Case B: KB+M ON + Mouse-Look OFF -> visible in Garage, hidden in 3D combat, visible in Pause. */
+    cfg.enabled = true;
+    cfg.mouse_look = false;
+    cfg.mouse_menus = true;
+    s_in_3d = false;
+    s_menu_active = true;
+    ic.set_config(cfg);
+    assert(!ic.cursor_hidden() && s_last_hidden == 0 && s_hide_calls == 4);
+
+    /* Enter 3D combat (no DRB menu open) -> cursor hides automatically on poll. */
+    s_in_3d = true;
+    s_menu_active = false;
+    g_mock.clock_us += 16000;
+    ic.poll_pad_hook();
+    assert(ic.cursor_hidden() && s_last_hidden == 1 && s_hide_calls == 5);
+
+    /* Open in-game Pause / DRB menu while in 3D -> cursor reappears. */
+    s_menu_active = true;
+    g_mock.clock_us += 16000;
+    ic.poll_pad_hook();
+    assert(!ic.cursor_hidden() && s_last_hidden == 0 && s_hide_calls == 6);
+
+    /* Close in-game Pause menu -> cursor hides again. */
+    s_menu_active = false;
+    g_mock.clock_us += 16000;
+    ic.poll_pad_hook();
+    assert(ic.cursor_hidden() && s_last_hidden == 1 && s_hide_calls == 7);
+
+    /* Open F1 / ESC OveredV overlay mid-sortie -> cursor reappears, then re-hides on close. */
+    ic.set_overlay_visible(true, hwnd);
+    assert(!ic.cursor_hidden() && s_last_hidden == 0 && s_hide_calls == 8);
+    ic.set_overlay_visible(false, hwnd);
+    assert(ic.cursor_hidden() && s_last_hidden == 1 && s_hide_calls == 9);
+
+    /* Return to Garage / loading screen (!in_3d) -> cursor reappears. */
+    s_in_3d = false;
+    g_mock.clock_us += 16000;
+    ic.poll_pad_hook();
+    assert(!ic.cursor_hidden() && s_last_hidden == 0 && s_hide_calls == 10);
+
+    /* Case C: KB+M ON + Mouse-Look ON -> visible when uncaptured, hidden on LMB capture, visible on release. */
+    cfg.mouse_look = true;
+    s_in_3d = true;
+    s_menu_active = false;
+    ic.set_config(cfg);
+    assert(!ic.cursor_hidden());
+    assert(ic.handle_window_msg(hwnd, 0x0201u /* WM_LBUTTONDOWN */, 1, 0) == 1);
+    assert(ic.mouse_captured() && ic.cursor_hidden() && s_last_hidden == 1);
+    ic.release_capture(hwnd);
+    assert(!ic.mouse_captured() && !ic.cursor_hidden() && s_last_hidden == 0);
+
+    std::printf("  [PASS] test_smart_cursor_hiding\n");
+}
+
 } // namespace
 
 int main()
@@ -1593,6 +1726,7 @@ int main()
     test_kbm_presets_remapping_zoom_and_gyro();
     test_win32_synchronous_capture_reentrancy();
     test_decoration_canvas_mouse_gestures();
+    test_smart_cursor_hiding();
     std::printf("ALL acv_input TESTS PASSED\n");
     return 0;
 }

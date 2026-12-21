@@ -382,6 +382,40 @@ void InputController::set_config(const MouseLookConfig& cfg)
             clear_mouse_state();
         }
     }
+    const bool menu_active = ops_.ui_menu_active && ops_.ui_menu_active();
+    const bool in_3d       = is_3d_gameplay_active();
+    sync_cursor_visibility(nullptr, menu_active, in_3d);
+}
+
+bool compute_cursor_should_hide(bool overlay_visible,
+                                bool kbm_enabled,
+                                bool mouse_look,
+                                bool mouse_menus,
+                                bool captured,
+                                bool menu_active,
+                                bool in_3d)
+{
+    if (overlay_visible) return false;
+    if (captured) return true;
+    if (!kbm_enabled) return true;
+    if (!mouse_look) {
+        const bool interactive_menu = mouse_menus && menu_active;
+        return in_3d && !interactive_menu;
+    }
+    return false;
+}
+
+void InputController::sync_cursor_visibility(void* hwnd, bool menu_active, bool in_3d)
+{
+    const bool want_hide = compute_cursor_should_hide(
+        overlay_visible_, cfg_.enabled, cfg_.mouse_look, cfg_.mouse_menus,
+        captured_, menu_active, in_3d);
+    if (want_hide != cursor_hidden_) {
+        cursor_hidden_ = want_hide;
+        if (ops_.set_cursor_hidden) {
+            ops_.set_cursor_hidden(hwnd, want_hide ? 1 : 0);
+        }
+    }
 }
 
 MouseLookConfig InputController::config() const
@@ -633,6 +667,9 @@ void InputController::set_capture(void* hwnd, bool on)
         clear_mouse_state(hwnd);
         if (ops_.set_stick) ops_.set_stick(1, 128, 128, 1);
     }
+    const bool menu_active = ops_.ui_menu_active && ops_.ui_menu_active();
+    const bool in_3d       = is_3d_gameplay_active();
+    sync_cursor_visibility(hwnd, menu_active, in_3d);
 }
 
 void InputController::release_capture(void* hwnd)
@@ -654,6 +691,9 @@ void InputController::set_overlay_visible(bool visible, void* hwnd)
         if (ops_.ui_menu_reset_pulses) ops_.ui_menu_reset_pulses();
         if (ops_.set_host_hold) ops_.set_host_hold(0);
     }
+    const bool menu_active = ops_.ui_menu_active && ops_.ui_menu_active();
+    const bool in_3d       = is_3d_gameplay_active();
+    sync_cursor_visibility(hwnd, menu_active, in_3d);
 }
 
 bool InputController::overlay_visible() const
@@ -664,6 +704,11 @@ bool InputController::overlay_visible() const
 bool InputController::mouse_captured() const
 {
     return captured_;
+}
+
+bool InputController::cursor_hidden() const
+{
+    return cursor_hidden_;
 }
 
 unsigned InputController::mouse_buttons_mask() const
@@ -858,6 +903,7 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
     if (!cfg_.enabled) {
         if (captured_ || os_relative_) set_capture(hwnd, false);
         else if (mouse_mask_ != 0) clear_mouse_state();
+        sync_cursor_visibility(hwnd, false, false);
         return 0;
     }
     if (!cfg_.mouse_look && (captured_ || os_relative_)) {
@@ -940,9 +986,11 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
     /* Tier-1 in-game menu & 3D-gameplay auto-handoff: release OS relative capture while
      * an interactive DRB menu OR non-3D screen (logos / loading / Welcome Tips / garage)
      * is showing, and restore capture only when returning to active 3D combat. */
-    const bool menu_active = cfg_.mouse_menus && ops_.ui_menu_active && ops_.ui_menu_active();
-    const bool in_3d       = is_3d_gameplay_active();
+    const bool raw_menu_active = ops_.ui_menu_active && ops_.ui_menu_active();
+    const bool menu_active     = cfg_.mouse_menus && raw_menu_active;
+    const bool in_3d           = is_3d_gameplay_active();
     sync_menu_handoff(hwnd, menu_active, in_3d);
+    sync_cursor_visibility(hwnd, raw_menu_active, in_3d);
 
     if (menu_active) {
         const uint8_t dmode = ops_.ui_decoration_mode ? ops_.ui_decoration_mode() : 0u;
@@ -1490,10 +1538,11 @@ unsigned InputController::poll_pad_hook()
         }
         return 0u;
     }
-    if (!cfg_.enabled && cfg_.gyro_mode == GyroAimMode::Off) {
+    if (ops_.no_user_input && ops_.no_user_input()) {
         return 0u;
     }
-    if (ops_.no_user_input && ops_.no_user_input()) {
+    if (!cfg_.enabled && cfg_.gyro_mode == GyroAimMode::Off) {
+        sync_cursor_visibility(nullptr, false, false);
         return 0u;
     }
 
@@ -1502,6 +1551,7 @@ unsigned InputController::poll_pad_hook()
         const bool in_menu = (ops_.ui_menu_active && ops_.ui_menu_active());
         CameraSightSample cam{};
         const bool in_3d = !in_menu && is_3d_gameplay_active(&cam);
+        sync_cursor_visibility(nullptr, in_menu, in_3d);
         zoom_scale_ = in_3d ? compute_zoom_sens_scale(cam, cfg_) : 1.0f;
         poll_gyro_aim(cam, in_3d);
         return 0u;
@@ -1529,8 +1579,10 @@ unsigned InputController::poll_pad_hook()
 
     /* Only emit Tier-1 menu button pulses while an interactive DRB menu is actually active;
      * flush any residual pulses immediately when leaving a menu so none leak into gameplay. */
-    const bool menu_active = cfg_.mouse_menus && ops_.ui_menu_active && ops_.ui_menu_active();
+    const bool raw_menu_active = ops_.ui_menu_active && ops_.ui_menu_active();
+    const bool menu_active = cfg_.mouse_menus && raw_menu_active;
     if (menu_active) {
+        sync_cursor_visibility(nullptr, raw_menu_active, false);
         menu_was_active_ = true;
         scan_mode_ = false;
         cam_valid_ = false;
@@ -1568,6 +1620,7 @@ unsigned InputController::poll_pad_hook()
 
     CameraSightSample cam{};
     const bool in_3d = is_3d_gameplay_active(&cam);
+    sync_cursor_visibility(nullptr, raw_menu_active, in_3d);
     if (!in_3d) {
         /* Left 3D gameplay (e.g. loading screen / results / Workshop View Mode):
          * immediately hide Chase Reticle & Scan Mode reticle, release combat buttons,
@@ -1951,6 +2004,12 @@ namespace {
 std::recursive_mutex g_input_mtx;
 InputController* g_input = nullptr;
 std::atomic<bool> g_mouse_captured_fast{false};
+std::atomic<bool> g_cursor_hidden_fast{false};
+#ifndef _WIN32
+SDL_Cursor* g_sdl_custom_cursor = nullptr;
+#else
+HCURSOR     g_win32_custom_cursor = nullptr;
+#endif
 
 uint64_t host_now_us()
 {
@@ -1966,10 +2025,11 @@ int host_no_user_input()
 
 extern "C" void rsx_d3d12_post_message(unsigned msg, unsigned long long wp, long long lp);
 
-/* Reserve WM_APP + 0x70..0x71 strictly outside rsx_d3d12_backend.c's WM_APP + 0x50..0x5F band
+/* Reserve WM_APP + 0x70..0x72 strictly outside rsx_d3d12_backend.c's WM_APP + 0x50..0x5F band
  * (WM_RSX_DISPLAY = WM_APP+0x54, WM_RSX_WINDOW_SIZE = WM_APP+0x55). */
 constexpr unsigned kMsgAcvSyncRelativeMouse = 0x8000u + 0x70u; /* WM_APP + 0x70 */
 constexpr unsigned kMsgAcvSyncDragCapture   = 0x8000u + 0x71u; /* WM_APP + 0x71 */
+constexpr unsigned kMsgAcvSyncCursorVisible = 0x8000u + 0x72u; /* WM_APP + 0x72 */
 
 std::atomic<unsigned long long> g_win_thread_id{0};
 
@@ -1988,6 +2048,48 @@ bool on_window_thread()
     return wt != 0 && wt == current_thread_tag();
 }
 
+int host_set_cursor_hidden_impl(void* hwnd, int hide)
+{
+#ifndef _WIN32
+    (void)hwnd;
+    if (SDL_GetRelativeMouseMode()) {
+        /* Relative mouse mode already hides the OS cursor; defer reveal until uncaptured. */
+        return 0;
+    }
+    SDL_ShowCursor(hide ? SDL_DISABLE : SDL_ENABLE);
+    if (!hide && g_sdl_custom_cursor && SDL_GetCursor() != g_sdl_custom_cursor) {
+        SDL_SetCursor(g_sdl_custom_cursor);
+    }
+    return 0;
+#else
+    if (!hwnd) return 0;
+    HWND w = static_cast<HWND>(hwnd);
+    if (GetForegroundWindow() != w) return 0;
+    POINT pt{};
+    RECT rc{};
+    if (GetCursorPos(&pt) && GetClientRect(w, &rc) && ScreenToClient(w, &pt) && PtInRect(&rc, pt)) {
+        if (hide || g_mouse_captured_fast.load(std::memory_order_acquire)) {
+            SetCursor(NULL);
+        } else if (g_win32_custom_cursor) {
+            SetCursor(g_win32_custom_cursor);
+        } else {
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+        }
+    }
+    return 0;
+#endif
+}
+
+int host_set_cursor_hidden(void* hwnd, int hide)
+{
+    g_cursor_hidden_fast.store(hide != 0, std::memory_order_release);
+    if (!on_window_thread()) {
+        rsx_d3d12_post_message(kMsgAcvSyncCursorVisible, 0ull, hide ? 1LL : 0LL);
+        return 0;
+    }
+    return host_set_cursor_hidden_impl(hwnd, hide);
+}
+
 int host_set_relative_mouse_impl(void* hwnd, int on)
 {
 #ifndef _WIN32
@@ -1998,6 +2100,9 @@ int host_set_relative_mouse_impl(void* hwnd, int on)
         if (!s_warned++) {
             std::fprintf(stderr, "[ACV-Input] SDL_SetRelativeMouseMode(%d) failed: %s\n", on, SDL_GetError());
         }
+    }
+    if (!on) {
+        host_set_cursor_hidden_impl(hwnd, g_cursor_hidden_fast.load(std::memory_order_acquire) ? 1 : 0);
     }
     return rc;
 #else
@@ -2031,6 +2136,7 @@ int host_set_relative_mouse_impl(void* hwnd, int on)
             RegisterRawInputDevices(&rid, 1, sizeof(rid));
         }
         ClipCursor(NULL);
+        host_set_cursor_hidden_impl(hwnd, g_cursor_hidden_fast.load(std::memory_order_acquire) ? 1 : 0);
         return 0;
     }
 #endif
@@ -2467,6 +2573,7 @@ void ensure_input_locked()
         ops.get_pad_keys         = host_get_pad_keys;
         ops.set_relative_mouse   = host_set_relative_mouse;
         ops.set_drag_capture     = host_set_drag_capture;
+        ops.set_cursor_hidden    = host_set_cursor_hidden;
         ops.now_us               = host_now_us;
         ops.ui_menu_active       = ui_mouse_is_active;
         ops.ui_menu_viewport     = ui_mouse_update_viewport;
@@ -2786,11 +2893,14 @@ int input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long*
         host_set_drag_capture_impl(hwnd, lp != 0 ? 1 : 0);
         return 1;
     }
+    if (msg == kMsgAcvSyncCursorVisible) {
+        host_set_cursor_hidden_impl(hwnd, lp != 0 ? 1 : 0);
+        return 1;
+    }
     if (host_no_user_input()) return 0;
 #ifndef _WIN32
     (void)lp;
     (void)result;
-    static SDL_Cursor* s_cursor = nullptr;
     static bool s_tried = false;
     if (!s_tried) {
         s_tried = true;
@@ -2799,22 +2909,28 @@ int input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long*
         SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormatFrom(
             rgba, 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_ABGR8888);
         if (surf) {
-            s_cursor = SDL_CreateColorCursor(surf, 2, 2);
+            g_sdl_custom_cursor = SDL_CreateColorCursor(surf, 2, 2);
             SDL_FreeSurface(surf);
-            if (s_cursor) {
-                SDL_SetCursor(s_cursor);
+            if (g_sdl_custom_cursor) {
+                SDL_SetCursor(g_sdl_custom_cursor);
             }
         }
-    } else if (s_cursor && (msg == kMsgSetFocus || msg == kMsgMouseMove) &&
-               !SDL_GetRelativeMouseMode()) {
-        if (SDL_GetCursor() != s_cursor) {
-            SDL_SetCursor(s_cursor);
+        if (g_cursor_hidden_fast.load(std::memory_order_acquire) && !SDL_GetRelativeMouseMode()) {
+            SDL_ShowCursor(SDL_DISABLE);
+        }
+    } else if ((msg == kMsgSetFocus || msg == kMsgMouseMove) && !SDL_GetRelativeMouseMode()) {
+        const bool want_hide = g_cursor_hidden_fast.load(std::memory_order_acquire);
+        const int want_vis = want_hide ? SDL_DISABLE : SDL_ENABLE;
+        if (SDL_ShowCursor(SDL_QUERY) != want_vis) {
+            SDL_ShowCursor(want_vis);
+        }
+        if (!want_hide && g_sdl_custom_cursor && SDL_GetCursor() != g_sdl_custom_cursor) {
+            SDL_SetCursor(g_sdl_custom_cursor);
         }
     }
     return 0;
 #else
     (void)hwnd;
-    static HCURSOR s_hcur = nullptr;
     static bool s_tried = false;
     if (!s_tried) {
         s_tried = true;
@@ -2853,23 +2969,23 @@ int input_apply_custom_cursor(void* hwnd, unsigned msg, long long lp, long long*
                 ii.yHotspot = 2;
                 ii.hbmMask  = hmask;
                 ii.hbmColor = hcolor;
-                s_hcur = reinterpret_cast<HCURSOR>(CreateIconIndirect(&ii));
+                g_win32_custom_cursor = reinterpret_cast<HCURSOR>(CreateIconIndirect(&ii));
                 DeleteObject(hmask);
             }
         }
         if (hcolor) DeleteObject(hcolor);
-        if (s_hcur) {
-            SetCursor(s_hcur);
+        if (g_win32_custom_cursor && !g_cursor_hidden_fast.load(std::memory_order_acquire)) {
+            SetCursor(g_win32_custom_cursor);
         }
     }
     if (msg == 0x0020u /* WM_SETCURSOR */ && (lp & 0xFFFFLL) == 1 /* HTCLIENT */) {
-        if (input_is_mouse_captured()) {
+        if (input_is_mouse_captured() || g_cursor_hidden_fast.load(std::memory_order_acquire)) {
             SetCursor(NULL);
             if (result) *result = 1;
             return 1;
         }
-        if (s_hcur) {
-            SetCursor(s_hcur);
+        if (g_win32_custom_cursor) {
+            SetCursor(g_win32_custom_cursor);
             if (result) *result = 1;
             return 1;
         }

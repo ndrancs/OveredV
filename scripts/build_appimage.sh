@@ -738,23 +738,40 @@ else
 fi
 
 resolve_game_paths() {
-    DATA_DIR="$DATA_BASE/gamedata"
-    # Re-source generated local paths
-    if [ -r "$DATA_DIR/acv_paths.env" ]; then
-        # shellcheck disable=SC1091
-        . "$DATA_DIR/acv_paths.env"
-    elif [ -r "$HOST_DIR/gamedata/acv_paths.env" ]; then
-        # shellcheck disable=SC1091
-        . "$HOST_DIR/gamedata/acv_paths.env"
+    IS_ACVD_REQ=0
+    case "${OVERED_TITLE:-}" in
+        acvd|ACVD|vd|VD|BLUS31194|blus31194) IS_ACVD_REQ=1 ;;
+    esac
+    if [ "$IS_ACVD_REQ" = "1" ]; then
+        TITLE_BASE="$DATA_BASE/acvd"
+        TITLE_HOST="$HOST_DIR/acvd"
+        TITLE_PWD="$ORIG_PWD/acvd"
+        MOD_STEM="overedvd_game.so"
+        ENV_FILE="acvd_paths.env"
+    else
+        TITLE_BASE="$DATA_BASE"
+        TITLE_HOST="$HOST_DIR"
+        TITLE_PWD="$ORIG_PWD"
+        MOD_STEM="overedv_game.so"
+        ENV_FILE="acv_paths.env"
+    fi
+    DATA_DIR="$TITLE_BASE/gamedata"
+    # Re-source generated local paths for the requested title
+    if [ -r "$DATA_DIR/$ENV_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$DATA_DIR/$ENV_FILE"
+    elif [ -r "$TITLE_HOST/gamedata/$ENV_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$TITLE_HOST/gamedata/$ENV_FILE"
     fi
 
-    # 1. Freestanding game module (overedv_game.so)
+    # 1. Freestanding game module (overedv_game.so / overedvd_game.so)
     GAME_MOD="${PS3_GAME_MODULE:-}"
     if [ -z "$GAME_MOD" ] || [ ! -r "$GAME_MOD" ]; then
         for cand in \
-            "$DATA_BASE/overedv_game.so" \
-            "$HOST_DIR/overedv_game.so" \
-            "$ORIG_PWD/overedv_game.so"; do
+            "$TITLE_BASE/$MOD_STEM" \
+            "$TITLE_HOST/$MOD_STEM" \
+            "$TITLE_PWD/$MOD_STEM"; do
             if [ -n "$cand" ] && [ -r "$cand" ]; then
                 GAME_MOD="$cand"
                 break
@@ -762,15 +779,15 @@ resolve_game_paths() {
         done
     fi
 
-    # 2. Decrypted BLUS30516 v01.03 EBOOT.elf
+    # 2. Decrypted title EBOOT.elf
     EBOOT="${ACV_EBOOT:-}"
     if [ -z "$EBOOT" ] || [ ! -r "$EBOOT" ]; then
         for cand in \
-            "$DATA_BASE/work/game/EBOOT.elf" \
-            "$HOST_DIR/work/game/EBOOT.elf" \
-            "$HOST_DIR/EBOOT.elf" \
+            "$TITLE_BASE/work/game/EBOOT.elf" \
+            "$TITLE_HOST/work/game/EBOOT.elf" \
+            "$TITLE_HOST/EBOOT.elf" \
             "$DATA_DIR/EBOOT.elf" \
-            "$ORIG_PWD/work/game/EBOOT.elf"; do
+            "$TITLE_PWD/work/game/EBOOT.elf"; do
             if [ -n "$cand" ] && [ -r "$cand" ]; then
                 EBOOT="$cand"
                 break
@@ -801,10 +818,10 @@ resolve_game_paths() {
     if [ -z "${PS3_VFS_ROOT:-}" ] || [ ! -d "${PS3_VFS_ROOT}/PS3_GAME" ]; then
         for cand in \
             "$DATA_DIR" \
-            "$HOST_DIR/gamedata" \
-            "$HOST_DIR/game" \
-            "$HOST_DIR" \
-            "$ORIG_PWD/gamedata" \
+            "$TITLE_HOST/gamedata" \
+            "$TITLE_HOST/game" \
+            "$TITLE_HOST" \
+            "$TITLE_PWD/gamedata" \
             "${RPCS3_DIR:+$RPCS3_DIR/games/Armored Core V}" \
             "${RPCS3_DIR:+$RPCS3_DIR/games/BLUS30516}" \
             "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/disc/BLUS30516}"; do
@@ -818,8 +835,8 @@ resolve_game_paths() {
     # 5. Relocated firmware PRX images (libsre_image.bin & libspurs_jq_image.bin)
     if [ -z "${PS3_LIBSRE_IMAGE:-}" ] || [ ! -r "${PS3_LIBSRE_IMAGE}" ]; then
         for cand in \
-            "$DATA_BASE/work/libsre/libsre_image.bin" \
-            "$HOST_DIR/work/libsre/libsre_image.bin"; do
+            "$TITLE_BASE/work/libsre/libsre_image.bin" \
+            "$TITLE_HOST/work/libsre/libsre_image.bin"; do
             if [ -r "$cand" ]; then
                 PS3_LIBSRE_IMAGE="$cand"
                 break
@@ -828,8 +845,8 @@ resolve_game_paths() {
     fi
     if [ -z "${PS3_LIBSPURS_JQ_IMAGE:-}" ] || [ ! -r "${PS3_LIBSPURS_JQ_IMAGE}" ]; then
         for cand in \
-            "$DATA_BASE/work/libspurs_jq/libspurs_jq_image.bin" \
-            "$HOST_DIR/work/libspurs_jq/libspurs_jq_image.bin"; do
+            "$TITLE_BASE/work/libspurs_jq/libspurs_jq_image.bin" \
+            "$TITLE_HOST/work/libspurs_jq/libspurs_jq_image.bin"; do
             if [ -r "$cand" ]; then
                 PS3_LIBSPURS_JQ_IMAGE="$cand"
                 break
@@ -841,6 +858,7 @@ resolve_game_paths() {
     if [ -z "${PS3_DEV_FLASH:-}" ] || [ ! -d "${PS3_DEV_FLASH}" ]; then
         for cand in \
             "$DATA_DIR/dev_flash" \
+            "$DATA_BASE/gamedata/dev_flash" \
             "$HOST_DIR/gamedata/dev_flash" \
             "${RPCS3_DIR:+$RPCS3_DIR/dev_flash}"; do
             if [ -n "$cand" ] && [ -d "$cand" ]; then
@@ -889,8 +907,20 @@ if [ "$LEGACY_SETUP" = "1" ]; then
     fi
 fi
 
+EXPLICIT_ELF_ARG=0
+for _ga in "${GAME_ARGS[@]}"; do
+    case "$_ga" in
+        -*) ;;
+        *) EXPLICIT_ELF_ARG=1; break ;;
+    esac
+done
+DIRECT_BOOT=0
+if [ "$FORCE_SETUP" != "1" ] && { [ "${PS3_NO_USER_INPUT:-0}" != "0" ] || [ "$EXPLICIT_ELF_ARG" = "1" ]; }; then
+    DIRECT_BOOT=1
+fi
+
 SETUP_DEFERRED=0
-if [ "$FORCE_SETUP" = "1" ] || ! is_ready_to_play; then
+if [ "$DIRECT_BOOT" != "1" ] || ! is_ready_to_play; then
     SETUP_DEFERRED=1
     export OVEREDV_SETUP_ONLY=1
     if [ "$FORCE_SETUP" = "1" ]; then
@@ -903,20 +933,33 @@ if ! cd "$DATA_BASE"; then
     exit 1
 fi
 
-if [ -n "${GAME_MOD:-}" ]; then export PS3_GAME_MODULE="$GAME_MOD"; fi
-if [ -n "${PS3_LIBSRE_IMAGE:-}" ]; then export PS3_LIBSRE_IMAGE; fi
-if [ -n "${PS3_LIBSPURS_JQ_IMAGE:-}" ]; then export PS3_LIBSPURS_JQ_IMAGE; fi
-if [ -n "${PS3_VFS_ROOT:-}" ]; then export PS3_VFS_ROOT; fi
-export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DATA_DIR/dev_hdd0}"
-export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DATA_DIR/dev_hdd1}"
-export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DATA_DIR/savedata}"
+if [ "$SETUP_DEFERRED" != "1" ]; then
+    if [ -n "${GAME_MOD:-}" ]; then export PS3_GAME_MODULE="$GAME_MOD"; fi
+    if [ -n "${PS3_LIBSRE_IMAGE:-}" ]; then export PS3_LIBSRE_IMAGE; fi
+    if [ -n "${PS3_LIBSPURS_JQ_IMAGE:-}" ]; then export PS3_LIBSPURS_JQ_IMAGE; fi
+    if [ -n "${PS3_VFS_ROOT:-}" ]; then export PS3_VFS_ROOT; fi
+    export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DATA_DIR/dev_hdd0}"
+    export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DATA_DIR/dev_hdd1}"
+    export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DATA_DIR/savedata}"
+    if [ "$IS_ACVD_REQ" = "1" ]; then
+        export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core: Verdict Day [ALPHA]}"
+        export SPURS_ROUND_NOTIFY_SKIP="${SPURS_ROUND_NOTIFY_SKIP-48859180,01E28F80,01E29000,01E29080}"
+    else
+        export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core V}"
+        export SPURS_ROUND_NOTIFY_SKIP="${SPURS_ROUND_NOTIFY_SKIP-40459180,01D7A980,01D7AA00}"
+    fi
+else
+    # Deferred multi-title Hub: let the Hub select ACV or ACVD before loading any game module.
+    unset PS3_GAME_MODULE ACV_EBOOT PS3_VFS_ROOT PS3_LIBSRE_IMAGE PS3_LIBSPURS_JQ_IMAGE \
+          PS3_HDD0_ROOT PS3_HDD1_ROOT PS3_SAVEDATA_ROOT SPURS_ROUND_NOTIFY_SKIP
+    export PS3_TITLE="${PS3_TITLE:-OveredV}"
+fi
 export PS3_SHADER_CACHE="${PS3_SHADER_CACHE:-$DATA_BASE/shader_cache}"
 if [ -n "${PS3_DEV_FLASH:-}" ]; then
     export PS3_DEV_FLASH
 fi
-export PS3_TITLE="${PS3_TITLE:-OveredV - Armored Core V}"
 
-# Required ACV BLUS30516 v01.03 runtime settings
+# Required shared runtime settings
 export PS3_VERBOSE="${PS3_VERBOSE-0}"
 export SPU_INTERP_UNLIFTED=1
 export AUDIO_LAG_BLOCKS="${AUDIO_LAG_BLOCKS-2}"
@@ -924,40 +967,43 @@ export YDKJ_NO_REENTRY_ISO=1
 export SPURS_PM_SONY_ABI=1
 export SPURS_PM_YIELD_AFTER=64
 export SPURS_BOOST_MULTI_SPUS="${SPURS_BOOST_MULTI_SPUS-4}"
-export SPURS_ROUND_NOTIFY_SKIP="${SPURS_ROUND_NOTIFY_SKIP-40459180,01D7A980,01D7AA00}"
 export GCM_JUMP_PARK_WAIT_MS="${GCM_JUMP_PARK_WAIT_MS-3000}"
 export RSX_WRITE_COLOR_MAX_LOCAL_PX="${RSX_WRITE_COLOR_MAX_LOCAL_PX-65536}"
 export LIBSRE_LLE=1
 export LIBSRE_LLE_ONLY=0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F
 
-# Optional DLC license (.rap -> PS3_RIF_KEY)
-if [ -n "${PS3_RIF_KEY:-}" ]; then
-    export PS3_RIF_KEY
-else
-    RAP=""
-    for cand in \
-        "$DATA_DIR/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap" \
-        "$PS3_HDD0_ROOT/home/00000001/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap" \
-        "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/home/00000001/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap}"; do
-        if [ -n "$cand" ] && [ -r "$cand" ]; then
-            RAP="$cand"
-            break
+# Optional ACV DLC license (.rap -> PS3_RIF_KEY; never applied to ACVD)
+if [ "$IS_ACVD_REQ" != "1" ]; then
+    if [ -n "${PS3_RIF_KEY:-}" ]; then
+        export PS3_RIF_KEY
+    else
+        RAP=""
+        for cand in \
+            "$DATA_BASE/gamedata/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap" \
+            "$DATA_BASE/gamedata/dev_hdd0/home/00000001/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap" \
+            "${RPCS3_DIR:+$RPCS3_DIR/dev_hdd0/home/00000001/exdata/UP0700-BLUS30516_00-ACVDLC0000010000.rap}"; do
+            if [ -n "$cand" ] && [ -r "$cand" ]; then
+                RAP="$cand"
+                break
+            fi
+        done
+        PY_BIN=""
+        if [ -x "$DATA_BASE/tools/python/bin/python3" ]; then
+            PY_BIN="$DATA_BASE/tools/python/bin/python3"
+        elif command -v python3 >/dev/null 2>&1; then
+            PY_BIN="python3"
         fi
-    done
-    PY_BIN=""
-    if [ -x "$DATA_BASE/tools/python/bin/python3" ]; then
-        PY_BIN="$DATA_BASE/tools/python/bin/python3"
-    elif command -v python3 >/dev/null 2>&1; then
-        PY_BIN="python3"
-    fi
-    if [ -n "$RAP" ] && [ -n "$PY_BIN" ]; then
-        if _rif="$("$PY_BIN" -B "$HERE/usr/share/overedv/scripts/rap2rifkey.py" "$RAP" --hex 2>/dev/null)" && [ -n "$_rif" ]; then
-            export PS3_RIF_KEY="$_rif"
+        if [ -n "$RAP" ] && [ -n "$PY_BIN" ]; then
+            if _rif="$("$PY_BIN" -B "$HERE/usr/share/overedv/scripts/rap2rifkey.py" "$RAP" --hex 2>/dev/null)" && [ -n "$_rif" ]; then
+                export PS3_RIF_KEY="$_rif"
+            fi
         fi
     fi
 fi
 
-mkdir -p "$PS3_HDD1_ROOT" "$PS3_SAVEDATA_ROOT"
+mkdir -p "$DATA_BASE/gamedata/dev_hdd1" "$DATA_BASE/gamedata/savedata"
+if [ -n "${PS3_HDD1_ROOT:-}" ]; then mkdir -p "$PS3_HDD1_ROOT"; fi
+if [ -n "${PS3_SAVEDATA_ROOT:-}" ]; then mkdir -p "$PS3_SAVEDATA_ROOT"; fi
 if [ -n "$PS3_SHADER_CACHE" ] && [ "$PS3_SHADER_CACHE" != "0" ]; then
     mkdir -p "$PS3_SHADER_CACHE"
 fi

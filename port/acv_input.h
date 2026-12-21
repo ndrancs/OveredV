@@ -458,6 +458,7 @@ struct InputHostOps {
     const char* (*get_pad_keys)(void) = nullptr;
     int  (*set_relative_mouse)(void* hwnd, int on) = nullptr;
     int  (*set_drag_capture)(void* hwnd, int on) = nullptr;
+    int  (*set_cursor_hidden)(void* hwnd, int hide) = nullptr;
     uint64_t (*now_us)(void) = nullptr;
 
     /* Optional Tier-1 in-game menu mouse bridge */
@@ -480,6 +481,21 @@ struct InputHostOps {
     bool     (*query_gyro)(float out_rad_s[3], bool want_enabled) = nullptr;
 };
 
+/* Pure cursor-visibility policy (unit-tested standalone):
+ *  - Always SHOW cursor when the Overed Hub or in-game ESC/F1 overlay is open.
+ *  - Always HIDE cursor when relative mouse-look capture is active.
+ *  - When KB+M Controls are OFF: HIDE cursor in-game (shown only in Hub/Overlay).
+ *  - When KB+M Controls are ON and Mouse-Look Camera is OFF: HIDE cursor during
+ *    active 3D gameplay (when not in an interactive menu), SHOW in Garage/menus.
+ *  - When KB+M Controls are ON and Mouse-Look Camera is ON: SHOW when uncaptured. */
+bool compute_cursor_should_hide(bool overlay_visible,
+                                bool kbm_enabled,
+                                bool mouse_look,
+                                bool mouse_menus,
+                                bool captured,
+                                bool menu_active,
+                                bool in_3d);
+
 /* Core controller state machine (owned as a singleton by OveredV, or instantiated in tests). */
 class InputController {
 public:
@@ -493,6 +509,7 @@ public:
     void set_overlay_visible(bool visible, void* hwnd = nullptr);
     bool overlay_visible() const;
     bool mouse_captured() const;
+    bool cursor_hidden() const;
     unsigned mouse_buttons_mask() const;
     AimReticleState aim_reticle() const;
 
@@ -521,6 +538,7 @@ private:
     void poll_orbit_drag(float dt);
     void poll_gyro_aim(const CameraSightSample& cam, bool in_3d_active);
     void sync_menu_handoff(void* hwnd, bool menu_active, bool in_3d);
+    void sync_cursor_visibility(void* hwnd, bool menu_active, bool in_3d);
     void record_mouse_motion(bool has_xy, int x, int y);
     bool keys_out_pointer_active(bool has_xy = false, int x = 0, int y = 0) const;
     unsigned keys_out_combat_buttons() const;
@@ -530,6 +548,7 @@ private:
     bool            overlay_visible_            = false;
     bool            captured_                   = false;
     bool            os_relative_                = false;
+    bool            cursor_hidden_              = false;
     bool            restore_capture_after_menu_ = false;
     bool            menu_was_active_            = false;
     bool            stick_active_               = false;

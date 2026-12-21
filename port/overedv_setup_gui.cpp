@@ -632,7 +632,7 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (US BLUS30516 v01.03)  |  Clean-room local build - no game files bundled");
 #ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.7.1-beta"
+#  define OVEREDV_VERSION_STR "v0.7.2-beta"
 #endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
@@ -1070,10 +1070,16 @@ std::map<std::string, std::string> parse_acv_env_win(const std::filesystem::path
 }
 
 bool win_game_ready(const std::filesystem::path& data_dir,
-                    std::map<std::string, std::string>& env_out)
+                    std::map<std::string, std::string>& env_out,
+                    bool is_acvd = false)
 {
     namespace fs = std::filesystem;
-    env_out = parse_acv_env_win(data_dir / "gamedata" / "acv_paths.env");
+    const fs::path title_dir = is_acvd ? (data_dir / "acvd") : data_dir;
+    const fs::path gd = title_dir / "gamedata";
+    const char* env_name = is_acvd ? "acvd_paths.env" : "acv_paths.env";
+    const char* mod_name = is_acvd ? "overedvd_game.dll" : "overedv_game.dll";
+    const char* exp_tid  = is_acvd ? "BLUS31194" : "BLUS30516";
+    env_out = parse_acv_env_win(gd / env_name);
     std::error_code ec;
     auto pick = [&](const char* key, const fs::path& fallback) -> std::string {
         auto it = env_out.find(key);
@@ -1083,21 +1089,21 @@ bool win_game_ready(const std::filesystem::path& data_dir,
         }
         return wide_to_utf8(fallback.wstring());
     };
-    std::string mod   = pick("PS3_GAME_MODULE", data_dir / "overedv_game.dll");
-    std::string eboot = pick("ACV_EBOOT", data_dir / "work" / "game" / "EBOOT.elf");
-    std::string sre   = pick("PS3_LIBSRE_IMAGE", data_dir / "work" / "libsre" / "libsre_image.bin");
-    std::string jq    = pick("PS3_LIBSPURS_JQ_IMAGE", data_dir / "work" / "libspurs_jq" / "libspurs_jq_image.bin");
+    std::string mod   = pick("PS3_GAME_MODULE", title_dir / mod_name);
+    std::string eboot = pick("ACV_EBOOT", title_dir / "work" / "game" / "EBOOT.elf");
+    std::string sre   = pick("PS3_LIBSRE_IMAGE", title_dir / "work" / "libsre" / "libsre_image.bin");
+    std::string jq    = pick("PS3_LIBSPURS_JQ_IMAGE", title_dir / "work" / "libspurs_jq" / "libspurs_jq_image.bin");
     std::string vfs   = env_out.count("PS3_VFS_ROOT") ? env_out["PS3_VFS_ROOT"] : "";
     if ((vfs.empty() || !fs::is_directory(fs::path(utf8_to_wide(vfs)) / "PS3_GAME", ec)) &&
-        fs::is_directory(data_dir / "gamedata" / "PS3_GAME", ec)) {
-        vfs = wide_to_utf8((data_dir / "gamedata").wstring());
+        fs::is_directory(gd / "PS3_GAME", ec)) {
+        vfs = wide_to_utf8(gd.wstring());
     }
     if (!fs::is_regular_file(utf8_to_wide(mod), ec)) return false;
     if (!fs::is_regular_file(utf8_to_wide(eboot), ec)) return false;
     if (!fs::is_regular_file(utf8_to_wide(sre), ec)) return false;
     if (!fs::is_regular_file(utf8_to_wide(jq), ec)) return false;
     if (vfs.empty() || !fs::is_directory(fs::path(utf8_to_wide(vfs)) / "PS3_GAME", ec)) return false;
-    /* If built by Setup Wizard, ensure manifest matches current ABI & SPU schema (e.g. lifted fmod_msmp3). */
+    /* If built by Setup Wizard, ensure manifest matches current ABI, SPU schema & title ID. */
     const fs::path mf_path = fs::path(utf8_to_wide(mod)).parent_path() / "build_manifest.json";
     if (fs::is_regular_file(mf_path, ec)) {
         std::ifstream mf_in(mf_path, std::ios::binary);
@@ -1109,12 +1115,25 @@ bool win_game_ready(const std::filesystem::path& data_dir,
             static_cast<int>(json_get_number(mf_txt, "spu_schema", 0.0)) != kExpectedSpuSchema) {
             return false;
         }
+        const std::string mf_tid = json_get_string(mf_txt, "title_id");
+        if (!mf_tid.empty() && mf_tid != exp_tid) {
+            return false;
+        }
     }
     env_out["PS3_GAME_MODULE"] = mod;
     env_out["ACV_EBOOT"] = eboot;
     env_out["PS3_LIBSRE_IMAGE"] = sre;
     env_out["PS3_LIBSPURS_JQ_IMAGE"] = jq;
     env_out["PS3_VFS_ROOT"] = vfs;
+    if (is_acvd) {
+        env_out["OVERED_TITLE"] = "acvd";
+        env_out["PS3_HDD0_ROOT"] = wide_to_utf8((gd / "dev_hdd0").wstring());
+        env_out["PS3_HDD1_ROOT"] = wide_to_utf8((gd / "dev_hdd1").wstring());
+        env_out["PS3_SAVEDATA_ROOT"] = wide_to_utf8((gd / "savedata").wstring());
+        env_out["PS3_SHADER_CACHE"] = wide_to_utf8((title_dir / "shader_cache").wstring());
+        env_out["SPURS_ROUND_NOTIFY_SKIP"] = "48859180,01E28F80,01E29000,01E29080";
+        env_out["PS3_TITLE"] = "OveredV - Armored Core: Verdict Day [ALPHA]";
+    }
     return true;
 }
 
@@ -1586,7 +1605,8 @@ bool win_apply_pending_rollback(const std::filesystem::path &data_dir,
 }
 
 bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_menu,
-                                const std::vector<std::string> &extra_args)
+                                const std::vector<std::string> &extra_args,
+                                const wchar_t *restart_title = nullptr)
 {
     const auto exe = exe_dir / L"OveredV.exe";
     std::wstring cmd = quote_win_arg_w(exe.wstring());
@@ -1616,8 +1636,25 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
                                L"RSX_AA",           L"RSX_OUTFILTER",
                                L"RSX_ANISO",        L"ACV_60FPS",
                                L"ACV_SP_60FPS",     L"ACV_LAUNCHER_PAD_KEYS",
-                               L"ACV_LAUNCHER_PAD_MAP", L"ACV_LAUNCHER_JQ_NATIVE"})
+                               L"ACV_LAUNCHER_PAD_MAP", L"ACV_LAUNCHER_JQ_NATIVE",
+                               L"PS3_GAME_MODULE",  L"ACV_EBOOT",
+                               L"PS3_VFS_ROOT",     L"PS3_LIBSRE_IMAGE",
+                               L"PS3_LIBSPURS_JQ_IMAGE", L"OVEREDV_SETUP_ONLY",
+                               L"OVEREDV_OPEN_SETUP"})
         SetEnvironmentVariableW(key, nullptr);
+    if (!skip_menu) {
+        for (const wchar_t *key : {L"OVERED_TITLE",     L"PS3_HDD0_ROOT",
+                                   L"PS3_HDD1_ROOT",    L"PS3_SAVEDATA_ROOT",
+                                   L"PS3_SAVEDATA_IMPORT_ROOT", L"ACV_DEFAULT_SAVEDATA_ROOT",
+                                   L"PS3_SHADER_CACHE", L"PS3_NP_COMM_ID",
+                                   L"PS3_NP_SERVICE_ID", L"PS3_NP_PRESENCE_TITLE",
+                                   L"PS3_NP_PRESENCE_COMMENT", L"SPURS_ROUND_NOTIFY_SKIP",
+                                   L"PS3_RIF_KEY",      L"PS3_TITLE"})
+            SetEnvironmentVariableW(key, nullptr);
+    }
+    if (restart_title && *restart_title) {
+        SetEnvironmentVariableW(L"OVERED_TITLE", restart_title);
+    }
     SetEnvironmentVariableW(L"ACV_SKIP_MENU", skip_menu ? L"1" : L"0");
     SetEnvironmentVariableW(L"ACV_INTERNAL_REEXEC", L"1");
     if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, exe_dir.c_str(), &si,
@@ -1660,18 +1697,37 @@ int win_launch_host(const std::filesystem::path& host_exe,
     fs::create_directories(gd / "savedata", ec);
     fs::create_directories(data_dir / "shader_cache", ec);
 
+    const bool deferred_hub = (env_u8("OVEREDV_SETUP_ONLY") == "1");
+    const bool is_acvd_launch = (env_u8("OVERED_TITLE") == "acvd") ||
+                                (env_map.count("OVERED_TITLE") && env_map.at("OVERED_TITLE") == "acvd");
     for (const auto& kv : env_map) set_ev(kv.first.c_str(), kv.second);
     set_ev("LC_NUMERIC", "C");
-    set_ev_default("PS3_HDD0_ROOT", wide_to_utf8((gd / "dev_hdd0").wstring()));
-    set_ev_default("PS3_HDD1_ROOT", wide_to_utf8((gd / "dev_hdd1").wstring()));
-    set_ev_default("PS3_SAVEDATA_ROOT", wide_to_utf8((gd / "savedata").wstring()));
+    if (!deferred_hub) {
+        set_ev_default("PS3_HDD0_ROOT", wide_to_utf8((gd / "dev_hdd0").wstring()));
+        set_ev_default("PS3_HDD1_ROOT", wide_to_utf8((gd / "dev_hdd1").wstring()));
+        set_ev_default("PS3_SAVEDATA_ROOT", wide_to_utf8((gd / "savedata").wstring()));
+        set_ev_default("PS3_TITLE", is_acvd_launch ? "OveredV - Armored Core: Verdict Day [ALPHA]"
+                                                   : "OveredV - Armored Core V");
+        set_ev_default("SPURS_ROUND_NOTIFY_SKIP",
+                       is_acvd_launch ? "48859180,01E28F80,01E29000,01E29080"
+                                      : "40459180,01D7A980,01D7AA00");
+    } else {
+        /* Deferred multi-title Hub: never pre-bind ACV's game module/VFS/EBOOT so picking
+         * either Armored Core V or Armored Core: Verdict Day boots directly in-process. */
+        for (const wchar_t* key : {L"PS3_GAME_MODULE", L"ACV_EBOOT", L"PS3_VFS_ROOT",
+                                   L"PS3_LIBSRE_IMAGE", L"PS3_LIBSPURS_JQ_IMAGE",
+                                   L"PS3_HDD0_ROOT", L"PS3_HDD1_ROOT", L"PS3_SAVEDATA_ROOT",
+                                   L"SPURS_ROUND_NOTIFY_SKIP"}) {
+            SetEnvironmentVariableW(key, nullptr);
+        }
+        set_ev_default("PS3_TITLE", "OveredV");
+    }
     set_ev_default("PS3_SHADER_CACHE", wide_to_utf8((data_dir / "shader_cache").wstring()));
     if (fs::is_directory(gd / "dev_flash", ec)) {
         set_ev_default("PS3_DEV_FLASH", wide_to_utf8((gd / "dev_flash").wstring()));
     }
-    set_ev_default("PS3_TITLE", "OveredV - Armored Core V");
 
-    /* Required ACV BLUS30516 v01.03 runtime settings */
+    /* Shared runtime settings */
     set_ev_default("PS3_VERBOSE", "0");
     set_ev("SPU_INTERP_UNLIFTED", "1");
     set_ev_default("AUDIO_LAG_BLOCKS", "2");
@@ -1679,7 +1735,6 @@ int win_launch_host(const std::filesystem::path& host_exe,
     set_ev("SPURS_PM_SONY_ABI", "1");
     set_ev("SPURS_PM_YIELD_AFTER", "64");
     set_ev_default("SPURS_BOOST_MULTI_SPUS", "4");
-    set_ev_default("SPURS_ROUND_NOTIFY_SKIP", "40459180,01D7A980,01D7AA00");
     set_ev_default("GCM_JUMP_PARK_WAIT_MS", "3000");
     set_ev_default("RSX_WRITE_COLOR_MAX_LOCAL_PX", "65536");
     set_ev("LIBSRE_LLE", "1");
@@ -1687,7 +1742,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
            "0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,"
            "C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F");
 
-    /* Optional DLC .rap -> PS3_RIF_KEY (check all 3 canonical locations) */
+    /* Optional ACV DLC .rap -> PS3_RIF_KEY (skipped for ACVD so ACV's key never leaks). */
     const std::string rap_name = "UP0700-BLUS30516_00-ACVDLC0000010000.rap";
     std::vector<fs::path> rap_cands = {
         gd / "exdata" / rap_name,
@@ -1706,7 +1761,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
         }
     }
     const fs::path rap_py = src_root / "scripts" / "rap2rifkey.py";
-    if (GetEnvironmentVariableW(L"PS3_RIF_KEY", nullptr, 0) == 0 &&
+    if (!is_acvd_launch && GetEnvironmentVariableW(L"PS3_RIF_KEY", nullptr, 0) == 0 &&
         !rap.empty() && fs::is_regular_file(rap_py, ec)) {
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE rd = nullptr, wr = nullptr;
@@ -1753,7 +1808,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
     const fs::path pr_dir = src_root / "ps3recomp";
     if (fs::is_directory(pr_dir, ec)) set_ev("OVEREDV_PS3RECOMP_DIR", path_u8(pr_dir));
     std::wstring cmd = quote_win_arg_w(host_exe.wstring());
-    if (env_map.count("ACV_EBOOT") && !env_map.at("ACV_EBOOT").empty()) {
+    if (!deferred_hub && env_map.count("ACV_EBOOT") && !env_map.at("ACV_EBOOT").empty()) {
         cmd += L" " + quote_win_arg_w(utf8_to_wide(env_map.at("ACV_EBOOT")));
     }
     for (const auto& a : extra_args) cmd += L" " + quote_win_arg_w(utf8_to_wide(a));
@@ -1840,9 +1895,12 @@ int win_launch_host(const std::filesystem::path& host_exe,
                    ? 0
                    : 1;
     }
-    if (ec_host == 44 || ec_host == 45)
+    if (ec_host == 44 || ec_host == 45 || ec_host == 47)
     {
-        return win_relaunch_updated_setup(host_exe.parent_path().parent_path(), ec_host == 45, extra_args)
+        const bool skip_menu_relaunch = (ec_host == 45 || ec_host == 47);
+        const wchar_t* title_key = (ec_host == 47) ? L"acvd" : (ec_host == 45 ? L"acv" : nullptr);
+        return win_relaunch_updated_setup(host_exe.parent_path().parent_path(), skip_menu_relaunch,
+                                          extra_args, title_key)
                    ? 0
                    : 1;
     }
@@ -2085,10 +2143,26 @@ int main(int argc, char** argv)
     if (has_win_host && !legacy_setup && screenshot_path.empty()) {
         std::map<std::string, std::string> env_map;
         const std::filesystem::path dd(utf8_to_wide(app.data_dir));
-        const bool ready = win_game_ready(dd, env_map);
-        if (!ready || force_setup) {
+        const bool is_acvd_req = (env_u8("OVERED_TITLE") == "acvd");
+        const bool no_ui_req = !env_u8("PS3_NO_USER_INPUT").empty() && env_u8("PS3_NO_USER_INPUT") != "0";
+        bool explicit_elf_arg = false;
+        for (const auto& a : game_args) {
+            if (!a.empty() && a[0] != '-') {
+                explicit_elf_arg = true;
+                break;
+            }
+        }
+        /* Always boot interactive sessions in Deferred Multi-Title Hub Mode so neither
+         * ACV nor ACVD is prematurely dlopen'd before the user picks a title in the Hub
+         * (also supports Skip Launcher inside acv_launcher_hub_setup_boot). Only pre-resolve
+         * directly for headless PS3_NO_USER_INPUT=1 runs or explicit CLI EBOOT launches. */
+        const bool direct_boot = !force_setup && (no_ui_req || explicit_elf_arg);
+        const bool ready = direct_boot ? win_game_ready(dd, env_map, is_acvd_req) : false;
+        if (!direct_boot || !ready) {
             setup_export("OVEREDV_SETUP_ONLY", "1");
             if (force_setup) setup_export("OVEREDV_OPEN_SETUP", "1");
+            env_map.clear();
+        } else if (explicit_elf_arg) {
             env_map.erase("ACV_EBOOT");
         }
         const std::filesystem::path cached_py = dd / "tools" / "python" / "python.exe";

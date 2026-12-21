@@ -57,6 +57,14 @@ __thread unsigned g_ds_sp = 0;
 __thread unsigned g_ds_stk[8192];
 #endif
 
+int ps3_title_launch(int* /*argc*/, char*** /*argv*/)
+{
+    /* Pre-load acv_launcher.ini graphics/display/audio env BEFORE vblank_ticker opens
+     * D3D12/vkd3d in Deferred Hub Mode (RSX_GPU_ADAPTER, RSX_SCALE, RSX_SHADOW_SCALE, etc.). */
+    acv_launcher_options_init();
+    return -1; /* PS3_LAUNCH_BOOT */
+}
+
 int ps3_title_hub_setup_boot(char* elf_out, size_t elf_cap)
 {
     return acv_launcher_hub_setup_boot(elf_out, elf_cap);
