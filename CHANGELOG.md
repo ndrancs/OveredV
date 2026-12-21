@@ -3,6 +3,19 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.8.0-beta] - 2026-12-21
+
+### Phase M3: Armored Core: Verdict Day Online Free Battle, Co-op & RPCS3 Crossplay
+- **Armored Core: Verdict Day (`BLUS31194` v01.02) Online Free Battle, Co-op, Hardcore Boards & RPCS3 Crossplay (`port/overed_title.h`, `port/acv_menu.cpp`, `port/acv_menu_tooltips.h`, `port/titles/acvd/`):**
+  - Unlocked ACVD online play modes through multi-title **OveredLink** (`v.overed.link` / `vd.overed.link`) while keeping **Verdict War World Mode** cleanly gated to Phase M4 (`ACV_WORLD_SERVER` cleared for ACVD).
+  - Upgraded the ACVD Hub card (`ONLINE + SP` / `READY (ONLINE + SP)`) and Play Modes screen to the full 2-column online layout: **Overed Account** (`PLAY FREE BATTLE`, `VERDICT WAR COMING SOON (M4)`, `FRIENDS`) paired with **Independent / Offline Saves** (`NET: RELAY`, `NET: OFFLINE`, `NET: CUSTOM / LAN`).
+  - Unified Overed RPCN credential scoping across `v.overed.link` and `vd.overed.link` so both titles share one pilot account, friends list, and forced-relay crossplay with RPCS3, while applying competitive online locks uniformly to both titles.
+  - Preserved direct-CLI `PS3_SAVEDATA_ROOT` / `PS3_HDD0_ROOT` overrides on `ACV_SKIP_MENU=1` launches without interfering with interactive Hub title/profile switching.
+- **Standalone `OveredVD` Repository Retired:** Consolidated fully into `OveredV` (`shameless-vibecoder/OveredVD` archived).
+- **No game module rebuild required** for existing `v0.6.0`–`v0.7.2` ACV or `v0.7.0`–`v0.7.2` ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
 ## [v0.7.2-beta] - 2026-12-21
 
 ### Hotfix: Multi-Title ACVD Boot Crash (`#13`) & Smart Mouse Cursor Hiding (`#12`)

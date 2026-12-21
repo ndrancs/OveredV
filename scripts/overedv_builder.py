@@ -268,7 +268,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.7.2",
+            "-U", "OveredV-Setup/0.8.0",
             "-O", dl_tmp.name,
             url,
         ]
@@ -280,7 +280,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.7.2",
+            "-A", "OveredV-Setup/0.8.0",
             "-o", dl_tmp.name,
             url,
         ]
@@ -380,7 +380,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.7.2"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.8.0"})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -1067,7 +1067,7 @@ def ensure_update_pkg(
                         else:
                             req = urllib.request.Request(
                                 pkg_url,
-                                headers={"User-Agent": "OveredV-Setup/0.7.2"},
+                                headers={"User-Agent": "OveredV-Setup/0.8.0"},
                             )
                             h256 = hashlib.sha256()
                             got = 0
