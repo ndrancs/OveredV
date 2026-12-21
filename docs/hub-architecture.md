@@ -1,8 +1,8 @@
 # OveredV Unified Multi-Title Hub Architecture
 
-**OveredV** hosts both **Armored Core V** (`BLUS30516 v01.03` — **`BETA`**) and **Armored Core: Verdict Day** (`BLUS31194 v01.02` — **`ALPHA 2`**, singleplayer) inside **one clean-room repository** and **one unified host binary**, sharing a single `ps3recomp` patch series (`patches/0001..0134`), D3D12/vkd3d renderer, Overed Hub UI, inline 4-box Setup, Maintenance/Updater, Input/KB+M/Gyro/OSK, and Save Manager.
+**OveredV** hosts both **Armored Core V** (`BLUS30516 v01.03` — **`BETA`**) and **Armored Core: Verdict Day** (`BLUS31194 v01.02` — **`ALPHA`**, Online Free Battle, Co-op, RPCS3 Crossplay & Singleplayer) inside **one clean-room repository** and **one unified host binary**, sharing a single `ps3recomp` patch series (`patches/0001..0134`), D3D12/vkd3d renderer, Overed Hub UI, inline 4-box Setup, Maintenance/Updater, Input/KB+M/Gyro/OSK, and Save Manager.
 
-## Architecture (`v0.7.2-beta` — Phases M0 + M1 + M2 Shipped)
+## Architecture (Phases M0–M3)
 
 - **One Host Binary + Per-Title Dynamic Game Modules (`PS3_GAME_SPLIT`):**
   - `OveredV` (`OveredV-x86_64.AppImage` / `OveredV-win64.zip`) ships **zero copyrighted assets, firmware, or lifted game code**.
@@ -15,4 +15,4 @@
 - **Runtime Parameterization (`patches/0127..0130`):**
   - Shared `ps3recomp` patches include SDK 4.50 HTTP/MsgDialog/Net NIDs, multi-TOC PPU lifter stub splitting, runtime `PS3_NP_COMM_ID` / `PS3_NP_SERVICE_ID` / `PS3_NP_PRESENCE_*` knobs, disc `cellGameBootCheck` spec compliance, and GPU-direct dynamic cubemap OffRT synchronization (`MAX_OFF_RTS 256`).
 - **Domain & Server Routing:**
-  - `overed.link` (main hub website & unified downloads), `v.overed.link` (ACV server endpoints), `vd.overed.link` (ACVD server endpoints — online/Verdict War on hold while ACVD singleplayer Phases M0–M2 land).
+  - `overed.link` (main hub website & unified downloads), `v.overed.link` (ACV server endpoints + shared RPCN/OVRL relay), `vd.overed.link` (ACVD server endpoints — Free Battle, Co-op, Hardcore Leaderboards & RPCS3 Crossplay live via multi-title `OveredLink` M3; Verdict War World Mode `:50011/:50012` coming in Phase M4).

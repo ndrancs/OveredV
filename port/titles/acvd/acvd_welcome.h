@@ -14,7 +14,7 @@ inline constexpr const char* kWelcomeNoticeHeaderText = "OveredV - ACVD Alpha";
 inline constexpr const char* kWelcomeNoticeBodyText =
     "OveredV " OVEREDV_VERSION_STR " (ACVD Alpha)\n"
     "Armored Core: Verdict Day PC port.\n"
-    "Singleplayer Alpha - Online ON HOLD.\n"
+    "Free Battle, Co-op & RPCS3 Crossplay.\n"
     "https://overed.link";
 
 /* Ordered offline boot-nag gate for BLUS31194 v01.02 ({30000, 30023, 30124}). */

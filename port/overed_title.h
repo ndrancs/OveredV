@@ -45,7 +45,7 @@ struct TitleDescriptor {
     int         expected_abi;        /* 4 */
     int         expected_spu_schema; /* 5 */
     bool        online_enabled;      /* ACV: true | ACVD: false (singleplayer-only in Alpha) */
-    bool        world_enabled;       /* ACV: true | ACVD: false (on hold pending PCVD server sync) */
+    bool        world_enabled;       /* ACV: true | ACVD: false (Phase M4 Verdict War) */
     bool        builder_ready;       /* ACV: true | ACVD: false until Phase M1 builder lands */
 };
 
@@ -83,7 +83,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         "Armored Core: Verdict Day",
         "ACVD",
         "ALPHA",
-        "Alpha (Singleplayer Only)",
+        "Alpha (Free Battle, Crossplay & Singleplayer)",
         "BLUS31194",
         "01.02",
         "NPWR04749_00",
@@ -99,7 +99,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         0x16B38u,
         4,
         5,
-        false,
+        true,
         false,
         true,
     };

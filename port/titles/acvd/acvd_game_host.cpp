@@ -80,7 +80,7 @@ void install_acvd_hooks()
     acv::mo_sync_install_hooks();
     acvd::ui_mouse_install_hooks();
     std::fprintf(stderr,
-        "[overedv-acvd] installed BLUS31194 v01.02 Alpha 2 singleplayer hooks "
+        "[overedv-acvd] installed BLUS31194 v01.02 Alpha hooks "
         "(FPS+UNAC/Camera/DevTools/Clarity/Glyphs/MO/UI-Mouse)\n");
 }
 } // namespace

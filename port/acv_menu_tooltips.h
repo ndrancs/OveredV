@@ -656,8 +656,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_HUB_SELECT_GAME:
         if (param == 1) {
             return { "ALPHA", "ARMORED CORE: VERDICT DAY [ALPHA]",
-                     "Setup or play Armored Core: Verdict Day (BLUS31194 v01.02) singleplayer.",
-                     "Early Alpha - Offline singleplayer only; Online / Verdict War on hold.", false, false };
+                     "Setup or play Armored Core: Verdict Day (BLUS31194 v01.02) online or offline.",
+                     "Free Battle, Co-op, RPCS3 crossplay & singleplayer ready; Verdict War in Phase M4.", false, false };
         }
         return { "BETA", "ARMORED CORE V [BETA]",
                  "Open Armored Core V play modes: OveredV Online/World or Independent multi-save.",
@@ -864,8 +864,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "", false, false };
     case ACT_PLAY_INDEP_SAVE:
         return { "PLAY", "PLAY THIS SAVE",
-                 "Launch Armored Core V immediately with this save (no account login required).",
-                 "Independent & Offline saves never sync to or overwrite your OveredV World save.", false, false };
+                 "Launch immediately with this save (no account login required).",
+                 "Independent & Offline saves never sync to or overwrite your Overed World save.", false, false };
     case ACT_PLAY_ACVD_SINGLEPLAYER:
         return { "PLAY", "PLAY VERDICT DAY SINGLEPLAYER",
                  "Launch Armored Core: Verdict Day (BLUS31194 v01.02) in offline singleplayer.",

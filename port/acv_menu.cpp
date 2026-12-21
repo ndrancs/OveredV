@@ -984,11 +984,9 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
         "0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,"
         "C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F");
     if (is_acvd) {
-        /* ACVD Alpha is strictly offline singleplayer (Online / Verdict War ON HOLD). */
-        ps3_setenv("ACV_NET_MODE", "offline");
-        ps3_setenv("PS3_NET_ONLINE", "");
-        ps3_setenv("PSNR_SERVER", "");
-        np_rpcn_set_credentials("", "", "");
+        /* Verdict War World Mode is Phase M4; keep World Gate strictly off in M3
+         * while allowing Free Battle (RPCN/OVRL), Independent Relay, Custom/LAN, and Offline. */
+        ps3_setenv("ACV_WORLD_SERVER", "");
     }
 }
 
@@ -1421,10 +1419,8 @@ void apply_live_settings_locked()
             ps3_setenv("ACV_LAUNCHER_PAD_MAP", "1");
         }
     }
-    const bool live_is_acvd = (g_menu.selected_title == overed::TitleId::Acvd) ||
-                              (overed::active_title_from_env() == overed::TitleId::Acvd);
-    const bool online_lock = !live_is_acvd && acv::is_competitive_online(cur);
-    const bool prev_online_lock = !live_is_acvd && acv::is_competitive_online(prev);
+    const bool online_lock = acv::is_competitive_online(cur);
+    const bool prev_online_lock = acv::is_competitive_online(prev);
     if (first || online_lock != prev_online_lock) {
         acv::fps_set_online_locked(online_lock);
         acv::camera_set_online_locked(online_lock);
@@ -2247,7 +2243,8 @@ void apply_runtime_env_and_creds_locked(const acv::LauncherConfig& cfg)
             "OVERED_TITLE", "PS3_TITLE", "PS3_NP_COMM_ID", "PS3_NP_SERVICE_ID",
             "PS3_NP_PRESENCE_TITLE", "PS3_GAME_MODULE", "PS3_VFS_ROOT",
             "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_SAVEDATA_ROOT",
-            "PS3_SHADER_CACHE", "SPURS_ROUND_NOTIFY_SKIP",
+            "PS3_SAVEDATA_IMPORT_ROOT", "PS3_SHADER_CACHE", "PS3_RIF_KEY",
+            "SPURS_ROUND_NOTIFY_SKIP",
         };
         for (const char* k : kAcvdKeys) {
             if (const char* v = std::getenv(k); v && v[0]) {
@@ -2260,16 +2257,14 @@ void apply_runtime_env_and_creds_locked(const acv::LauncherConfig& cfg)
         for (const auto& kv : preserved) {
             ps3_setenv(kv.key, kv.val.c_str());
         }
-        ps3_setenv("ACV_NET_MODE", "offline");
-        ps3_setenv("PS3_NET_ONLINE", "");
-        ps3_setenv("PSNR_SERVER", "");
-        np_rpcn_set_credentials("", "", "");
-        return;
+        /* Verdict War World Mode is Phase M4; never aim ACVD at ACV's World Gate. */
+        ps3_setenv("ACV_WORLD_SERVER", "");
     }
     const auto ep = acv::active_server_endpoint(cfg);
     if (ep.mode != acv::NetMode::Offline && ep.protocol == acv::ServerProtocol::Rpcn) {
-        /* Scope credentials to the host they were saved for so switching from OVERED
-         * to an untrusted CUSTOM/LOCAL server never leaks the player's OVERED password. */
+        /* Scope credentials to the host they were saved for (treating official
+         * v.overed.link / vd.overed.link as one unified Overed account scope) so
+         * switching to an untrusted CUSTOM/LOCAL server never leaks OVERED credentials. */
         auto eq_ci_str = [](const std::string& a, const std::string& b) {
             if (a.size() != b.size()) return false;
             for (size_t i = 0; i < a.size(); ++i) {
@@ -2281,7 +2276,9 @@ void apply_runtime_env_and_creds_locked(const acv::LauncherConfig& cfg)
             return true;
         };
         const std::string scope = cfg.rpcn_cred_host.empty() ? std::string("v.overed.link") : cfg.rpcn_cred_host;
-        if (eq_ci_str(ep.host, scope)) {
+        const bool same_official = overed::is_official_overed_host(ep.host) &&
+                                   overed::is_official_overed_host(scope);
+        if (eq_ci_str(ep.host, scope) || same_official) {
             np_rpcn_set_credentials(cfg.rpcn_username.c_str(), cfg.rpcn_password.c_str(), cfg.rpcn_token.c_str());
         } else {
             np_rpcn_set_credentials("", "", "");
@@ -3199,7 +3196,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             g_menu.hover_tip_armed = false;
             g_menu.hits.clear();
             g_menu.focus_items.clear();
-            g_menu.nav.focus_target(ACT_PLAY_ACVD_SINGLEPLAYER, 0, acv::kNavZoneContent);
+            g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_FREE_BATTLE : ACT_PLAY_INDEP_SAVE,
+                                    0, acv::kNavZoneContent);
+            start_tactical_map_fetch_for_host(map_host_for_cfg(g_menu.cfg));
         }
         break;
     case ACT_PREBOOT_SCREEN: {
@@ -3258,7 +3257,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                                         acv::kNavZoneContent);
             } else if (target == PrebootScreen::PlaySelect) {
                 if (g_menu.selected_title == overed::TitleId::Acvd) {
-                    g_menu.nav.focus_target(ACT_PLAY_ACVD_SINGLEPLAYER, 0, acv::kNavZoneContent);
+                    g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_FREE_BATTLE : ACT_PLAY_INDEP_SAVE,
+                                            0, acv::kNavZoneContent);
                 } else {
                     const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
                     const int first_indep = indep_idxs.empty() ? 0 : indep_idxs.front();
@@ -3299,6 +3299,18 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     }
     case ACT_PLAY_FREE_BATTLE: {
+        if (g_menu.selected_title == overed::TitleId::Acvd) {
+            if (!g_menu.cfg.rpcn_verified || g_menu.cfg.rpcn_username.empty()) {
+                open_rpcn_auth_modal_locked(0);
+                set_status_locked("Sign in with your Overed account for ACVD Free Battle & Crossplay", true);
+                break;
+            }
+            if (!g_menu.cfg.save_title_is_acvd) acv::config_set_save_title(g_menu.cfg, true);
+            g_menu.cfg.world_mode = false;
+            apply_play_mode_locked(acv::NetMode::Overed);
+            execute_action_locked(ACT_PLAY_ACVD_SINGLEPLAYER, 0, osk_finish_req, osk_finish_gen, resume_req);
+            break;
+        }
         const auto plan = acv::resolve_launch_plan(
             acv::LaunchIntent::FreeBattleOvered, g_menu.cfg, g_menu.indep_net_choice,
             g_menu.cfg.active_profile, false, false, false);
@@ -3322,6 +3334,12 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                 g_menu.cfg.acvd_active_profile = g_menu.cfg.active_profile;
                 g_menu.selected_profile_row = param;
             }
+            g_menu.cfg.world_mode = false;
+            const acv::NetMode vd_indep_mode =
+                (g_menu.indep_net_choice == 1) ? acv::NetMode::Offline
+                : (g_menu.indep_net_choice == 2) ? acv::NetMode::Custom
+                                                 : acv::NetMode::Independent;
+            apply_play_mode_locked(vd_indep_mode);
             execute_action_locked(ACT_PLAY_ACVD_SINGLEPLAYER, 0, osk_finish_req, osk_finish_gen, resume_req);
             break;
         }
@@ -3356,8 +3374,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         /* Direct-CLI launch already dlopen'd ACV's game module in-process: re-exec the
          * actual host binary (never the OveredV.exe / AppImage wrapper) with ACVD's env
          * + EBOOT.elf and ACV_SKIP_MENU=1 so the wrapper cannot overwrite PS3_GAME_MODULE. */
-        apply_runtime_env_and_creds_locked(g_menu.cfg);
         apply_resolved_game_env(gf, overed::TitleId::Acvd);
+        apply_runtime_env_and_creds_locked(g_menu.cfg);
         ps3_setenv("ACV_SKIP_MENU", "1");
         acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
         g_instance_guard.release();
@@ -3370,7 +3388,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             "PS3_SAVEDATA_IMPORT_ROOT", "PS3_SHADER_CACHE", "PS3_RIF_KEY",
             "PS3_NP_COMM_ID", "PS3_NP_SERVICE_ID", "PS3_NP_PRESENCE_TITLE",
             "PS3_TITLE", "SPURS_ROUND_NOTIFY_SKIP", "ACV_NET_MODE",
-            "PS3_NET_ONLINE", "PSNR_SERVER", "ACV_SKIP_MENU", "OVEREDV_SETUP_ONLY",
+            "PS3_NET_ONLINE", "PSNR_SERVER", "RPCN_SERVER", "RPCN_USERNAME",
+            "RPCN_PASSWORD", "RPCN_TOKEN", "RPCN_INSECURE_TLS",
+            "ACV_WORLD_SERVER", "ACV_SKIP_MENU", "OVEREDV_SETUP_ONLY",
         };
 #ifdef _WIN32
         wchar_t self_buf[32768]{};
@@ -3628,7 +3648,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             break;
         }
         execute_action_locked(ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::PlaySelect));
-        if (g_menu.selected_title == overed::TitleId::Acv && !g_menu.cfg.rpcn_verified) {
+        if (overed::title_descriptor(g_menu.selected_title).online_enabled && !g_menu.cfg.rpcn_verified) {
             open_rpcn_auth_modal_locked(0);
         }
         break;
@@ -3640,13 +3660,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             break;
         }
         execute_action_locked(ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::PlaySelect));
-        if (g_menu.selected_title == overed::TitleId::Acvd) {
-            g_menu.nav.focus_target(ACT_PLAY_ACVD_SINGLEPLAYER, 0, acv::kNavZoneContent);
-        } else {
-            const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
-            if (!indep_idxs.empty()) {
-                g_menu.nav.focus_target(ACT_PLAY_INDEP_SAVE, indep_idxs.front(), acv::kNavZoneContent);
-            }
+        const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
+        if (!indep_idxs.empty()) {
+            g_menu.nav.focus_target(ACT_PLAY_INDEP_SAVE, indep_idxs.front(), acv::kNavZoneContent);
+        } else if (g_menu.selected_title == overed::TitleId::Acvd) {
+            g_menu.nav.focus_target(ACT_PLAY_INDEP_SAVE, 0, acv::kNavZoneContent);
         }
         break;
     }
@@ -9107,12 +9125,12 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.acv_corner_ticks(x_acvd, card_y, card_w, card_h, 10.0f, hov ? vd_ember : 0x4CE2FF88u);
         if (pad_f) sd.draw_focus_frame(x_acvd, card_y, card_w, card_h);
 
-        /* Top-left SINGLEPLAYER pill + prominent ALPHA badge top-right */
+        /* Top-left ONLINE + SP pill + prominent ALPHA badge top-right */
         {
             const float sw = 120.0f, sh = 24.0f;
             sd.rect(x_acvd + 14.0f, card_y + 14.0f, sw, sh, 0x081822D8u);
             sd.border(x_acvd + 14.0f, card_y + 14.0f, sw, sh, 1.0f, 0x2E5066CCu);
-            const char* sp_txt = "SINGLEPLAYER";
+            const char* sp_txt = "ONLINE + SP";
             const float sptw = acv_ui_text_width(sp_txt, 0.72f);
             sd.text(x_acvd + 14.0f + (sw - sptw) * 0.5f, card_y + 19.0f, 0.72f, 0x9AD8EEFFu, sp_txt);
 
@@ -9130,7 +9148,7 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         const bool vd_ok = g_menu.acvd_files_ready;
         const char* vd_prompt = !vd_ok
             ? (hov ? "OPEN ACVD SETUP  >" : "SETUP REQUIRED")
-            : (hov ? "PLAY SINGLEPLAYER  >" : "READY TO PLAY (OFFLINE)");
+            : (hov ? "SELECT PLAY MODE  >" : "READY (ONLINE + SP)");
         sd.text(x_acvd + 18.0f, card_y + card_h - 32.0f, 0.88f,
                 (!vd_ok || hov) ? 0xFFB85CFFu : vd_ice, vd_prompt, 240.0f);
         const char* vd_tag = OVEREDV_VERSION_STR;
@@ -9425,13 +9443,16 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
                           sc.can_build ? "BUILD GAME  (ONE-TIME LOCAL RECOMPILE)" : "BUILD GAME  (COMPLETE MISSING BOXES ABOVE)",
                           ACT_SETUP_START_BUILD, 0, sc.can_build ? 1 : 0, 1.02f, 14);
         } else if (is_acvd_setup) {
-            sd.acv_button(bx, act_y, bw, 60.0f,
-                          "PLAY VERDICT DAY SINGLEPLAYER  [ALPHA]  >",
-                          ACT_SETUP_GOTO_INDEP, 0, 1, 1.04f, 14);
+            const float half_w = (bw - 14.0f) * 0.5f;
+            sd.acv_button(bx, act_y, half_w, 60.0f, "LOG INTO OVEREDV  (FREE BATTLE)",
+                          ACT_SETUP_GOTO_OVERED, 0, 1, 0.98f, 14);
+            sd.acv_button(bx + half_w + 14.0f, act_y, half_w, 60.0f,
+                          "LAUNCH INDEPENDENT  (NO LOGIN)",
+                          ACT_SETUP_GOTO_INDEP, 0, 0, 0.96f, 14);
             sd.acv_button(bx + bw - 224.0f, act_y + 68.0f, 224.0f, 28.0f, "REBUILD ACVD FILES",
                           ACT_SETUP_START_BUILD, 0, 0, 0.78f, 15);
             sd.text(bx + 4.0f, act_y + 73.0f, 0.76f, kOlOk,
-                    "ACVD Alpha files verified (isolated under acvd/). Online / Verdict War is on hold.", bw - 240.0f);
+                    "ACVD Alpha files verified (isolated under acvd/). Free Battle & RPCS3 crossplay ready; Verdict War in M4.", bw - 240.0f);
         } else {
             const float half_w = (bw - 14.0f) * 0.5f;
             sd.acv_button(bx, act_y, half_w, 60.0f, "LOG INTO OVEREDV",
@@ -9464,21 +9485,12 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
     sd.dx = (1.0f - e) * static_cast<float>(g_menu.screen_anim_dir) * 32.0f;
     sd.opacity = d.opacity * (0.20f + 0.80f * e);
 
-    /* Dedicated Armored Core: Verdict Day [ALPHA] singleplayer play screen */
+    /* Armored Core: Verdict Day [ALPHA] Play Modes (M3: Free Battle, Crossplay, Relay & Offline) */
     if (g_menu.selected_title == overed::TitleId::Acvd) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
         const uint32_t vd_ice   = 0x4CE2FFFFu;
         const uint32_t vd_ember = 0xE88A2EFFu;
-        const auto paths = acv::resolve_active_paths(g_menu.cfg);
-        const fs::path vd_root = overed::title_root_dir(acv::setup::u8_path(paths.data_dir), overed::TitleId::Acvd);
-        const std::string active_vd_dir = acv::active_profile_savedata_dir(g_menu.cfg);
-        const fs::path vd_save = (!active_vd_dir.empty() ? acv::setup::u8_path(active_vd_dir) : (vd_root / "gamedata" / "savedata")) / "BLUS31194GAME20C8" / "GPROG.DAT";
-        const fs::path vd_dlc  = vd_root / "gamedata" / "dev_hdd0" / "game" / "BLUS31194_DLC" / "USRDIR";
-        const bool has_vd_save = fs::is_regular_file(vd_save, ec);
-        const bool has_vd_dlc  = fs::is_directory(vd_dlc, ec);
         const int vd_pidx = acv::active_profile_index(g_menu.cfg);
-        std::string active_prof_label = has_vd_save ? "Default (BLUS31194)" : "Fresh save (created on launch)";
+        std::string active_prof_label = "Default (BLUS31194)";
         if (vd_pidx >= 0 && vd_pidx < static_cast<int>(g_menu.cfg.profiles.size())) {
             const auto& vp = g_menu.cfg.profiles[static_cast<size_t>(vd_pidx)];
             active_prof_label = vp.display_name + (vp.has_save ? ("  (" + format_au_short(vp.money_au) + ")") : "  (Fresh)");
@@ -9489,17 +9501,21 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                       static_cast<int>(PrebootScreen::GameHub), 0, 0.82f, 1);
         sd.acv_button(224.0f, 16.0f, 172.0f, 34.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
                       static_cast<int>(PrebootScreen::InlineSetup), 0, 0.80f, 2);
-        const char* hdr = "ARMORED CORE: VERDICT DAY  [ALPHA]  //  SINGLEPLAYER";
+        const char* hdr = "ARMORED CORE: VERDICT DAY  [ALPHA]  //  PLAY MODES";
         const float hw = acv_ui_text_width(hdr, 0.96f);
         sd.text(640.0f - hw * 0.5f, 24.0f, 0.96f, 0xFFB85CFFu, hdr);
-        const char* ver_r = "OVEREDV " OVEREDV_VERSION_STR;
-        const float rsw = acv_ui_text_width(ver_r, 0.78f);
-        sd.text(1244.0f - rsw, 26.0f, 0.78f, kColCyanSoft, ver_r);
+
+        const auto msnap = acv::tactical_map_snapshot();
+        std::string r_stat = msnap.valid
+            ? (std::to_string(msnap.total_pilots) + " PILOTS ONLINE  |  " + OVEREDV_VERSION_STR)
+            : std::string("OVEREDV " OVEREDV_VERSION_STR);
+        const float rsw = acv_ui_text_width(r_stat.c_str(), 0.78f);
+        sd.text(1244.0f - rsw, 26.0f, 0.78f, kColCyanSoft, r_stat.c_str());
 
         sd.focus_zone = acv::kNavZoneContent;
         const float xL = 176.0f, xR = 648.0f, col_w = 456.0f;
 
-        /* Left Column: Singleplayer Launch Card with live 3D ACVD AC Preview */
+        /* LEFT COLUMN: OVERED ACCOUNT (Free Battle & RPCS3 Crossplay; Verdict War M4 soon) + FRIENDS */
         {
             const float cy = 72.0f, ch = 478.0f;
             sd.grad(xL, cy, col_w, ch, 0x0E1B26F4u, 0x060C12F8u);
@@ -9508,6 +9524,19 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                 sd.image(g_menu.tex_acvd_full, xL + 2, cy + 2, col_w - 4, 276.0f, 0xFFFFFFFFu);
                 sd.grad(xL + 2, cy + 2, col_w - 4, 58.0f, 0x05080DE4u, 0x05080D00u);
                 sd.grad(xL + 2, cy + 210.0f, col_w - 4, 70.0f, 0x060A1000u, 0x080D14FAu);
+            } else if (g_menu.tex_acvd_logo > 0 && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
+                const float aspect = static_cast<float>(g_menu.acvd_logo_w) / static_cast<float>(g_menu.acvd_logo_h);
+                float logo_h = 132.0f;
+                float logo_w = logo_h * aspect;
+                const float max_w = col_w - 56.0f;
+                if (logo_w > max_w) {
+                    logo_w = max_w;
+                    logo_h = logo_w / aspect;
+                }
+                const float lx = xL + (col_w - logo_w) * 0.5f;
+                const float ly = cy + 44.0f + (192.0f - logo_h) * 0.5f;
+                sd.image(g_menu.tex_acvd_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB0u);
+                sd.image(g_menu.tex_acvd_logo, lx, ly, logo_w, logo_h, 0xF0F4F8E0u);
             } else {
                 draw_v_chevron(sd, xL + col_w * 0.5f, cy + 114.0f, 1.55f, false, vd_ember);
                 const char* t1 = "ARMORED CORE";
@@ -9521,89 +9550,208 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.rect(xL + 1.0f, cy + 1.0f, col_w - 2.0f, 3.0f, vd_ember);
             sd.acv_corner_ticks(xL, cy, col_w, ch, 9.0f, vd_ember);
 
-            /* Prominent ALPHA · SINGLEPLAYER ONLY banner */
-            sd.rect(xL + 16.0f, cy + 14.0f, col_w - 32.0f, 28.0f, 0x3D1C0AE0u);
-            sd.border(xL + 16.0f, cy + 14.0f, col_w - 32.0f, 28.0f, 1.0f, vd_ember);
-            sd.text(xL + 26.0f, cy + 20.0f, 0.76f, 0xFFB85CFFu,
-                    "ALPHA  //  SINGLEPLAYER ONLY  (OFFLINE)", col_w - 52.0f);
+            /* Top overlay badge + LOG OUT */
+            sd.rect(xL + 14.0f, cy + 12.0f, 294.0f, 26.0f, 0x060B11D8u);
+            sd.border(xL + 14.0f, cy + 12.0f, 294.0f, 26.0f, 1.0f, vd_ember);
+            sd.text(xL + 22.0f, cy + 18.0f, 0.72f, 0xFFB85CFFu, "OVERED ACCOUNT  -  FREE BATTLE & CROSSPLAY", 280.0f);
+
+            if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
+                sd.acv_button(xL + col_w - 114.0f, cy + 12.0f, 100.0f, 26.0f, "LOG OUT",
+                              ACT_RPCN_LOGOUT, 0, 0, 0.76f, 10);
+            }
 
             if (has_vd_3d_full && !g_menu.acvd_preview_ac_name.empty()) {
                 const std::string tag = "AC // " + g_menu.acvd_preview_ac_name;
-                sd.text(xL + 18.0f, cy + 236.0f, 0.74f, 0xA8C6DCE0u, tag.c_str(), col_w - 36.0f);
+                sd.text(xL + 18.0f, cy + 236.0f, 0.72f, 0xA8C6DCE0u, tag.c_str(), col_w - 36.0f);
             }
 
-            /* Isolated ACVD status readout box */
-            const float bx = xL + 18.0f, by = cy + 260.0f, bw = col_w - 36.0f, bh = 114.0f;
-            sd.rect(bx, by, bw, bh, 0x070D14E8u);
-            sd.border(bx, by, bw, bh, 1.0f, 0x2F4F66FFu);
-            sd.text(bx + 14.0f, by + 12.0f, 0.78f, kColCyanSoft, "BUILD TARGET:", 130.0f);
-            sd.text(bx + 148.0f, by + 12.0f, 0.78f, kColText, "BLUS31194 v01.02 (overedvd_game)", bw - 160.0f);
-            sd.text(bx + 14.0f, by + 38.0f, 0.78f, kColCyanSoft, "ACTIVE SAVE:", 130.0f);
-            sd.text(bx + 148.0f, by + 38.0f, 0.78f, has_vd_save ? kOlOk : kColTitleOrange,
-                    active_prof_label.c_str(), bw - 160.0f);
-            sd.text(bx + 14.0f, by + 64.0f, 0.78f, kColCyanSoft, "DLC OVERLAY:", 130.0f);
-            sd.text(bx + 148.0f, by + 64.0f, 0.78f, has_vd_dlc ? kOlOk : kOlMuted,
-                    has_vd_dlc ? "BLUS31194_DLC staged" : "Not installed (optional)", bw - 160.0f);
-            sd.text(bx + 14.0f, by + 88.0f, 0.74f, kOlMuted,
-                    "Isolated under acvd/ - your ACV saves are never touched.", bw - 28.0f);
+            /* Recessed Interactive Account / Free Battle Box */
+            const float bx = xL + 16.0f, by = cy + 258.0f, bw = col_w - 32.0f, bh = 156.0f;
+            sd.grad(bx, by, bw, bh, 0x0E1620F6u, 0x070B11F8u);
+            sd.border(bx, by, bw, bh, 1.1f, g_menu.cfg.rpcn_verified ? vd_ember : 0x3D586EFFu);
 
-            /* Primary CTA: Launch ACVD Singleplayer */
-            sd.acv_button(xL + 18.0f, cy + 392.0f, col_w - 36.0f, 64.0f,
-                          "LAUNCH SINGLEPLAYER  (OFFLINE)",
-                          ACT_PLAY_ACVD_SINGLEPLAYER, 0, 1, 1.06f, 12);
+            if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
+                const float ex = bx + 12.0f, ey = by + 12.0f, es = 72.0f;
+                sd.rect(ex, ey, es, es, 0x05080CFFu);
+                if (vd_pidx >= 0 && vd_pidx < static_cast<int>(g_menu.cfg.profiles.size())) {
+                    const int etex = get_profile_emblem_tex_locked(sd.ui, g_menu.cfg.profiles[static_cast<size_t>(vd_pidx)]);
+                    if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
+                }
+                sd.border(ex, ey, es, es, 1.1f, vd_ember);
 
-            sd.acv_button(xL, 560.0f, col_w, 46.0f, "GAME OPTIONS", ACT_PREBOOT_SCREEN,
-                          static_cast<int>(PrebootScreen::Options), 0, 0.96f, 20);
+                const float tx = ex + es + 14.0f, tw = bw - es - 36.0f;
+                sd.text(tx, by + 14.0f, 1.20f, 0xFFFFFFFFu, g_menu.cfg.rpcn_username.c_str(), tw - 76.0f);
+                sd.text(bx + bw - 78.0f, by + 18.0f, 0.74f, kOlOk, "VERIFIED");
+                const std::string save_line = "Save: " + active_prof_label;
+                sd.text(tx, by + 43.0f, 0.78f, vd_ice, save_line.c_str(), tw);
+                sd.text(tx, by + 65.0f, 0.72f, kOlMuted,
+                        "Free Battle, Co-op, Hardcore Boards & RPCS3 Crossplay", tw);
+
+                sd.acv_button(bx + 12.0f, by + 98.0f, 236.0f, 46.0f, "PLAY FREE BATTLE",
+                              ACT_PLAY_FREE_BATTLE, 0, 1, 0.96f, 12);
+                /* Verdict War M4 status box (non-clickable until Phase M4 server lands) */
+                const float vx_w = bx + 256.0f, vw_w = bw - 268.0f;
+                sd.rect(vx_w, by + 98.0f, vw_w, 46.0f, 0x1A130CE0u);
+                sd.border(vx_w, by + 98.0f, vw_w, 46.0f, 1.0f, 0x6A4422CCu);
+                sd.text(vx_w + 10.0f, by + 107.0f, 0.74f, 0xFFB85CFFu, "VERDICT WAR", vw_w - 16.0f);
+                sd.text(vx_w + 10.0f, by + 124.0f, 0.68f, kOlMuted, "COMING SOON (M4)", vw_w - 16.0f);
+            } else {
+                const bool has_saved_user = !g_menu.cfg.rpcn_username.empty();
+                const bool has_saved_pass = !g_menu.cfg.rpcn_password.empty();
+                if (has_saved_user) {
+                    sd.text(bx + 18.0f, by + 18.0f, 1.18f, 0xF4FAFFFFu, g_menu.cfg.rpcn_username.c_str(), bw - 140.0f);
+                    sd.text(bx + bw - 124.0f, by + 22.0f, 0.74f, vd_ice, "SAVED PILOT");
+                    sd.text(bx + 18.0f, by + 48.0f, 0.80f, kOlMuted,
+                            g_menu.rpcn_auth_busy ? g_menu.rpcn_auth_msg.c_str()
+                                                  : "Shared Overed account: ACVD Free Battle, Friends & Crossplay.",
+                            bw - 36.0f);
+                    if (has_saved_pass) {
+                        const std::string btn_lbl = g_menu.rpcn_auth_busy ? "SIGNING IN..." : "SIGN IN";
+                        sd.acv_button(bx + 16.0f, by + 88.0f, 232.0f, 48.0f, btn_lbl.c_str(),
+                                      ACT_RPCN_TEST_LOGIN, 0, 1, 0.98f, 12);
+                        sd.acv_button(bx + 258.0f, by + 88.0f, bw - 274.0f, 48.0f, "ACCOUNT...",
+                                      ACT_OPEN_RPCN_AUTH, 0, 0, 0.88f, 12);
+                    } else {
+                        sd.acv_button(bx + 16.0f, by + 88.0f, 194.0f, 48.0f, "SIGN IN",
+                                      ACT_OPEN_RPCN_AUTH, 0, 1, 0.98f, 12);
+                        sd.acv_button(bx + 220.0f, by + 88.0f, bw - 236.0f, 48.0f, "CREATE ACCOUNT",
+                                      ACT_OPEN_RPCN_AUTH, 1, 0, 0.88f, 12);
+                    }
+                } else {
+                    sd.text(bx + 18.0f, by + 18.0f, 1.12f, 0xF4FAFFFFu, "OVERED ACCOUNT (SHARED)", bw - 36.0f);
+                    sd.text(bx + 18.0f, by + 46.0f, 0.80f, kOlMuted,
+                            "Sign in for ACVD Free Battle, Co-op, Friends & RPCS3 Crossplay.", bw - 36.0f);
+                    sd.acv_button(bx + 16.0f, by + 88.0f, 188.0f, 48.0f, "SIGN IN",
+                                  ACT_OPEN_RPCN_AUTH, 0, 1, 0.98f, 12);
+                    sd.acv_button(bx + 214.0f, by + 88.0f, bw - 230.0f, 48.0f, "CREATE ACCOUNT",
+                                  ACT_OPEN_RPCN_AUTH, 1, 0, 0.88f, 12);
+                }
+            }
+
+            const char* ov_t = "OVEREDV // VD";
+            const float ov_tw = acv_ui_text_width(ov_t, 1.24f);
+            sd.text(xL + (col_w - ov_tw) * 0.5f, cy + 424.0f, 1.24f, 0xF4FAFFFFu, ov_t);
+            const char* ov_sub = "FREE BATTLE & CROSSPLAY  |  VERDICT WAR [M4 SOON]";
+            const float ov_sw = acv_ui_text_width(ov_sub, 0.72f);
+            sd.text(xL + (col_w - ov_sw) * 0.5f, cy + 450.0f, 0.72f, 0xFFB85CFFu, ov_sub);
+
+            const auto ssnap = acv::social_get_snapshot();
+            const size_t unread = ssnap.invites.size() + ssnap.friend_requests.size();
+            const std::string fr_lbl = unread > 0 ? ("FRIENDS  (" + std::to_string(unread) + " NEW)") : "FRIENDS";
+            sd.acv_button(xL, 560.0f, col_w, 46.0f, fr_lbl.c_str(), ACT_PREBOOT_SCREEN,
+                          static_cast<int>(PrebootScreen::Friends), 0, 0.96f, 20);
         }
 
-        /* Right Column: Save Management, Online ON HOLD & Alpha 2 Status Card */
+        /* RIGHT COLUMN: MANAGE SAVES (UNAC + ACV TRANSFER) + BACKUPS + INDEPENDENT / OFFLINE SAVES */
         {
-            const float cy = 72.0f, ch = 478.0f;
+            const float half_r = (col_w - 8.0f) * 0.5f;
+            sd.acv_button(xR, 72.0f, half_r, 44.0f, "MANAGE SAVES", ACT_PREBOOT_SCREEN,
+                          static_cast<int>(PrebootScreen::SaveManager), 0, 0.90f, 13);
+            sd.acv_button(xR + half_r + 8.0f, 72.0f, half_r, 44.0f, "BACKUPS & RESTORE",
+                          ACT_OPEN_BACKUPS_MODAL, 0, 0, 0.84f, 13);
+
+            const float cy = 124.0f, ch = 426.0f;
             sd.grad(xR, cy, col_w, ch, 0x0F1722F2u, 0x060A10F6u);
-            sd.border(xR, cy, col_w, ch, 1.1f, 0x3A586EFFu);
-            sd.rect(xR + 1.0f, cy + 1.0f, col_w - 2.0f, 2.5f, vd_ice);
-            sd.acv_corner_ticks(xR, cy, col_w, ch, 9.0f, 0x4CE2FFAAu);
+            sd.border(xR, cy, col_w, ch, 1.1f, 0x4E7A9BFFu);
+            sd.rect(xR + 1, cy + 1, col_w - 2, 2.5f, vd_ice);
+            sd.acv_corner_ticks(xR, cy, col_w, ch, 9.0f, 0x4CE2FFCCu);
 
-            sd.acv_section_header(xR + 16.0f, cy + 16.0f, col_w - 32.0f, 30.0f,
-                                  "ONLINE & VERDICT WAR  [ON HOLD]", vd_ember, 0.86f);
-            sd.text(xR + 18.0f, cy + 56.0f, 0.76f, kColText,
-                    "Multiplayer (Free Battle & Verdict War) is intentionally", col_w - 36.0f);
-            sd.text(xR + 18.0f, cy + 75.0f, 0.76f, kColText,
-                    "paused while singleplayer stabilizes and PCVD community", col_w - 36.0f);
-            sd.text(xR + 18.0f, cy + 94.0f, 0.76f, kColText,
-                    "server support is coordinated.", col_w - 36.0f);
+            sd.text(xR + 14.0f, cy + 15.0f, 0.78f, kOlMuted, "INDEPENDENT / OFFLINE SAVES", 236.0f);
+            const char* net_lbl = (g_menu.indep_net_choice == 0) ? "NET: RELAY"
+                                : (g_menu.indep_net_choice == 1) ? "NET: OFFLINE"
+                                                                 : "NET: CUSTOM / LAN";
+            sd.acv_button(xR + col_w - 196.0f, cy + 10.0f, 182.0f, 26.0f, net_lbl,
+                          ACT_CYCLE_INDEP_NET, +1, 0, 0.78f, 14);
 
-            sd.rect(xR + 18.0f, cy + 122.0f, col_w - 36.0f, 1.0f, 0x263C4EFFu);
-            sd.text(xR + 18.0f, cy + 132.0f, 0.80f, kOlOk, "ALPHA 2 ACTIVE (M2):", col_w - 36.0f);
-            sd.text(xR + 24.0f, cy + 154.0f, 0.74f, kColCyanSoft, "- 60 FPS pacing, Ultrawide/FOV, UI Mouse & Visual Clarity", col_w - 42.0f);
-            sd.text(xR + 24.0f, cy + 174.0f, 0.74f, kColCyanSoft, "- Save Profiles, PvP Clone, .ZIP Backup & AC/UNAC Codes", col_w - 42.0f);
-            sd.text(xR + 24.0f, cy + 194.0f, 0.74f, kColCyanSoft, "- 1-Click ACV -> ACVD Save Transfer & 3D Hub AC Preview", col_w - 42.0f);
-            sd.text(xR + 24.0f, cy + 214.0f, 0.74f, kColCyanSoft, "- Auto-derived DLC .rifkey sidecars & offline boot skip", col_w - 42.0f);
+            const float vx = xR + 12.0f, vy = cy + 44.0f, vw = col_w - 24.0f, vh = 312.0f;
+            sd.rect(vx, vy, vw, vh, 0x060A0FD0u);
+            sd.border(vx, vy, vw, vh, 1.0f, 0x243848CCu);
 
-            sd.rect(xR + 18.0f, cy + 242.0f, col_w - 36.0f, 1.0f, 0x263C4EFFu);
-            sd.text(xR + 18.0f, cy + 252.0f, 0.80f, 0xFFB85CFFu, "ACVD SAVE TOOLS:", col_w - 36.0f);
-            sd.acv_button(xR + 18.0f, cy + 276.0f, col_w - 36.0f, 44.0f,
-                          "MANAGE SAVES, UNAC CODES & ACV TRANSFER",
-                          ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::SaveManager), 1, 0.82f, 13);
-            const float half_r = (col_w - 44.0f) * 0.5f;
-            sd.acv_button(xR + 18.0f, cy + 328.0f, half_r, 38.0f,
-                          "BACKUPS & RESTORE",
-                          ACT_OPEN_BACKUPS_MODAL, 0, 0, 0.78f, 14);
-            sd.acv_button(xR + 26.0f + half_r, cy + 328.0f, half_r, 38.0f,
-                          "VERIFY / SETUP FILES",
-                          ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::InlineSetup), 0, 0.78f, 14);
+            const auto& profs = g_menu.cfg.profiles;
+            const float card_h = 86.0f, card_gap = 8.0f, stride = card_h + card_gap;
+            const float content_h = static_cast<float>(std::max<size_t>(1, profs.size())) * stride + 8.0f;
+            const float max_scroll = std::max(0.0f, content_h - vh);
 
-            sd.rect(xR + 18.0f, cy + 382.0f, col_w - 36.0f, 76.0f, 0x091A26E0u);
-            sd.border(xR + 18.0f, cy + 382.0f, col_w - 36.0f, 76.0f, 1.0f, 0x2F5970FFu);
-            sd.text(xR + 28.0f, cy + 394.0f, 0.76f, vd_ice,
-                    "Want live World Mode & Free Battle right now?", col_w - 56.0f);
-            sd.text(xR + 28.0f, cy + 416.0f, 0.74f, kColText,
-                    "Select Armored Core V [BETA] on v.overed.link.", col_w - 56.0f);
-            sd.text(xR + 28.0f, cy + 436.0f, 0.72f, kOlMuted,
-                    "Your ACV and ACVD saves & configs stay isolated.", col_w - 56.0f);
+            if (g_menu.nav.pad_focus_active()) {
+                for (size_t row = 0; row < profs.size(); ++row) {
+                    const int idx = static_cast<int>(row);
+                    if (g_menu.nav.is_focused(ACT_PLAY_INDEP_SAVE, idx, acv::kNavZoneContent)) {
+                        const float item_top = 8.0f + static_cast<float>(row) * stride;
+                        const float item_bot = item_top + card_h;
+                        if (item_top < g_menu.indep_save_scroll_target) g_menu.indep_save_scroll_target = item_top - 4.0f;
+                        else if (item_bot > g_menu.indep_save_scroll_target + vh) g_menu.indep_save_scroll_target = item_bot - vh + 4.0f;
+                        break;
+                    }
+                }
+            }
+            g_menu.indep_save_scroll_target = std::clamp(g_menu.indep_save_scroll_target, 0.0f, max_scroll);
+            g_menu.indep_save_scroll = std::clamp(g_menu.indep_save_scroll, 0.0f, max_scroll);
 
-            sd.acv_button(xR, 560.0f, col_w, 46.0f, "< SWITCH TO ARMORED CORE V [BETA]",
-                          ACT_HUB_SELECT_GAME, 0, 0, 0.90f, 20);
+            const float inner_w = (max_scroll > 0.5f) ? (vw - 20.0f) : (vw - 12.0f);
+            sd.scissor_push(vx + 1.0f, vy + 1.0f, vw - 2.0f, vh - 2.0f);
+            if (profs.empty()) {
+                sd.text(vx + 18.0f, vy + 24.0f, 0.86f, kOlMuted, "No ACVD saves yet.", inner_w - 24.0f);
+                sd.acv_button(vx + 18.0f, vy + 62.0f, inner_w - 24.0f, 48.0f, "+ CREATE NEW ACVD SAVE",
+                              ACT_NEW_PROFILE, 0, 1, 0.90f, 15);
+            } else {
+                for (size_t row = 0; row < profs.size(); ++row) {
+                    const int idx = static_cast<int>(row);
+                    const auto& p = profs[row];
+                    const float sy = vy + 6.0f + static_cast<float>(row) * stride - g_menu.indep_save_scroll;
+                    const bool vis = (sy + card_h > vy) && (sy < vy + vh);
+                    if (!vis) {
+                        if (!sd.suppress_focus && sd.focus_items) {
+                            const float proxy_y = (sy < vy) ? (vy + 1.0f) : (vy + vh - 2.0f);
+                            sd.focus_items->push_back(acv::MenuFocusItem{
+                                vx + 6.0f, proxy_y, inner_w, 0.25f, ACT_PLAY_INDEP_SAVE, idx, 15, false, sd.focus_zone, false });
+                        }
+                        continue;
+                    }
+                    const bool active = (p.id == g_menu.cfg.active_profile);
+                    bool pad_f = false;
+                    const bool hov = sd.add_focus_hit(vx + 6.0f, sy, inner_w, card_h, ACT_PLAY_INDEP_SAVE, idx, 15, false, &pad_f, active);
+                    sd.acv_gloss_bar(vx + 6.0f, sy, inner_w, card_h, active, hov, true);
+                    if (pad_f) sd.draw_focus_frame(vx + 6.0f, sy, inner_w, card_h);
+
+                    const float ex = vx + 16.0f, ey = sy + 11.0f, es = 64.0f;
+                    sd.rect(ex, ey, es, es, 0x05080CFFu);
+                    const int etex = get_profile_emblem_tex_locked(sd.ui, p);
+                    if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
+                    sd.border(ex, ey, es, es, 1.0f, hov ? vd_ice : 0x466A84FFu);
+
+                    const float tx = ex + es + 14.0f;
+                    const float tw = inner_w - (es + 94.0f);
+                    sd.text(tx, sy + 12.0f, 1.04f, hov ? 0xFFFFFFFFu : 0xE8F3FAFFu, p.display_name.c_str(), tw);
+                    const std::string tag = acv::format_profile_save_badge(p);
+                    const std::string l2 = (tag.empty() ? std::string("[FRESH]") : ("[" + tag + "]")) +
+                                           (p.has_save ? ("  " + format_au_short(p.money_au) + "  -  " + format_playtime_short(p.playtime_sec))
+                                                       : "  Start fresh ACVD pilot");
+                    sd.text(tx, sy + 38.0f, 0.80f, vd_ice, l2.c_str(), tw + 56.0f);
+                    sd.text(tx, sy + 60.0f, 0.74f, kOlDim, p.has_save ? ("Last played: " + p.mtime_str).c_str() : "Click to create & launch", tw + 56.0f);
+
+                    sd.text(vx + 6.0f + inner_w - 64.0f, sy + 14.0f, 0.84f,
+                            hov ? vd_ember : (active ? vd_ice : 0x567288AAu), "PLAY >");
+                }
+            }
+            sd.scissor_pop();
+
+            if (max_scroll > 0.5f) {
+                const float track_x = vx + vw - 9.0f, track_y = vy + 6.0f, track_h = vh - 12.0f;
+                sd.rect(track_x, track_y, 4.0f, track_h, 0x16222EFFu);
+                const float thumb_h = std::max(28.0f, track_h * (vh / content_h));
+                const float thumb_y = track_y + (track_h - thumb_h) * (g_menu.indep_save_scroll / max_scroll);
+                sd.rect(track_x, thumb_y, 4.0f, thumb_h, vd_ice);
+            }
+
+            const char* in_t = "INDEPENDENT";
+            const float in_tw = acv_ui_text_width(in_t, 1.28f);
+            sd.text(xR + (col_w - in_tw) * 0.5f, cy + 368.0f, 1.28f, 0xF4FAFFFFu, in_t);
+            const char* in_sub = "(NO LOGIN  -  RELAY / OFFLINE / CUSTOM + UNAC TOOLS)";
+            const float in_sw = acv_ui_text_width(in_sub, 0.74f);
+            sd.text(xR + (col_w - in_sw) * 0.5f, cy + 396.0f, 0.74f, vd_ice, in_sub);
+
+            sd.acv_button(xR, 560.0f, col_w, 46.0f, "GAME OPTIONS", ACT_PREBOOT_SCREEN,
+                          static_cast<int>(PrebootScreen::Options), 0, 0.96f, 20);
         }
 
         /* Bottom Action Bar */
@@ -9615,9 +9763,13 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         const float pill_x = 228.0f, pill_w = 800.0f;
         sd.rect(pill_x, bot_y + 4.0f, pill_w, bot_h - 8.0f, 0x081018DCu);
         sd.border(pill_x, bot_y + 4.0f, pill_w, bot_h - 8.0f, 1.0f, vd_ember);
-        const char* vd_pill = "LAUNCH: ARMORED CORE: VERDICT DAY [ALPHA]  |  OFFLINE SINGLEPLAYER  |  ISOLATED ACVD SAVE";
-        const float pw = acv_ui_text_width(vd_pill, 0.76f);
-        sd.text(pill_x + std::max(12.0f, (pill_w - pw) * 0.5f), bot_y + 15.0f, 0.76f, 0xFFB85CFFu, vd_pill, pill_w - 24.0f);
+        const char* vd_mode_str = (g_menu.indep_net_choice == 0) ? "INDEPENDENT RELAY"
+                                : (g_menu.indep_net_choice == 1) ? "OFFLINE"
+                                                                 : "CUSTOM / LAN";
+        const std::string vd_pill = "ACVD [ALPHA]  |  OVERED FREE BATTLE OR " + std::string(vd_mode_str) +
+                                    "  |  SAVE: " + active_prof_label;
+        const float pw = acv_ui_text_width(vd_pill.c_str(), 0.76f);
+        sd.text(pill_x + std::max(12.0f, (pill_w - pw) * 0.5f), bot_y + 15.0f, 0.76f, 0xFFB85CFFu, vd_pill.c_str(), pill_w - 24.0f);
         sd.acv_button(1044.0f, bot_y, 200.0f, bot_h, "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.90f, 30);
         return;
     }
@@ -10616,7 +10768,7 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.border(bx, my + 58.0f, bw, 46.0f, 1.0f, vd_ember);
         d.rect(bx + 1.0f, my + 59.0f, 4.0f, 44.0f, vd_ember);
         d.text(bx + 14.0f, my + 65.0f, 0.80f, 0xFFB85CFFu,
-               "EARLY ALPHA (SINGLEPLAYER FOCUS)  //  ARMORED CORE V IS PLAYABLE BETA", bw - 24.0f);
+               "ALPHA (FREE BATTLE, CROSSPLAY & SINGLEPLAYER)  //  ACV IS PLAYABLE BETA", bw - 24.0f);
         d.text(bx + 14.0f, my + 84.0f, 0.74f, kColText,
                "ACVD shares this unified OveredV runtime with zero changes to your ACV saves.", bw - 24.0f);
 
@@ -10628,10 +10780,10 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
             ry += 26.0f;
         };
         row("TARGET DISC / UPDATE:", std::string(vd.title_id) + " v" + vd.update_version + " (US Retail)", kColText);
-        row("RUNTIME FOUNDATION:", "READY (patches 0001..0130, SDK 4.50, cubemap sync)", 0x5EE8A0FFu);
+        row("ONLINE FREE BATTLE:", "READY (RPCN TLS + OVRL NAT relay, RPCS3 crossplay)", 0x5EE8A0FFu);
         row("ISOLATED DATA PATH:", vd_root_u8 + " (shares tools/)", kOlMuted);
-        row("NEXT MILESTONE:", "Phase M1 - Inline ACVD Setup, Build & First Boot", 0xFFB85CFFu);
-        row("ONLINE / VERDICT WAR:", "ON HOLD (Singleplayer first; coordinating w/ PCVD)", kOlMuted);
+        row("NEXT MILESTONE:", "Phase M4 - Native Go Verdict War World Mode", 0xFFB85CFFu);
+        row("VERDICT WAR (WORLD):", "COMING IN PHASE M4 (Free Battle, Co-op & SP live now)", kOlMuted);
 
         d.acv_button(mx + (mw - 220.0f) * 0.5f, my + mh - 56.0f, 220.0f, 38.0f, "BACK TO HUB (ESC)",
                      ACT_MODAL_CANCEL, 0, 1, 0.88f, 10);
@@ -12954,16 +13106,18 @@ extern "C" void acv_launcher_options_init(void)
         acv::social_init(gamedata_dir, g_menu.cfg.online_id);
     }
     /* Apply persisted env BEFORE ppu_sysprx_register() selects host/offline socket handlers. */
-    const bool boot_online_lock = (env_tid == overed::TitleId::Acv) && acv::is_competitive_online(g_menu.cfg);
+    const bool boot_online_lock = acv::is_competitive_online(g_menu.cfg);
     acv::fps_set_online_locked(boot_online_lock);
     acv::camera_set_online_locked(boot_online_lock);
     acv::visual_clarity_set_online_locked(boot_online_lock);
-    apply_runtime_env_and_creds_locked(g_menu.cfg);
     if (env_tid == overed::TitleId::Acvd) {
         const auto gf_vd = probe_game_files_locked(overed::TitleId::Acvd);
         apply_resolved_game_env(gf_vd, overed::TitleId::Acvd);
+        apply_runtime_env_and_creds_locked(g_menu.cfg);
         if (!pre_savedata.empty()) ps3_setenv("PS3_SAVEDATA_ROOT", pre_savedata.c_str());
         if (!pre_hdd0.empty())     ps3_setenv("PS3_HDD0_ROOT", pre_hdd0.c_str());
+    } else {
+        apply_runtime_env_and_creds_locked(g_menu.cfg);
     }
     acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
     sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
@@ -13071,6 +13225,12 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         if (is_acvd) {
             skip_gf = probe_game_files_locked(overed::TitleId::Acvd);
             if (!skip_gf.ready) return false;
+            const auto ep = acv::active_server_endpoint(g_menu.cfg);
+            if (ep.mode == acv::NetMode::Overed &&
+                (!g_menu.cfg.rpcn_verified || g_menu.cfg.rpcn_username.empty())) {
+                return false;
+            }
+            g_menu.cfg.world_mode = false;
         } else {
             skip_gf = probe_game_files_locked(overed::TitleId::Acv);
             if (!skip_gf.ready) return false;
@@ -13143,14 +13303,21 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
                 }
             }
         }
-        if (is_acvd) {
-            apply_runtime_env_and_creds_locked(g_menu.cfg);
-            apply_resolved_game_env(skip_gf, overed::TitleId::Acvd);
-        } else {
-            apply_resolved_game_env(skip_gf, overed::TitleId::Acv);
-            apply_runtime_env_and_creds_locked(g_menu.cfg);
-        }
-        const bool launch_online_lock = !is_acvd && acv::is_competitive_online(g_menu.cfg);
+        const char* skip_env_cli = std::getenv("ACV_SKIP_MENU");
+        const char* pad_env_cli  = std::getenv("PAD_FILE");
+        const char* reexec_cli   = std::getenv("ACV_INTERNAL_REEXEC");
+        const bool preserve_cli_paths =
+            !(reexec_cli && std::strcmp(reexec_cli, "1") == 0) &&
+            ((skip_env_cli && std::strcmp(skip_env_cli, "1") == 0) || (pad_env_cli && pad_env_cli[0]));
+        const std::string cli_savedata = preserve_cli_paths && std::getenv("PS3_SAVEDATA_ROOT")
+                                       ? std::getenv("PS3_SAVEDATA_ROOT") : "";
+        const std::string cli_hdd0     = preserve_cli_paths && std::getenv("PS3_HDD0_ROOT")
+                                       ? std::getenv("PS3_HDD0_ROOT") : "";
+        apply_resolved_game_env(skip_gf, is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv);
+        apply_runtime_env_and_creds_locked(g_menu.cfg);
+        if (!cli_savedata.empty()) ps3_setenv("PS3_SAVEDATA_ROOT", cli_savedata.c_str());
+        if (!cli_hdd0.empty())     ps3_setenv("PS3_HDD0_ROOT", cli_hdd0.c_str());
+        const bool launch_online_lock = acv::is_competitive_online(g_menu.cfg);
         acv::fps_set_online_locked(launch_online_lock);
         acv::camera_set_online_locked(launch_online_lock);
         acv::visual_clarity_set_online_locked(launch_online_lock);
@@ -13205,7 +13372,8 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         } else if (g_menu.preboot_screen == PrebootScreen::PlaySelect &&
                    probe_game_files_locked(g_menu.selected_title).ready) {
             if (g_menu.selected_title == overed::TitleId::Acvd) {
-                g_menu.nav.focus_target(ACT_PLAY_ACVD_SINGLEPLAYER, 0, acv::kNavZoneContent);
+                g_menu.nav.focus_target(g_menu.cfg.rpcn_verified ? ACT_PLAY_FREE_BATTLE : ACT_PLAY_INDEP_SAVE,
+                                        0, acv::kNavZoneContent);
             } else {
                 const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
                 const int first_indep = indep_idxs.empty() ? 0 : indep_idxs.front();
@@ -13244,14 +13412,9 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
                 quit = true;
             } else {
                 const bool launch_is_acvd = (g_menu.selected_title == overed::TitleId::Acvd);
-                if (launch_is_acvd) {
-                    apply_runtime_env_and_creds_locked(g_menu.cfg);
-                    apply_resolved_game_env(gf, overed::TitleId::Acvd);
-                } else {
-                    apply_resolved_game_env(gf, overed::TitleId::Acv);
-                    apply_runtime_env_and_creds_locked(g_menu.cfg);
-                }
-                const bool launch_online_lock = !launch_is_acvd && acv::is_competitive_online(g_menu.cfg);
+                apply_resolved_game_env(gf, launch_is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv);
+                apply_runtime_env_and_creds_locked(g_menu.cfg);
+                const bool launch_online_lock = acv::is_competitive_online(g_menu.cfg);
                 acv::fps_set_online_locked(launch_online_lock);
                 acv::camera_set_online_locked(launch_online_lock);
                 acv::visual_clarity_set_online_locked(launch_online_lock);
@@ -13327,8 +13490,7 @@ extern "C" void acv_launcher_prework(void)
         if (g_menu.hub_boot_completed) {
             /* Deferred Overed Hub already handled setup + play-mode selection before ps3_game_load().
              * Re-apply live settings now that guest hooks are installed, and enable OSK host. */
-            const bool launch_is_acvd = (g_menu.selected_title == overed::TitleId::Acvd);
-            const bool launch_online_lock = !launch_is_acvd && acv::is_competitive_online(g_menu.cfg);
+            const bool launch_online_lock = acv::is_competitive_online(g_menu.cfg);
             acv::fps_set_online_locked(launch_online_lock);
             acv::camera_set_online_locked(launch_online_lock);
             acv::visual_clarity_set_online_locked(launch_online_lock);
@@ -13503,12 +13665,23 @@ extern "C" void acv_launcher_prework(void)
             g_menu.mute_unfocused_fast.store(g_menu.cfg.mute_unfocused ? 1 : 0, std::memory_order_release);
             sync_perf_overlay_fast_locked();
             cellAudioSetHostMute(0);
-            const bool skip_is_acvd = (g_menu.selected_title == overed::TitleId::Acvd);
-            const bool skip_online_lock = !skip_is_acvd && acv::is_competitive_online(g_menu.cfg);
+            const bool skip_online_lock = acv::is_competitive_online(g_menu.cfg);
             acv::fps_set_online_locked(skip_online_lock);
             acv::camera_set_online_locked(skip_online_lock);
             acv::visual_clarity_set_online_locked(skip_online_lock);
+            const char* skip_env_cli = std::getenv("ACV_SKIP_MENU");
+            const char* pad_env_cli  = std::getenv("PAD_FILE");
+            const char* reexec_cli   = std::getenv("ACV_INTERNAL_REEXEC");
+            const bool preserve_cli_paths =
+                !(reexec_cli && std::strcmp(reexec_cli, "1") == 0) &&
+                ((skip_env_cli && std::strcmp(skip_env_cli, "1") == 0) || (pad_env_cli && pad_env_cli[0]));
+            const std::string cli_savedata = preserve_cli_paths && std::getenv("PS3_SAVEDATA_ROOT")
+                                           ? std::getenv("PS3_SAVEDATA_ROOT") : "";
+            const std::string cli_hdd0     = preserve_cli_paths && std::getenv("PS3_HDD0_ROOT")
+                                           ? std::getenv("PS3_HDD0_ROOT") : "";
             apply_runtime_env_and_creds_locked(g_menu.cfg);
+            if (!cli_savedata.empty()) ps3_setenv("PS3_SAVEDATA_ROOT", cli_savedata.c_str());
+            if (!cli_hdd0.empty())     ps3_setenv("PS3_HDD0_ROOT", cli_hdd0.c_str());
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
             sync_perf_overlay_fast_locked();
             acv::camera_set_config(
@@ -13599,8 +13772,7 @@ extern "C" void acv_launcher_prework(void)
             restart_active_profile = g_menu.cfg.active_profile;
             restart_write_world_token = g_menu.world_guard_confirmed;
             restart_clear_pad_keys = !g_menu.cfg.user_pad_keys_override;
-            const bool launch_is_acvd = (g_menu.selected_title == overed::TitleId::Acvd);
-            const bool launch_online_lock = !launch_is_acvd && acv::is_competitive_online(g_menu.cfg);
+            const bool launch_online_lock = acv::is_competitive_online(g_menu.cfg);
             acv::fps_set_online_locked(launch_online_lock);
             acv::camera_set_online_locked(launch_online_lock);
             acv::visual_clarity_set_online_locked(launch_online_lock);
