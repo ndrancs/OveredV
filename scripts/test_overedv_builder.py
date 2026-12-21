@@ -1291,6 +1291,18 @@ class TestOveredvBuilder(unittest.TestCase):
             self.assertEqual(info["rpcs3"]["binary"], str(appimage))
             self.assertIn(str(portable_cfg.resolve()), [str(Path(d).resolve()) for d in info["rpcs3"]["dirs"]])
 
+            # 3. Existing ACV installs whose acv_paths.env only saved PS3_DEV_FLASH
+            #    (no RPCS3_DIR) must still auto-discover the RPCS3 root and sibling AppImage
+            #    when scanning ACVD without --rpcs3.
+            (data_dir / "gamedata").mkdir(parents=True, exist_ok=True)
+            ob.write_env_file(
+                data_dir / "gamedata" / "acv_paths.env",
+                {"PS3_DEV_FLASH": str(portable_cfg / "dev_flash")},
+            )
+            rpcs3_dirs_auto = ob.find_rpcs3_dirs([data_dir / "acvd", data_dir])
+            self.assertIn(str(portable_cfg.resolve()), [str(Path(d).resolve()) for d in rpcs3_dirs_auto])
+            self.assertEqual(ob.find_rpcs3_binary(rpcs3_dirs_auto), str(appimage))
+
 
 if __name__ == "__main__":
     unittest.main()

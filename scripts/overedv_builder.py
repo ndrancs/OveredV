@@ -1887,6 +1887,13 @@ def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
     env_r = os.environ.get("RPCS3_DIR", "").strip()
     if env_r:
         cands.append(Path(env_r))
+    env_df = os.environ.get("PS3_DEV_FLASH", "").strip()
+    if env_df:
+        df_p = Path(env_df)
+        if df_p.name.lower() == "dev_flash" and df_p.parent.is_dir():
+            cands.append(df_p.parent)
+        elif (df_p / "dev_flash").is_dir():
+            cands.append(df_p)
     for d in extra_dirs:
         for env_rel in (
             Path("gamedata") / "acv_paths.env",
@@ -1896,6 +1903,18 @@ def find_rpcs3_dirs(extra_dirs: list[Path]) -> list[Path]:
             env_map = parse_env_file(d / env_rel)
             if env_map.get("RPCS3_DIR"):
                 cands.append(Path(env_map["RPCS3_DIR"]))
+            if env_map.get("PS3_DEV_FLASH"):
+                df_p = Path(env_map["PS3_DEV_FLASH"])
+                if df_p.name.lower() == "dev_flash" and df_p.parent.is_dir():
+                    cands.append(df_p.parent)
+                elif (df_p / "dev_flash").is_dir():
+                    cands.append(df_p)
+            if env_map.get("PS3_VFS_ROOT"):
+                vf_p = Path(env_map["PS3_VFS_ROOT"])
+                if vf_p.parent.name.lower() == "games":
+                    rp_parent = vf_p.parent.parent
+                    if (rp_parent / "dev_hdd0").is_dir() or (rp_parent / "dev_flash").is_dir():
+                        cands.append(rp_parent)
         # Portable AppImage .home layouts nearby
         for pat in ("rpcs3*.AppImage.home/.config/rpcs3", "../rpcs3*.AppImage.home/.config/rpcs3"):
             for m in d.glob(pat):
