@@ -95,6 +95,7 @@
     X(00C948C8) /* DamageObj::Update (+0x2AA int8 delay countdown) */ \
     X(00C983A8) /* DamageObjBase::SetTransform virtual (vt[+0x58] on 5/8 DamageObj subclasses) */ \
     X(00CF8868) /* CLockSightManager::Update */ \
+    X(00E94318) /* Battlefield selector getter (unassigned -1 -> Area 1 guard) */ \
     X(00F0BB18) /* SubMoveCtrl direct wrapper #1 (+0xC0 countdown) */ \
     X(00F0BD1C) /* SubMoveCtrl direct wrapper #2 (+0xC0 countdown) */ \
     X(00F91088) /* DLFrustum::BuildPerspective */ \
@@ -110,7 +111,10 @@
     X(014938A0) /* DLDefaultFlipController_Ps3Gcm::Flip */ \
     X(01493B68) /* DLDefaultFlipController_Ps3Gcm::SetFlipMode */ \
     X(014940A0) /* DLFrameSkipFlipController_Ps3Gcm::Flip */ \
-    X(0149493C) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */
+    X(0149493C) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */ \
+    X(01846CF8) /* Frpg2RpcReply::OnResponse (Verdict War ACV_WORLD_TRACE=1 RPC response logger) */ \
+    X(019B7EA8) /* Frpg2ServerClient::Initialize (Verdict War Gate host/port/PEM override) */ \
+    X(019C2B40) /* Frpg2Login::Tick (Verdict War login state trace) */
 
 #define ACVD_ALL_GAME_CALLS(X) \
     ACVD_DIRECT_GAME_CALLS(X) \

@@ -157,6 +157,7 @@ if(OVEREDV_SPLIT)
         titles/acvd/acvd_game_host.cpp
         titles/acvd/acvd_ui_mouse.cpp
         titles/acvd/acvd_welcome.cpp
+        titles/acvd/acvd_world.cpp
     )
 else()
     if(PORT_ENABLE_SPU)
@@ -227,6 +228,7 @@ set(OVERED_CORE_SOURCES
     acv_discord.cpp
     acv_tactical_map.cpp
     acv_emblem_tex.cpp
+    acv_jpgenc.cpp
     acv_social.cpp
     acv_menu.cpp
     acv_save_pvp.cpp

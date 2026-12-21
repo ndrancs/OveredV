@@ -567,8 +567,8 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
-        /* Pre-M4 guard: ACVD active save title must export ACV root to ACV_DEFAULT_SAVEDATA_ROOT
-         * (preventing acvd/acvd nesting on restart) and must clear ACV_WORLD_* even if world_mode=true. */
+        /* Phase M4: ACVD active save title still exports ACV root to ACV_DEFAULT_SAVEDATA_ROOT
+         * (preventing acvd/acvd nesting on restart) AND exports vd.overed.link:50011 when world_mode=true. */
         {
             acv::LauncherConfig vd_cfg = cfg;
             vd_cfg.acv_default_savedata_dir = "/tmp/test_root/gamedata/savedata";
@@ -578,6 +578,10 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
             vd_cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
             acv::config_apply_env(vd_cfg);
             assert(g_set_env["ACV_DEFAULT_SAVEDATA_ROOT"] == "/tmp/test_root/gamedata/savedata");
+            assert(g_set_env["ACV_WORLD_SERVER"] == "vd.overed.link:50011");
+            assert(g_set_env["ACV_WORLD_PUBKEY"] == "builtin:overed");
+            vd_cfg.world_mode = false;
+            acv::config_apply_env(vd_cfg);
             assert(g_set_env["ACV_WORLD_SERVER"].empty());
             assert(g_set_env["ACV_WORLD_PUBKEY"].empty());
             assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
@@ -2585,15 +2589,24 @@ static void test_wave3_multi_title_world_seams(const fs::path& tmp)
     assert(reloaded.world_profile_bindings.count("acvd:raven@vd.overed.link") == 0);
     assert(reloaded.world_profile_bindings["raven@v.overed.link"] == "world_Raven");
 
-    /* config_apply_env clears ALL 4 ACV_WORLD_* vars when !eff_world_mode (ACV off & ACVD pre-M4) */
+    /* Phase M4: config_apply_env clears ALL 4 ACV_WORLD_* vars when world_mode=false for ACVD & ACV,
+     * and exports vd.overed.link:50011 + builtin:overed when ACVD world_mode=true (without override). */
     g_set_env.clear();
-    reloaded.world_mode = true;
-    reloaded.user_world_override = true; /* even with override, ACVD pre-M4 must clear */
+    reloaded.world_mode = false;
+    reloaded.user_world_override = false;
     acv::config_apply_env(reloaded);
     assert(g_set_env["ACV_WORLD_SERVER"].empty());
     assert(g_set_env["ACV_WORLD_PUBKEY"].empty());
     assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
     assert(g_set_env["ACV_LAUNCHER_WORLD"].empty());
+
+    g_set_env.clear();
+    reloaded.world_mode = true;
+    reloaded.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+    acv::config_apply_env(reloaded);
+    assert(g_set_env["ACV_WORLD_SERVER"] == "vd.overed.link:50011");
+    assert(g_set_env["ACV_WORLD_PUBKEY"] == "builtin:overed");
+    assert(g_set_env["ACV_LAUNCHER_WORLD"] == "1");
 
     acv::config_set_save_title(reloaded, false);
     reloaded.world_mode = false;

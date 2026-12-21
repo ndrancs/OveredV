@@ -552,13 +552,22 @@ static void test_weapon_param_fallback_and_heal()
 
 static void test_wave3_acvd_world_host_and_backup()
 {
-    /* vd.overed.link:50011 + builtin:overed is permitted by official allowlist */
+    /* vd.overed.link:50011 + builtin:overed selects the distinct ACVD pinned key (NOT ACV's key) */
     set_env_var("ACV_WORLD_SERVER", "vd.overed.link:50011");
     set_env_var("ACV_WORLD_PUBKEY", "builtin:overed");
+    set_env_var("ACV_WORLD_REGULATION_URL", "http://127.0.0.1:36101/regulation/contents_101.bin");
     auto cfg = acv::load_world_config_from_env();
     assert(cfg.enabled);
     assert(cfg.gate_host == "vd.overed.link");
     assert(cfg.gate_port == 50011);
+    assert(cfg.pubkey_pem == acv::official_overed_acvd_world_pubkey_pem());
+    assert(cfg.pubkey_pem != acv::official_overed_world_pubkey_pem());
+    assert(cfg.pubkey_pem.size() <= 430u);
+    assert(cfg.regulation_url == "http://127.0.0.1:36101/regulation/contents_101.bin");
+    set_env_var("ACV_WORLD_REGULATION_URL", "ftp://bad.example/reg.bin");
+    auto cfg_bad_reg = acv::load_world_config_from_env();
+    assert(cfg_bad_reg.enabled && cfg_bad_reg.regulation_url.empty());
+    set_env_var("ACV_WORLD_REGULATION_URL", nullptr);
 
     /* ACVD multi-folder World auto-backup (BLUS31194GAME20C8 + PAINT2014 + DESIGN2064 + UNAC064) */
     namespace fs = std::filesystem;

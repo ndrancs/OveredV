@@ -164,13 +164,12 @@ void test_acvd_title_derived_defaults_and_world_gate()
     cfg.world_server_host.clear();
     cfg.rpcn_cred_host.clear();
 
-    /* ACVD WorldMode is blocked pre-M4 and derives vd.overed.link */
+    /* ACVD WorldMode is unlocked in Phase M4 and derives vd.overed.link */
     const auto wplan = acv::resolve_launch_plan(
         acv::LaunchIntent::WorldMode, cfg, 0, "", false, false, false);
-    assert(!wplan.ready);
-    assert(!wplan.world_mode);
+    assert(wplan.ready);
+    assert(wplan.world_mode);
     assert(wplan.host == "vd.overed.link");
-    assert(wplan.block_reason.find("Phase M4") != std::string::npos);
 
     /* ACVD Independent official relay derives vd.overed.link */
     const auto iplan = acv::resolve_launch_plan(

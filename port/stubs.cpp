@@ -21,6 +21,7 @@
 #include "acv_devtools.h"
 #include "acv_fps.h"
 #include "acv_glyphs.h"
+#include "acv_jpgenc.h"
 #include "acv_menu.h"
 #include "acv_mo_sync.h"
 #include "acv_ui_mouse.h"
@@ -30,6 +31,7 @@
 #include "overed_title.h"
 #include "titles/acvd/acvd_devtools.h"
 #include "titles/acvd/acvd_game_host.h"
+#include "titles/acvd/acvd_world.h"
 
 /* ---------------------------------------------------------------------------
  * PRX loading
@@ -93,11 +95,13 @@ void ps3_title_options_init(void)
 void ps3_title_prework(void)
 {
     acv_launcher_prework();
+    acv::jpgenc_install_hle();
     const overed::TitleId tid = overed::active_title_from_env();
     if (tid == overed::TitleId::Acv) {
         acv::world_install_hooks();
         acv::devtools_prework();
     } else if (tid == overed::TitleId::Acvd) {
+        acvd::world_install_hooks();
         acvd::devtools_prework();
     }
 }

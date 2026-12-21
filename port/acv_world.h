@@ -12,6 +12,7 @@ struct WorldModeConfig {
     std::string gate_host;
     uint16_t    gate_port = 0;
     std::string pubkey_pem;
+    std::string regulation_url; /* Optional ACVD Regulation CDN manifest override (<= 71 chars) */
 };
 
 /* Parse a strict "host:port" Gate Server endpoint (IPv4 or DNS hostname,
@@ -35,6 +36,10 @@ WorldModeConfig load_world_config_from_env();
 
 /* Pinned PKCS#1 RSA-2048 public key for the official v.overed.link:50017 World Gate. */
 const char* official_overed_world_pubkey_pem();
+
+/* Pinned PKCS#1 RSA-2048 public key for the official vd.overed.link:50011 ACVD World Gate
+ * & Regulation CDN (isolated keypair; never shared with ACV). */
+const char* official_overed_acvd_world_pubkey_pem();
 
 bool world_is_enabled();
 const WorldModeConfig& world_config();

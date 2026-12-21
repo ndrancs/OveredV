@@ -999,11 +999,6 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
     set_default_env("LIBSRE_LLE_ONLY",
         "0F03F712,26FA81B4,43DDAB4F,8C97A96C,8CE4CFFA,983BE7FC,B53436E7,C39173A4,"
         "C485D207,F11FE0F1,F244E799,F5DE6363,FACB3CED,1D2BCA4B,8A85674D,73E06F91,011EE38B,1656D49F");
-    if (is_acvd) {
-        /* Verdict War World Mode is Phase M4; keep World Gate strictly off in M3
-         * while allowing Free Battle (RPCN/OVRL), Independent Relay, Custom/LAN, and Offline. */
-        ps3_setenv("ACV_WORLD_SERVER", "");
-    }
 }
 
 void refresh_setup_rpcs3_saves_locked()
@@ -2281,8 +2276,6 @@ void apply_runtime_env_and_creds_locked(const acv::LauncherConfig& cfg)
         for (const auto& kv : preserved) {
             ps3_setenv(kv.key, kv.val.c_str());
         }
-        /* Verdict War World Mode is Phase M4; never aim ACVD at ACV's World Gate. */
-        ps3_setenv("ACV_WORLD_SERVER", "");
     }
     const auto ep = acv::active_server_endpoint(cfg);
     if (ep.mode != acv::NetMode::Offline && ep.protocol == acv::ServerProtocol::Rpcn) {
@@ -3308,8 +3301,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     }
     case ACT_PLAY_OVERED: {
         if (!overed::title_descriptor(g_menu.selected_title).world_enabled) {
-            set_status_locked("Verdict Day World Mode is locked until Phase M4; use Free Battle or Independent.", true);
+            set_status_locked("World Mode is currently unavailable for this title; use Free Battle or Independent.", true);
             break;
+        }
+        if (g_menu.selected_title == overed::TitleId::Acvd && !g_menu.cfg.save_title_is_acvd) {
+            acv::config_set_save_title(g_menu.cfg, true);
         }
         const auto wprobe = acv::world_pilot_probe_snapshot();
         const bool pm = wprobe_matches_account(wprobe, g_menu.cfg.rpcn_username);
@@ -3323,7 +3319,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         }
         g_menu.cfg.world_mode = true;
         apply_play_mode_locked(acv::NetMode::Overed);
-        execute_action_locked(ACT_LAUNCH, 0, osk_finish_req, osk_finish_gen, resume_req);
+        if (g_menu.selected_title == overed::TitleId::Acvd) {
+            execute_action_locked(ACT_PLAY_ACVD_SINGLEPLAYER, 0, osk_finish_req, osk_finish_gen, resume_req);
+        } else {
+            execute_action_locked(ACT_LAUNCH, 0, osk_finish_req, osk_finish_gen, resume_req);
+        }
         break;
     }
     case ACT_PLAY_FREE_BATTLE: {
@@ -3418,7 +3418,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             "PS3_TITLE", "SPURS_ROUND_NOTIFY_SKIP", "ACV_NET_MODE",
             "PS3_NET_ONLINE", "PSNR_SERVER", "RPCN_SERVER", "RPCN_USERNAME",
             "RPCN_PASSWORD", "RPCN_TOKEN", "RPCN_INSECURE_TLS",
-            "ACV_WORLD_SERVER", "ACV_SKIP_MENU", "OVEREDV_SETUP_ONLY",
+            "ACV_WORLD_SERVER", "ACV_WORLD_PUBKEY", "ACV_WORLD_ACCOUNT",
+            "ACV_WORLD_REGULATION_URL", "ACV_WORLD_TRACE", "ACV_SKIP_MENU", "OVEREDV_SETUP_ONLY",
         };
 #ifdef _WIN32
         if (const char* app_dir = std::getenv("OVEREDV_APP_DIR"); app_dir && app_dir[0]) {
@@ -9525,7 +9526,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
                           ACT_SETUP_START_BUILD, 0, sc.can_build ? 1 : 0, 1.02f, 14);
         } else if (is_acvd_setup) {
             const float half_w = (bw - 14.0f) * 0.5f;
-            sd.acv_button(bx, act_y, half_w, 60.0f, "LOG INTO OVEREDV  (FREE BATTLE)",
+            sd.acv_button(bx, act_y, half_w, 60.0f, "LOG INTO OVEREDV  (VERDICT WAR)",
                           ACT_SETUP_GOTO_OVERED, 0, 1, 0.98f, 14);
             sd.acv_button(bx + half_w + 14.0f, act_y, half_w, 60.0f,
                           "LAUNCH INDEPENDENT  (NO LOGIN)",
@@ -9533,7 +9534,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
             sd.acv_button(bx + bw - 224.0f, act_y + 68.0f, 224.0f, 28.0f, "REBUILD ACVD FILES",
                           ACT_SETUP_START_BUILD, 0, 0, 0.78f, 15);
             sd.text(bx + 4.0f, act_y + 73.0f, 0.76f, kOlOk,
-                    "ACVD Alpha files verified (isolated under acvd/). Free Battle & RPCS3 crossplay ready; Verdict War in M4.", bw - 240.0f);
+                    "ACVD Alpha files verified (isolated under acvd/). Verdict War, Free Battle & RPCS3 crossplay ready.", bw - 240.0f);
         } else {
             const float half_w = (bw - 14.0f) * 0.5f;
             sd.acv_button(bx, act_y, half_w, 60.0f, "LOG INTO OVEREDV",
@@ -9632,9 +9633,9 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.acv_corner_ticks(xL, cy, col_w, ch, 9.0f, vd_ember);
 
             /* Top overlay badge + LOG OUT */
-            sd.rect(xL + 14.0f, cy + 12.0f, 294.0f, 26.0f, 0x060B11D8u);
-            sd.border(xL + 14.0f, cy + 12.0f, 294.0f, 26.0f, 1.0f, vd_ember);
-            sd.text(xL + 22.0f, cy + 18.0f, 0.72f, 0xFFB85CFFu, "OVERED ACCOUNT  -  FREE BATTLE & CROSSPLAY", 280.0f);
+            sd.rect(xL + 14.0f, cy + 12.0f, 306.0f, 26.0f, 0x060B11D8u);
+            sd.border(xL + 14.0f, cy + 12.0f, 306.0f, 26.0f, 1.0f, vd_ember);
+            sd.text(xL + 22.0f, cy + 18.0f, 0.72f, 0xFFB85CFFu, "OVERED ACCOUNT  -  VERDICT WAR & FREE BATTLE", 292.0f);
 
             if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
                 sd.acv_button(xL + col_w - 114.0f, cy + 12.0f, 100.0f, 26.0f, "LOG OUT",
@@ -9666,16 +9667,12 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                 const std::string save_line = "Save: " + active_prof_label;
                 sd.text(tx, by + 43.0f, 0.78f, vd_ice, save_line.c_str(), tw);
                 sd.text(tx, by + 65.0f, 0.72f, kOlMuted,
-                        "Free Battle, Co-op, Hardcore Boards & RPCS3 Crossplay", tw);
+                        "Verdict War World Mode, Free Battle, UNACs & RPCS3 Crossplay", tw);
 
-                sd.acv_button(bx + 12.0f, by + 98.0f, 236.0f, 46.0f, "PLAY FREE BATTLE",
-                              ACT_PLAY_FREE_BATTLE, 0, 1, 0.96f, 12);
-                /* Verdict War M4 status box (non-clickable until Phase M4 server lands) */
-                const float vx_w = bx + 256.0f, vw_w = bw - 268.0f;
-                sd.rect(vx_w, by + 98.0f, vw_w, 46.0f, 0x1A130CE0u);
-                sd.border(vx_w, by + 98.0f, vw_w, 46.0f, 1.0f, 0x6A4422CCu);
-                sd.text(vx_w + 10.0f, by + 107.0f, 0.74f, 0xFFB85CFFu, "VERDICT WAR", vw_w - 16.0f);
-                sd.text(vx_w + 10.0f, by + 124.0f, 0.68f, kOlMuted, "COMING SOON (M4)", vw_w - 16.0f);
+                sd.acv_button(bx + 12.0f, by + 98.0f, 228.0f, 46.0f, "PLAY VERDICT WAR",
+                              ACT_PLAY_OVERED, 0, 1, 0.94f, 12);
+                sd.acv_button(bx + 248.0f, by + 98.0f, bw - 260.0f, 46.0f, "FREE BATTLE",
+                              ACT_PLAY_FREE_BATTLE, 0, 0, 0.90f, 12);
             } else {
                 const bool has_saved_user = !g_menu.cfg.rpcn_username.empty();
                 const bool has_saved_pass = !g_menu.cfg.rpcn_password.empty();
@@ -10849,7 +10846,7 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.border(bx, my + 58.0f, bw, 46.0f, 1.0f, vd_ember);
         d.rect(bx + 1.0f, my + 59.0f, 4.0f, 44.0f, vd_ember);
         d.text(bx + 14.0f, my + 65.0f, 0.80f, 0xFFB85CFFu,
-               "ALPHA (FREE BATTLE, CROSSPLAY & SINGLEPLAYER)  //  ACV IS PLAYABLE BETA", bw - 24.0f);
+               "ALPHA (VERDICT WAR, FREE BATTLE & SINGLEPLAYER)  //  ACV IS PLAYABLE BETA", bw - 24.0f);
         d.text(bx + 14.0f, my + 84.0f, 0.74f, kColText,
                "ACVD shares this unified OveredV runtime with zero changes to your ACV saves.", bw - 24.0f);
 
@@ -10862,9 +10859,9 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         };
         row("TARGET DISC / UPDATE:", std::string(vd.title_id) + " v" + vd.update_version + " (US Retail)", kColText);
         row("ONLINE FREE BATTLE:", "READY (RPCN TLS + OVRL NAT relay, RPCS3 crossplay)", 0x5EE8A0FFu);
+        row("VERDICT WAR (WORLD):", "LIVE (vd.overed.link:50011, 3-Faction War, UNACs & Bosses)", 0x5EE8A0FFu);
         row("ISOLATED DATA PATH:", vd_root_u8 + " (shares tools/)", kOlMuted);
-        row("NEXT MILESTONE:", "Phase M4 - Native Go Verdict War World Mode", 0xFFB85CFFu);
-        row("VERDICT WAR (WORLD):", "COMING IN PHASE M4 (Free Battle, Co-op & SP live now)", kOlMuted);
+        row("NEXT MILESTONE:", "Phase M5 - Hardening, 60 FPS Polish & Windows Parity", 0xFFB85CFFu);
 
         d.acv_button(mx + (mw - 220.0f) * 0.5f, my + mh - 56.0f, 220.0f, 38.0f, "BACK TO HUB (ESC)",
                      ACT_MODAL_CANCEL, 0, 1, 0.88f, 10);

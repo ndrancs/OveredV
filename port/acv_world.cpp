@@ -63,6 +63,28 @@ constexpr const char kOfficialOveredWorldPubKeyPem[] =
     "rgvrK7WxeB98d82MJlOfh0/zC07T2PfviQIDAQAB\n"
     "-----END RSA PUBLIC KEY-----\n";
 
+/* Pinned PKCS#1 RSA-2048 public key for the official vd.overed.link:50011 ACVD Gate
+ * and Regulation CDN (426B PKCS#1 PEM; fits BLUS31194 0x01B6B130 431B slot in-place). */
+constexpr const char kOfficialOveredAcvdWorldPubKeyPem[] =
+    "-----BEGIN RSA PUBLIC KEY-----\n"
+    "MIIBCgKCAQEAso9rkBDv0Wi6g0mmDjEX7lCKUeCFH+AEi1kMs0TAfL4PgqRmteVw\n"
+    "9a3Pdb5HMF3qWSedtK8ZHqS86rqc6m7RajPGK7phQtAhCOTd1s7pQsiSlckhHh+W\n"
+    "eS+t5Qk8FR10hhBo1MLcp9HmGAn80Z49ducfPX0Miag1KAeVsnZGwA62THncbBGA\n"
+    "JM6dgcF8unypCiKlV0QS02a+RdpjBq7Gc3vFJ13jgiURpu9lbkutFHgGBihkUIYF\n"
+    "U5KrRMoXYfZ1kA8BHnzKMN4wnNGmh+UZA6eL8I2Q8Emmc8JtRMSlsMoxMaa97y2L\n"
+    "Tvn8NaBU9JPRQ8756YcVzgY9tUbhPTqy1QIDAQAB\n"
+    "-----END RSA PUBLIC KEY-----\n";
+
+bool is_official_overed_acvd_host(const std::string& host)
+{
+    std::string h = host;
+    for (char& c : h) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    return h == "vd.overed.link";
+}
+
 bool is_official_overed_world_host(const std::string& host)
 {
     std::string h = host;
@@ -71,6 +93,17 @@ bool is_official_overed_world_host(const std::string& host)
     }
     while (!h.empty() && h.back() == '.') h.pop_back();
     return h == "v.overed.link" || h == "vd.overed.link" || h == "overed.link";
+}
+
+bool validate_world_regulation_url(const std::string& url)
+{
+    if (url.empty() || url.size() > 71u) return false;
+    const bool http_ok = (url.rfind("http://", 0) == 0) || (url.rfind("https://", 0) == 0);
+    if (!http_ok) return false;
+    for (unsigned char c : url) {
+        if (c < 0x21u || c > 0x7Eu) return false;
+    }
+    return true;
 }
 
 bool env_is_one(const char* name)
@@ -258,6 +291,11 @@ const char* official_overed_world_pubkey_pem()
     return kOfficialOveredWorldPubKeyPem;
 }
 
+const char* official_overed_acvd_world_pubkey_pem()
+{
+    return kOfficialOveredAcvdWorldPubKeyPem;
+}
+
 WorldModeConfig load_world_config_from_env()
 {
     WorldModeConfig cfg;
@@ -286,12 +324,15 @@ WorldModeConfig load_world_config_from_env()
     if (std::strcmp(raw_pubkey, "builtin:overed") == 0) {
         if (!is_official_overed_world_host(cfg.gate_host)) {
             std::fprintf(stderr,
-                         "[acv-world] builtin:overed pubkey is only permitted for v.overed.link; World Mode stays OFF\n");
+                         "[acv-world] builtin:overed pubkey is only permitted for v.overed.link / vd.overed.link; World Mode stays OFF\n");
             cfg.gate_host.clear();
             cfg.gate_port = 0;
             return cfg;
         }
-        cfg.pubkey_pem = kOfficialOveredWorldPubKeyPem;
+        const bool use_acvd_key = is_official_overed_acvd_host(cfg.gate_host) ||
+                                  overed::active_title_from_env() == overed::TitleId::Acvd;
+        cfg.pubkey_pem = use_acvd_key ? kOfficialOveredAcvdWorldPubKeyPem
+                                      : kOfficialOveredWorldPubKeyPem;
     } else if (!read_file_bounded(raw_pubkey, kMaxPemBytes, cfg.pubkey_pem) ||
                !validate_world_pubkey_pem(cfg.pubkey_pem)) {
         std::fprintf(stderr,
@@ -300,6 +341,16 @@ WorldModeConfig load_world_config_from_env()
         cfg.gate_port = 0;
         cfg.pubkey_pem.clear();
         return cfg;
+    }
+
+    if (const char* raw_reg = std::getenv("ACV_WORLD_REGULATION_URL"); raw_reg && raw_reg[0]) {
+        std::string cand(raw_reg);
+        if (validate_world_regulation_url(cand)) {
+            cfg.regulation_url = std::move(cand);
+        } else {
+            std::fprintf(stderr,
+                         "[acv-world] ignoring invalid ACV_WORLD_REGULATION_URL (must be http(s):// and <=71 chars)\n");
+        }
     }
 
     cfg.enabled = true;

@@ -83,7 +83,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         "Armored Core: Verdict Day",
         "ACVD",
         "ALPHA",
-        "Alpha (Free Battle, Crossplay & Singleplayer)",
+        "Alpha (Verdict War, Free Battle & Singleplayer)",
         "BLUS31194",
         "01.02",
         "NPWR04749_00",
@@ -100,7 +100,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         4,
         5,
         true,
-        false,
+        true,
         true,
     };
     return (id == TitleId::Acvd) ? kAcvd : kAcv;

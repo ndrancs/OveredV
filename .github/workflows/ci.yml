@@ -155,6 +155,8 @@ jobs:
           /tmp/test_acv_hooks_nofma
           clang -std=gnu17 -Wall -Wextra -fsanitize=address,undefined -O1 -Ips3recomp -Ips3recomp/include -Ips3recomp/runtime/ppu port/tests/test_cellhttp_wave3.c ps3recomp/libs/network/cellHttp.c -lpthread -o /tmp/test_cellhttp_wave3
           /tmp/test_cellhttp_wave3
+          clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -DACV_JPGENC_UNIT_TEST -Iport -Ips3recomp/libs/codec port/tests/test_acv_jpgenc.cpp port/acv_jpgenc.cpp -o /tmp/test_acv_jpgenc
+          /tmp/test_acv_jpgenc
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_spu_hooks.c -o /tmp/acvd_spu_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_edge_hooks.c -o /tmp/acvd_edge_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/ppu -c port/titles/acvd/acvd_ppu_hooks.c -o /tmp/acvd_ppu_hooks.o
@@ -308,6 +310,9 @@ jobs:
           & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include port/tests/test_ps3_pcore.c /Fe:test_ps3_pcore.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_ps3_pcore failed" }
           .\test_ps3_pcore.exe
+          & $clangCl /std:c++20 /EHsc /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /DACV_JPGENC_UNIT_TEST /Iport /Ips3recomp/libs/codec port/tests/test_acv_jpgenc.cpp port/acv_jpgenc.cpp /Fe:test_acv_jpgenc.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_jpgenc failed" }
+          .\test_acv_jpgenc.exe
           if ($LASTEXITCODE -ne 0) { throw "test_ps3_pcore failed" }
           & $clangCl /W3 /WX /O2 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/spu /Ips3recomp/runtime/platform port/tests/test_mfc_put_copy.c /Fe:test_mfc_put_copy.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_mfc_put_copy failed" }
