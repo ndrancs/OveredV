@@ -2532,6 +2532,103 @@ static void test_acvd_title_save_scope_and_carryover(const fs::path& tmp)
     std::printf("  [PASS] test_acvd_title_save_scope_and_carryover\n");
 }
 
+static void test_wave3_multi_title_world_seams(const fs::path& tmp)
+{
+    clear_net_env();
+    const fs::path root = tmp / "wave3_root";
+    const fs::path gd = root / "gamedata";
+    const fs::path vd_gd = root / "acvd" / "gamedata";
+    fs::create_directories(gd / "savedata");
+    fs::create_directories(gd / "profiles" / "world_Raven");
+    fs::create_directories(vd_gd / "savedata");
+    fs::create_directories(vd_gd / "profiles" / "world_Raven_vd");
+
+    /* Seed ACV & ACVD world profiles with title-isolated markers */
+    assert(acv::write_profile_world_marker((gd / "profiles" / "world_Raven").string(),
+                                           "Raven", "v.overed.link", "acv"));
+    assert(acv::write_profile_world_marker((vd_gd / "profiles" / "world_Raven_vd").string(),
+                                           "Raven", "vd.overed.link", "acvd"));
+
+    acv::LauncherConfig cfg;
+    acv::config_init(cfg, (gd / "savedata").string().c_str());
+    cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+    cfg.rpcn_username = "Raven";
+    cfg.rpcn_verified = true;
+    cfg.world_mode = true;
+
+    /* ACV active_world_host -> v.overed.link, binding stored without acvd: prefix */
+    assert(acv::active_world_host(cfg) == "v.overed.link");
+    acv::bind_world_profile_for_account(cfg, "Raven", "v.overed.link", "world_Raven");
+    assert(cfg.world_profile_bindings.count("raven@v.overed.link") == 1);
+
+    /* Switch to ACVD: active_world_host -> vd.overed.link, binding stored with acvd: prefix */
+    acv::config_set_save_title(cfg, true);
+    assert(acv::active_world_host(cfg) == "vd.overed.link");
+    acv::bind_world_profile_for_account(cfg, "Raven", "vd.overed.link", "world_Raven_vd");
+    assert(cfg.world_profile_bindings.count("acvd:raven@vd.overed.link") == 1);
+    assert(acv::config_save(cfg));
+
+    /* Reload from INI and verify both ACV and ACVD bindings survive independently */
+    acv::LauncherConfig reloaded;
+    acv::config_init(reloaded, (gd / "savedata").string().c_str());
+    assert(reloaded.world_profile_bindings["raven@v.overed.link"] == "world_Raven");
+    assert(reloaded.world_profile_bindings["acvd:raven@vd.overed.link"] == "world_Raven_vd");
+    assert(acv::find_world_profile_for_account(reloaded, "Raven", "v.overed.link") >= 0);
+
+    acv::config_set_save_title(reloaded, true);
+    const int vd_idx = acv::find_world_profile_for_account(reloaded, "Raven", "vd.overed.link");
+    assert(vd_idx >= 0 && reloaded.profiles[static_cast<size_t>(vd_idx)].id == "world_Raven_vd");
+    assert(reloaded.profiles[static_cast<size_t>(vd_idx)].world_title == "acvd");
+
+    /* Deleting an ACVD profile must NOT erase ACV's world_profile_bindings */
+    assert(acv::profile_delete(reloaded, "world_Raven_vd"));
+    assert(reloaded.world_profile_bindings.count("acvd:raven@vd.overed.link") == 0);
+    assert(reloaded.world_profile_bindings["raven@v.overed.link"] == "world_Raven");
+
+    /* config_apply_env clears ALL 4 ACV_WORLD_* vars when !eff_world_mode (ACV off & ACVD pre-M4) */
+    g_set_env.clear();
+    reloaded.world_mode = true;
+    reloaded.user_world_override = true; /* even with override, ACVD pre-M4 must clear */
+    acv::config_apply_env(reloaded);
+    assert(g_set_env["ACV_WORLD_SERVER"].empty());
+    assert(g_set_env["ACV_WORLD_PUBKEY"].empty());
+    assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
+    assert(g_set_env["ACV_LAUNCHER_WORLD"].empty());
+
+    acv::config_set_save_title(reloaded, false);
+    reloaded.world_mode = false;
+    reloaded.user_world_override = false;
+    g_set_env.clear();
+    acv::config_apply_env(reloaded);
+    assert(g_set_env["ACV_WORLD_SERVER"].empty());
+    assert(g_set_env["ACV_WORLD_PUBKEY"].empty());
+    assert(g_set_env["ACV_WORLD_ACCOUNT"].empty());
+    assert(g_set_env["ACV_LAUNCHER_WORLD"].empty());
+
+    /* restore_backup_as_new_profile restores ACVD World auto-backup into BLUS31194* folders */
+    acv::config_set_save_title(reloaded, true);
+    const fs::path wb = vd_gd / "savedata" / "world_backups";
+    fs::create_directories(wb);
+    { std::ofstream f(wb / "GPROG_20261221_120000_0001.DAT", std::ios::binary); f << std::string(0x16B38u, 'G'); }
+    { std::ofstream f(wb / "PAINT_20261221_120000_0001.DAT", std::ios::binary); f << "VD_PAINT"; }
+    { std::ofstream f(wb / "DESDOC_20261221_120000_0001.DAT", std::ios::binary); f << "VD_DESIGN"; }
+    { std::ofstream f(wb / "UNAC_20261221_120000_0001.DAT", std::ios::binary); f << "VD_UNAC"; }
+    acv::RestoreBackupEntry be;
+    be.kind = acv::RestoreBackupKind::WorldAutoBackup;
+    be.path = (wb / "GPROG_20261221_120000_0001.DAT").string();
+    be.source_slot = "default";
+    std::string restored_id, err;
+    assert(acv::restore_backup_as_new_profile(reloaded, be, &restored_id, &err));
+    const fs::path rdir = vd_gd / "profiles" / restored_id;
+    assert(fs::is_regular_file(rdir / "BLUS31194GAME20C8" / "GPROG.DAT"));
+    assert(fs::is_regular_file(rdir / "BLUS31194PAINT2014" / "PAINT.DAT"));
+    assert(fs::is_regular_file(rdir / "BLUS31194DESIGN2064" / "DESDOC.DAT"));
+    assert(fs::is_regular_file(rdir / "BLUS31194UNAC064" / "UNAC.DAT"));
+    clear_net_env();
+
+    std::printf("  [PASS] test_wave3_multi_title_world_seams\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2557,6 +2654,7 @@ int main()
     test_s4_world_binding_and_s5_recoverable_trash(tmp);
     test_hw_audio_pad_reset_and_safe_mode(tmp);
     test_acvd_title_save_scope_and_carryover(tmp);
+    test_wave3_multi_title_world_seams(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

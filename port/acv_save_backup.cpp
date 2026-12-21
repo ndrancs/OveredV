@@ -73,11 +73,17 @@ std::string quote(const std::string &s) {
     }
     return r + '"';
 }
+std::string effective_world_title(const std::string &raw) {
+    return lower(raw) == "acvd" ? std::string("acvd") : std::string("acv");
+}
 std::string manifest_json(const BackupManifest &m) {
     std::string s = "{\"schema_version\":1,\"profile_name\":" + quote(m.profile_name) +
                     ",\"is_world\":" + (m.is_world ? "true" : "false") +
                     ",\"world_account\":" + quote(m.world_account) +
-                    ",\"world_host\":" + quote(m.world_host) + ",\"files\":[";
+                    ",\"world_host\":" + quote(m.world_host);
+    if (!m.world_title.empty())
+        s += ",\"world_title\":" + quote(m.world_title);
+    s += ",\"files\":[";
     bool first = true;
     for (const auto &f : m.files) {
         if (!first)
@@ -214,7 +220,11 @@ class Json {
                 m.world_account = str();
             else if (key == "world_host")
                 m.world_host = str();
-            else if (key == "files") {
+            else if (key == "world_title") {
+                m.world_title = lower(str());
+                require(m.world_title.empty() || m.world_title == "acv" || m.world_title == "acvd",
+                        "Invalid world_title");
+            } else if (key == "files") {
                 need('[');
                 if (!take(']')) {
                     do {
@@ -228,15 +238,19 @@ class Json {
         } while (take(','));
         need('}');
         ws();
-        require(p == s.size() && seen.size() == 6, "Incomplete manifest");
+        const size_t want_fields = seen.contains("world_title") ? 7u : 6u;
+        require(p == s.size() && seen.size() == want_fields, "Incomplete manifest");
         require(safe_path(m.profile_name) && m.profile_name.find('/') == std::string::npos,
                 "Invalid profile name");
         return m;
     }
 };
-std::pair<std::string, std::string> marker_fields(const Bytes &data) {
+struct MarkerFields {
+    std::string account, host, title;
+};
+MarkerFields marker_fields(const Bytes &data) {
     require(data.size() <= 4096, "WORLD marker too large");
-    std::string s(data.begin(), data.end()), account, host;
+    std::string s(data.begin(), data.end()), account, host, title;
     require(s.find('\0') == std::string::npos, "Invalid WORLD marker");
     std::istringstream input(s);
     std::string line;
@@ -250,10 +264,15 @@ std::pair<std::string, std::string> marker_fields(const Bytes &data) {
         if (eq == std::string::npos)
             continue;
         auto key = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
-        if (key != "world_account" && key != "world_host")
+        if (key != "world_account" && key != "world_host" && key != "world_title")
             continue;
         require(seen.insert(key).second, "Duplicate WORLD marker binding");
         require(v.size() <= 253, "WORLD binding too long");
+        if (key == "world_title") {
+            title = lower(v);
+            require(title == "acv" || title == "acvd", "Invalid WORLD title");
+            continue;
+        }
         for (unsigned char c : v)
             require((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                         c == '-' || c == '_' ||
@@ -264,7 +283,7 @@ std::pair<std::string, std::string> marker_fields(const Bytes &data) {
         else
             host = lower(v);
     }
-    return {account, host};
+    return {account, host, title};
 }
 void check_world(Archive &a) {
     const Entry *marker = nullptr;
@@ -275,11 +294,13 @@ void check_world(Archive &a) {
         }
     require(a.manifest.is_world == (marker != nullptr), "WORLD manifest/marker mismatch");
     if (marker) {
-        auto [account, host] = marker_fields(marker->data);
-        require(account == a.manifest.world_account && host == a.manifest.world_host,
+        auto mf = marker_fields(marker->data);
+        require(mf.account == a.manifest.world_account && mf.host == a.manifest.world_host &&
+                    effective_world_title(mf.title) == effective_world_title(a.manifest.world_title),
                 "WORLD binding mismatch");
     } else
-        require(a.manifest.world_account.empty() && a.manifest.world_host.empty(),
+        require(a.manifest.world_account.empty() && a.manifest.world_host.empty() &&
+                    a.manifest.world_title.empty(),
                 "INDEP archive has WORLD binding");
 }
 Bytes make_zip(std::vector<Entry> &entries) {
@@ -469,8 +490,9 @@ bool export_save_profile_zip(const fs::path &profile, const fs::path &zip,
             if (rel == "world_synced.marker") {
                 a.manifest.is_world = true;
                 auto fields = marker_fields(data);
-                a.manifest.world_account = fields.first;
-                a.manifest.world_host = fields.second;
+                a.manifest.world_account = fields.account;
+                a.manifest.world_host = fields.host;
+                a.manifest.world_title = fields.title;
             }
             a.entries.push_back({"savedata/" + rel, std::move(data), 0});
         }
@@ -536,10 +558,16 @@ bool import_save_backup_zip(const fs::path &zip, const fs::path &root, const std
             bool old_world = fs::exists(ms) || fs::exists(target / "world_backups");
             require(!old_world || a.manifest.is_world, "Cannot replace WORLD with INDEP");
             if (fs::exists(ms)) {
-                auto [account, host] = marker_fields(read_file(marker, 4096));
-                require(lower(account) == lower(a.manifest.world_account) &&
-                            lower(host) == lower(a.manifest.world_host),
+                auto mf = marker_fields(read_file(marker, 4096));
+                require(lower(mf.account) == lower(a.manifest.world_account) &&
+                            lower(mf.host) == lower(a.manifest.world_host),
                         "Conflicting WORLD account/host");
+                require(effective_world_title(mf.title) ==
+                            effective_world_title(a.manifest.world_title),
+                        "Conflicting WORLD title");
+            } else if (old_world) {
+                require(effective_world_title(a.manifest.world_title) == "acv",
+                        "Conflicting WORLD title");
             }
         }
         fs::path stage = root / (name + ".tmp." + unique_suffix());

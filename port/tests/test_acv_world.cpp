@@ -550,6 +550,61 @@ static void test_weapon_param_fallback_and_heal()
     assert(!acv::heal_poisoned_explode_param(exp_zero, src_exp));
 }
 
+static void test_wave3_acvd_world_host_and_backup()
+{
+    /* vd.overed.link:50011 + builtin:overed is permitted by official allowlist */
+    set_env_var("ACV_WORLD_SERVER", "vd.overed.link:50011");
+    set_env_var("ACV_WORLD_PUBKEY", "builtin:overed");
+    auto cfg = acv::load_world_config_from_env();
+    assert(cfg.enabled);
+    assert(cfg.gate_host == "vd.overed.link");
+    assert(cfg.gate_port == 50011);
+
+    /* ACVD multi-folder World auto-backup (BLUS31194GAME20C8 + PAINT2014 + DESIGN2064 + UNAC064) */
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() /
+                          ("test_acvd_world_bak_" + std::to_string(current_pid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base / "BLUS31194GAME20C8");
+    fs::create_directories(base / "BLUS31194PAINT2014");
+    fs::create_directories(base / "BLUS31194DESIGN2064");
+    fs::create_directories(base / "BLUS31194UNAC064");
+    { std::ofstream f(base / "BLUS31194GAME20C8/GPROG.DAT", std::ios::binary); f << "ACVD_GPROG_V1"; }
+    { std::ofstream f(base / "BLUS31194PAINT2014/PAINT.DAT", std::ios::binary); f << "ACVD_PAINT_V1"; }
+    { std::ofstream f(base / "BLUS31194DESIGN2064/DESDOC.DAT", std::ios::binary); f << "ACVD_DESIGN_V1"; }
+    { std::ofstream f(base / "BLUS31194UNAC064/UNAC.DAT", std::ios::binary); f << "ACVD_UNAC_V1"; }
+
+    set_env_var("ACV_WORLD_ACCOUNT", "VerdictPilot");
+    set_env_var("ACV_WORLD_SERVER", "vd.overed.link:50011");
+    std::string bak1;
+    assert(acv::backup_world_savedata_ex(base.string(), &bak1, 2) == acv::WorldBackupStatus::BackedUp);
+    assert(!bak1.empty() && fs::is_regular_file(bak1));
+    const std::string stem1 = fs::path(bak1).filename().string();
+    assert(stem1.rfind("GPROG_", 0) == 0);
+    const std::string sfx1 = stem1.substr(6);
+    assert(fs::is_regular_file(base / "world_backups" / ("PAINT_" + sfx1)));
+    assert(fs::is_regular_file(base / "world_backups" / ("DESDOC_" + sfx1)));
+    assert(fs::is_regular_file(base / "world_backups" / ("UNAC_" + sfx1)));
+
+    std::ifstream mf(base / "world_synced.marker");
+    const std::string marker((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+    assert(marker.find("world_account=VerdictPilot\n") != std::string::npos);
+    assert(marker.find("world_host=vd.overed.link\n") != std::string::npos);
+    assert(marker.find("world_title=acvd\n") != std::string::npos);
+
+    /* Changing ONLY UNAC.DAT triggers a fresh paired backup */
+    { std::ofstream f(base / "BLUS31194UNAC064/UNAC.DAT", std::ios::binary); f << "ACVD_UNAC_V2"; }
+    std::string bak2;
+    assert(acv::backup_world_savedata_ex(base.string(), &bak2, 2) == acv::WorldBackupStatus::BackedUp);
+    assert(bak2 != bak1);
+
+    set_env_var("ACV_WORLD_ACCOUNT", nullptr);
+    set_env_var("ACV_WORLD_SERVER", nullptr);
+    set_env_var("ACV_WORLD_PUBKEY", nullptr);
+    fs::remove_all(base, ec);
+}
+
 int main()
 {
     test_parse_endpoint();
@@ -559,6 +614,7 @@ int main()
     test_save_backup_companions_and_dedup();
     test_restore_clobbered_settings_preserve_voice();
     test_weapon_param_fallback_and_heal();
+    test_wave3_acvd_world_host_and_backup();
     std::printf("[test_acv_world] all tests passed\n");
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "acv_world.h"
+#include "overed_title.h"
 
 #include <algorithm>
 #include <atomic>
@@ -69,7 +70,7 @@ bool is_official_overed_world_host(const std::string& host)
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
     while (!h.empty() && h.back() == '.') h.pop_back();
-    return h == "v.overed.link" || h == "overed.link";
+    return h == "v.overed.link" || h == "vd.overed.link" || h == "overed.link";
 }
 
 bool env_is_one(const char* name)
@@ -466,8 +467,22 @@ std::string marker_trim(const std::string& s)
     return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
 
+bool marker_title_valid(const std::string& s)
+{
+    const std::string lo = marker_lower(s);
+    return lo == "acv" || lo == "acvd";
+}
+
+std::string effective_marker_title(const std::string& s)
+{
+    return marker_lower(s) == "acvd" ? std::string("acvd") : std::string("acv");
+}
+
 // Marker reads are bounded and never follow a final symlink.
-void read_world_marker_fields(const std::filesystem::path& marker, std::string& account, std::string& host)
+void read_world_marker_fields(const std::filesystem::path& marker,
+                              std::string& account,
+                              std::string& host,
+                              std::string* title_out = nullptr)
 {
     char buf[4096];
     size_t count = 0;
@@ -509,12 +524,13 @@ void read_world_marker_fields(const std::filesystem::path& marker, std::string& 
             std::string val = marker_trim(line.substr(eq + 1));
             if (key == "world_account" && marker_account_valid(val)) account = val;
             if (key == "world_host" && marker_host_valid(val)) host = marker_lower(val);
+            if (key == "world_title" && title_out && marker_title_valid(val)) *title_out = marker_lower(val);
         }
         start = end + 1;
     }
 }
 
-void write_world_synced_marker(const std::filesystem::path& root)
+void write_world_synced_marker(const std::filesystem::path& root, bool is_acvd)
 {
     std::error_code ec;
     const auto rst = std::filesystem::symlink_status(root, ec);
@@ -524,13 +540,21 @@ void write_world_synced_marker(const std::filesystem::path& root)
     }
     const std::filesystem::path marker = root / "world_synced.marker";
     const auto mst = std::filesystem::symlink_status(marker, ec);
-    if (!ec && std::filesystem::exists(mst) &&
+    const bool marker_exists = (!ec && std::filesystem::exists(mst));
+    if (marker_exists &&
         (std::filesystem::is_symlink(mst) || !std::filesystem::is_regular_file(mst))) {
         return;
     }
     if (ec && ec != std::errc::no_such_file_or_directory) return;
-    std::string account, host;
-    read_world_marker_fields(marker, account, host);
+    std::string account, host, title;
+    if (marker_exists) {
+        read_world_marker_fields(marker, account, host, &title);
+    }
+    const std::string want_title = is_acvd ? std::string("acvd") : std::string("acv");
+    if (marker_exists && effective_marker_title(title) != want_title) {
+        // Never overwrite an existing marker bound to the other title (ACV vs ACVD).
+        return;
+    }
     const char* raw_account = std::getenv("ACV_WORLD_ACCOUNT");
     if (raw_account && marker_account_valid(raw_account)) {
         // Never silently overwrite an existing marker bound to a different account.
@@ -549,9 +573,13 @@ void write_world_synced_marker(const std::filesystem::path& root)
         }
         host = marker_lower(runtime_host);
     }
+    if (is_acvd) {
+        title = "acvd";
+    }
     std::string data = "world_synced=1\n";
     if (!account.empty()) data += "world_account=" + account + "\n";
     if (!host.empty()) data += "world_host=" + host + "\n";
+    if (!title.empty()) data += "world_title=" + title + "\n";
     (void)write_backup_atomic_nofollow(marker, root, data);
 }
 
@@ -567,8 +595,6 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path root = u8_to_path_world(savedata_root);
-    const fs::path save_dir = root / "BLUS30516GAMEDAT0C8";
-    const fs::path src = save_dir / "GPROG.DAT";
 
     const auto root_st = fs::symlink_status(root, ec);
     if (ec || !fs::exists(root_st)) {
@@ -577,6 +603,22 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
     if (fs::is_symlink(root_st) || !fs::is_directory(root_st)) {
         return WorldBackupStatus::Error;
     }
+
+    const fs::path acv_dir  = root / "BLUS30516GAMEDAT0C8";
+    const fs::path acvd_dir = root / "BLUS31194GAME20C8";
+    auto has_dir_entry = [&](const fs::path& p) {
+        std::error_code sec;
+        const auto st = fs::symlink_status(p, sec);
+        return !sec && fs::exists(st);
+    };
+    const bool acv_present  = has_dir_entry(acv_dir);
+    const bool acvd_present = has_dir_entry(acvd_dir);
+    const bool env_acvd     = (overed::active_title_from_env() == overed::TitleId::Acvd);
+    const bool is_acvd      = (acvd_present && (!acv_present || env_acvd));
+
+    const fs::path save_dir = is_acvd ? acvd_dir : acv_dir;
+    const fs::path src = save_dir / "GPROG.DAT";
+
     const auto dir_st = fs::symlink_status(save_dir, ec);
     if (ec || !fs::exists(dir_st)) {
         return WorldBackupStatus::NoSave;
@@ -661,10 +703,11 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
         return list;
     };
 
-    /* Read optional sibling PAINT014 / DESDOC companion saves up front (unhyphenated
-     * BLUS30516PAINT014 / BLUS30516DESDOC — matching ACV & acv_config.cpp) so emblem-only
-     * or schematic-only edits still trigger a paired backup even when GPROG.DAT is unchanged. */
-    std::string paint_bytes, desdoc_bytes;
+    /* Read optional sibling companion saves up front (ACV: BLUS30516PAINT014 /
+     * BLUS30516ASSMBLY064 / BLUS30516DESDOC; ACVD: BLUS31194PAINT2014 /
+     * BLUS31194DESIGN2064 / BLUS31194ASSMB2064 / BLUS31194UNAC064) so emblem-,
+     * schematic-, or UNAC-only edits still trigger a paired backup. */
+    std::string paint_bytes, desdoc_bytes, unac_bytes;
     {
         auto read_companion = [&](const fs::path& subfile, std::string& out) {
             std::error_code st_ec;
@@ -686,11 +729,22 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
         for (const auto& entry : fs::directory_iterator(root, it_ec)) {
             if (it_ec) break;
             const std::string dn = path_to_u8_world(entry.path().filename());
-            if (paint_bytes.empty() && dn.rfind("BLUS30516PAINT014", 0) == 0) {
-                read_companion(entry.path() / "PAINT.DAT", paint_bytes);
-            } else if (desdoc_bytes.empty() &&
-                       (dn.rfind("BLUS30516ASSMBLY064", 0) == 0 || dn.rfind("BLUS30516DESDOC", 0) == 0)) {
-                read_companion(entry.path() / "DESDOC.DAT", desdoc_bytes);
+            if (!is_acvd) {
+                if (paint_bytes.empty() && dn.rfind("BLUS30516PAINT014", 0) == 0) {
+                    read_companion(entry.path() / "PAINT.DAT", paint_bytes);
+                } else if (desdoc_bytes.empty() &&
+                           (dn.rfind("BLUS30516ASSMBLY064", 0) == 0 || dn.rfind("BLUS30516DESDOC", 0) == 0)) {
+                    read_companion(entry.path() / "DESDOC.DAT", desdoc_bytes);
+                }
+            } else {
+                if (paint_bytes.empty() && dn.rfind("BLUS31194PAINT2014", 0) == 0) {
+                    read_companion(entry.path() / "PAINT.DAT", paint_bytes);
+                } else if (desdoc_bytes.empty() &&
+                           (dn.rfind("BLUS31194DESIGN2064", 0) == 0 || dn.rfind("BLUS31194ASSMB2064", 0) == 0)) {
+                    read_companion(entry.path() / "DESDOC.DAT", desdoc_bytes);
+                } else if (unac_bytes.empty() && dn.rfind("BLUS31194UNAC064", 0) == 0) {
+                    read_companion(entry.path() / "UNAC.DAT", unac_bytes);
+                }
             }
         }
     }
@@ -717,8 +771,9 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
         if (file_bytes_equal(latest, payload) &&
             !latest_sfx.empty() &&
             file_bytes_equal(backup_dir / ("PAINT_" + latest_sfx), paint_bytes) &&
-            file_bytes_equal(backup_dir / ("DESDOC_" + latest_sfx), desdoc_bytes)) {
-            write_world_synced_marker(root);
+            file_bytes_equal(backup_dir / ("DESDOC_" + latest_sfx), desdoc_bytes) &&
+            file_bytes_equal(backup_dir / ("UNAC_" + latest_sfx), unac_bytes)) {
+            write_world_synced_marker(root, is_acvd);
             if (backup_path_out) *backup_path_out = path_to_u8_world(latest);
             return WorldBackupStatus::BackedUp;
         }
@@ -781,6 +836,7 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
         if (!suffix.empty()) {
             const fs::path paint_dst  = backup_dir / ("PAINT_" + suffix);
             const fs::path desdoc_dst = backup_dir / ("DESDOC_" + suffix);
+            const fs::path unac_dst   = backup_dir / ("UNAC_" + suffix);
             if (!paint_bytes.empty() && !write_backup_atomic_nofollow(paint_dst, backup_dir, paint_bytes)) {
                 std::error_code rm_ec;
                 fs::remove(dst, rm_ec);
@@ -790,6 +846,13 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
                 std::error_code rm_ec;
                 fs::remove(dst, rm_ec);
                 fs::remove(paint_dst, rm_ec);
+                return WorldBackupStatus::Error;
+            }
+            if (!unac_bytes.empty() && !write_backup_atomic_nofollow(unac_dst, backup_dir, unac_bytes)) {
+                std::error_code rm_ec;
+                fs::remove(dst, rm_ec);
+                fs::remove(paint_dst, rm_ec);
+                fs::remove(desdoc_dst, rm_ec);
                 return WorldBackupStatus::Error;
             }
         }
@@ -812,12 +875,13 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
                 const std::string sfx = fn.substr(6);
                 fs::remove(backup_dir / ("PAINT_" + sfx), rm_ec);
                 fs::remove(backup_dir / ("DESDOC_" + sfx), rm_ec);
+                fs::remove(backup_dir / ("UNAC_" + sfx), rm_ec);
             }
             it = existing.erase(it);
         }
     }
 
-    write_world_synced_marker(root);
+    write_world_synced_marker(root, is_acvd);
     if (backup_path_out) *backup_path_out = path_to_u8_world(dst);
     return WorldBackupStatus::BackedUp;
 }
@@ -1856,8 +1920,17 @@ void world_install_hooks()
         const std::string root_str = (save_root && save_root[0]) ? save_root : "./gamedata/savedata";
         const std::filesystem::path root_path = u8_to_path_world(root_str);
         const std::filesystem::path marker_path = root_path / "world_synced.marker";
-        std::string bound_account, bound_host;
-        read_world_marker_fields(marker_path, bound_account, bound_host);
+        std::string bound_account, bound_host, bound_title;
+        read_world_marker_fields(marker_path, bound_account, bound_host, &bound_title);
+        const bool active_acvd = (overed::active_title_from_env() == overed::TitleId::Acvd);
+        const std::string want_title = active_acvd ? std::string("acvd") : std::string("acv");
+        if (!bound_title.empty() && effective_marker_title(bound_title) != want_title) {
+            std::fprintf(stderr,
+                         "[acv-world] REFUSING to arm World Mode on foreign-title save slot (bound=%s, active=%s)\n",
+                         bound_title.c_str(), want_title.c_str());
+            g_world_cfg.enabled = false;
+            return;
+        }
         const char* raw_account = std::getenv("ACV_WORLD_ACCOUNT");
         const std::string req_account = (raw_account && marker_account_valid(raw_account)) ? raw_account : "";
         const std::string req_host = marker_lower(g_world_cfg.gate_host);
@@ -1884,7 +1957,7 @@ void world_install_hooks()
                          backup_path.c_str());
         } else if (bst == WorldBackupStatus::NoSave) {
             /* Fresh/empty profile entering World Mode: still mark it World-synced. */
-            write_world_synced_marker(root_path);
+            write_world_synced_marker(root_path, active_acvd);
         } else {
             std::fprintf(stderr,
                          "[acv-world] ERROR: pre-session GPROG.DAT backup failed; REFUSING to arm World Mode to protect local save\n");

@@ -8,6 +8,7 @@
  */
 
 #include "acv_config.h"
+#include "overed_title.h"
 
 #include <algorithm>
 #include <string>
@@ -83,13 +84,25 @@ inline LaunchPlan resolve_launch_plan(LaunchIntent intent,
     LaunchPlan plan;
     plan.intent = intent;
 
+    const auto& tdesc = overed::title_descriptor(
+        cfg.save_title_is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv);
+    const std::string default_host = tdesc.default_server_host;
+
     if (intent == LaunchIntent::WorldMode || intent == LaunchIntent::FreeBattleOvered) {
         plan.net_mode = NetMode::Overed;
         plan.world_mode = (intent == LaunchIntent::WorldMode);
         plan.account = !active_world_account(cfg).empty() ? active_world_account(cfg) : cfg.rpcn_username;
         plan.host = !active_world_host(cfg).empty()
             ? active_world_host(cfg)
-            : (!cfg.rpcn_cred_host.empty() ? cfg.rpcn_cred_host : std::string("v.overed.link"));
+            : (!cfg.rpcn_cred_host.empty() ? cfg.rpcn_cred_host : default_host);
+
+        if (intent == LaunchIntent::WorldMode && !tdesc.world_enabled) {
+            plan.ready = false;
+            plan.world_mode = false;
+            plan.block_reason = std::string(tdesc.short_name) + " World Mode is not enabled yet (Phase M4)";
+            plan.summary_pill = std::string(tdesc.short_name) + " WORLD MODE  -  Coming in Phase M4";
+            return plan;
+        }
 
         if (!cfg.rpcn_verified || plan.account.empty()) {
             plan.ready = false;
@@ -106,9 +119,9 @@ inline LaunchPlan resolve_launch_plan(LaunchIntent intent,
             LauncherConfig eval_cfg = cfg;
             if (eval_cfg.servers.empty()) {
                 eval_cfg.servers = {
-                    { "Offline",     NetMode::Offline,     "",              0,     "", true },
-                    { "Overed",      NetMode::Overed,      "v.overed.link", 31313, "", true },
-                    { "Independent", NetMode::Independent, "v.overed.link", 36100, "", true },
+                    { "Offline",     NetMode::Offline,     "",           0,     "", true },
+                    { "Overed",      NetMode::Overed,      default_host, 31313, "", true },
+                    { "Independent", NetMode::Independent, default_host, 36100, "", true },
                     { "Custom",      NetMode::Custom,      cfg.custom_server_host, cfg.custom_server_port, "", false },
                 };
             }
@@ -172,7 +185,7 @@ inline LaunchPlan resolve_launch_plan(LaunchIntent intent,
                                             : NetMode::Independent;
     plan.host = (indep_net_choice == 1) ? "offline"
               : (indep_net_choice == 2) ? (!cfg.custom_server_host.empty() ? cfg.custom_server_host : "custom")
-                                        : "v.overed.link";
+                                        : default_host;
 
     const auto indep_idxs = filter_independent_profile_indices(cfg);
     const SaveProfileInfo* chosen = find_profile_by_id(cfg, indep_profile_id);

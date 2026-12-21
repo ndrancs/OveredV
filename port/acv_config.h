@@ -135,6 +135,7 @@ struct SaveProfileInfo {
     bool        has_save = false;
     std::string world_account; // Validated bound callsign; empty for legacy markers.
     std::string world_host;    // Lowercase bound World host; empty for legacy markers.
+    std::string world_title;   // "acv" or "acvd" (empty for legacy ACV markers).
     bool        world_synced = false; // True if profile has joined World Mode (marker or world_backups/)
     bool        gprog_world_bound = false; // True if GPROG.DAT sync_ts (0x1D028) != 0
     uint32_t    money_au = 0;         // Effective Au shown in UI (online block for bound World saves, else offline)
@@ -303,7 +304,7 @@ struct WorldSaveGuardResult {
 // Display-only badge and atomic, validated marker persistence (empty fields preserve bindings).
 std::string format_profile_save_badge(const SaveProfileInfo& prof);
 bool write_profile_world_marker(const std::string& profile_dir, const std::string& account,
-                                const std::string& host);
+                                const std::string& host, const std::string& title = "");
 // Resolve validated World identity and host independently of the World opt-in switch.
 std::string active_world_account(const LauncherConfig& cfg);
 std::string active_world_host(const LauncherConfig& cfg);

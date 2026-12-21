@@ -1,6 +1,7 @@
 #include "acv_config.h"
 #include "acv_input.h"
 #include "acv_maintenance.h"
+#include "overed_title.h"
 #ifdef ACV_DIAGNOSTICS_RUNTIME
 #include "acv_diagnostics.h"
 #endif
@@ -149,8 +150,30 @@ std::time_t file_time_to_time_t(fs::file_time_type ft)
 }
 
 
+const overed::TitleDescriptor& active_title_desc(const LauncherConfig& cfg)
+{
+    return overed::title_descriptor(cfg.save_title_is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv);
+}
+
+std::string effective_world_title(const std::string& raw)
+{
+    return to_lower_ascii(raw) == "acvd" ? std::string("acvd") : std::string("acv");
+}
+
+std::string world_binding_key(bool is_acvd, const std::string& acct_l, const std::string& host_l)
+{
+    return is_acvd ? ("acvd:" + acct_l + "@" + host_l) : (acct_l + "@" + host_l);
+}
+
+bool world_binding_key_matches_title(const std::string& key, bool is_acvd)
+{
+    const bool key_is_acvd = (key.rfind("acvd:", 0) == 0);
+    return key_is_acvd == is_acvd;
+}
+
 // Marker reads are bounded and never follow a final symlink.
-void read_world_marker_fields(const fs::path& marker, std::string& account, std::string& host)
+void read_world_marker_fields(const fs::path& marker, std::string& account, std::string& host,
+                              std::string* title_out = nullptr)
 {
     char buf[4096];
     size_t count = 0;
@@ -192,6 +215,10 @@ void read_world_marker_fields(const fs::path& marker, std::string& account, std:
             std::string val = trim_ascii(line.substr(eq + 1));
             if (key == "world_account" && validate_online_id(val)) account = val;
             if (key == "world_host" && validate_server_host(val)) host = to_lower_ascii(val);
+            if (key == "world_title" && title_out) {
+                const std::string tlo = to_lower_ascii(val);
+                if (tlo == "acv" || tlo == "acvd") *title_out = tlo;
+            }
         }
         start = end + 1;
     }
@@ -203,6 +230,7 @@ void inspect_profile_dir(SaveProfileInfo& info)
     info.world_synced = false;
     info.world_account.clear();
     info.world_host.clear();
+    info.world_title.clear();
     info.pilot_name.clear();
     info.gprog_world_bound = false;
     info.money_au = 0;
@@ -229,7 +257,8 @@ void inspect_profile_dir(SaveProfileInfo& info)
         const auto mk_st = fs::symlink_status(info_path / "world_synced.marker", mk_ec);
         if (!mk_ec && fs::exists(mk_st) && !fs::is_symlink(mk_st) && fs::is_regular_file(mk_st)) {
             info.world_synced = true;
-            read_world_marker_fields(info_path / "world_synced.marker", info.world_account, info.world_host);
+            read_world_marker_fields(info_path / "world_synced.marker",
+                                     info.world_account, info.world_host, &info.world_title);
         }
     }
     // Also detect prior World Mode sessions via non-empty world_backups/ directory.
@@ -601,10 +630,12 @@ std::string format_profile_save_badge(const SaveProfileInfo& prof)
 }
 
 bool write_profile_world_marker(const std::string& profile_dir, const std::string& account,
-                                const std::string& host)
+                                const std::string& host, const std::string& title)
 {
+    const std::string t_in = to_lower_ascii(title);
     if ((!account.empty() && !validate_online_id(account)) ||
-        (!host.empty() && !validate_server_host(host))) return false;
+        (!host.empty() && !validate_server_host(host)) ||
+        (!t_in.empty() && t_in != "acv" && t_in != "acvd")) return false;
     std::error_code ec;
     const fs::path root = u8_to_path(profile_dir);
     const auto rst = fs::symlink_status(root, ec);
@@ -613,13 +644,16 @@ bool write_profile_world_marker(const std::string& profile_dir, const std::strin
     const auto st = fs::symlink_status(marker, ec);
     if (ec && ec != std::errc::no_such_file_or_directory) return false;
     if (!ec && fs::exists(st) && (fs::is_symlink(st) || !fs::is_regular_file(st))) return false;
-    std::string a, h;
-    read_world_marker_fields(marker, a, h);
+    std::string a, h, t;
+    read_world_marker_fields(marker, a, h, &t);
     if (!account.empty()) a = account;
     if (!host.empty()) h = to_lower_ascii(host);
+    if (t_in == "acvd") t = "acvd";
+    else if (t_in == "acv" && !t.empty()) t = "acv";
     std::string data = "world_synced=1\n";
     if (!a.empty()) data += "world_account=" + a + "\n";
     if (!h.empty()) data += "world_host=" + h + "\n";
+    if (!t.empty()) data += "world_title=" + t + "\n";
     return write_file_atomic(path_to_u8(marker), data, nullptr);
 }
 
@@ -637,7 +671,7 @@ std::string active_world_account(const LauncherConfig& cfg)
 std::string active_world_host(const LauncherConfig& cfg)
 {
     const auto mode = active_server_endpoint(cfg).mode;
-    if (mode == NetMode::Overed) return "v.overed.link";
+    if (mode == NetMode::Overed) return active_title_desc(cfg).default_server_host;
     return mode == NetMode::Custom ? to_lower_ascii(cfg.world_server_host) : "";
 }
 
@@ -648,7 +682,7 @@ void bind_world_profile_for_account(LauncherConfig& cfg, const std::string& acco
     if (profile_id != "default" && !validate_profile_name(profile_id)) return;
     const std::string acct_l = to_lower_ascii(account);
     const std::string host_l = (!host.empty() && validate_server_host(host)) ? to_lower_ascii(host) : "";
-    cfg.world_profile_bindings[acct_l + "@" + host_l] = profile_id;
+    cfg.world_profile_bindings[world_binding_key(cfg.save_title_is_acvd, acct_l, host_l)] = profile_id;
 }
 
 int find_world_profile_for_account(const LauncherConfig& cfg, const std::string& account,
@@ -657,9 +691,10 @@ int find_world_profile_for_account(const LauncherConfig& cfg, const std::string&
     if (account.empty()) return -1;
     const std::string want_acct = to_lower_ascii(account);
     const std::string want_host = to_lower_ascii(host);
+    const std::string want_title = cfg.save_title_is_acvd ? std::string("acvd") : std::string("acv");
 
-    // 1. Honor explicit persisted account@host -> profile_id binding first (S4) so restored
-    //    World backups are never silently shadowed by "default".
+    // 1. Honor explicit persisted title-scoped binding first (S4) so restored
+    //    World backups are never silently shadowed by "default" and ACV/ACVD never collide.
     auto try_binding_key = [&](const std::string& bkey) -> int {
         const auto bit = cfg.world_profile_bindings.find(bkey);
         if (bit == cfg.world_profile_bindings.end() || bit->second.empty()) return -1;
@@ -667,6 +702,7 @@ int find_world_profile_for_account(const LauncherConfig& cfg, const std::string&
             const auto& p = cfg.profiles[i];
             if (p.id != bit->second) continue;
             if (!p.world_synced || to_lower_ascii(p.world_account) != want_acct) return -1;
+            if (effective_world_title(p.world_title) != want_title) return -1;
             const std::string phost = to_lower_ascii(p.world_host);
             if (!want_host.empty() && !phost.empty() && phost != want_host) return -1;
             return static_cast<int>(i);
@@ -674,10 +710,10 @@ int find_world_profile_for_account(const LauncherConfig& cfg, const std::string&
         return -1;
     };
     if (!want_host.empty()) {
-        const int bound = try_binding_key(want_acct + "@" + want_host);
+        const int bound = try_binding_key(world_binding_key(cfg.save_title_is_acvd, want_acct, want_host));
         if (bound >= 0) return bound;
     }
-    if (const int bound_legacy = try_binding_key(want_acct + "@"); bound_legacy >= 0) {
+    if (const int bound_legacy = try_binding_key(world_binding_key(cfg.save_title_is_acvd, want_acct, "")); bound_legacy >= 0) {
         return bound_legacy;
     }
 
@@ -698,6 +734,7 @@ int find_world_profile_for_account(const LauncherConfig& cfg, const std::string&
     for (size_t i = 0; i < cfg.profiles.size(); ++i) {
         const auto& p = cfg.profiles[i];
         if (!p.world_synced || to_lower_ascii(p.world_account) != want_acct) continue;
+        if (effective_world_title(p.world_title) != want_title) continue;
         const std::string phost = to_lower_ascii(p.world_host);
         if (!want_host.empty() && phost == want_host) {
             if (better(exact_match, static_cast<int>(i))) exact_match = static_cast<int>(i);
@@ -735,7 +772,7 @@ std::string world_profile_id_for(const std::string& account, const std::string& 
     const std::string acct = sanitize(account, 18);
     const std::string hlow = to_lower_ascii(host);
     std::string id = "world";
-    if (!hlow.empty() && hlow != "v.overed.link") {
+    if (!hlow.empty() && hlow != "v.overed.link" && hlow != "vd.overed.link") {
         const std::string hpart = sanitize(hlow, 8);
         if (!hpart.empty()) id += "_" + hpart;
     }
@@ -786,8 +823,9 @@ bool ensure_isolated_world_profile(LauncherConfig& cfg, const std::string& seed_
     }
     if (!ok) return false;
     const int tidx = active_profile_index(cfg);
+    const std::string wtitle = cfg.save_title_is_acvd ? std::string("acvd") : std::string("acv");
     if (tidx < 0 || tidx >= static_cast<int>(cfg.profiles.size()) ||
-        !write_profile_world_marker(cfg.profiles[static_cast<size_t>(tidx)].path, acct, host)) {
+        !write_profile_world_marker(cfg.profiles[static_cast<size_t>(tidx)].path, acct, host, wtitle)) {
         if (err) *err = "Failed to bind World Mode marker for profile '" + target + "'";
         return false;
     }
@@ -1188,7 +1226,8 @@ bool prepare_world_slot_for_force_upload(LauncherConfig& cfg, const std::string&
                 return false;
             }
         }
-        if (!write_profile_world_marker(path_to_u8(target_root), acct, host)) {
+        const std::string wtitle = cfg.save_title_is_acvd ? std::string("acvd") : std::string("acv");
+        if (!write_profile_world_marker(path_to_u8(target_root), acct, host, wtitle)) {
             if (err) *err = "Failed writing World Mode marker";
             return false;
         }
@@ -1238,7 +1277,11 @@ WorldSaveGuardResult evaluate_world_save_launch_guard(const LauncherConfig& cfg,
         }
         return false;
     }();
-    if (p.world_synced && !p.world_account.empty() &&
+    const std::string want_title = cfg.save_title_is_acvd ? std::string("acvd") : std::string("acv");
+    if (p.world_synced && effective_world_title(p.world_title) != want_title) {
+        r.kind = WorldSaveGuardKind::ForeignWorldSave;
+        set_existing();
+    } else if (p.world_synced && !p.world_account.empty() &&
         (r.active_account.empty() || to_lower_ascii(p.world_account) != to_lower_ascii(r.active_account) ||
          (!p.world_host.empty() && !r.active_world_host.empty() &&
           to_lower_ascii(p.world_host) != to_lower_ascii(r.active_world_host)))) {
@@ -3215,8 +3258,11 @@ bool profile_delete(LauncherConfig& cfg, const std::string& id, std::string* err
     }
 
     for (auto it = cfg.world_profile_bindings.begin(); it != cfg.world_profile_bindings.end(); ) {
-        if (it->second == id) it = cfg.world_profile_bindings.erase(it);
-        else ++it;
+        if (world_binding_key_matches_title(it->first, cfg.save_title_is_acvd) && it->second == id) {
+            it = cfg.world_profile_bindings.erase(it);
+        } else {
+            ++it;
+        }
     }
     if (trash_path_out) *trash_path_out = path_to_u8(trash_dst);
     if (cfg.active_profile == id) cfg.active_profile = "default";
@@ -3342,8 +3388,11 @@ bool profile_reset_default(LauncherConfig& cfg, bool backup_first,
         }
     }
     for (auto it = cfg.world_profile_bindings.begin(); it != cfg.world_profile_bindings.end(); ) {
-        if (it->second == "default") it = cfg.world_profile_bindings.erase(it);
-        else ++it;
+        if (world_binding_key_matches_title(it->first, cfg.save_title_is_acvd) && it->second == "default") {
+            it = cfg.world_profile_bindings.erase(it);
+        } else {
+            ++it;
+        }
     }
     profiles_refresh(cfg);
     return true;
@@ -3765,7 +3814,13 @@ bool restore_backup_as_new_profile(LauncherConfig& cfg,
         const std::string base = entry.source_slot.empty() ? "world_restore" : entry.source_slot;
         const std::string dst_name = make_unique_profile_name(cfg, base, "_restored");
         const fs::path dst_dir = u8_to_path(cfg.profiles_root) / u8_to_path(dst_name);
-        const fs::path dst_game = dst_dir / "BLUS30516GAMEDAT0C8";
+        std::error_code sz_ec;
+        const auto src_sz = fs::file_size(src, sz_ec);
+        const bool is_acvd_bak = cfg.save_title_is_acvd || (!sz_ec && src_sz == 0x16B38u);
+        const char* game_subdir   = is_acvd_bak ? "BLUS31194GAME20C8"   : "BLUS30516GAMEDAT0C8";
+        const char* paint_subdir  = is_acvd_bak ? "BLUS31194PAINT2014"  : "BLUS30516PAINT014";
+        const char* design_subdir = is_acvd_bak ? "BLUS31194DESIGN2064" : "BLUS30516ASSMBLY064";
+        const fs::path dst_game = dst_dir / game_subdir;
         fs::create_directories(dst_game, ec);
         if (ec) {
             if (err) *err = "Failed to create restored profile directory";
@@ -3777,7 +3832,7 @@ bool restore_backup_as_new_profile(LauncherConfig& cfg,
             if (err) *err = "Failed copying GPROG snapshot";
             return false;
         }
-        /* Restore companion PAINT_<stamp>.DAT and DESDOC_<stamp>.DAT if present! */
+        /* Restore paired companion PAINT_<stamp>.DAT, DESDOC_<stamp>.DAT, and (ACVD) UNAC_<stamp>.DAT if present. */
         const std::string fn = path_to_u8(src.filename());
         if (fn.rfind("GPROG_", 0) == 0) {
             const std::string suffix = fn.substr(6);
@@ -3789,15 +3844,22 @@ bool restore_backup_as_new_profile(LauncherConfig& cfg,
                 fs::copy_file(bak, dst_dir / subdir / file, fs::copy_options::overwrite_existing, cec);
                 return !cec;
             };
-            if (!copy_companion(src.parent_path() / ("PAINT_" + suffix), "BLUS30516PAINT014", "PAINT.DAT") ||
-                !copy_companion(src.parent_path() / ("DESDOC_" + suffix), "BLUS30516ASSMBLY064", "DESDOC.DAT")) {
+            bool companions_ok =
+                copy_companion(src.parent_path() / ("PAINT_" + suffix), paint_subdir, "PAINT.DAT") &&
+                copy_companion(src.parent_path() / ("DESDOC_" + suffix), design_subdir, "DESDOC.DAT");
+            if (companions_ok && is_acvd_bak) {
+                companions_ok = copy_companion(src.parent_path() / ("UNAC_" + suffix), "BLUS31194UNAC064", "UNAC.DAT");
+            }
+            if (!companions_ok) {
                 std::error_code rm_ec;
                 fs::remove_all(dst_dir, rm_ec);
                 if (err) *err = "Failed copying companion emblem/schematic snapshot";
                 return false;
             }
         }
-        ensure_acv_import_slot_metadata(path_to_u8(dst_dir));
+        if (!is_acvd_bak) {
+            ensure_acv_import_slot_metadata(path_to_u8(dst_dir));
+        }
         profiles_refresh(cfg);
         cfg.active_profile = dst_name;
         if (created_id_out) *created_id_out = dst_name;
@@ -4243,14 +4305,21 @@ bool config_load(LauncherConfig& cfg)
                 cfg.acvd_carryover_profile = (lv == "off") ? std::string("none") : val;
             }
         } else if (key.rfind("world_bind.", 0) == 0) {
-            const std::string bkey = to_lower_ascii(key.substr(11));
+            std::string bkey = to_lower_ascii(key.substr(11));
+            bool is_acvd_bind = false;
+            if (bkey.rfind("acvd:", 0) == 0) {
+                is_acvd_bind = true;
+                bkey = bkey.substr(5);
+            } else if (bkey.rfind("acv:", 0) == 0) {
+                bkey = bkey.substr(4);
+            }
             const size_t at = bkey.find('@');
             if (at != std::string::npos && at > 0 &&
                 (val == "default" || validate_profile_name(val))) {
                 const std::string acct = bkey.substr(0, at);
                 const std::string host = bkey.substr(at + 1);
                 if (validate_online_id(acct) && (host.empty() || validate_server_host(host))) {
-                    cfg.world_profile_bindings[acct + "@" + host] = val;
+                    cfg.world_profile_bindings[world_binding_key(is_acvd_bind, acct, host)] = val;
                 }
             }
         } else if (key == "net_mode") {
@@ -4963,14 +5032,23 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("PS3_MAIN_STACK_SIZE", "0x80000");
     }
 
-    const bool world_allowed = !cfg.save_title_is_acvd;
+    const auto& tdesc = active_title_desc(cfg);
+    const bool world_allowed = tdesc.world_enabled;
     const bool eff_world_mode = cfg.world_mode && world_allowed;
     const std::string world_account = eff_world_mode ? active_world_account(cfg) : "";
     ps3_setenv("ACV_WORLD_ACCOUNT", world_account.c_str());
 
-    if (!cfg.user_world_override) {
+    if (!world_allowed) {
+        /* Title does not have World Mode enabled yet (e.g. ACVD pre-M4):
+         * always clear all World env vars so ACV settings never bleed across titles. */
+        ps3_setenv("ACV_WORLD_SERVER", "");
+        ps3_setenv("ACV_WORLD_PUBKEY", "");
+        ps3_setenv("ACV_LAUNCHER_WORLD", "");
+    } else if (!cfg.user_world_override) {
         if (eff_world_mode && ep.mode == NetMode::Overed) {
-            ps3_setenv("ACV_WORLD_SERVER", "v.overed.link:50017");
+            const std::string official_ep =
+                std::string(tdesc.default_server_host) + ":" + std::to_string(tdesc.default_world_port);
+            ps3_setenv("ACV_WORLD_SERVER", official_ep.c_str());
             ps3_setenv("ACV_WORLD_PUBKEY", "builtin:overed");
             ps3_setenv("ACV_LAUNCHER_WORLD", "1");
         } else if (eff_world_mode && ep.mode == NetMode::Custom) {
@@ -4979,7 +5057,7 @@ void config_apply_env(const LauncherConfig& cfg)
                                           : ep.host;
             const int wport = (cfg.world_server_port >= 1 && cfg.world_server_port <= 65535)
                                   ? cfg.world_server_port
-                                  : 50017;
+                                  : tdesc.default_world_port;
             if (validate_server_host(whost) && !cfg.world_pubkey_path.empty() &&
                 validate_world_pubkey_path(cfg.world_pubkey_path)) {
                 char wpbuf[16];
@@ -4991,13 +5069,13 @@ void config_apply_env(const LauncherConfig& cfg)
             } else {
                 ps3_setenv("ACV_WORLD_SERVER", "");
                 ps3_setenv("ACV_WORLD_PUBKEY", "");
-                ps3_setenv("ACV_LAUNCHER_WORLD", "1");
+                ps3_setenv("ACV_LAUNCHER_WORLD", "");
             }
         } else {
             /* Never arm World Mode in Offline, Independent, or when opt-in is OFF. */
             ps3_setenv("ACV_WORLD_SERVER", "");
             ps3_setenv("ACV_WORLD_PUBKEY", "");
-            ps3_setenv("ACV_LAUNCHER_WORLD", "1");
+            ps3_setenv("ACV_LAUNCHER_WORLD", "");
         }
     }
 

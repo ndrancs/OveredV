@@ -157,6 +157,29 @@ void test_all_world_synced_synthesizes_fresh_independent_slot()
     std::printf("  [PASS] test_all_world_synced_synthesizes_fresh_independent_slot\n");
 }
 
+void test_acvd_title_derived_defaults_and_world_gate()
+{
+    auto cfg = make_base_cfg();
+    cfg.save_title_is_acvd = true;
+    cfg.world_server_host.clear();
+    cfg.rpcn_cred_host.clear();
+
+    /* ACVD WorldMode is blocked pre-M4 and derives vd.overed.link */
+    const auto wplan = acv::resolve_launch_plan(
+        acv::LaunchIntent::WorldMode, cfg, 0, "", false, false, false);
+    assert(!wplan.ready);
+    assert(!wplan.world_mode);
+    assert(wplan.host == "vd.overed.link");
+    assert(wplan.block_reason.find("Phase M4") != std::string::npos);
+
+    /* ACVD Independent official relay derives vd.overed.link */
+    const auto iplan = acv::resolve_launch_plan(
+        acv::LaunchIntent::Independent, cfg, 0, "default", false, false, false);
+    assert(iplan.ready);
+    assert(iplan.host == "vd.overed.link");
+    std::printf("  [PASS] test_acvd_title_derived_defaults_and_world_gate\n");
+}
+
 } // namespace
 
 int main()
@@ -166,6 +189,7 @@ int main()
     test_world_mode_plan_resolution();
     test_free_battle_and_independent_never_pick_world_slot();
     test_all_world_synced_synthesizes_fresh_independent_slot();
+    test_acvd_title_derived_defaults_and_world_gate();
     std::printf("ALL ACV LAUNCH PLAN TESTS PASSED!\n");
     return 0;
 }

@@ -129,7 +129,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest -v scripts/test_overedv_builder.py scripts/test_acv_save_edit.py scripts/test_acv_setup.py scripts/test_rap2rifkey.py scripts/test_extract_release_notes.py scripts/test_acv_debug.py
 
-      - name: Verify ps3recomp patch series (0001..0134) applies cleanly at pinned commit
+      - name: Verify ps3recomp patch series (0001..0137) applies cleanly at pinned commit
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/sp00nznet/ps3recomp.git ps3recomp
@@ -153,6 +153,8 @@ jobs:
           /tmp/test_acv_hooks_fma
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mno-fma -Ips3recomp/include -Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c -lm -o /tmp/test_acv_hooks_nofma
           /tmp/test_acv_hooks_nofma
+          clang -std=gnu17 -Wall -Wextra -fsanitize=address,undefined -O1 -Ips3recomp -Ips3recomp/include -Ips3recomp/runtime/ppu port/tests/test_cellhttp_wave3.c ps3recomp/libs/network/cellHttp.c -lpthread -o /tmp/test_cellhttp_wave3
+          /tmp/test_cellhttp_wave3
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_spu_hooks.c -o /tmp/acvd_spu_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/spu -c port/titles/acvd/acvd_edge_hooks.c -o /tmp/acvd_edge_hooks.o
           clang -std=gnu17 -Wall -Wextra -Werror -O2 -msse4.1 -mfma -Ips3recomp/include -Ips3recomp/runtime/ppu -c port/titles/acvd/acvd_ppu_hooks.c -o /tmp/acvd_ppu_hooks.o

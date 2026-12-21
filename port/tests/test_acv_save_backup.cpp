@@ -281,6 +281,25 @@ int main() {
         assert(read_file(root / "vd-restored/BLUS31194GAME20C8/GPROG.DAT", 0x16B38u) == vd_gprog);
         assert(read_file(root / "vd-restored/BLUS31194GAME20C8/AI000.DAT", 0xD338u) == vd_unac);
         assert(fs::is_regular_file(root / "vd-restored/BLUS31194UNAC064/UNAC.DAT"));
+
+        /* Wave 3 Seam 3: world_title=acvd marker & cross-title WORLD replacement rejection */
+        const std::string vd_marker =
+            "world_synced=1\nworld_account=Raven\nworld_host=vd.overed.link\nworld_title=acvd\n";
+        write(vd_prof / "world_synced.marker", vd_marker);
+        auto vd_world_zip = t.root / "vd_world.zip";
+        assert(acv::export_save_profile_zip(vd_prof, vd_world_zip, {"acvd_world"}, nullptr, &err));
+        acv::BackupManifest vd_wman;
+        assert(acv::inspect_save_backup_zip(vd_world_zip, &vd_wman, &err));
+        assert(vd_wman.is_world && vd_wman.world_title == "acvd" &&
+               vd_wman.world_account == "Raven" && vd_wman.world_host == "vd.overed.link");
+        assert(acv::import_save_backup_zip(vd_world_zip, root, "vd-world", false, nullptr, nullptr, &err));
+        /* Same-title ACVD replacement succeeds */
+        assert(acv::import_save_backup_zip(vd_world_zip, root, "vd-world", true, nullptr, nullptr, &err));
+        /* Cross-title replacement (ACV WORLD snapshot over ACVD WORLD slot with same account/host) MUST fail */
+        write(root / "vd-world/world_synced.marker",
+              "world_synced=1\nworld_account=Raven\nworld_host=vd.overed.link\n");
+        assert(!acv::import_save_backup_zip(vd_world_zip, root, "vd-world", true, nullptr, nullptr, &err));
+        assert(err.find("title") != std::string::npos);
     }
     std::cout << "Save backup tests passed\n";
 }

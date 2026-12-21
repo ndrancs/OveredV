@@ -1,0 +1,694 @@
+Subject: [PATCH] cellHttp: support https:// default port 443, general TLS, and auto-redirect (301/302/303/307/308)
+
+Enables general HTTPS support (defaulting to port 443 and connecting via
+ps3_tls_connect against the transaction hostname without silent downgrade),
+implements cellHttpClientSetAutoRedirect (enabled by default), and follows
+HTTP 301/302/303/307/308 redirects up to 5 hops with relative/absolute
+Location resolution, POST->GET downgrade on 301/302/303, body replay on
+307/308, cross-origin credential stripping, and loop/downgrade guards.
+
+--- a/libs/network/cellHttp.c
++++ b/libs/network/cellHttp.c
+@@ -61,6 +61,7 @@
+     u32                  send_timeout;
+     u32                  recv_timeout;
+     int                  keep_alive;
++    int                  auto_redirect;
+     u32                  per_host_pool;
+     char                 user_agent[256];
+ } HttpClientSlot;
+@@ -72,11 +73,14 @@
+ } HttpCustomHeader;
+ 
+ /* Header receive buffer size - enough for typical HTTP response headers */
+-#define HTTP_HDR_BUF_SIZE 8192
++#define HTTP_HDR_BUF_SIZE     8192
++#define HTTP_MAX_REDIRECTS    5
++#define HTTP_MAX_REDIRECT_BODY (1024u * 1024u)
+ 
+ typedef struct {
+     int                  in_use;
+     CellHttpClientId     client;
++    int                  is_https;
+     char                 method[16];
+     char                 url[1024];
+     char                 hostname[256];
+@@ -93,13 +97,19 @@
+     HttpCustomHeader     custom_headers[CELL_HTTP_MAX_CUSTOM_HEADERS];
+     u32                  custom_header_count;
+ 
++    /* Last request body (retained for 307/308 redirect replay, bounded to 1 MiB) */
++    char*                last_req_body;
++    u32                  last_req_body_len;
++    int                  last_req_body_too_large;
++
+     /* Socket and recv state */
+     http_socket_t        sock;
+-    ps3_tls*             tls;              /* TLS on sock (the sign-in server's, PS3_NET_TLS), or NULL */
++    ps3_tls*             tls;              /* TLS on sock (https:// or sign-in server), or NULL */
+     int                  headers_parsed;
+     u32                  body_received;
+     int                  conn_close;       /* server sent Connection: close */
+     int                  eof_reached;
++    char                 location[1024];   /* parsed Location: header on 3xx responses */
+ 
+     /* Buffer for accumulating response header bytes */
+     char                 hdr_buf[HTTP_HDR_BUF_SIZE];
+@@ -169,6 +179,40 @@
+ #endif
+ }
+ 
++static void http_free_req_body(HttpTransSlot* t)
++{
++    if (t->last_req_body) {
++        free(t->last_req_body);
++        t->last_req_body = NULL;
++    }
++    t->last_req_body_len = 0;
++    t->last_req_body_too_large = 0;
++}
++
++static int http_strcasecmp_ascii(const char* a, const char* b)
++{
++    if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
++    while (*a && *b) {
++        char ca = *a++, cb = *b++;
++        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
++        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
++        if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
++    }
++    return (unsigned char)*a - (unsigned char)*b;
++}
++
++static int http_strncasecmp_ascii(const char* a, const char* b, size_t n)
++{
++    for (size_t i = 0; i < n; i++) {
++        char ca = a[i], cb = b[i];
++        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
++        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
++        if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
++        if (!ca) return 0;
++    }
++    return 0;
++}
++
+ /* Close the socket in a transaction slot if open, reset state. */
+ static void http_close_slot_socket(HttpTransSlot* t)
+ {
+@@ -183,6 +227,7 @@
+     t->hdr_buf_len    = 0;
+     t->conn_close     = 0;
+     t->eof_reached    = 0;
++    t->location[0]    = '\0';
+     if (t->body_overflow) {
+         free(t->body_overflow);
+         t->body_overflow = NULL;
+@@ -371,6 +416,29 @@
+             t->conn_close = 1;
+     }
+ 
++    /* Location: header (for 301/302/303/307/308 redirects) */
++    t->location[0] = '\0';
++    const char* loc = http_strcasestr(term_buf, "\nlocation:");
++    if (loc) {
++        loc += 10; /* skip "\nlocation:" */
++        while (*loc == ' ' || *loc == '\t') loc++;
++        const char* eol = strchr(loc, '\n');
++        size_t llen = eol ? (size_t)(eol - loc) : strlen(loc);
++        while (llen > 0 && (loc[llen - 1] == '\r' || loc[llen - 1] == ' ' || loc[llen - 1] == '\t'))
++            llen--;
++        if (llen > 0 && llen < sizeof(t->location)) {
++            int clean = 1;
++            for (size_t i = 0; i < llen; i++) {
++                unsigned char ch = (unsigned char)loc[i];
++                if (ch < 0x20 || ch == 0x7F) { clean = 0; break; }
++            }
++            if (clean) {
++                memcpy(t->location, loc, llen);
++                t->location[llen] = '\0';
++            }
++        }
++    }
++
+     /* Store leftover body bytes */
+     u32 total_in_buf = t->hdr_buf_len;
+     u32 body_start   = (u32)(hdr_end - t->hdr_buf);
+@@ -430,8 +498,10 @@
+ 
+     /* Close any open sockets */
+     for (u32 i = 0; i < CELL_HTTP_MAX_TRANSACTIONS; i++) {
+-        if (s_transactions[i].in_use)
++        if (s_transactions[i].in_use) {
+             http_close_slot_socket(&s_transactions[i]);
++            http_free_req_body(&s_transactions[i]);
++        }
+     }
+ 
+     memset(s_clients, 0, sizeof(s_clients));
+@@ -474,6 +544,7 @@
+             s_clients[i].send_timeout    = 120000000;
+             s_clients[i].recv_timeout    = 120000000;
+             s_clients[i].keep_alive      = 1;
++            s_clients[i].auto_redirect   = 1;
+             s_clients[i].per_host_pool   = 1;
+             snprintf(s_clients[i].user_agent, sizeof(s_clients[i].user_agent), "%s",
+                      HTTP_DEFAULT_USER_AGENT);
+@@ -498,6 +569,7 @@
+     for (u32 i = 0; i < CELL_HTTP_MAX_TRANSACTIONS; i++) {
+         if (s_transactions[i].in_use && s_transactions[i].client == clientId) {
+             http_close_slot_socket(&s_transactions[i]);
++            http_free_req_body(&s_transactions[i]);
+             s_transactions[i].in_use = 0;
+         }
+     }
+@@ -556,15 +628,16 @@
+             t->hostname[sizeof(t->hostname) - 1] = '\0';
+ 
+             strncpy(t->path,
+-                    uri_path ? uri_path : "/",
++                    (uri_path && uri_path[0]) ? uri_path : "/",
+                     sizeof(t->path) - 1);
+             t->path[sizeof(t->path) - 1] = '\0';
+ 
+-            t->port = uri_port ? uri_port : 80;
++            t->is_https = (uri_scheme && http_strcasecmp_ascii(uri_scheme, "https") == 0) ? 1 : 0;
++            t->port = uri_port ? uri_port : (t->is_https ? 443u : 80u);
+ 
+             /* Build URL string for logging */
+             snprintf(t->url, sizeof(t->url), "%s://%s:%u%s",
+-                     uri_scheme   ? uri_scheme   : "http",
++                     t->is_https ? "https" : (uri_scheme ? uri_scheme : "http"),
+                      t->hostname, t->port, t->path);
+ 
+             vm_write32((u32)(uintptr_t)transId, (u32)i + 1);
+@@ -586,31 +659,18 @@
+         return CELL_HTTP_ERROR_BAD_TRANS;
+ 
+     http_close_slot_socket(HTTP_TRANS(transId));
++    http_free_req_body(HTTP_TRANS(transId));
+     HTTP_TRANS(transId)->in_use = 0;
+     printf("[cellHttp] DestroyTransaction(trans=%u)\n", transId);
+     return CELL_OK;
+ }
+ 
+-s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
+-                        u32* sent)
++/* Send the transaction's current request (method, scheme, host, port, path,
++ * custom headers, optional host-memory body). Used for initial send and for
++ * automatic 301/302/303/307/308 redirect hops. */
++static s32 http_send_current(HttpTransSlot* t, const char* host_body, u32 size)
+ {
+-    if (!s_http_initialized)
+-        return CELL_HTTP_ERROR_NOT_INITIALIZED;
+-
+-    if (!http_trans_ok(transId))
+-        return CELL_HTTP_ERROR_BAD_TRANS;
+-
+-    HttpTransSlot* t = HTTP_TRANS(transId);
+-
+-    if (t->aborted) {
+-        printf("[cellHttp] SendRequest(trans=%u) - transaction aborted\n", transId);
+-        return CELL_HTTP_ERROR_ABORTED;
+-    }
+-
+-    printf("[cellHttp] SendRequest(trans=%u, %s %s, bodySize=%u)\n",
+-           transId, t->method, t->url, size);
+-
+-    /* Close any previously open socket (re-send scenario) */
++    /* Close any previously open socket (re-send or redirect hop) */
+     http_close_slot_socket(t);
+ 
+     /* ---- Resolve hostname ---- */
+@@ -618,7 +678,6 @@
+      * name goes through PS3_NET_HOSTS when it is set (ps3emu/ps3_net.h). */
+     if (!ps3_net_online()) {
+         printf("[cellHttp]   offline: no connection to '%s'\n", t->hostname);
+-        if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+         return CELL_HTTP_ERROR_CONNECTION_FAILED;
+     }
+     struct sockaddr_in addr;
+@@ -627,7 +686,6 @@
+     addr.sin_port   = htons((u16)t->port);
+     if (ps3_net_resolve(t->hostname, (uint8_t*)&addr.sin_addr) != 0) {
+         printf("[cellHttp]   could not resolve '%s'\n", t->hostname);
+-        if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+         return CELL_HTTP_ERROR_CONNECTION_FAILED;
+     }
+ 
+@@ -641,7 +699,6 @@
+     http_socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+     if (sock == HTTP_INVALID_SOCKET) {
+         printf("[cellHttp]   socket() failed\n");
+-        if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+         return CELL_HTTP_ERROR_CONNECTION_FAILED;
+     }
+ 
+@@ -653,23 +710,31 @@
+     if (connect(sock, (struct sockaddr*)&addr, (int)sizeof(addr)) != 0) {
+         printf("[cellHttp]   connect() failed to %s:%u\n", t->hostname, t->port);
+         http_closesocket(sock);
+-        if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+         return CELL_HTTP_ERROR_CONNECTION_FAILED;
+     }
+ 
+     printf("[cellHttp]   Connected to %s:%u\n", t->hostname, t->port);
+ 
+-    /* TLS to the sign-in server when PS3_NET_TLS says it speaks it
+-     * (ps3emu/ps3_tls.h); then nothing goes to it without. */
++    /* TLS for any https:// URI (verifying certificate against t->hostname),
++     * OR for HTTP sign-in server requests when PS3_NET_TLS is enabled.
++     * Never silently downgrade an https:// URI to plaintext. */
+     ps3_tls* tls = NULL;
+-    if (ps3_tls_enabled() && ps3_net_signin_server((const uint8_t*)&addr.sin_addr)) {
++    if (t->is_https) {
++        char why[256] = "TLS handshake failed";
++        tls = ps3_tls_connect((intptr_t)sock, t->hostname,
++                              http_tls_ms(c->connect_timeout), why, sizeof why);
++        if (!tls) {
++            printf("[cellHttp]   no HTTPS connection to %s:%u: %s\n", t->hostname, t->port, why);
++            http_closesocket(sock);
++            return CELL_HTTP_ERROR_CONNECTION_FAILED;
++        }
++    } else if (ps3_tls_enabled() && ps3_net_signin_server((const uint8_t*)&addr.sin_addr)) {
+         char name[256], why[256] = "no server name (PS3_NET_TLS, PS3_NET_SIGNIN)";
+         if (ps3_tls_server_name(name, sizeof name) == 0)
+             tls = ps3_tls_connect((intptr_t)sock, name, http_tls_ms(c->connect_timeout), why, sizeof why);
+         if (!tls) {
+             printf("[cellHttp]   no secure connection to %s:%u: %s\n", t->hostname, t->port, why);
+             http_closesocket(sock);
+-            if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+             return CELL_HTTP_ERROR_CONNECTION_FAILED;
+         }
+     }
+@@ -677,10 +742,18 @@
+     /* ---- Format HTTP request ---- */
+     char req_buf[4096];
+     size_t req_len = 0;
+-    http_req_add(req_buf, sizeof req_buf, &req_len,
+-                 "%s %s HTTP/1.1\r\n"
+-                 "Host: %s\r\n",
+-                 t->method, t->path, t->hostname);
++    const u32 default_port = t->is_https ? 443u : 80u;
++    if (t->port != default_port) {
++        http_req_add(req_buf, sizeof req_buf, &req_len,
++                     "%s %s HTTP/1.1\r\n"
++                     "Host: %s:%u\r\n",
++                     t->method, t->path, t->hostname, t->port);
++    } else {
++        http_req_add(req_buf, sizeof req_buf, &req_len,
++                     "%s %s HTTP/1.1\r\n"
++                     "Host: %s\r\n",
++                     t->method, t->path, t->hostname);
++    }
+ 
+     /* The client's User-Agent, unless the title added its own; and
+      * "Connection: close" when the title turned keep-alive off (this client
+@@ -745,7 +818,6 @@
+         printf("[cellHttp]   Request refused: %s\n", lines_ok ? "its headers do not fit" : "a line break in it");
+         ps3_tls_close(tls);
+         http_closesocket(sock);
+-        if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+         return CELL_HTTP_ERROR_INVALID_PARAMETER;
+     }
+ 
+@@ -754,17 +826,15 @@
+         printf("[cellHttp]   Failed to send request headers\n");
+         ps3_tls_close(tls);
+         http_closesocket(sock);
+-        if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+         return CELL_HTTP_ERROR_SEND_FAILED;
+     }
+ 
+     /* ---- Send body if provided ---- */
+-    if (buf && size > 0) {
+-        if (http_send_all(sock, tls, c->send_timeout, GUEST_PTR(buf, const char*), size) != 0) {
++    if (host_body && size > 0) {
++        if (http_send_all(sock, tls, c->send_timeout, host_body, size) != 0) {
+             printf("[cellHttp]   Failed to send request body\n");
+             ps3_tls_close(tls);
+             http_closesocket(sock);
+-            if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+             return CELL_HTTP_ERROR_SEND_FAILED;
+         }
+     }
+@@ -773,19 +843,57 @@
+            (int)req_len, size, tls ? " over TLS" : "");
+ 
+     /* Store socket for recv */
+-    t->sock           = sock;
+-    t->tls            = tls;
+-    t->headers_parsed = 0;
+-    t->body_received  = 0;
+-    t->hdr_buf_len    = 0;
+-    t->eof_reached    = 0;
+-    t->body_overflow  = NULL;
++    t->sock              = sock;
++    t->tls               = tls;
++    t->headers_parsed    = 0;
++    t->body_received     = 0;
++    t->hdr_buf_len       = 0;
++    t->eof_reached       = 0;
++    t->body_overflow     = NULL;
+     t->body_overflow_len = 0;
++    t->location[0]       = '\0';
++    return CELL_OK;
++}
+ 
+-    if (sent)
+-        vm_write32((u32)(uintptr_t)sent, (u32)size);
++s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
++                        u32* sent)
++{
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
+ 
+-    return CELL_OK;
++    if (!http_trans_ok(transId))
++        return CELL_HTTP_ERROR_BAD_TRANS;
++
++    HttpTransSlot* t = HTTP_TRANS(transId);
++
++    if (t->aborted) {
++        printf("[cellHttp] SendRequest(trans=%u) - transaction aborted\n", transId);
++        return CELL_HTTP_ERROR_ABORTED;
++    }
++
++    printf("[cellHttp] SendRequest(trans=%u, %s %s, bodySize=%u)\n",
++           transId, t->method, t->url, size);
++
++    const char* host_body = (buf && size > 0) ? GUEST_PTR(buf, const char*) : NULL;
++    http_free_req_body(t);
++    if (host_body && size > 0) {
++        if (size <= HTTP_MAX_REDIRECT_BODY) {
++            t->last_req_body = (char*)malloc(size);
++            if (t->last_req_body) {
++                memcpy(t->last_req_body, host_body, size);
++                t->last_req_body_len = size;
++            } else {
++                t->last_req_body_too_large = 1;
++            }
++        } else {
++            t->last_req_body_too_large = 1;
++        }
++    }
++
++    s32 rc = http_send_current(t, host_body, size);
++    if (sent)
++        vm_write32((u32)(uintptr_t)sent, (rc == CELL_OK) ? (u32)size : (u32)0);
++    return rc;
+ }
+ 
+ /* recv() on the transaction's connection, over TLS when it has it: bytes,
+@@ -890,6 +998,145 @@
+     return filled ? CELL_OK : CELL_HTTP_ERROR_RECV_FAILED;
+ }
+ 
++static int http_is_redirect_status(s32 status)
++{
++    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
++}
++
++/* Parse a Location: header value against the current transaction URI.
++ * Returns:
++ *   1 on success
++ *   0 if malformed / unsupported
++ *  -1 if it attempts an HTTPS -> HTTP security downgrade */
++static int http_parse_redirect_location(const HttpTransSlot* cur, const char* loc,
++                                        int* out_https,
++                                        char* out_host, size_t host_cap,
++                                        u32* out_port,
++                                        char* out_path, size_t path_cap)
++{
++    if (!cur || !loc || !loc[0]) return 0;
++    for (const char* p = loc; *p; p++) {
++        unsigned char c = (unsigned char)*p;
++        if (c <= 0x20 || c >= 0x7F) return 0;
++    }
++
++    int is_https = cur->is_https;
++    const char* authority = NULL;
++    const char* path_part = NULL;
++
++    if (http_strncasecmp_ascii(loc, "https://", 8) == 0) {
++        is_https = 1;
++        authority = loc + 8;
++    } else if (http_strncasecmp_ascii(loc, "http://", 7) == 0) {
++        if (cur->is_https) return -1; /* refuse silent HTTPS -> HTTP downgrade */
++        is_https = 0;
++        authority = loc + 7;
++    } else if (loc[0] == '/' && loc[1] == '/') {
++        authority = loc + 2;
++    } else if (loc[0] == '/') {
++        /* Origin-relative path */
++        if (strlen(loc) >= path_cap) return 0;
++        *out_https = cur->is_https;
++        snprintf(out_host, host_cap, "%s", cur->hostname);
++        *out_port = cur->port;
++        snprintf(out_path, path_cap, "%s", loc);
++        return 1;
++    } else {
++        /* Reject unknown schemes (e.g. file://, ftp://) */
++        const char* colon = strchr(loc, ':');
++        const char* slash = strchr(loc, '/');
++        if (colon && (!slash || colon < slash)) return 0;
++        /* Relative path resolved against current directory */
++        const char* last_slash = strrchr(cur->path, '/');
++        size_t dir_len = last_slash ? (size_t)(last_slash - cur->path + 1) : 1u;
++        if (dir_len + strlen(loc) >= path_cap) return 0;
++        *out_https = cur->is_https;
++        snprintf(out_host, host_cap, "%s", cur->hostname);
++        *out_port = cur->port;
++        if (last_slash) {
++            memcpy(out_path, cur->path, dir_len);
++            snprintf(out_path + dir_len, path_cap - dir_len, "%s", loc);
++        } else {
++            snprintf(out_path, path_cap, "/%s", loc);
++        }
++        return 1;
++    }
++
++    /* Parse authority: host[:port] before '/' or '?' or '#' */
++    const char* end = authority;
++    while (*end && *end != '/' && *end != '?' && *end != '#') end++;
++    size_t auth_len = (size_t)(end - authority);
++    if (auth_len == 0) return 0;
++    /* Reject userinfo (@) or IPv6 brackets in authority */
++    for (size_t i = 0; i < auth_len; i++) {
++        if (authority[i] == '@' || authority[i] == '[' || authority[i] == ']') return 0;
++    }
++
++    const char* port_colon = NULL;
++    for (size_t i = 0; i < auth_len; i++) {
++        if (authority[i] == ':') {
++            if (port_colon) return 0; /* multiple colons */
++            port_colon = authority + i;
++        }
++    }
++
++    size_t hlen = port_colon ? (size_t)(port_colon - authority) : auth_len;
++    if (hlen == 0 || hlen >= host_cap) return 0;
++
++    u32 port = is_https ? 443u : 80u;
++    if (port_colon) {
++        const char* ps = port_colon + 1;
++        size_t plen = (size_t)(end - ps);
++        if (plen == 0 || plen > 5) return 0;
++        u32 v = 0;
++        for (size_t i = 0; i < plen; i++) {
++            if (ps[i] < '0' || ps[i] > '9') return 0;
++            v = v * 10u + (u32)(ps[i] - '0');
++        }
++        if (v == 0 || v > 65535u) return 0;
++        port = v;
++    }
++
++    /* Drop any #fragment from path */
++    path_part = end;
++    const char* frag = strchr(path_part, '#');
++    size_t path_len = frag ? (size_t)(frag - path_part) : strlen(path_part);
++    if (path_len == 0) {
++        snprintf(out_path, path_cap, "/");
++    } else if (path_part[0] == '/') {
++        if (path_len >= path_cap) return 0;
++        memcpy(out_path, path_part, path_len);
++        out_path[path_len] = '\0';
++    } else {
++        if (path_len + 1u >= path_cap) return 0;
++        out_path[0] = '/';
++        memcpy(out_path + 1u, path_part, path_len);
++        out_path[path_len + 1u] = '\0';
++    }
++
++    *out_https = is_https;
++    memcpy(out_host, authority, hlen);
++    out_host[hlen] = '\0';
++    *out_port = port;
++    return 1;
++}
++
++static void http_strip_sensitive_headers(HttpTransSlot* t)
++{
++    u32 dst = 0;
++    for (u32 i = 0; i < t->custom_header_count; i++) {
++        if (http_strcasecmp_ascii(t->custom_headers[i].name, "authorization") == 0 ||
++            http_strcasecmp_ascii(t->custom_headers[i].name, "cookie") == 0) {
++            continue;
++        }
++        if (dst != i) {
++            t->custom_headers[dst] = t->custom_headers[i];
++        }
++        dst++;
++    }
++    t->custom_header_count = dst;
++}
++
+ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
+                          u32* received)
+ {
+@@ -900,6 +1147,7 @@
+         return CELL_HTTP_ERROR_BAD_TRANS;
+ 
+     HttpTransSlot* t = HTTP_TRANS(transId);
++    HttpClientSlot* c = HTTP_CLIENT(t->client);
+ 
+     if (t->aborted) {
+         printf("[cellHttp] RecvResponse(trans=%u) - transaction aborted\n", transId);
+@@ -914,8 +1162,9 @@
+         return CELL_HTTP_ERROR_CONNECTION_FAILED;
+     }
+ 
+-    /* ---- Parse response headers on first call ---- */
+-    if (!t->headers_parsed) {
++    /* ---- Parse response headers on first call (following 3xx redirects when enabled) ---- */
++    int redirect_hops = 0;
++    while (!t->headers_parsed) {
+         printf("[cellHttp] RecvResponse(trans=%u) - reading response headers\n",
+                transId);
+ 
+@@ -927,8 +1176,7 @@
+                 printf("[cellHttp]   recv() failed during header read (n=%d)\n", n);
+                 http_close_slot_socket(t);
+                 if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
+-                return (n == 0) ? CELL_HTTP_ERROR_RECV_FAILED
+-                                : CELL_HTTP_ERROR_RECV_FAILED;
++                return CELL_HTTP_ERROR_RECV_FAILED;
+             }
+             t->hdr_buf_len += (u32)n;
+ 
+@@ -950,6 +1198,103 @@
+             if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
+             return CELL_HTTP_ERROR_RECV_FAILED;
+         }
++
++        if (!c->auto_redirect || !http_is_redirect_status(t->status_code) || !t->location[0]) {
++            break;
++        }
++        if (redirect_hops >= HTTP_MAX_REDIRECTS) {
++            printf("[cellHttp]   Too many redirects (>%d), aborting\n", HTTP_MAX_REDIRECTS);
++            http_close_slot_socket(t);
++            if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
++            return CELL_HTTP_ERROR_RECV_FAILED;
++        }
++
++        int new_https = 0;
++        char new_host[256];
++        u32 new_port = 0;
++        char new_path[512];
++        int loc_rc = http_parse_redirect_location(t, t->location,
++                                                  &new_https,
++                                                  new_host, sizeof(new_host),
++                                                  &new_port,
++                                                  new_path, sizeof(new_path));
++        if (loc_rc < 0) {
++            printf("[cellHttp]   Refusing HTTPS -> HTTP redirect downgrade to '%s'\n", t->location);
++            http_close_slot_socket(t);
++            if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
++            return CELL_HTTP_ERROR_CONNECTION_FAILED;
++        }
++        if (loc_rc == 0) {
++            printf("[cellHttp]   Ignoring malformed redirect Location '%s'\n", t->location);
++            break;
++        }
++
++        const char* hop_body = NULL;
++        u32 hop_len = 0;
++        char new_method[16];
++        snprintf(new_method, sizeof(new_method), "%s", t->method);
++        int clear_req_cl = 0;
++
++        if (t->status_code == 303) {
++            if (http_strcasecmp_ascii(new_method, "GET") != 0 &&
++                http_strcasecmp_ascii(new_method, "HEAD") != 0) {
++                snprintf(new_method, sizeof(new_method), "GET");
++            }
++            clear_req_cl = 1;
++        } else if (t->status_code == 301 || t->status_code == 302) {
++            if (http_strcasecmp_ascii(new_method, "POST") == 0) {
++                snprintf(new_method, sizeof(new_method), "GET");
++            }
++            clear_req_cl = 1;
++        } else {
++            /* 307 / 308: preserve HTTP method and request body */
++            if (t->last_req_body_too_large) {
++                printf("[cellHttp]   Cannot replay oversized body across %d redirect\n", t->status_code);
++                http_close_slot_socket(t);
++                if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
++                return CELL_HTTP_ERROR_SEND_FAILED;
++            }
++            hop_body = t->last_req_body;
++            hop_len = t->last_req_body_len;
++        }
++
++        const int same_origin = (new_https == t->is_https &&
++                                 new_port == t->port &&
++                                 http_strcasecmp_ascii(new_host, t->hostname) == 0);
++        if (same_origin &&
++            strcmp(new_path, t->path) == 0 &&
++            http_strcasecmp_ascii(new_method, t->method) == 0) {
++            printf("[cellHttp]   Redirect self-loop detected for %s\n", t->url);
++            http_close_slot_socket(t);
++            if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
++            return CELL_HTTP_ERROR_RECV_FAILED;
++        }
++
++        if (!same_origin) {
++            http_strip_sensitive_headers(t);
++        }
++
++        t->is_https = new_https;
++        snprintf(t->hostname, sizeof(t->hostname), "%s", new_host);
++        t->port = new_port;
++        snprintf(t->path, sizeof(t->path), "%s", new_path);
++        snprintf(t->method, sizeof(t->method), "%s", new_method);
++        snprintf(t->url, sizeof(t->url), "%s://%s:%u%s",
++                 t->is_https ? "https" : "http", t->hostname, t->port, t->path);
++        if (clear_req_cl) {
++            t->request_content_length = 0;
++            t->request_content_length_set = 0;
++            http_free_req_body(t);
++        }
++
++        redirect_hops++;
++        printf("[cellHttp]   Redirect #%d (%d) -> %s %s\n",
++               redirect_hops, t->status_code, t->method, t->url);
++        s32 send_rc = http_send_current(t, hop_body, hop_len);
++        if (send_rc != CELL_OK) {
++            if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
++            return send_rc;
++        }
+     }
+ 
+     /* ---- Return body data ---- */
+@@ -1461,11 +1806,11 @@
+ 
+ s32 cellHttpClientSetAutoRedirect(CellHttpClientId clientId, u32 enable)
+ {
+-    (void)enable;
+     if (!s_http_initialized)
+         return CELL_HTTP_ERROR_NOT_INITIALIZED;
+     if (!http_client_ok(clientId))
+         return CELL_HTTP_ERROR_BAD_CLIENT;
++    HTTP_CLIENT(clientId)->auto_redirect = (enable & 0xFF) != 0;
+     return CELL_OK;
+ }
+ 

@@ -16,7 +16,7 @@ struct BackupManifest {
     uint32_t schema_version = 1;
     std::string profile_name;
     bool is_world = false;
-    std::string world_account, world_host;
+    std::string world_account, world_host, world_title;
     std::vector<BackupFile> files;
 };
 struct BackupSummary {
