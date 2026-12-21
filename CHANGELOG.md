@@ -3,6 +3,20 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.7.2-beta] - 2026-12-21
+
+### Hotfix: Multi-Title ACVD Boot Crash (`#13`) & Smart Mouse Cursor Hiding (`#12`)
+- **Fixed Instant ACVD Boot Crash When Armored Core V Is Also Installed (`#13`, `port/overedv_setup_gui.cpp`, `scripts/build_appimage.sh`, `port/acv_menu.cpp`, `port/stubs.cpp`):**
+  - Previously, `OveredV.exe` (Windows) and `AppRun` (Linux AppImage) pre-bound and `dlopen`'d Armored Core V's `overedv_game.dll/.so` before opening the Overed Hub; clicking **Play** on Armored Core: Verdict Day respawned the wrapper binary, which overwrote `PS3_GAME_MODULE` back to ACV's DLL and caused `acvd_game_host` to refuse the module with 260 missing `BLUS31194` functions.
+  - Interactive launches on both Windows and Linux now boot directly into **Deferred Multi-Title Hub Mode** (`OVEREDV_SETUP_ONLY=1`), initializing saved `acv_launcher.ini` graphics/display/audio settings via `ps3_title_launch()` before RSX/D3D12 startup and loading only the selected title's game module (`overedv_game.dll/.so` or `acvd/overedvd_game.dll/.so`) in-process without wrapper respawn.
+  - Also made `win_game_ready()` / `AppRun` title-aware for direct CLI / `OVERED_TITLE=acvd` boots, prevented ACV's `.rap` `PS3_RIF_KEY` from leaking into ACVD, preserved `Skip Launcher` and in-game `Apply & Restart` for both ACV and ACVD, and fixed direct-CLI ACVD fallback re-exec to spawn the host binary directly.
+- **Smart Mouse Cursor Auto-Hide When Unused (`#12`, `port/acv_input.{h,cpp}`, `port/tests/test_acv_input.cpp`):**
+  - **KB+M Controls = OFF:** Automatically hides the mouse cursor in-game while keeping it visible whenever the Overed Hub or `ESC` / `F1` overlay is open.
+  - **KB+M Controls = ON + Mouse-Look Camera = OFF:** Automatically hides the mouse cursor during active 3D gameplay and restores it in the Garage, interactive menus, Pause menu, and OveredV overlay (works on both Linux SDL2 and Windows `WM_SETCURSOR` / foreground client area).
+- **No game module rebuild required** for existing `v0.6.0`–`v0.7.1` ACV or ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
 ## [v0.7.1-beta] - 2026-12-21
 
 ### Armored Core: Verdict Day (`ALPHA 2` Singleplayer QoL + 60 FPS) & Shared ACV/ACVD Fixes

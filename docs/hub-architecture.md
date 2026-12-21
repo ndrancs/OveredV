@@ -2,7 +2,7 @@
 
 **OveredV** hosts both **Armored Core V** (`BLUS30516 v01.03` — **`BETA`**) and **Armored Core: Verdict Day** (`BLUS31194 v01.02` — **`ALPHA 2`**, singleplayer) inside **one clean-room repository** and **one unified host binary**, sharing a single `ps3recomp` patch series (`patches/0001..0134`), D3D12/vkd3d renderer, Overed Hub UI, inline 4-box Setup, Maintenance/Updater, Input/KB+M/Gyro/OSK, and Save Manager.
 
-## Architecture (`v0.7.1-beta` — Phases M0 + M1 + M2 Shipped)
+## Architecture (`v0.7.2-beta` — Phases M0 + M1 + M2 Shipped)
 
 - **One Host Binary + Per-Title Dynamic Game Modules (`PS3_GAME_SPLIT`):**
   - `OveredV` (`OveredV-x86_64.AppImage` / `OveredV-win64.zip`) ships **zero copyrighted assets, firmware, or lifted game code**.
