@@ -309,6 +309,7 @@ struct MenuState {
     float earth_opacity_cur = 0.58f;
     float ui_lerp_k = 0.22f;
     float hub_card_anim[2] = { 0.0f, 0.0f };
+    float play_col_alpha[2] = { 1.0f, 1.0f };
     float blade_w1 = 688, blade_w2 = 272, blade_off_h = 300;
     float blade_hover[4] = {};
     uint64_t blade_frame_ms = 0, play_blade_since_ms = 0, confirm_update_until_ms = 0,
@@ -9588,8 +9589,32 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
 
         sd.focus_zone = acv::kNavZoneContent;
         const float xL = 176.0f, xR = 648.0f, col_w = 456.0f;
+        const float base_opacity = sd.opacity;
+        {
+            const bool pad_on = g_menu.nav.pad_focus_active();
+            bool over_left = false, over_right = false;
+            if (pad_on) {
+                const int fa = g_menu.nav.focused_action();
+                const int fp = g_menu.nav.focused_param();
+                over_left = (fa == ACT_PLAY_OVERED || fa == ACT_PLAY_FREE_BATTLE ||
+                             fa == ACT_RPCN_TEST_LOGIN || fa == ACT_OPEN_RPCN_AUTH || fa == ACT_RPCN_LOGOUT ||
+                             (fa == ACT_PREBOOT_SCREEN && fp == static_cast<int>(PrebootScreen::Friends)));
+                over_right = (fa == ACT_PLAY_INDEP_SAVE || fa == ACT_CYCLE_INDEP_NET ||
+                              fa == ACT_OPEN_BACKUPS_MODAL || fa == ACT_NEW_PROFILE ||
+                              (fa == ACT_PREBOOT_SCREEN && (fp == static_cast<int>(PrebootScreen::SaveManager) ||
+                                                            fp == static_cast<int>(PrebootScreen::Options))));
+            } else {
+                over_left  = (sd.mx >= xL && sd.mx <= xL + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
+                over_right = (sd.mx >= xR && sd.mx <= xR + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
+            }
+            const float tgt_l = (over_right && !over_left) ? 0.45f : 1.0f;
+            const float tgt_r = (over_left && !over_right) ? 0.45f : 1.0f;
+            g_menu.play_col_alpha[0] += (tgt_l - g_menu.play_col_alpha[0]) * g_menu.ui_lerp_k;
+            g_menu.play_col_alpha[1] += (tgt_r - g_menu.play_col_alpha[1]) * g_menu.ui_lerp_k;
+        }
 
-        /* LEFT COLUMN: OVERED ACCOUNT (Free Battle & RPCS3 Crossplay; Verdict War M4 soon) + FRIENDS */
+        /* LEFT COLUMN: OVERED ACCOUNT (Verdict War + Free Battle & RPCS3 Crossplay) + FRIENDS */
+        sd.opacity = base_opacity * g_menu.play_col_alpha[0];
         {
             const float cy = 72.0f, ch = 478.0f;
             sd.grad(xL, cy, col_w, ch, 0x0E1B26F4u, 0x060C12F8u);
@@ -9701,7 +9726,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             const char* ov_t = "OVEREDV // VD";
             const float ov_tw = acv_ui_text_width(ov_t, 1.24f);
             sd.text(xL + (col_w - ov_tw) * 0.5f, cy + 424.0f, 1.24f, 0xF4FAFFFFu, ov_t);
-            const char* ov_sub = "FREE BATTLE & CROSSPLAY  |  VERDICT WAR [M4 SOON]";
+            const char* ov_sub = "OVERED ACCOUNT  -  VERDICT WAR & FREE BATTLE";
             const float ov_sw = acv_ui_text_width(ov_sub, 0.72f);
             sd.text(xL + (col_w - ov_sw) * 0.5f, cy + 450.0f, 0.72f, 0xFFB85CFFu, ov_sub);
 
@@ -9713,6 +9738,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         }
 
         /* RIGHT COLUMN: MANAGE SAVES (UNAC + ACV TRANSFER) + BACKUPS + INDEPENDENT / OFFLINE SAVES */
+        sd.opacity = base_opacity * g_menu.play_col_alpha[1];
         {
             const float half_r = (col_w - 8.0f) * 0.5f;
             sd.acv_button(xR, 72.0f, half_r, 44.0f, "MANAGE SAVES", ACT_PREBOOT_SCREEN,
@@ -9823,6 +9849,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.acv_button(xR, 560.0f, col_w, 46.0f, "GAME OPTIONS", ACT_PREBOOT_SCREEN,
                           static_cast<int>(PrebootScreen::Options), 0, 0.96f, 20);
         }
+        sd.opacity = base_opacity;
 
         /* Bottom Action Bar */
         sd.focus_zone = acv::kNavZoneBottomBar;
@@ -9864,10 +9891,34 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
     sd.focus_zone = acv::kNavZoneContent;
     const float xL = 176.0f, xR = 648.0f, col_w = 456.0f;
     const auto wprobe = acv::world_pilot_probe_snapshot();
+    const float base_opacity = sd.opacity;
+    {
+        const bool pad_on = g_menu.nav.pad_focus_active();
+        bool over_left = false, over_right = false;
+        if (pad_on) {
+            const int fa = g_menu.nav.focused_action();
+            const int fp = g_menu.nav.focused_param();
+            over_left = (fa == ACT_PLAY_OVERED || fa == ACT_PLAY_FREE_BATTLE ||
+                         fa == ACT_RPCN_TEST_LOGIN || fa == ACT_OPEN_RPCN_AUTH || fa == ACT_RPCN_LOGOUT ||
+                         (fa == ACT_PREBOOT_SCREEN && fp == static_cast<int>(PrebootScreen::Friends)));
+            over_right = (fa == ACT_PLAY_INDEP_SAVE || fa == ACT_CYCLE_INDEP_NET ||
+                          fa == ACT_OPEN_BACKUPS_MODAL || fa == ACT_NEW_PROFILE ||
+                          (fa == ACT_PREBOOT_SCREEN && (fp == static_cast<int>(PrebootScreen::SaveManager) ||
+                                                        fp == static_cast<int>(PrebootScreen::Options))));
+        } else {
+            over_left  = (sd.mx >= xL && sd.mx <= xL + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
+            over_right = (sd.mx >= xR && sd.mx <= xR + col_w && sd.my >= 72.0f && sd.my <= 606.0f);
+        }
+        const float tgt_l = (over_right && !over_left) ? 0.45f : 1.0f;
+        const float tgt_r = (over_left && !over_right) ? 0.45f : 1.0f;
+        g_menu.play_col_alpha[0] += (tgt_l - g_menu.play_col_alpha[0]) * g_menu.ui_lerp_k;
+        g_menu.play_col_alpha[1] += (tgt_r - g_menu.play_col_alpha[1]) * g_menu.ui_lerp_k;
+    }
 
     /* =====================================================================
      * LEFT COLUMN: OVERED ACCOUNT (World Mode + Free Battle) + FRIENDS bar
      * ===================================================================== */
+    sd.opacity = base_opacity * g_menu.play_col_alpha[0];
     {
         const float cy = 72.0f, ch = 478.0f;
         sd.grad(xL, cy, col_w, ch, 0x0F1722F2u, 0x060A10F6u);
@@ -10027,6 +10078,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
     /* =====================================================================
      * RIGHT COLUMN: MANAGE SAVES + BACKUPS + Non-World Save List + OPTIONS
      * ===================================================================== */
+    sd.opacity = base_opacity * g_menu.play_col_alpha[1];
     {
         const float half_r = (col_w - 8.0f) * 0.5f;
         sd.acv_button(xR, 72.0f, half_r, 44.0f, "MANAGE SAVES", ACT_PREBOOT_SCREEN,
@@ -10139,6 +10191,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         sd.acv_button(xR, 560.0f, col_w, 46.0f, "GAME OPTIONS", ACT_PREBOOT_SCREEN,
                       static_cast<int>(PrebootScreen::Options), 0, 0.96f, 20);
     }
+    sd.opacity = base_opacity;
 
     /* Pre-launch Summary Pill (centered in bottom bar between QUIT and BUG REPORT) */
     {
