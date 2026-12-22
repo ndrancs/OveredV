@@ -1,0 +1,46 @@
+diff --git a/libs/network/sceNpSignaling.c b/libs/network/sceNpSignaling.c
+index b8416442..3b8109f0 100644
+--- a/libs/network/sceNpSignaling.c
++++ b/libs/network/sceNpSignaling.c
+@@ -47,9 +47,14 @@ s32 sceNpSignalingCreateCtx(const void* npId, SceNpSignalingHandler handler,
+                               void* arg, SceNpSignalingCtxId* ctxId)
+ {
+     (void)npId;
+-    printf("[sceNpSignaling] CreateCtx()\n");
+ 
+-    if (!s_initialized) return (s32)SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED;
++    /* On real PS3 firmware, sceNpInit()/sceNp2Init() implicitly enables
++     * sceNpSignaling without a separate sceNpSignalingInit() call (BLUS31194
++     * calls sceNpSignalingCreateCtx directly during TeamSession setup). */
++    if (!s_initialized) {
++        memset(s_ctx, 0, sizeof(s_ctx));
++        s_initialized = 1;
++    }
+     if (!ctxId) return (s32)SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
+ 
+     for (int i = 0; i < SCE_NP_SIGNALING_CTX_MAX; i++) {
+@@ -58,19 +63,21 @@ s32 sceNpSignalingCreateCtx(const void* npId, SceNpSignalingHandler handler,
+             s_ctx[i].in_use = 1;
+             s_ctx[i].handler = handler;
+             s_ctx[i].handlerArg = arg;
+-            vm_write32((u32)(uintptr_t)ctxId, (u32)i);
++            vm_write32((u32)(uintptr_t)ctxId, (u32)(i + 1));
++            printf("[sceNpSignaling] CreateCtx() -> ctxId=%u\n", (u32)(i + 1));
+             return CELL_OK;
+         }
+     }
++    printf("[sceNpSignaling] CreateCtx() -> OUT_OF_MEMORY\n");
+     return (s32)SCE_NP_SIGNALING_ERROR_OUT_OF_MEMORY;
+ }
+ 
+ s32 sceNpSignalingDestroyCtx(SceNpSignalingCtxId ctxId)
+ {
+     printf("[sceNpSignaling] DestroyCtx(%u)\n", ctxId);
+-    if (ctxId >= SCE_NP_SIGNALING_CTX_MAX || !s_ctx[ctxId].in_use)
++    if (ctxId == 0 || ctxId > SCE_NP_SIGNALING_CTX_MAX || !s_ctx[ctxId - 1].in_use)
+         return (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
+-    s_ctx[ctxId].in_use = 0;
++    s_ctx[ctxId - 1].in_use = 0;
+     return CELL_OK;
+ }
+ 

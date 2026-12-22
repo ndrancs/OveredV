@@ -1,0 +1,37 @@
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -125,10 +125,10 @@
+      * e.g. v1.30 runs the update's EBOOT and reads its patchN.farc from
+      * /dev_hdd0/game/<title>/), mirroring the PS3/RPCS3 layout: base data on
+      * /dev_bdvd (disc), update data on /dev_hdd0. Set PS3_HDD0_ROOT to the host
+-     * dir that /dev_hdd0 maps into (the one containing game/<title>/). */
+-    static const char* hdd0_root = nullptr; static int hdd0_init = 0;
+-    if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
+-    if (hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
++     * dir that /dev_hdd0 maps into (the one containing game/<title>/).
++     * Read live from the environment so in-process multi-title switching updates it. */
++    const char* hdd0_root = getenv("PS3_HDD0_ROOT");
++    if (hdd0_root && *hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
+         snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
+         for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+         return;
+@@ -136,8 +136,7 @@
+ 
+     /* PS3_HDD1_ROOT: the host dir /dev_hdd1 (the game's HDD cache) maps into, default the vfs root. Two copies of
+      * a title run side by side from one disc tree each need their own cache, as each has its own saves. */
+-    static const char* hdd1_root = nullptr; static int hdd1_init = 0;
+-    if (!hdd1_init) { hdd1_root = getenv("PS3_HDD1_ROOT"); hdd1_init = 1; }
++    const char* hdd1_root = getenv("PS3_HDD1_ROOT");
+     if (hdd1_root && *hdd1_root && strncmp(guest, "/dev_hdd1/", 10) == 0) {
+         snprintf(out, cap, "%s/%s", hdd1_root, guest + 10);
+         for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+@@ -949,6 +948,8 @@
+     host_path(host, sizeof host, guest_dir);
+     namespace sfs = std::filesystem;
+     std::error_code ec;
++    sfs::create_directories(sfs::path(host), ec);
++    ec.clear();
+     std::vector<sfs::path> items;
+     for (sfs::directory_iterator it(sfs::path(host), ec), end; !ec && it != end; it.increment(ec))
+         items.push_back(it->path());

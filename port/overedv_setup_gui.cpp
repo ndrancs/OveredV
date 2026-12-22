@@ -1699,7 +1699,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
     const fs::path gd = data_dir / "gamedata";
     std::error_code ec;
     fs::create_directories(gd / "dev_hdd0", ec);
-    fs::create_directories(gd / "dev_hdd1", ec);
+    fs::create_directories(gd / "dev_hdd1" / "cache", ec);
     fs::create_directories(gd / "savedata", ec);
     fs::create_directories(data_dir / "shader_cache", ec);
 
@@ -1712,7 +1712,7 @@ int win_launch_host(const std::filesystem::path& host_exe,
     const fs::path title_root = is_acvd_launch ? (data_dir / "acvd") : data_dir;
     const fs::path title_gd   = title_root / "gamedata";
     fs::create_directories(title_gd / "dev_hdd0", ec);
-    fs::create_directories(title_gd / "dev_hdd1", ec);
+    fs::create_directories(title_gd / "dev_hdd1" / "cache", ec);
     fs::create_directories(title_gd / "savedata", ec);
     fs::create_directories(title_root / "shader_cache", ec);
     for (const auto& kv : env_map) set_ev(kv.first.c_str(), kv.second);

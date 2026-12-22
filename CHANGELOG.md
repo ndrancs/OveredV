@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.0-beta] - 2026-12-22
+
+### Phase M4: Armored Core: Verdict Day Verdict War World Mode (`vd.overed.link`) & Combat Stability
+- **Armored Core: Verdict Day Verdict War World Mode (`vd.overed.link`) (`port/acv_menu.cpp`, `port/overedv_setup_gui.cpp`, `port/titles/acvd/`, `patches/0137`–`0139`):**
+  - Enabled **Verdict War World Mode** in the OveredV Hub & launcher against `vd.overed.link:50011` with live regulation CDN (`v1.02 r1.03`), Welcome Screen, Team creation & Team Session entry, Faction selection, Leaderboards, and full Online Shop (462 parts + 578 decals/workshop items).
+  - Implemented `cellJpgEnc` HLE (`patches/0137`) for ACVD emblem/screenshot JPEG encoding.
+  - Fixed `dev_hdd1/cache` syscache directory creation and live `PS3_HDD0_ROOT` / `PS3_HDD1_ROOT` reads across in-process title switches (`patches/0138`).
+  - Fixed `sceNpSignalingCreateCtx` to auto-initialize signaling implicitly like PS3 firmware and allocate 1-based context IDs (`patches/0139`), resolving Step 3/4 *"Failed to join session."* after creating a team.
+- **Combat Stability — ACV/ACVD `DamageObj` & Entity Refcount Fix (`#14`, `port/acv_ppu_hooks.cpp`, `port/titles/acvd/acvd_ppu_hooks.cpp`):**
+  - Made ACV Entity refcount increments/decrements atomic and guarded `DamageObj` use-after-free races during multi-enemy missile/rocket/blade combat (`#14`).
+- **Setup & Multi-World Infrastructure (`port/acv_config.cpp`, `port/acv_menu.cpp`, `scripts/overedv_builder.py`):**
+  - Inferred RPCS3 root automatically from saved `PS3_DEV_FLASH` / `PS3_VFS_ROOT` in `paths.env`, added Windows `rpcs3.exe` auto-discovery regression tests, and added Wave 3 HTTPS & multi-world client seams.
+- **No game module rebuild required** for existing `v0.6.0`–`v0.8.2` ACV or `v0.7.0`–`v0.8.2` ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
 ## [v0.8.2-beta] - 2026-12-21
 
 ### Hotfix: Inline Hub "Browse RPCS3" AppImage Picker & KDE `kdialog` Filters

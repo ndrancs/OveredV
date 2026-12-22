@@ -913,7 +913,7 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
         const auto gd = acv::setup::u8_path(r.gamedata_dir);
         std::error_code ec;
         std::filesystem::create_directories(gd / "dev_hdd0", ec);
-        std::filesystem::create_directories(gd / "dev_hdd1", ec);
+        std::filesystem::create_directories(gd / "dev_hdd1" / "cache", ec);
         std::filesystem::path save_root = gd / "savedata";
         if (is_acvd) {
             if (g_menu.cfg.save_title_is_acvd) {
