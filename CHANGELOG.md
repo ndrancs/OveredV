@@ -3,6 +3,20 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.1-beta] - 2026-12-22
+
+### Launcher Hub & Save Select UI Polish
+- **Symmetric ACV / ACVD Launch Hub Cards (`port/acv_menu.cpp`):**
+  - Unified card styling, logo sizing, maturity badges (`BETA` / `ALPHA`), and action prompts (`READY TO PLAY` / `SELECT PLAY MODE >`) across Armored Core V and Armored Core: Verdict Day, removing stale VD-only version/mode fluff.
+  - Added a stark 1px red `X` overlay across uninstalled game cards with centered *"Armored Core V Not Installed"* / *"Armored Core: Verdict Day Not Installed"* labels.
+- **Holographic 3D AC Background Headshots (`port/acv_ac_preview_d3d12.{h,c}`, `port/acv_flver_loader.cpp`, `port/acv_menu.cpp`):**
+  - Rendered each title's 3D AC headshot behind its Hub logo with a cyan-ice holographic projection shader (Fresnel edge glow + scanlines), matched zoom (`26°` / `4.2m`), matched vertical neck/visor anchor, and static mirrored 3/4 angles (`+0.46` / `-0.46 rad`).
+- **Play Select Inactive Column Half-Fade (`port/acv_menu.cpp`):**
+  - Smoothly half-fades (`0.45` opacity) the inactive Overed Account or Independent Saves column when hovering or gamepad-focusing the opposing column on both ACV and ACVD Play Select screens.
+- **No game module rebuild required** for existing `v0.6.0`–`v0.9.0` ACV or `v0.7.0`–`v0.9.0` ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.0-beta] - 2026-12-22
 
 ### Phase M4: Armored Core: Verdict Day Verdict War World Mode (`vd.overed.link`) & Combat Stability
