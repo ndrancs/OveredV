@@ -1393,9 +1393,12 @@ bool read_gprog_save_summary(const std::string& profile_dir, GprogSaveSummary& o
         };
         std::string pilot = read_sibling_utf16("SETTING.DAT", 0x00);
         if (pilot.empty()) pilot = read_sibling_utf16("DESIGN.DAT", 0x08);
+        const float acvd_pt = read_acvd_playtime_sidecar(profile_dir);
         out.offline_pilot = pilot;
         out.offline_au = (off_au > 0u) ? off_au : on_au;
+        out.offline_playtime = acvd_pt;
         out.online_au = on_au;
+        out.online_playtime = acvd_pt;
         out.world_bound = false;
         out.valid = true;
         return true;
@@ -1464,6 +1467,62 @@ bool read_gprog_pilot_info(const std::string& profile_dir, std::string& pilot_na
         pilot_name = gs.offline_pilot;
         money_au = gs.offline_au;
         playtime_sec = gs.offline_playtime;
+    }
+    return true;
+}
+
+float read_acvd_playtime_sidecar(const std::string& profile_dir)
+{
+    if (profile_dir.empty()) return 0.0f;
+    std::error_code ec;
+    const fs::path p = fs::path(reinterpret_cast<const char8_t*>(profile_dir.c_str())) /
+                       "overedv_playtime.txt";
+    const auto st = fs::symlink_status(p, ec);
+    if (ec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_regular_file(st)) return 0.0f;
+    std::ifstream in(p, std::ios::in);
+    if (!in.is_open()) return 0.0f;
+    double secs = 0.0;
+    if (!(in >> secs) || !std::isfinite(secs) || secs <= 0.0 || secs >= 1.0e9) return 0.0f;
+    return static_cast<float>(secs);
+}
+
+bool add_acvd_playtime_sidecar(const std::string& profile_dir, double delta_sec)
+{
+    if (profile_dir.empty() || !std::isfinite(delta_sec) || delta_sec <= 0.0 || delta_sec > 86400.0 * 30.0) {
+        return false;
+    }
+    std::error_code ec;
+    const fs::path dir = fs::path(reinterpret_cast<const char8_t*>(profile_dir.c_str()));
+    fs::create_directories(dir, ec);
+    if (ec) return false;
+    const fs::path p = dir / "overedv_playtime.txt";
+    const auto st = fs::symlink_status(p, ec);
+    if (!ec && fs::exists(st) && fs::is_symlink(st)) return false;
+
+    const double prev = static_cast<double>(read_acvd_playtime_sidecar(profile_dir));
+    const double total = prev + delta_sec;
+    if (!std::isfinite(total) || total <= 0.0 || total >= 1.0e9) return false;
+
+    const fs::path tmp = dir / "overedv_playtime.txt.tmp";
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::trunc);
+        if (!out.is_open()) return false;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.1f\n", total);
+        out << buf;
+        out.flush();
+        if (!out.good()) return false;
+    }
+    fs::rename(tmp, p, ec);
+    if (ec) {
+        std::error_code ec2;
+        fs::remove(p, ec2);
+        ec.clear();
+        fs::rename(tmp, p, ec);
+        if (ec) {
+            fs::remove(tmp, ec2);
+            return false;
+        }
     }
     return true;
 }

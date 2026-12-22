@@ -590,8 +590,46 @@ void save_config_locked()
     }
 }
 
+/* ACVD does not record playtime in GPROG.DAT (Issue #17). Track elapsed
+ * session time in <profile_dir>/overedv_playtime.txt, flushing every 60s
+ * and on Return to Launcher / Quit / RSX shutdown. */
+struct AcvdPlaytimeTracker {
+    std::mutex mtx;
+    std::string profile_dir;
+    std::chrono::steady_clock::time_point last_flush{};
+    std::atomic<bool> active{false};
+};
+static AcvdPlaytimeTracker g_acvd_playtime;
+
+static void acvd_playtime_start(const std::string& profile_dir)
+{
+    if (profile_dir.empty()) return;
+    std::lock_guard<std::mutex> lk(g_acvd_playtime.mtx);
+    g_acvd_playtime.profile_dir = profile_dir;
+    g_acvd_playtime.last_flush = std::chrono::steady_clock::now();
+    g_acvd_playtime.active.store(true, std::memory_order_release);
+}
+
+static void acvd_playtime_flush(bool periodic_only = false)
+{
+    if (!g_acvd_playtime.active.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_acvd_playtime.mtx);
+    if (!g_acvd_playtime.active.load(std::memory_order_relaxed) ||
+        g_acvd_playtime.profile_dir.empty()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - g_acvd_playtime.last_flush).count();
+    if (periodic_only && elapsed < 60.0) return;
+    if (elapsed >= 1.0) {
+        acv::add_acvd_playtime_sidecar(g_acvd_playtime.profile_dir, elapsed);
+        g_acvd_playtime.last_flush = now;
+    }
+}
+
 void trigger_restart(const std::string& default_savedata_dir, bool skip_menu, bool clear_launcher_pad_keys)
 {
+    acvd_playtime_flush(false);
 #ifndef _WIN32
     acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
     g_instance_guard.release();
@@ -4182,6 +4220,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         g_menu.cv.notify_all();
         if (g_menu.mode == Mode::PrebootMenu)
             break;
+        acvd_playtime_flush(false);
         std::fflush(stdout);
         std::fflush(stderr);
         acv::diagnostics_end_session_clean(acv::resolve_active_paths(g_menu.cfg).data_dir);
@@ -12663,6 +12702,7 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
     if (!back_buffer || !width || !height) return;
     acv::fps_record_present_frame();
     acv::camera_update_window_size(width, height);
+    acvd_playtime_flush(true);
 
     /* Clicking both analog sticks (L3 + R3) toggles the in-game overlay on the window thread. */
     if (acv::input_poll_stick_chord_toggle()) {
@@ -13153,6 +13193,7 @@ void overlay_frame(void* /*user*/, void* back_buffer, unsigned index,
 
 void overlay_release(void* /*user*/)
 {
+    acvd_playtime_flush(false);
     std::thread join_preview, join_vd_preview;
     {
         std::lock_guard<std::mutex> lk(g_menu.mtx);
@@ -13493,6 +13534,15 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         return true;
     }();
     if (skip_hub) {
+        if (g_menu.selected_title == overed::TitleId::Acvd) {
+            std::string prof_dir = acv::active_profile_savedata_dir(g_menu.cfg);
+            if (prof_dir.empty()) {
+                const char* sr = std::getenv("PS3_SAVEDATA_ROOT");
+                if (sr && *sr) prof_dir = sr;
+            }
+            acvd_playtime_start(prof_dir);
+        }
+        rsx_d3d12_reload_pipeline_cache();
         rsx_d3d12_set_overlay(&ov);
         rsx_d3d12_overlay_repaint(0);
         if (elf_out && elf_cap > 0) {
@@ -13628,6 +13678,15 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
     if (elf_out && elf_cap > 0) {
         std::snprintf(elf_out, elf_cap, "%s", gf.eboot.c_str());
     }
+    if (g_menu.selected_title == overed::TitleId::Acvd) {
+        std::string prof_dir = acv::active_profile_savedata_dir(g_menu.cfg);
+        if (prof_dir.empty()) {
+            const char* sr = std::getenv("PS3_SAVEDATA_ROOT");
+            if (sr && *sr) prof_dir = sr;
+        }
+        acvd_playtime_start(prof_dir);
+    }
+    rsx_d3d12_reload_pipeline_cache();
     return 1;
 }
 
@@ -14017,6 +14076,14 @@ extern "C" void acv_launcher_prework(void)
          * bind the newly selected mode cleanly. */
         std::printf("[ACV-Menu] Server mode changed -- restarting with updated network bindings\n");
         trigger_restart(restart_savedata_dir, true, restart_clear_pad_keys);
+    }
+    if (g_menu.loaded_title == overed::TitleId::Acvd) {
+        std::string prof_dir = acv::active_profile_savedata_dir(g_menu.cfg);
+        if (prof_dir.empty()) {
+            const char* sr = std::getenv("PS3_SAVEDATA_ROOT");
+            if (sr && *sr) prof_dir = sr;
+        }
+        acvd_playtime_start(prof_dir);
     }
     install_osk_host_if_interactive();
 }

@@ -545,6 +545,11 @@ bool read_gprog_save_summary(const std::string& profile_dir, GprogSaveSummary& o
 bool read_gprog_pilot_info(const std::string& profile_dir, std::string& pilot_name,
                            uint32_t& money_au, float& playtime_sec);
 
+// ACVD does not store playtime inside GPROG.DAT; OveredV tracks elapsed ACVD session seconds
+// in a per-profile sidecar file (<profile_dir>/overedv_playtime.txt) outside PS3 save folders.
+float read_acvd_playtime_sidecar(const std::string& profile_dir);
+bool  add_acvd_playtime_sidecar(const std::string& profile_dir, double delta_sec);
+
 // True when running on Steam Deck hardware or inside SteamOS Gaming Mode.
 bool is_steam_deck_env();
 

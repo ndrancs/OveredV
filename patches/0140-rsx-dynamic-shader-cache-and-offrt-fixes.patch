@@ -1,0 +1,190 @@
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -264,6 +264,9 @@
+ int rsx_d3d12_shader_hdr(char* hlsl, u32 cap, u32 hdrv);
+ int rsx_d3d12_shader_cache_put(int fragment, const char* hlsl);
+ const char* rsx_d3d12_shader_cache_path(void);
++/* Reload the PSO library / manifest / shader cache warm-up after PS3_SHADER_CACHE
++ * changes (e.g. when the multi-title Hub selects ACV vs ACVD before booting). */
++void rsx_d3d12_reload_pipeline_cache(void);
+ /* Variants (exp32, cube mask, d2c mask: 3 words each) that earlier runs
+  * compiled this fragment program with, from the cache's fp_variants.txt.
+  * Returns how many were written to out (at most max). */
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -3759,8 +3759,13 @@
+         printf("[D3D12] Device created on default adapter (feature level 11.0)\n");
+     }
+ 
+-    pso_lib_open();
+-    shader_cache_warm();
++    {
++        const char* setup_only = getenv("OVEREDV_SETUP_ONLY");
++        if (!(setup_only && setup_only[0] == '1')) {
++            pso_lib_open();
++            shader_cache_warm();
++        }
++    }
+ 
+     /* Create command queue */
+     D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+@@ -5375,12 +5380,28 @@
+ static double s_perf_cpso = 0.0;           /* CreateGraphicsPipelineState, guest-FP PSOs */
+ static int    s_perf_cpso_n = 0;
+ static double s_perf_pmiss = 0.0;          /* whole vp_get_fp_pso calls that missed */
++static SRWLOCK s_sc_dir_lock = SRWLOCK_INIT;
+ static const char* shader_cache_dir(void)
+ {
+-    static char dir[MAX_PATH]; static int init = 0;
+-    if (!init) {
++    static char dir[MAX_PATH];
++    static char last_env[MAX_PATH];
++    static int init = 0;
++    static int have_env = 0;
++    const char* e = getenv("PS3_SHADER_CACHE");
++    AcquireSRWLockShared(&s_sc_dir_lock);
++    const int unchanged = init && ((e != NULL) == have_env) &&
++                          (!e || strncmp(e, last_env, sizeof(last_env) - 1) == 0);
++    ReleaseSRWLockShared(&s_sc_dir_lock);
++    if (unchanged) return dir;
++
++    AcquireSRWLockExclusive(&s_sc_dir_lock);
++    e = getenv("PS3_SHADER_CACHE");
++    if (!init || ((e != NULL) != have_env) ||
++        (e && strncmp(e, last_env, sizeof(last_env) - 1) != 0)) {
+         init = 1;
+-        const char* e = getenv("PS3_SHADER_CACHE");
++        have_env = (e != NULL);
++        if (e) snprintf(last_env, sizeof last_env, "%s", e);
++        else last_env[0] = 0;
+         if (e && !strcmp(e, "0")) dir[0] = 0;
+         else if (e && *e) snprintf(dir, sizeof dir, "%s", e);
+         else {
+@@ -5392,6 +5413,7 @@
+         }
+         if (dir[0]) CreateDirectoryA(dir, NULL);
+     }
++    ReleaseSRWLockExclusive(&s_sc_dir_lock);
+     return dir;
+ }
+ static u64 shader_key(const char* src, size_t n, const char* profile)
+@@ -5865,6 +5887,41 @@
+ static void pso_index_flush(void);
+ static void pso_index_tick(void);
+ static void pso_index_build_start(void);
++static void pso_manifest_flush(void);
++static void pso_lib_save(void);
++
++void rsx_d3d12_reload_pipeline_cache(void)
++{
++    if (!s_d3d.device) return;
++    if (s_pso_lib || s_pso_mem_on) {
++        InterlockedExchange(&s_pso_pre_abort, 1);
++        while (s_pso_lib_saving || s_pso_pre_live || s_pxb_live) Sleep(1);
++        pso_manifest_flush();
++        if (s_pso_lib && s_pso_lib_new) pso_lib_save();
++        if (s_pso_lib) {
++            s_pso_lib->lpVtbl->Release(s_pso_lib);
++            s_pso_lib = NULL;
++        }
++        free(s_pso_lib_blob);
++        s_pso_lib_blob = NULL;
++        if (s_pso_mem_on) pso_mem_clear();
++    }
++    free(s_pso_man);
++    s_pso_man = NULL;
++    s_pso_man_n = s_pso_man_read = 0;
++    free(s_pso_names);
++    s_pso_names = NULL;
++    s_pso_names_cap = s_pso_names_n = 0;
++    s_pso_lib_have = 0;
++    s_pso_lib_new = 0;
++    s_pso_lib_quiet = 0;
++    s_pso_pre_next = s_pso_pre_live = s_pso_pre_built = s_pso_pre_had = 0;
++    InterlockedExchange(&s_pso_pre_abort, 0);
++    s_pso_pre_started = 0;
++    (void)shader_cache_dir();
++    pso_lib_open();
++    shader_cache_warm();
++}
+ /* Serialize can fail when a pipeline is stored between sizing and writing;
+  * the next attempt sizes again. pso_library.n follows the library, so after a
+  * crash between the two it only undercounts, and the next startup's build
+@@ -12106,9 +12163,11 @@
+                                 drow[x*4+3] = srow[x*4+0];
+                             }
+                         } else if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+-                            for (u32 x = 0; x < w * 4; x++) {   /* u16 halves, BE */
+-                                drow[x*2+0] = srow[x*2+1];
+-                                drow[x*2+1] = srow[x*2+0];
++                            for (u32 x = 0; x < w * 4; x++) {   /* u16 halves, BE; zero NaN/Inf from uninitialized VRAM */
++                                u16 h16 = (u16)(((u16)srow[x*2+0] << 8) | (u16)srow[x*2+1]);
++                                if ((h16 & 0x7C00u) == 0x7C00u) h16 = 0u;
++                                drow[x*2+0] = (u8)(h16 & 0xFFu);
++                                drow[x*2+1] = (u8)(h16 >> 8);
+                             }
+                         } else {                                 /* u32 floats, BE */
+                             u32 nw = (w * bpp) / 4;
+@@ -12609,15 +12668,18 @@
+ static volatile LONG s_wb_has_host = 0;
+ static volatile LONG s_wb_has_local_bake = 0;
+ 
+-/* Non-scene square RGBA8 local texture bakes / NV3089 atlases (e.g. ACV
+- * TexCreateThread 512x512 / 1024x1024 decal bakes compressed by SPURS, or the
+- * 512x512 custom emblem atlas). Normal 16:9 scene/post RTs (1280x720, 1024x720,
+- * 640x360, 320x180, 160x90) are non-square and stay capped by MAX_LOCAL_PX. */
++/* Non-scene power-of-two RGBA8 local texture bakes / NV3089 atlases (e.g. ACV/ACVD
++ * TexCreateThread 1024x512 / 512x256 / 256x128 / 512x512 / 1024x1024 / 32x32 decal
++ * bakes compressed by SPURS, or the 512x512 custom emblem atlas). Normal 16:9
++ * scene/post RTs (1280x720, 1024x720, 640x360, 320x180, 160x90) are non-pow2 and
++ * stay excluded from local bake writeback. */
+ static int off_rt_is_local_bake(const OffRT* r)
+ {
+     if (!r || !r->res || r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) return 0;
+     if (r->gdxgi != DXGI_FORMAT_R8G8B8A8_UNORM) return 0;
+-    return (r->w == r->h && r->w >= 64u && r->w <= 1024u);
++    const int w_pow2 = (r->w >= 32u && r->w <= 1024u && (r->w & (r->w - 1u)) == 0u);
++    const int h_pow2 = (r->h >= 32u && r->h <= 1024u && (r->h & (r->h - 1u)) == 0u);
++    return w_pow2 && h_pow2;
+ }
+ 
+ /* Record the copies (before the frame's command list closes).
+@@ -12636,14 +12698,20 @@
+         /* Honour RSX_WRITE_COLOR_MAX_LOCAL_PX BEFORE GPU-direct write-back too:
+          * on Windows, wbg_record() otherwise bypassed the local-size cap and
+          * asynchronously DMA-wrote full-screen OffRTs into live guest VRAM in
+-         * arbitrary slot order while Frame N+1 was running. Allow square RGBA8
++         * arbitrary slot order while Frame N+1 was running. Allow pow2 RGBA8
+          * local bakes / NV3089 atlases through so SPURS DXT5 compression and
+-         * CPU-touched emblem atlases see GPU-rendered pixels instead of zeros. */
++         * CPU-touched emblem atlases see GPU-rendered pixels instead of zeros.
++         * Also skip 16:9 scene post-process RTs (e.g. 320x180 / 160x90 DoF/bloom
++         * buffers) which otherwise trigger scaled GPU downscale + CPU readback
++         * every frame at 300% RSX_SCALE during cutscenes (Issue #16). */
+         const int max_local_px = write_color_max_local_px();
++        const int is_16_9_post = (!is_local_bake &&
++                                  r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER &&
++                                  r->w >= 160u && (u64)r->w * 9u == (u64)r->h * 16u);
+         if (max_local_px > 0 &&
+             r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER &&
+             !is_local_bake &&
+-            (u64)r->w * (u64)r->h > (u64)max_local_px) {
++            (is_16_9_post || (u64)r->w * (u64)r->h > (u64)max_local_px)) {
+             if (!r->gsum_ok) {
+                 extern uint8_t* vm_base;
+                 extern u32 cellGcmResolveLocated(int local, u32 offset);
+@@ -17170,8 +17238,12 @@
+                 /* Never bind a single-slice 2D OffRT to a TextureCube shader register:
+                  * sampling a Texture2D SRV through TextureCube returns (0,0,0,0) on
+                  * Vulkan/vkd3d (causing 0/0 NaNs in RGBE envmap shaders). Dynamic
+-                 * cubemaps rendered via OffRTs sync GPU-directly via cube_sync_from_offrt(). */
+-                if (!_cube && dr->tex[_u].raw && (s_off_rt_bloom & off_rt_bloom_bit(dr->tex[_u].raw))) {
++                 * cubemaps rendered via OffRTs sync GPU-directly via cube_sync_from_offrt().
++                 * Also never alias a DXT-compressed texture (0x86/0x87/0x88) to a stale
++                 * OffRT at a reused VRAM offset (RSX cannot render to DXT; Issue #18). */
++                const u32 _tbf = dr->tex[_u].fmt & 0x9Fu;
++                const int _is_dxt = (_tbf == 0x86u || _tbf == 0x87u || _tbf == 0x88u);
++                if (!_cube && !_is_dxt && dr->tex[_u].raw && (s_off_rt_bloom & off_rt_bloom_bit(dr->tex[_u].raw))) {
+                     if (_lw_n > 0) {
+                         DXGI_FORMAT _want = rsx_tex_to_rt_dxgi(dr->tex[_u].fmt);
+                         for (int _k = 0; _k < _lw_n; _k++) {

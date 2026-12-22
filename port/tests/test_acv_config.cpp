@@ -2637,6 +2637,28 @@ static void test_wave3_multi_title_world_seams(const fs::path& tmp)
     assert(fs::is_regular_file(rdir / "BLUS31194PAINT2014" / "PAINT.DAT"));
     assert(fs::is_regular_file(rdir / "BLUS31194DESIGN2064" / "DESDOC.DAT"));
     assert(fs::is_regular_file(rdir / "BLUS31194UNAC064" / "UNAC.DAT"));
+
+    /* Issue #17: ACVD playtime sidecar tracking (<profile_dir>/overedv_playtime.txt) */
+    {
+        acv::GprogSaveSummary gs0;
+        assert(acv::read_gprog_save_summary(rdir.string(), gs0));
+        assert(gs0.valid);
+        assert(gs0.offline_playtime == 0.0f);
+        assert(acv::add_acvd_playtime_sidecar(rdir.string(), 90.0));
+        assert(acv::add_acvd_playtime_sidecar(rdir.string(), 45.5));
+        assert(!acv::add_acvd_playtime_sidecar(rdir.string(), 0.0));
+        assert(!acv::add_acvd_playtime_sidecar(rdir.string(), -10.0));
+        acv::GprogSaveSummary gs1;
+        assert(acv::read_gprog_save_summary(rdir.string(), gs1));
+        assert(gs1.valid);
+        assert(gs1.offline_playtime > 135.0f && gs1.offline_playtime < 136.0f);
+        assert(gs1.online_playtime == gs1.offline_playtime);
+        std::string p_name;
+        uint32_t p_au = 0;
+        float p_pt = 0.0f;
+        assert(acv::read_gprog_pilot_info(rdir.string(), p_name, p_au, p_pt));
+        assert(p_pt > 135.0f && p_pt < 136.0f);
+    }
     clear_net_env();
 
     std::printf("  [PASS] test_wave3_multi_title_world_seams\n");
