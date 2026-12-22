@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.2-beta] - 2026-12-22
+
+### RSX Shader Cache Isolation, Workshop & Cutscene Fixes, ACVD Playtime Tracking
+- **Per-Title Shader Cache & PSO Prebuild Isolation (`#15`, `patches/0140`, `port/acv_menu.cpp`):**
+  - Made `shader_cache_dir()` follow live `PS3_SHADER_CACHE` updates, deferred PSO library/manifest loading during multi-title Hub boot (`OVEREDV_SETUP_ONLY=1`), and added `rsx_d3d12_reload_pipeline_cache()` right before launching the chosen title.
+  - Fixes ACV performance regressions and cross-title shader recompile storms caused by ACVD writing into ACV's `shader_cache` / `pso_manifest.bin` since `v0.7.2`. *(Tip: delete your old mixed `shader_cache/pso_manifest.bin` once after updating so both titles start with clean, separate caches.)*
+- **Workshop Pink/Glowing AC Fix (`#18`, `patches/0140`):**
+  - Excluded DXT1/2/3/4/5 compressed textures (`0x86`/`0x87`/`0x88`) from `OffRT` aliasing, expanded `off_rt_is_local_bake()` to cover non-square power-of-two RGBA8 AC texture bakes (`1024x512`, `512x256`, `256x128`, `32x32`), and sanitized FP16 NaN/Inf bit patterns when seeding new `R16G16B16A16_FLOAT` `OffRT`s from guest VRAM.
+- **Cutscene Framerate Drop Fix (`#16`, `patches/0140`):**
+  - Skipped unnecessary scaled GPU downscale + CPU staging readback passes on non-bake 16:9 cutscene post-process targets (`320x180` / `160x90` DoF/bloom buffers) in `rt_writeback_record()`.
+- **ACVD Save Playtime Tracking (`#17`, `port/acv_config.{h,cpp}`, `port/acv_menu.cpp`):**
+  - Added per-profile sidecar playtime tracking (`overedv_playtime.txt` outside `BLUS31194*` save folders) for Armored Core: Verdict Day, flushing every 60s and on Return to Launcher / Quit / shutdown.
+- **No game module rebuild required** for existing `v0.6.0`–`v0.9.1` ACV or `v0.7.0`–`v0.9.1` ACVD builds (`spu_schema=5`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.1-beta] - 2026-12-22
 
 ### Launcher Hub & Save Select UI Polish

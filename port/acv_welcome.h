@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #ifndef OVEREDV_VERSION_STR
-#define OVEREDV_VERSION_STR "v0.9.1-beta"
+#define OVEREDV_VERSION_STR "v0.9.2-beta"
 #endif
 
 namespace acv {
@@ -16,7 +16,7 @@ inline constexpr uint32_t kWelcomeNoticeBodyId   = 1008u;
 
 /* Keep kWelcomeNotesVersion and kWelcomeNoticeBodyText updated on every release
  * (enforced by test_acv_welcome and scripts/test_extract_release_notes.py; body <= 191 UTF-16 units). */
-inline constexpr const char* kWelcomeNotesVersion     = "v0.9.1-beta";
+inline constexpr const char* kWelcomeNotesVersion     = "v0.9.2-beta";
 inline constexpr const char* kWelcomeNoticeHeaderText = "OveredV - Welcome";
 inline constexpr const char* kWelcomeNoticeBodyText =
     "OveredV " OVEREDV_VERSION_STR "\n"
