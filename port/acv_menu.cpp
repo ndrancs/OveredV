@@ -8305,6 +8305,9 @@ void tick_acvd_3d_preview_locked(unsigned frame_index, uint64_t anim_now)
             if (!g_menu.acvd_preview) {
                 g_menu.acvd_preview = acv_ac_preview_create(
                     rsx_d3d12_device(), rsx_d3d12_queue(), rsx_d3d12_back_buffer_count());
+                if (g_menu.acvd_preview) {
+                    acv_ac_preview_set_head_yaw(g_menu.acvd_preview, -0.46f);
+                }
             }
             if (g_menu.acvd_preview) {
                 std::vector<AcvAcPreviewSubmesh> sms;
@@ -9078,6 +9081,11 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         } else {
             const float body_h = card_h - 46.0f;
             const bool  has_3d_head = g_menu.ac_preview_3d_bound && g_menu.tex_acv_head > 0;
+            /* Composite holographic 3D AC headshot in the background behind the logo. */
+            if (has_3d_head) {
+                sd.image(g_menu.tex_acv_head, x_acv + 2, card_y + 2, card_w - 4, card_h - 4,
+                         hov ? 0xE6F8FFE6u : 0xC8E4F8C8u);
+            }
             if (g_menu.tex_acv_logo > 0 && g_menu.acv_logo_w > 0 && g_menu.acv_logo_h > 0) {
                 const float aspect = static_cast<float>(g_menu.acv_logo_w) / static_cast<float>(g_menu.acv_logo_h);
                 float logo_h = 186.0f;
@@ -9089,10 +9097,8 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
                 }
                 const float lx = x_acv + (card_w - logo_w) * 0.5f;
                 const float ly = card_y + (body_h - logo_h) * 0.5f;
-                const uint32_t logo_tint = has_3d_head
-                    ? (hov ? 0xEEF6FFE6u : 0xDCE8F4D2u)
-                    : (hov ? 0xFFFFFFFFu : 0xECF4FAEEu);
-                sd.image(g_menu.tex_acv_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB8u);
+                const uint32_t logo_tint = hov ? 0xFFFFFFFFu : 0xF2F8FFFAu;
+                sd.image(g_menu.tex_acv_logo, lx + 2.0f, ly + 2.0f, logo_w, logo_h, 0x04070AD8u);
                 sd.image(g_menu.tex_acv_logo, lx, ly, logo_w, logo_h, logo_tint);
             } else {
                 const float cy_mid = card_y + body_h * 0.5f;
@@ -9102,10 +9108,6 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
                 const float tw = acv_ui_text_width(t_acv, 1.44f);
                 sd.text(x_acv + (card_w - tw) * 0.5f + 1.0f, cy_mid + 20.0f, 1.44f, 0x04070AE8u, t_acv);
                 sd.text(x_acv + (card_w - tw) * 0.5f, cy_mid + 19.0f, 1.44f, hov ? 0xFFFFFFFFu : 0xEDF5FAFFu, t_acv);
-            }
-            if (has_3d_head) {
-                sd.image(g_menu.tex_acv_head, x_acv + 2, card_y + 2, card_w - 4, card_h - 4,
-                         hov ? 0xFFFFFFFFu : 0xF0F6FCFAu);
             }
         }
         /* Bottom dark scrim */
@@ -9160,6 +9162,11 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         } else {
             const float body_h = card_h - 46.0f;
             const bool  has_vd_3d_head = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_head > 0;
+            /* Composite holographic 3D ACVD headshot in the background behind the logo. */
+            if (has_vd_3d_head) {
+                sd.image(g_menu.tex_acvd_head, x_acvd + 2, card_y + 2, card_w - 4, card_h - 4,
+                         hov ? 0xE6F8FFE6u : 0xC8E4F8C8u);
+            }
             if (g_menu.tex_acvd_logo > 0 && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
                 const float aspect = static_cast<float>(g_menu.acvd_logo_w) / static_cast<float>(g_menu.acvd_logo_h);
                 float logo_h = 186.0f;
@@ -9171,10 +9178,8 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
                 }
                 const float lx = x_acvd + (card_w - logo_w) * 0.5f;
                 const float ly = card_y + (body_h - logo_h) * 0.5f;
-                const uint32_t logo_tint = has_vd_3d_head
-                    ? (hov ? 0xEEF6FFE6u : 0xDCE8F4D2u)
-                    : (hov ? 0xFFFFFFFFu : 0xECF4FAEEu);
-                sd.image(g_menu.tex_acvd_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB8u);
+                const uint32_t logo_tint = hov ? 0xFFFFFFFFu : 0xF2F8FFFAu;
+                sd.image(g_menu.tex_acvd_logo, lx + 2.0f, ly + 2.0f, logo_w, logo_h, 0x04070AD8u);
                 sd.image(g_menu.tex_acvd_logo, lx, ly, logo_w, logo_h, logo_tint);
             } else {
                 const float cy_mid = card_y + body_h * 0.5f;
@@ -9189,10 +9194,6 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
                 sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 37.0f, 1.44f, 0x04070AE8u, t_vd2);
                 sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 36.0f, 1.44f,
                         hov ? 0xFFFFFFFFu : kColCyan, t_vd2);
-            }
-            if (has_vd_3d_head) {
-                sd.image(g_menu.tex_acvd_head, x_acvd + 2, card_y + 2, card_w - 4, card_h - 4,
-                         hov ? 0xFFFFFFFFu : 0xF0F6FCFAu);
             }
         }
 

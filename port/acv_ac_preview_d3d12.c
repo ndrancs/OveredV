@@ -134,6 +134,7 @@ struct AcvAcPreviewD3D12 {
     float                      bust_bb_max[3];
     float                      head_center[3];
     float                      head_radius;
+    float                      head_yaw;
     float                      glow_accent[3];
 };
 
@@ -352,12 +353,25 @@ static const char s_ac_ps[] =
     "    float3 fill_c   = float3(0.98, 0.88, 0.76) * 0.86;\n"
     "    float3 bounce_c = float3(1.00, 0.78, 0.56) * 0.32;\n"
     "    float3 rim_c    = float3(1.00, 0.82, 0.62) * 0.42;\n"
-    "    float key_wrap  = pow(ndl_k, 1.02);\n"
-    "    float3 lit = albedo * (amb + key_c * key_wrap + fill_c * ndl_f + bounce_c * ndl_b + rim_c * ndl_r * 0.15);\n"
-    "    lit += spec_tint * (key_c * (sp_k * 0.72 + sp_b * 0.45) + fill_c * sp_f * 0.45 + rim_c * sp_r * 0.28);\n"
-    "    lit += rim_c * fres * (0.16 + 0.45 * saturate(dot(N, L_rim) * 0.5 + 0.5));\n"
-    "    /* Subtle ground contact shadow on full-body view */\n"
-    "    if (cam_pos.w > 0.5) {\n"
+    "    float3 lit;\n"
+    "    if (cam_pos.w < 0.5) {\n"
+    "        /* Holographic tactical projection behind Hub logos: flat key + strong Fresnel rim + scanlines */\n"
+    "        float3 L_holo  = normalize(float3(-0.78, 0.36, -0.50));\n"
+    "        float  ndl_h   = saturate(dot(N, L_holo));\n"
+    "        float  rim_h   = pow(1.0 - ndv, 2.15);\n"
+    "        float  luma    = saturate(dot(albedo, float3(0.299, 0.587, 0.114)));\n"
+    "        float  scan    = 0.78 + 0.22 * sin(i.pos.y * 1.570796);\n"
+    "        float3 holo_c  = float3(0.16, 0.74, 1.00);\n"
+    "        float3 core_c  = float3(0.58, 0.94, 1.00);\n"
+    "        float  shade   = (0.20 + 0.55 * ndl_h + 0.30 * luma) * scan;\n"
+    "        float3 col_h   = (holo_c * shade + core_c * rim_h * 1.35 * scan) * 1.15;\n"
+    "        float  alpha_h = saturate((0.34 + 0.52 * rim_h + 0.18 * ndl_h) * scan);\n"
+    "        return float4(lin_to_srgb(aces_tonemap(col_h)), alpha_h);\n"
+    "    } else {\n"
+    "        float key_wrap  = pow(ndl_k, 1.02);\n"
+    "        lit = albedo * (amb + key_c * key_wrap + fill_c * ndl_f + bounce_c * ndl_b + rim_c * ndl_r * 0.15);\n"
+    "        lit += spec_tint * (key_c * (sp_k * 0.72 + sp_b * 0.45) + fill_c * sp_f * 0.45 + rim_c * sp_r * 0.28);\n"
+    "        lit += rim_c * fres * (0.16 + 0.45 * saturate(dot(N, L_rim) * 0.5 + 0.5));\n"
     "        float ground_ao = lerp(0.58, 1.0, smoothstep(flags.y, flags.y + 1.25, i.wpos.y));\n"
     "        lit *= ground_ao;\n"
     "    }\n"
@@ -1249,21 +1263,18 @@ static void prev_draw_view(AcvAcPreviewD3D12* p, unsigned slot, int view_idx,
     float pivot_x = 0.0f, pivot_z = 0.0f;
 
     if (view_idx == 0) {
-        /* Centered Close-up Head + Core Collar + Shoulders Hero Bust (composites in front of centered Hub logo) */
-        const float bw = p->bust_bb_max[0] - p->bust_bb_min[0];
-        const float bh = p->bust_bb_max[1] - p->bust_bb_min[1];
-        const float span = fmaxf(fmaxf(bw * 1.24f, bh * 1.12f), p->head_radius * 4.2f);
+        /* Heroic Close-Up 3/4 Headshot (fixed lens/distance, zero sway, matched vertical anchor) */
         target[0] = p->head_center[0];
-        target[1] = p->head_center[1] - 0.12f; /* centers head & upper torso squarely in front of the logo */
-        target[2] = p->head_center[2] - 0.15f;
-        pivot_x = target[0];
+        target[1] = p->head_center[1] - 0.14f; /* visor/head aligned consistently across all head shapes */
+        target[2] = p->head_center[2] - 0.05f;
+        pivot_x = p->head_center[0];
         pivot_z = p->head_center[2];
-        fov_deg = 28.0f; /* crisp telephoto portrait lens */
-        const float dist = fmaxf(span / (2.0f * tanf((fov_deg * 0.5f) * 0.01745329f)) * 1.18f, 8.2f);
-        yaw = -0.06f + 0.09f * sinf(time_sec * 0.35f);
+        fov_deg = 26.0f; /* telephoto mecha portrait lens */
+        const float dist = 4.2f; /* identical zoom across both cards regardless of shoulder/weapon width */
+        yaw = (p->head_yaw != 0.0f) ? p->head_yaw : 0.46f; /* static mirrored 3/4 hero angle */
         eye[0] = target[0];
-        eye[1] = target[1] + 0.14f; /* heroic eye-level framing centered vertically */
-        eye[2] = target[2] - dist;  /* -Z looks straight into the AC's face & glowing visor */
+        eye[1] = target[1] - 0.28f; /* subtle low-angle hero look-up */
+        eye[2] = target[2] - dist;
     } else {
         /* Full-body Garage Workshop Hero Shot (Play Select) */
         const float fw = p->full_bb_max[0] - p->full_bb_min[0];
@@ -1404,6 +1415,11 @@ void* acv_ac_preview_full_resource(const AcvAcPreviewD3D12* p, unsigned* out_w, 
     return p->rtt_full;
 }
 
+void acv_ac_preview_set_head_yaw(AcvAcPreviewD3D12* p, float yaw_rad)
+{
+    if (p) p->head_yaw = yaw_rad;
+}
+
 #else
 
 AcvAcPreviewD3D12* acv_ac_preview_create(void* d, void* q, unsigned n)
@@ -1415,6 +1431,7 @@ void acv_ac_preview_clear_scene(AcvAcPreviewD3D12* p) { (void)p; }
 int acv_ac_preview_has_scene(const AcvAcPreviewD3D12* p) { (void)p; return 0; }
 void acv_ac_preview_render(AcvAcPreviewD3D12* p, unsigned i, float t, int h, int f)
 { (void)p; (void)i; (void)t; (void)h; (void)f; }
+void acv_ac_preview_set_head_yaw(AcvAcPreviewD3D12* p, float y) { (void)p; (void)y; }
 void* acv_ac_preview_head_resource(const AcvAcPreviewD3D12* p, unsigned* w, unsigned* h)
 { (void)p; (void)w; (void)h; return NULL; }
 void* acv_ac_preview_full_resource(const AcvAcPreviewD3D12* p, unsigned* w, unsigned* h)

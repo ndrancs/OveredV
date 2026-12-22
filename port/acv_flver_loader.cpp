@@ -2634,11 +2634,13 @@ bool assemble_ac_render_scene(const fs::path& usrdir, const AcEquippedLoadout& l
     }
 
     if (has_head) {
-        for (int k = 0; k < 3; ++k) {
-            scene.head_center[k] = 0.5f * (head_min[k] + head_max[k]);
-        }
-        const float dx = head_max[0] - head_min[0];
+        scene.head_center[0] = 0.5f * (head_min[0] + head_max[0]);
+        /* Anchor vertical headshot center near the neck/visor (above head_min[1]) so tall
+         * antennae or radar crests don't push an AC lower in the Hub portrait than flat heads. */
         const float dy = head_max[1] - head_min[1];
+        scene.head_center[1] = head_min[1] + std::min(0.42f, dy * 0.45f);
+        scene.head_center[2] = 0.5f * (head_min[2] + head_max[2]);
+        const float dx = head_max[0] - head_min[0];
         const float dz = head_max[2] - head_min[2];
         scene.head_radius = std::max(0.45f, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
     } else {

@@ -74,6 +74,7 @@ int  acv_ac_preview_has_scene(const AcvAcPreviewD3D12* p);
  * PIXEL_SHADER_RESOURCE before returning, ready for AcvUiDraw in the same frame). */
 void acv_ac_preview_render(AcvAcPreviewD3D12* p, unsigned frame_index, float time_sec,
                            int render_head, int render_full);
+void acv_ac_preview_set_head_yaw(AcvAcPreviewD3D12* p, float yaw_rad);
 
 /* Obtain offscreen Texture2D resources for acv_ui_tex_bind_external_srv(). */
 void* acv_ac_preview_head_resource(const AcvAcPreviewD3D12* p, unsigned* out_w, unsigned* out_h);
