@@ -194,7 +194,7 @@ Clean-room Go server (stdlib only, now hosted in the standalone [OveredLink](htt
 Implemented across [OveredLink](https://github.com/shameless-vibecoder/OveredLink) `internal/world/`:
 - Persistent **World / Area / District / Section / Block** database (8 retail Areas / 24 territory blocks) with team territory ownership, durability/AP decay, custom defense layouts (`RequestGetBlockLandData` / `RequestUpdateBlockLandData`), and **Invasion / Defense / Decisive Battle Matchmaking & Arbitration** (`1083..1090, 1096, 1113..1114, 1119..1120, 1128..1130, 1137..1139`).
 - Full v01.03 **World Mode Shop, Parts Inventory, Used/Junk Shop, Garage Themes, Sync/Trade, Weapon Growth (`9/9`), Sub-Quest Rewards, and In-Game Server Notices / `@Welcome` Mail**.
-- Autonomous **60-day `00:00:00Z` season rollover** (pre-reset backup, Conquest-ranked Hall of Fame archive, territory reset), **8-week Flashpoint Sector + 4-day Finale**, **Mon–Fri featured Extra Mission boss + Sat–Sun UTC All-5 Surge**, territory headlines (`RequestGetHeadlineNewsList`), and the live **World War Conquest Map** on `https://overed.link/`.
+- Autonomous **60-day `00:00:00Z` season rollover** (pre-reset backup, Conquest-ranked Hall of Fame archive, territory reset), **4-day Finale**, **Mon–Fri featured Extra Mission boss + Sat–Sun UTC All-5 Surge**, territory headlines (`RequestGetHeadlineNewsList`), and the live **World War Conquest Map** on `https://overed.link/`.
 
 ---
 
