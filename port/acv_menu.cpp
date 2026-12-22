@@ -9017,9 +9017,7 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
     const auto msnap = acv::tactical_map_snapshot();
     std::string sub_hdr = "OVEREDV " OVEREDV_VERSION_STR;
     if (msnap.valid && msnap.total_pilots > 0) {
-        sub_hdr += "   //   " + std::to_string(msnap.total_pilots) + " PILOTS ONLINE   //   V [BETA]  |  VD [ALPHA]";
-    } else {
-        sub_hdr += "   //   ARMORED CORE V [BETA]  |  VERDICT DAY [ALPHA]";
+        sub_hdr += "   //   " + std::to_string(msnap.total_pilots) + " PILOTS ONLINE";
     }
     const float sh_w = acv_ui_text_width(sub_hdr.c_str(), 0.80f);
     sd.text(640.0f - sh_w * 0.5f, 108.0f, 0.80f, kColCyanSoft, sub_hdr.c_str());
@@ -9043,58 +9041,85 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.acv_button(1214, 22, 24, 26, "X", ACT_DISMISS_CRASH, 0, 0, 0.78f);
     }
 
-    /* Two Centered Hero Game Cards (ARMORED CORE V active | ARMORED CORE VERDICT DAY Coming Soon) */
+    /* Two Centered Symmetric Hero Game Cards (ARMORED CORE V | ARMORED CORE: VERDICT DAY) */
     sd.focus_zone = acv::kNavZoneContent;
     const float card_y_base = 148.0f, card_w = 436.0f, card_h = 336.0f;
     const float x_acv = 196.0f, x_acvd = 648.0f;
 
-    /* ---- Card 1: ARMORED CORE V ---- */
+    auto draw_not_installed_overlay = [&](float cx, float cy, bool hov, const char* msg) {
+        const uint32_t red_x = hov ? 0xFF4C4CE8u : 0xD83838CCu;
+        sd.line(cx + 1.0f, cy + 1.0f, cx + card_w - 1.0f, cy + card_h - 1.0f, 1.0f, red_x);
+        sd.line(cx + card_w - 1.0f, cy + 1.0f, cx + 1.0f, cy + card_h - 1.0f, 1.0f, red_x);
+        const float tw = acv_ui_text_width(msg, 0.96f);
+        const float max_tw = card_w - 36.0f;
+        const float draw_tw = std::min(tw, max_tw);
+        const float pill_w = std::min(card_w - 24.0f, draw_tw + 28.0f);
+        const float pill_h = 36.0f;
+        const float px = cx + (card_w - pill_w) * 0.5f;
+        const float py = cy + (card_h - pill_h) * 0.5f;
+        sd.rect(px, py, pill_w, pill_h, 0x090C11EAu);
+        sd.border(px, py, pill_w, pill_h, 1.0f, hov ? 0xFF5A5AE8u : 0xB83838CCu);
+        sd.text(cx + (card_w - draw_tw) * 0.5f, py + 9.0f, 0.96f, hov ? 0xFFD2D2FFu : 0xF0A8A8FFu, msg, max_tw);
+    };
+
+    /* ---- Card 1: ARMORED CORE V [BETA] ---- */
     {
+        if (!g_menu.game_files_probed) probe_game_files_locked(overed::TitleId::Acv);
+        const bool files_ok = g_menu.game_files_ready;
         bool pad_f = false;
         const bool hov = sd.add_focus_hit(x_acv, card_y_base, card_w, card_h, ACT_HUB_SELECT_GAME, 0, 10, false, &pad_f);
         g_menu.hub_card_anim[0] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[0]) * g_menu.ui_lerp_k;
         const float lift = -4.0f * g_menu.hub_card_anim[0];
         const float card_y = card_y_base + lift;
         sd.grad(x_acv, card_y, card_w, card_h, 0x101720F2u, 0x070B10F6u);
-        /* Official Armored Core V logo centered in the card body (no default hero image). */
-        const float body_h = card_h - 46.0f;
-        const bool  has_3d_head = g_menu.ac_preview_3d_bound && g_menu.tex_acv_head > 0;
-        if (g_menu.tex_acv_logo > 0 && g_menu.acv_logo_w > 0 && g_menu.acv_logo_h > 0) {
-            const float aspect = static_cast<float>(g_menu.acv_logo_w) / static_cast<float>(g_menu.acv_logo_h);
-            float logo_h = 186.0f;
-            float logo_w = logo_h * aspect;
-            const float max_w = card_w - 36.0f;
-            if (logo_w > max_w) {
-                logo_w = max_w;
-                logo_h = logo_w / aspect;
-            }
-            const float lx = x_acv + (card_w - logo_w) * 0.5f;
-            const float ly = card_y + (body_h - logo_h) * 0.5f;
-            const uint32_t logo_tint = has_3d_head
-                ? (hov ? 0xEEF6FFE6u : 0xDCE8F4D2u)
-                : (hov ? 0xFFFFFFFFu : 0xECF4FAEEu);
-            sd.image(g_menu.tex_acv_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB8u);
-            sd.image(g_menu.tex_acv_logo, lx, ly, logo_w, logo_h, logo_tint);
+
+        if (!files_ok) {
+            draw_not_installed_overlay(x_acv, card_y, hov, "Armored Core V Not Installed");
         } else {
-            const float cy_mid = card_y + body_h * 0.5f;
-            draw_v_chevron(sd, x_acv + card_w * 0.5f, cy_mid - 30.0f, 1.85f, false,
-                           hov ? 0xFFA244FFu : kColTitleOrange);
-            const char* t_acv = "ARMORED CORE";
-            const float tw = acv_ui_text_width(t_acv, 1.48f);
-            sd.text(x_acv + (card_w - tw) * 0.5f + 1.0f, cy_mid + 20.0f, 1.48f, 0x04070AE8u, t_acv);
-            sd.text(x_acv + (card_w - tw) * 0.5f, cy_mid + 19.0f, 1.48f, hov ? 0xFFFFFFFFu : 0xEDF5FAFFu, t_acv);
+            const float body_h = card_h - 46.0f;
+            const bool  has_3d_head = g_menu.ac_preview_3d_bound && g_menu.tex_acv_head > 0;
+            if (g_menu.tex_acv_logo > 0 && g_menu.acv_logo_w > 0 && g_menu.acv_logo_h > 0) {
+                const float aspect = static_cast<float>(g_menu.acv_logo_w) / static_cast<float>(g_menu.acv_logo_h);
+                float logo_h = 186.0f;
+                float logo_w = logo_h * aspect;
+                const float max_w = card_w - 36.0f;
+                if (logo_w > max_w) {
+                    logo_w = max_w;
+                    logo_h = logo_w / aspect;
+                }
+                const float lx = x_acv + (card_w - logo_w) * 0.5f;
+                const float ly = card_y + (body_h - logo_h) * 0.5f;
+                const uint32_t logo_tint = has_3d_head
+                    ? (hov ? 0xEEF6FFE6u : 0xDCE8F4D2u)
+                    : (hov ? 0xFFFFFFFFu : 0xECF4FAEEu);
+                sd.image(g_menu.tex_acv_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB8u);
+                sd.image(g_menu.tex_acv_logo, lx, ly, logo_w, logo_h, logo_tint);
+            } else {
+                const float cy_mid = card_y + body_h * 0.5f;
+                draw_v_chevron(sd, x_acv + card_w * 0.5f, cy_mid - 30.0f, 1.85f, false,
+                               hov ? 0xFFA244FFu : kColTitleOrange);
+                const char* t_acv = "ARMORED CORE V";
+                const float tw = acv_ui_text_width(t_acv, 1.44f);
+                sd.text(x_acv + (card_w - tw) * 0.5f + 1.0f, cy_mid + 20.0f, 1.44f, 0x04070AE8u, t_acv);
+                sd.text(x_acv + (card_w - tw) * 0.5f, cy_mid + 19.0f, 1.44f, hov ? 0xFFFFFFFFu : 0xEDF5FAFFu, t_acv);
+            }
+            if (has_3d_head) {
+                sd.image(g_menu.tex_acv_head, x_acv + 2, card_y + 2, card_w - 4, card_h - 4,
+                         hov ? 0xFFFFFFFFu : 0xF0F6FCFAu);
+            }
         }
-        /* When the player's 3D AC is loaded, composite its transparent headshot centered in front of the logo. */
-        if (has_3d_head) {
-            sd.image(g_menu.tex_acv_head, x_acv + 2, card_y + 2, card_w - 4, card_h - 4,
-                     hov ? 0xFFFFFFFFu : 0xF0F6FCFAu);
-        }
-        /* Bottom dark scrim for crisp version / status typography */
+        /* Bottom dark scrim */
         sd.grad(x_acv + 2, card_y + card_h - 58.0f, card_w - 4, 56.0f, 0x05080D00u, 0x05080DF4u);
         /* Top accent bar + border + corner brackets */
-        sd.rect(x_acv + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, hov ? kColTitleOrange : 0x54D4F7CCu);
-        sd.border(x_acv, card_y, card_w, card_h, hov ? 1.6f : 1.0f, hov ? 0x62E2FFFFu : 0x3E5A70FFu);
-        sd.acv_corner_ticks(x_acv, card_y, card_w, card_h, 10.0f, hov ? kColTitleOrange : 0x54D4F7B8u);
+        const uint32_t c1_accent = !files_ok
+            ? (hov ? 0xFF5A5AFFu : 0xB83838CCu)
+            : (hov ? kColTitleOrange : 0x54D4F7CCu);
+        const uint32_t c1_border = !files_ok
+            ? (hov ? 0xFF5A5AFFu : 0x7A2C30FFu)
+            : (hov ? 0x62E2FFFFu : 0x3E5A70FFu);
+        sd.rect(x_acv + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, c1_accent);
+        sd.border(x_acv, card_y, card_w, card_h, hov ? 1.6f : 1.0f, c1_border);
+        sd.acv_corner_ticks(x_acv, card_y, card_w, card_h, 10.0f, c1_accent);
         if (pad_f) sd.draw_focus_frame(x_acv, card_y, card_w, card_h);
 
         /* Prominent BETA maturity pill top-right */
@@ -9108,135 +9133,101 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
             sd.text(bx + (bw - btw) * 0.5f, by + 5.0f, 0.80f, 0x78EAFFFFu, b_txt);
         }
 
-        /* Clean bottom action prompt + OveredV version + save count */
-        if (!g_menu.game_files_probed) probe_game_files_locked(overed::TitleId::Acv);
-        const bool files_ok = g_menu.game_files_ready;
+        /* Clean bottom action prompt (symmetric with Card 2) */
         const char* p_lbl = !files_ok
             ? (hov ? "OPEN GAME SETUP  >" : "SETUP REQUIRED")
             : (hov ? "SELECT PLAY MODE  >" : "READY TO PLAY");
-        sd.text(x_acv + 18.0f, card_y + card_h - 32.0f, 0.92f,
-                (!files_ok || hov) ? kColTitleOrange : kColCyan, p_lbl, 210.0f);
-        const char* ver_lbl = OVEREDV_VERSION_STR;
-        const float vw = acv_ui_text_width(ver_lbl, 0.80f);
-        const float vx = x_acv + card_w - vw - 18.0f;
-        sd.text(vx, card_y + card_h - 30.0f, 0.80f, hov ? 0xFFFFFFFFu : kColCyanSoft, ver_lbl);
-        size_t save_count = 0;
-        for (const auto& prof : g_menu.cfg.profiles) {
-            if (prof.has_save) ++save_count;
-        }
-        char sav_lbl[64];
-        std::snprintf(sav_lbl, sizeof(sav_lbl), "%zu SAVE%s  |",
-                      save_count, save_count == 1 ? "" : "S");
-        const float sw = acv_ui_text_width(sav_lbl, 0.78f);
-        sd.text(vx - sw - 8.0f, card_y + card_h - 30.0f, 0.78f, kOlMuted, sav_lbl);
+        sd.text(x_acv + 18.0f, card_y + card_h - 32.0f, 0.90f,
+                !files_ok ? (hov ? 0xFF7070FFu : 0xE06060FFu) : (hov ? kColTitleOrange : kColCyan),
+                p_lbl, 220.0f);
     }
 
     /* ---- Card 2: ARMORED CORE: VERDICT DAY [ALPHA] ---- */
     {
+        if (!g_menu.acvd_files_probed) probe_game_files_locked(overed::TitleId::Acvd);
+        const bool vd_ok = g_menu.acvd_files_ready;
         bool pad_f = false;
         const bool hov = sd.add_focus_hit(x_acvd, card_y_base, card_w, card_h, ACT_HUB_SELECT_GAME, 1, 10, false, &pad_f);
         g_menu.hub_card_anim[1] += ((hov ? 1.0f : 0.0f) - g_menu.hub_card_anim[1]) * g_menu.ui_lerp_k;
         const float lift = -4.0f * g_menu.hub_card_anim[1];
         const float card_y = card_y_base + lift;
-        const uint32_t vd_ice   = 0x4CE2FFFFu;
         const uint32_t vd_ember = 0xE88A2EFFu;
 
-        sd.grad(x_acvd, card_y, card_w, card_h, 0x0E1B26F2u, 0x060C12F6u);
+        sd.grad(x_acvd, card_y, card_w, card_h, 0x101720F2u, 0x070B10F6u);
 
-        /* Subtle Verdict Day tactical scan grid accent behind emblem */
-        for (int g = 1; g <= 5; ++g) {
-            const float ly = card_y + static_cast<float>(g) * 48.0f;
-            sd.rect(x_acvd + 16.0f, ly, card_w - 32.0f, 1.0f, 0x24425428u);
-        }
-
-        /* Official Armored Core: Verdict Day logo centered in the card body (mirroring Card 1),
-         * falling back to clean-room emblem + typography when no BLUS31194 ICON0.PNG is present. */
-        const float body_h = card_h - 46.0f;
-        const bool  has_vd_3d_head = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_head > 0;
-        if (g_menu.tex_acvd_logo > 0 && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
-            const float aspect = static_cast<float>(g_menu.acvd_logo_w) / static_cast<float>(g_menu.acvd_logo_h);
-            float logo_h = 198.0f;
-            float logo_w = logo_h * aspect;
-            const float max_w = card_w - 32.0f;
-            if (logo_w > max_w) {
-                logo_w = max_w;
-                logo_h = logo_w / aspect;
-            }
-            const float lx = x_acvd + (card_w - logo_w) * 0.5f;
-            const float ly = card_y + (body_h - logo_h) * 0.5f + 4.0f;
-            const uint32_t logo_tint = has_vd_3d_head
-                ? (hov ? 0xFFF4F0E8u : 0xEFE4DFD4u)
-                : (hov ? 0xFFFFFFFFu : 0xF5EFECEEu);
-            sd.image(g_menu.tex_acvd_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB8u);
-            sd.image(g_menu.tex_acvd_logo, lx, ly, logo_w, logo_h, logo_tint);
+        if (!vd_ok) {
+            draw_not_installed_overlay(x_acvd, card_y, hov, "Armored Core: Verdict Day Not Installed");
         } else {
-            const float cy_mid = card_y + body_h * 0.5f;
-            draw_v_chevron(sd, x_acvd + card_w * 0.5f, cy_mid - 66.0f, 1.65f, false,
-                           has_vd_3d_head ? (hov ? 0xFFA244A8u : 0xE88A2E88u)
-                                          : (hov ? 0xFFA244FFu : vd_ember));
-            const char* t_vd1 = "ARMORED CORE";
-            const char* t_vd2 = "VERDICT DAY";
-            const char* t_vd3 = "BLUS31194 v01.02  //  SINGLEPLAYER ALPHA";
-            const float tw1 = acv_ui_text_width(t_vd1, 1.24f);
-            const float tw2 = acv_ui_text_width(t_vd2, 1.46f);
-            const float tw3 = acv_ui_text_width(t_vd3, 0.72f);
-            sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 16.0f, 1.24f,
-                    has_vd_3d_head ? 0xB8D4E498u : (hov ? 0xE6F6FFFFu : 0xB8D4E4EEu), t_vd1);
-            sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 41.0f, 1.46f, 0x04070AB0u, t_vd2);
-            sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 40.0f, 1.46f,
-                    has_vd_3d_head ? 0x4CE2FFB8u : (hov ? 0xFFFFFFFFu : vd_ice), t_vd2);
-            if (!has_vd_3d_head) {
-                sd.text(x_acvd + (card_w - tw3) * 0.5f, cy_mid + 74.0f, 0.72f, 0x8BA6B8CCu, t_vd3);
+            const float body_h = card_h - 46.0f;
+            const bool  has_vd_3d_head = g_menu.acvd_preview_3d_bound && g_menu.tex_acvd_head > 0;
+            if (g_menu.tex_acvd_logo > 0 && g_menu.acvd_logo_w > 0 && g_menu.acvd_logo_h > 0) {
+                const float aspect = static_cast<float>(g_menu.acvd_logo_w) / static_cast<float>(g_menu.acvd_logo_h);
+                float logo_h = 186.0f;
+                float logo_w = logo_h * aspect;
+                const float max_w = card_w - 36.0f;
+                if (logo_w > max_w) {
+                    logo_w = max_w;
+                    logo_h = logo_w / aspect;
+                }
+                const float lx = x_acvd + (card_w - logo_w) * 0.5f;
+                const float ly = card_y + (body_h - logo_h) * 0.5f;
+                const uint32_t logo_tint = has_vd_3d_head
+                    ? (hov ? 0xEEF6FFE6u : 0xDCE8F4D2u)
+                    : (hov ? 0xFFFFFFFFu : 0xECF4FAEEu);
+                sd.image(g_menu.tex_acvd_logo, lx + 1.5f, ly + 1.5f, logo_w, logo_h, 0x04070AB8u);
+                sd.image(g_menu.tex_acvd_logo, lx, ly, logo_w, logo_h, logo_tint);
+            } else {
+                const float cy_mid = card_y + body_h * 0.5f;
+                draw_v_chevron(sd, x_acvd + card_w * 0.5f, cy_mid - 42.0f, 1.85f, false,
+                               hov ? 0xFFA244FFu : vd_ember);
+                const char* t_vd1 = "ARMORED CORE";
+                const char* t_vd2 = "VERDICT DAY";
+                const float tw1 = acv_ui_text_width(t_vd1, 1.24f);
+                const float tw2 = acv_ui_text_width(t_vd2, 1.44f);
+                sd.text(x_acvd + (card_w - tw1) * 0.5f, cy_mid + 12.0f, 1.24f,
+                        hov ? 0xFFFFFFFFu : 0xEDF5FAFFu, t_vd1);
+                sd.text(x_acvd + (card_w - tw2) * 0.5f + 1.0f, cy_mid + 37.0f, 1.44f, 0x04070AE8u, t_vd2);
+                sd.text(x_acvd + (card_w - tw2) * 0.5f,        cy_mid + 36.0f, 1.44f,
+                        hov ? 0xFFFFFFFFu : kColCyan, t_vd2);
             }
-        }
-        /* Composite player's live 3D ACVD AC bust centered over the card body */
-        if (has_vd_3d_head) {
-            sd.image(g_menu.tex_acvd_head, x_acvd + 2, card_y + 2, card_w - 4, card_h - 4,
-                     hov ? 0xFFFFFFFFu : 0xF0F6FCFAu);
+            if (has_vd_3d_head) {
+                sd.image(g_menu.tex_acvd_head, x_acvd + 2, card_y + 2, card_w - 4, card_h - 4,
+                         hov ? 0xFFFFFFFFu : 0xF0F6FCFAu);
+            }
         }
 
         /* Bottom dark scrim */
-        sd.grad(x_acvd + 2, card_y + card_h - 68.0f, card_w - 4, 66.0f, 0x05080D00u, 0x05080DF4u);
-        if (has_vd_3d_head && !g_menu.acvd_preview_ac_name.empty()) {
-            const std::string vd_ac_tag = "AC // " + g_menu.acvd_preview_ac_name;
-            sd.text(x_acvd + 18.0f, card_y + card_h - 52.0f, 0.74f, 0x9AD8EEE0u, vd_ac_tag.c_str(), card_w - 36.0f);
-        }
+        sd.grad(x_acvd + 2, card_y + card_h - 58.0f, card_w - 4, 56.0f, 0x05080D00u, 0x05080DF4u);
         /* Top accent bar + border + corner brackets */
-        sd.rect(x_acvd + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, hov ? vd_ember : 0x4CE2FF99u);
-        sd.border(x_acvd, card_y, card_w, card_h, hov ? 1.6f : 1.0f, hov ? vd_ember : 0x35586EFFu);
-        sd.acv_corner_ticks(x_acvd, card_y, card_w, card_h, 10.0f, hov ? vd_ember : 0x4CE2FF88u);
+        const uint32_t c2_accent = !vd_ok
+            ? (hov ? 0xFF5A5AFFu : 0xB83838CCu)
+            : (hov ? kColTitleOrange : 0x54D4F7CCu);
+        const uint32_t c2_border = !vd_ok
+            ? (hov ? 0xFF5A5AFFu : 0x7A2C30FFu)
+            : (hov ? 0x62E2FFFFu : 0x3E5A70FFu);
+        sd.rect(x_acvd + 1, card_y + 1, card_w - 2, hov ? 3.0f : 2.0f, c2_accent);
+        sd.border(x_acvd, card_y, card_w, card_h, hov ? 1.6f : 1.0f, c2_border);
+        sd.acv_corner_ticks(x_acvd, card_y, card_w, card_h, 10.0f, c2_accent);
         if (pad_f) sd.draw_focus_frame(x_acvd, card_y, card_w, card_h);
 
-        /* Top-left ONLINE + SP pill + prominent ALPHA badge top-right */
+        /* Prominent ALPHA maturity pill top-right (mirrors Card 1's BETA pill) */
         {
-            const float sw = 120.0f, sh = 24.0f;
-            sd.rect(x_acvd + 14.0f, card_y + 14.0f, sw, sh, 0x081822D8u);
-            sd.border(x_acvd + 14.0f, card_y + 14.0f, sw, sh, 1.0f, 0x2E5066CCu);
-            const char* sp_txt = "ONLINE + SP";
-            const float sptw = acv_ui_text_width(sp_txt, 0.72f);
-            sd.text(x_acvd + 14.0f + (sw - sptw) * 0.5f, card_y + 19.0f, 0.72f, 0x9AD8EEFFu, sp_txt);
-
-            const float bw = 82.0f, bh = 24.0f;
+            const float bw = 72.0f, bh = 24.0f;
             const float bx = x_acvd + card_w - bw - 14.0f, by = card_y + 14.0f;
             sd.rect(bx, by, bw, bh, 0x3D1C0AE8u);
-            sd.border(bx, by, bw, bh, 1.2f, vd_ember);
+            sd.border(bx, by, bw, bh, 1.1f, vd_ember);
             const char* a_txt = "ALPHA";
             const float atw = acv_ui_text_width(a_txt, 0.80f);
             sd.text(bx + (bw - atw) * 0.5f, by + 5.0f, 0.80f, 0xFFB85CFFu, a_txt);
         }
 
-        /* Live bottom action prompt + shared OveredV version */
-        if (!g_menu.acvd_files_probed) probe_game_files_locked(overed::TitleId::Acvd);
-        const bool vd_ok = g_menu.acvd_files_ready;
+        /* Clean bottom action prompt (symmetric with Card 1) */
         const char* vd_prompt = !vd_ok
-            ? (hov ? "OPEN ACVD SETUP  >" : "SETUP REQUIRED")
-            : (hov ? "SELECT PLAY MODE  >" : "READY (ONLINE + SP)");
-        sd.text(x_acvd + 18.0f, card_y + card_h - 32.0f, 0.88f,
-                (!vd_ok || hov) ? 0xFFB85CFFu : vd_ice, vd_prompt, 240.0f);
-        const char* vd_tag = OVEREDV_VERSION_STR;
-        const float vtw = acv_ui_text_width(vd_tag, 0.80f);
-        sd.text(x_acvd + card_w - vtw - 18.0f, card_y + card_h - 30.0f, 0.80f,
-                hov ? 0xFFFFFFFFu : kColCyanSoft, vd_tag);
+            ? (hov ? "OPEN GAME SETUP  >" : "SETUP REQUIRED")
+            : (hov ? "SELECT PLAY MODE  >" : "READY TO PLAY");
+        sd.text(x_acvd + 18.0f, card_y + card_h - 32.0f, 0.90f,
+                !vd_ok ? (hov ? 0xFF7070FFu : 0xE06060FFu) : (hov ? kColTitleOrange : kColCyan),
+                vd_prompt, 220.0f);
     }
 
     /* Secondary Row Directly Below Cards: OPTIONS (~34%) | NEWS & PATCH NOTES (~66%) */
