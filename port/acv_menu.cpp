@@ -4512,11 +4512,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         break;
     }
     case ACT_TOGGLE_60FPS: {
-        const bool online = acv::is_online_session(g_menu.cfg) || acv::fps_is_online_locked();
+        const bool locked_online = acv::fps_is_online_locked();
         if (!g_menu.cfg.fps_60) {
             g_menu.cfg.fps_60 = true;
             g_menu.cfg.fps_120 = false;
-        } else if (!g_menu.cfg.fps_120 && !online) {
+        } else if (!g_menu.cfg.fps_120 && !locked_online) {
             g_menu.cfg.fps_120 = true;
         } else {
             g_menu.cfg.fps_60 = false;
@@ -4525,8 +4525,8 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         apply_live_settings_locked();
         save_config_locked();
         set_status_locked(
-            (g_menu.cfg.fps_60 && g_menu.cfg.fps_120 && !online)
-                ? "Frame Rate: 120 FPS (Offline high-refresh, applied live)"
+            (g_menu.cfg.fps_60 && g_menu.cfg.fps_120 && !locked_online)
+                ? "Frame Rate: 120 FPS (Offline high-refresh; 60 FPS online)"
                 : (g_menu.cfg.fps_60
                     ? "Frame Rate: 60 FPS (physics-adjusted, applied live)"
                     : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)"));
@@ -7239,8 +7239,10 @@ float aniso_gauge_frac(int aniso)
 const char* fps_mode_label(const acv::LauncherConfig& cfg)
 {
     if (!acv::effective_60fps(cfg)) return "30 FPS (Native)";
-    if (cfg.fps_120 && !acv::is_online_session(cfg) && !acv::fps_is_online_locked())
+    if (cfg.fps_120) {
+        if (acv::fps_is_online_locked()) return "60 FPS (120 Offline)";
         return "120 FPS (Offline)";
+    }
     return "60 FPS";
 }
 
