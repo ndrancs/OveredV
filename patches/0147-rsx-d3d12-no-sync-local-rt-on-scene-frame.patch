@@ -1,0 +1,101 @@
+From: OveredV <overedv@local>
+Subject: [PATCH] rsx(d3d12): skip local pow2 bake label-sync/writeback on 3D scene frames
+
+Patch 0142 extended off_rt_is_local_bake() and d3d12_backend_label_sync() to
+include non-square power-of-two RGBA8 LOCAL render targets (e.g. 512x256,
+1024x512) so ACV/ACVD TexCreateThread offscreen texture bakes are written back
+before SPURS DXT compression (#19).
+
+However, ACVD combat frames also render an in-scene 512x256 RGBA8 LOCAL
+lighting/post RT (e.g. 0x389DE00 at draw ~1800) every frame. Matching that RT
+during a 3D scene frame caused:
+  1. A ~13.5 ms mid-frame synchronous render_frame() + wait_for_gpu() stall on
+     EdgeGeometry's 0x810 ring fence label every frame.
+  2. A ~9.5 ms post-flip stall on label 0xFF0 waiting to copy that 512x256
+     in-scene RT back to CPU RAM.
+
+Keep HOST_BUFFER writes always synchronized, and keep local pow2 RGBA8 bake
+sync/writeback active for pure-offscreen bake batches (!is_scene_batch and
+!(s_rf_present && s_rf_draw_count > 128)), while skipping it for displayed 3D
+scene frames (ZPASS queries active or >128 draws).
+---
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -12759,7 +12759,7 @@ static int rt_writeback_record(void)
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || !r->used) continue;
+         r->gpu_check = 0;
+-        const int is_local_bake = off_rt_is_local_bake(r);
++        const int is_local_bake = !(s_rf_present && s_rf_draw_count > 128u) && off_rt_is_local_bake(r);
+         /* Honour RSX_WRITE_COLOR_MAX_LOCAL_PX BEFORE GPU-direct write-back too:
+          * on Windows, wbg_record() otherwise bypassed the local-size cap and
+          * asynchronously DMA-wrote full-screen OffRTs into live guest VRAM in
+@@ -19766,7 +19766,7 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+         s_label_sync_found  = 0;
+     }
+     static u32 s_ls_why_off, s_ls_why_w, s_ls_why_h, s_ls_why_clr, s_ls_why_dma, s_ls_why_idx;
+-    if (!s_label_sync_found) {
++    if (s_label_sync_found != 1) {
+         for (u32 i = s_label_sync_cursor; i < n_draws; i++) {
+             const D3D12DrawRecord* dr = &s_d3d.draws[i];
+             if (dr->rt_off != 0 && dr->rt_dma[0] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) {
+@@ -19780,27 +19780,26 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+              * 1024x512/512x256 baked by ACV/ACVD TexCreateThread and DXT-compressed
+              * via SPURS right after label 0xFF, #19) and NV3089 GPU blits. Normal
+              * 16:9 scene/post RTs (1280x720, 640x360, 320x180, 160x90, 512x288)
+-             * have non-pow2 dimensions so regular combat frames never stall here. */
+-            if (dr->is_vp && dr->rt_off != 0) {
++             * have non-pow2 dimensions, while in-scene pow2 RTs (e.g. ACVD combat
++             * 512x256 lighting/post RT at draw ~1800) are filtered out below via
++             * is_scene_batch so regular combat frames never stall on label 0x810. */
++            if (s_label_sync_found == 0 && dr->is_vp && dr->rt_off != 0) {
+                 if (dr->is_clear == 2 &&
+                     dr->vp_w >= 32u && dr->vp_w <= 1024u && (dr->vp_w & (dr->vp_w - 1u)) == 0u &&
+                     dr->vp_h >= 32u && dr->vp_h <= 1024u && (dr->vp_h & (dr->vp_h - 1u)) == 0u &&
+                     dr->rt_w <= 1024u && dr->rt_h <= 1024u) {
+-                    s_label_sync_found = 1;
++                    s_label_sync_found = 2;
+                     s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
+                     s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+-                    break;
+-                }
+-                if (!dr->is_clear && dr->ctgt &&
++                } else if (!dr->is_clear && dr->ctgt &&
+                     dr->rt_w >= 32u && dr->rt_w <= 1024u && (dr->rt_w & (dr->rt_w - 1u)) == 0u &&
+                     dr->rt_h >= 32u && dr->rt_h <= 1024u && (dr->rt_h & (dr->rt_h - 1u)) == 0u &&
+                     (dr->rt_fmt & 0x1Fu) == 8u) {
+-                    s_label_sync_found = 1;
++                    s_label_sync_found = 2;
+                     s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
+                     s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+-                    break;
+                 }
+             }
+             for (int k = 0; k < 3; k++) {
+                 if (dr->rt_mrt[k] && dr->rt_dma[k + 1] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) {
+                     s_label_sync_found = 1;
+@@ -19810,11 +19809,13 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+                     break;
+                 }
+             }
+-            if (s_label_sync_found) break;
++            if (s_label_sync_found == 1) break;
+         }
+         s_label_sync_cursor = n_draws;
+     }
+-    const int has_sync_draw = s_label_sync_found;
++    const int is_scene_batch = (s_zq_nev != 0 || s_zq_cur_has_report != 0 || n_draws > 128u);
++    const int has_sync_draw = (s_label_sync_found == 1) ||
++                              (s_label_sync_found == 2 && !is_scene_batch);
+     static int ls_log = -1;
+     PS3_KNOB(ls_log, ps3_env_int("RSX_LABEL_FLUSH_LOG", 0));
+ 
+@@ -19881,7 +19882,7 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+     }
+ 
+     const LONG wb_host_flag = InterlockedCompareExchange(&s_wb_has_host, 0, 0);
+-    const LONG wb_local_flag = InterlockedCompareExchange(&s_wb_has_local_bake, 0, 0);
++    const LONG wb_local_flag = is_scene_batch ? 0 : InterlockedCompareExchange(&s_wb_has_local_bake, 0, 0);
+     int has_sync_wb = 0;
+     double _ls_t0 = 0.0, _ls_t1 = 0.0, _ls_t2 = 0.0, _ls_t3 = 0.0;
+     if (has_sync_draw || wb_host_flag || wb_local_flag) {

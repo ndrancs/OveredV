@@ -245,6 +245,8 @@ static inline unsigned jqn_hw_threads(void)
 }
 static inline spu_context* jqn_alloc_ctx(void)
 {
+    void* p = NULL;
+    if (posix_memalign(&p, 64, sizeof(spu_context)) == 0) return (spu_context*)p;
     return (spu_context*)malloc(sizeof(spu_context));
 }
 #endif

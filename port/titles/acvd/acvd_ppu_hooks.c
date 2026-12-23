@@ -27,6 +27,7 @@
 #include <intrin.h>
 #endif
 #include "ps3emu/ppu_lift.h"
+#include "ps3emu/ps3_knob.h"
 
 #define ACVD_ASPECT_MAILBOX_MAGIC   0x41435644u
 #define ACVD_ASPECT_MAILBOX_OFF     0x70FC0u
@@ -158,4 +159,58 @@ int acvd_hook_garage_frustum(ppu_context* ctx)
         ctx->gpr[8] = (uint64_t)new_w;
     }
     return 0;
+}
+
+static int acvd_ppu_memcpy_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("ACV_PPU_MEMCPY", 1));
+    return on;
+}
+
+/* 0x0018225C: Cell SDK memcpy(r3=dst, r4=src, r5=len) -> r3=(uint32_t)dst.
+ * Exact parity with ACV's 0x0016BE94=acv_hook_ppu_memcpy. */
+int acv_hook_ppu_memcpy(ppu_context* ctx)
+{
+    if (!acvd_ppu_memcpy_on()) return 0;
+
+    const uint32_t dst = (uint32_t)ctx->gpr[3];
+    const uint32_t src = (uint32_t)ctx->gpr[4];
+    const uint64_t len64 = ctx->gpr[5];
+
+    if (len64 == 0u) {
+        ctx->gpr[3] = (uint64_t)dst;
+        return 1;
+    }
+    if (__builtin_expect(len64 > 0x04000000ULL, 0))
+        return 0;
+
+    const uint32_t len = (uint32_t)len64;
+    if (__builtin_expect(dst + len < dst || src + len < src, 0))
+        return 0;
+    if (dst == src) {
+        ctx->gpr[3] = (uint64_t)dst;
+        return 1;
+    }
+    if (__builtin_expect(dst < src + len && src < dst + len, 0))
+        return 0;
+
+#if defined(PPU_VM_INLINE) && !defined(PPU_VM_NO_INLINE)
+    const uint32_t src_last = src + len - 1u;
+    if (__builtin_expect(!(src - 0x10000u < g_vm_inl_rd_lim && src_last - 0x10000u < g_vm_inl_rd_lim), 0))
+        return 0;
+    if (__builtin_expect(g_vm_inl_rd_hole >= src && g_vm_inl_rd_hole <= src_last, 0))
+        return 0;
+
+    uint8_t* const dp = vm_st_run((uint64_t)dst, len);
+    if (__builtin_expect(!dp, 0))
+        return 0;
+
+    memcpy(dp, vm_base + src, len);
+    ctx->gpr[3] = (uint64_t)dst;
+    return 1;
+#else
+    (void)dst; (void)src; (void)len;
+    return 0;
+#endif
 }

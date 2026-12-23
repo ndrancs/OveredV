@@ -615,6 +615,7 @@ TITLE_SPECS: dict[str, dict] = {
         "module_stem": "overedvd_game",
         "paths_env_name": "acvd_paths.env",
         "ppu_native_hooks": (
+            "0x0018225C=acv_hook_ppu_memcpy",
             "0x01A64B14=acvd_hook_scene_cull_frustum",
             "0x01A5AD34=acvd_hook_world_frustum_rebuild",
             "0x01A55C34=acvd_hook_garage_frustum",
@@ -638,6 +639,14 @@ TITLE_SPECS: dict[str, dict] = {
             "0x12680=0x12684:4",
         ),
         "spu_disp_native_hooks": (
+            "0x6230=acv_hook_spu1_flush_rs0",
+            "0x67E0=acv_hook_spu1_flush_rs",
+            "0x6FB8=acv_hook_spu1_flush_fp",
+            "0x7798=acv_hook_spu1_flush_rs3",
+            "0x7A88=acv_hook_spu1_flush_rs2",
+            "0x8288=acv_hook_spu1_flush_tex",
+            "0x8F10=acv_hook_spu1_flush_vp_rt",
+            "0x9EA8=acv_hook_spu1_flush_vp",
             "0xA6D8=spu_hook_put_wait",
             "0xA848=acv_hook_get_wait",
             "0x13110=acv_hook_jq_push",
