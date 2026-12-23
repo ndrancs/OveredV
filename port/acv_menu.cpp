@@ -1486,10 +1486,14 @@ void apply_live_settings_locked()
     }
     const bool en60 = acv::effective_60fps(cur);
     const bool prev_en60 = acv::effective_60fps(prev);
-    if (first || en60 != prev_en60) {
+    const bool en120 = en60 && cur.fps_120 && !acv::is_online_session(cur);
+    const bool prev_en120 = prev_en60 && prev.fps_120 && !acv::is_online_session(prev);
+    if (first || en60 != prev_en60 || en120 != prev_en120) {
         ps3_setenv("ACV_60FPS", en60 ? "1" : "0");
         ps3_setenv("ACV_SP_60FPS", en60 ? "1" : "0");
+        ps3_setenv("ACV_120FPS", en120 ? "1" : "0");
         acv::fps_set_60fps(en60);
+        acv::fps_set_target_vblank_mhz(en120 ? 120000 : 0);
     }
     const int eff_fov = acv::effective_fov_offset(cur);
     const int prev_fov = acv::effective_fov_offset(prev);
@@ -4507,14 +4511,27 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                           " (negative=sharper, positive=softer, applied live)");
         break;
     }
-    case ACT_TOGGLE_60FPS:
-        g_menu.cfg.fps_60 = !g_menu.cfg.fps_60;
+    case ACT_TOGGLE_60FPS: {
+        const bool online = acv::is_online_session(g_menu.cfg) || acv::fps_is_online_locked();
+        if (!g_menu.cfg.fps_60) {
+            g_menu.cfg.fps_60 = true;
+            g_menu.cfg.fps_120 = false;
+        } else if (!g_menu.cfg.fps_120 && !online) {
+            g_menu.cfg.fps_120 = true;
+        } else {
+            g_menu.cfg.fps_60 = false;
+            g_menu.cfg.fps_120 = false;
+        }
         apply_live_settings_locked();
         save_config_locked();
-        set_status_locked(g_menu.cfg.fps_60
-            ? "Frame Rate: 60 FPS (physics-adjusted, applied live)"
-            : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
+        set_status_locked(
+            (g_menu.cfg.fps_60 && g_menu.cfg.fps_120 && !online)
+                ? "Frame Rate: 120 FPS (Offline high-refresh, applied live)"
+                : (g_menu.cfg.fps_60
+                    ? "Frame Rate: 60 FPS (physics-adjusted, applied live)"
+                    : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)"));
         break;
+    }
     case ACT_TOGGLE_BORDERLESS:
         acv::config_set_window_mode(g_menu.cfg, rsx_d3d12_borderless() == 0 ? 1 : 0);
         apply_live_settings_locked();
@@ -7221,7 +7238,10 @@ float aniso_gauge_frac(int aniso)
 
 const char* fps_mode_label(const acv::LauncherConfig& cfg)
 {
-    return acv::effective_60fps(cfg) ? "60 FPS" : "30 FPS (Native)";
+    if (!acv::effective_60fps(cfg)) return "30 FPS (Native)";
+    if (cfg.fps_120 && !acv::is_online_session(cfg) && !acv::fps_is_online_locked())
+        return "120 FPS (Offline)";
+    return "60 FPS";
 }
 
 /* Crisp mitered caret (4 non-overlapping triangles, zero double-alpha seam at the
@@ -13327,6 +13347,9 @@ extern "C" void acv_launcher_options_init(void)
         apply_runtime_env_and_creds_locked(g_menu.cfg);
     }
     acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
     sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
     acv::visual_clarity_set_modes(
         static_cast<acv::ScanTintMode>(acv::effective_scan_tint(g_menu.cfg)),
@@ -13530,6 +13553,9 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         acv::camera_set_online_locked(launch_online_lock);
         acv::visual_clarity_set_online_locked(launch_online_lock);
         acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
         sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
         sync_perf_overlay_fast_locked();
         acv::camera_set_config(
@@ -13637,6 +13663,9 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
                 acv::camera_set_online_locked(launch_online_lock);
                 acv::visual_clarity_set_online_locked(launch_online_lock);
                 acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
                 sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
                 sync_perf_overlay_fast_locked();
                 acv::camera_set_config(
@@ -13723,6 +13752,9 @@ extern "C" void acv_launcher_prework(void)
             acv::camera_set_online_locked(launch_online_lock);
             acv::visual_clarity_set_online_locked(launch_online_lock);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
             sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
@@ -13921,6 +13953,9 @@ extern "C" void acv_launcher_prework(void)
             if (!cli_savedata.empty()) ps3_setenv("PS3_SAVEDATA_ROOT", cli_savedata.c_str());
             if (!cli_hdd0.empty())     ps3_setenv("PS3_HDD0_ROOT", cli_hdd0.c_str());
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
             sync_perf_overlay_fast_locked();
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
@@ -14019,6 +14054,9 @@ extern "C" void acv_launcher_prework(void)
             acv::visual_clarity_set_online_locked(launch_online_lock);
             apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
             sync_perf_overlay_fast_locked();
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),

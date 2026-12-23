@@ -300,7 +300,7 @@ void sync_runtime_patches(bool compensate_req, float live_dt)
     const bool crossed_30 = s_have_sync &&
                             ((eff_dt >= kDt30Threshold) != (s_last_dt >= kDt30Threshold));
     if (s_have_sync && s_last_comp == eff_comp && !crossed_30 &&
-        (!eff_comp || std::fabs(eff_dt - s_last_dt) < 0.0005f)) {
+        (!eff_comp || std::fabs(eff_dt - s_last_dt) < 0.0001f)) {
         return;
     }
     s_have_sync = true;
@@ -350,6 +350,7 @@ void on_fps_toggle(bool enabled)
     }
     const int32_t nm = g_native_mode.load(std::memory_order_acquire);
     acv::fps_publish_title_state(g_measured_fps.load(std::memory_order_acquire), nm, snap_dt);
+    acv::fps_sync_gameplay_vblank(enabled && nm == 2);
     sync_runtime_patches(enabled && nm == 2, snap_dt);
 }
 
@@ -404,6 +405,7 @@ void handle_set_flip_mode(ppu_context* ctx, acv::FpsControllerTracker& tracker, 
     g_native_mode.store(req, std::memory_order_release);
     const float dt = g_live_dt.load(std::memory_order_acquire);
     acv::fps_publish_title_state(g_measured_fps.load(std::memory_order_acquire), req, dt);
+    acv::fps_sync_gameplay_vblank(en60 && req == 2);
     sync_runtime_patches(en60 && req == 2, dt);
 
     if (fps_trace_enabled()) {
@@ -441,6 +443,7 @@ void handle_flip(ppu_context* ctx, acv::FpsControllerTracker& tracker, uint32_t 
         }
     }
     record_flip_sample(kind, native_mode, cur_iv);
+    acv::fps_sync_gameplay_vblank(en60 && native_mode == 2);
     sync_runtime_patches(en60 && native_mode == 2, g_live_dt.load(std::memory_order_acquire));
     acvd::devtools_on_flip(acv::fps_is_online_locked(), en60,
                            g_measured_fps.load(std::memory_order_acquire), flip_gen);

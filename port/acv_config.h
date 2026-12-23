@@ -226,6 +226,7 @@ struct LauncherConfig {
     int         mip_bias = 0;            // texture LOD bias in hundredths: -100..+100 step 25 (+ = blurrier)
     int         perf_overlay = 0;        // 0=Off, 1=FPS, 2=Compact, 3=Detailed
     bool        fps_60 = false;          // 60 FPS gameplay mode (togglable; kick-physics parity fixes active)
+    bool        fps_120 = false;         // 120 FPS gameplay mode (offline-only, requires fps_60)
     int         master_volume = 100;     // 0..100 percent live host master volume
     std::string audio_device;            // "" = System Default, else SDL2/WASAPI device name
     int         audio_lag_blocks = 2;    // 1..4

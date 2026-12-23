@@ -2000,6 +2000,7 @@ void config_reset_all_settings(LauncherConfig& cfg)
     apply_graphics_preset(cfg, is_steam_deck_env() ? kGraphicsPresetSteamDeck : kGraphicsPresetBalanced);
     cfg.perf_overlay = kPerfOverlayOff;
     cfg.fps_60 = false;
+    cfg.fps_120 = false;
     cfg.master_volume = 100;
     cfg.audio_device.clear();
     cfg.audio_lag_blocks = 2;
@@ -2060,6 +2061,7 @@ void apply_safe_mode_overrides(LauncherConfig& cfg)
     cfg.aspect_mode = 0;
     cfg.vsync = 1;
     cfg.fps_60 = false;
+    cfg.fps_120 = false;
     apply_graphics_preset(cfg, kGraphicsPresetBalanced);
     cfg.audio_device.clear();
     cfg.skip_menu_on_boot = false;
@@ -2573,6 +2575,10 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         cfg.fps_60 = (std::strcmp(e, "1") == 0 || to_lower_ascii(e) == "true");
     } else if (const char* e2 = std::getenv("ACV_SP_60FPS"); e2 && *e2) {
         cfg.fps_60 = (std::strcmp(e2, "1") == 0 || to_lower_ascii(e2) == "true");
+    }
+    if (const char* e120 = std::getenv("ACV_120FPS"); e120 && *e120) {
+        cfg.fps_120 = (std::strcmp(e120, "1") == 0 || to_lower_ascii(e120) == "true");
+        if (cfg.fps_120) cfg.fps_60 = true;
     }
     if (const char* e = std::getenv("PS3_NP_ONLINE_ID"); e && *e) {
         if (validate_online_id(e)) cfg.online_id = e;
@@ -4497,6 +4503,9 @@ bool config_load(LauncherConfig& cfg)
             cfg.perf_overlay = perf_overlay_from_ini(val.c_str());
         } else if (key == "fps_60" || key == "sp_60fps_test") {
             cfg.fps_60 = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "fps_120") {
+            cfg.fps_120 = (val == "1" || to_lower_ascii(val) == "true");
+            if (cfg.fps_120) cfg.fps_60 = true;
         } else if (key == "audio_lag_blocks") {
             int a = std::atoi(val.c_str());
             if (a >= 1 && a <= 4) cfg.audio_lag_blocks = a;
@@ -4785,6 +4794,7 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "mip_bias=" << mip_bias << "\n";
     oss << "perf_overlay=" << perf_overlay_to_ini(valid_perf_overlay(cfg.perf_overlay) ? cfg.perf_overlay : kPerfOverlayOff) << "\n";
     oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
+    oss << "fps_120=" << ((cfg.fps_60 && cfg.fps_120) ? 1 : 0) << "\n";
     oss << "master_volume=" << std::clamp(cfg.master_volume, 0, 100) << "\n";
     oss << "audio_device=" << sanitize_single_line_device_name(cfg.audio_device, 120) << "\n";
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
@@ -5035,6 +5045,8 @@ void config_apply_env(const LauncherConfig& cfg)
     const char* fps_val = effective_60fps(cfg) ? "1" : "0";
     ps3_setenv("ACV_60FPS", fps_val);
     ps3_setenv("ACV_SP_60FPS", fps_val);
+    const bool en120 = effective_60fps(cfg) && cfg.fps_120 && !is_online_session(cfg);
+    ps3_setenv("ACV_120FPS", en120 ? "1" : "0");
 
     std::snprintf(num, sizeof(num), "%d", std::clamp(cfg.master_volume, 0, 100));
     ps3_setenv("AUDIO_MASTER_VOLUME", num);
