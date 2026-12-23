@@ -3072,11 +3072,15 @@ def compile_freestanding_game_module(
     if ppu_opt not in ("-O1", "-O2", "-O3"):
         ppu_opt = "-O2"
 
+    lto_mode = os.environ.get("OVEREDV_LTO", "").strip().lower()
+    use_thinlto = lto_mode in ("1", "thin", "thinlto", "on", "true")
+
     if is_win:
         arch_flags = (
             ["/clang:-march=x86-64-v3", "/clang:-mprefer-vector-width=128"]
             if use_v3 else ["/clang:-msse4.1"]
         )
+        lto_flags = ["/clang:-flto=thin"] if use_thinlto else []
         common = [
             "-DDS_NO_SHADOW_STACK",
             "-DPS3_GAME_FREESTANDING",
@@ -3090,10 +3094,10 @@ def compile_freestanding_game_module(
             f"/FI{freestanding_h}",
         ]
         cpp_flags = [*common, "/std:c++20", "/EHs-c-", "/GR-", "/bigobj",
-                     f"/clang:{ppu_opt}", *arch_flags, "/clang:-fwrapv",
+                     f"/clang:{ppu_opt}", *arch_flags, *lto_flags, "/clang:-fwrapv",
                      "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off",
                      "/clang:-mllvm", "/clang:-capture-tracking-max-uses-to-explore=4096"]
-        c_flags = [*common, "/std:c17", "/clang:-O2", *arch_flags,
+        c_flags = [*common, "/std:c17", "/clang:-O2", *arch_flags, *lto_flags,
                    "/clang:-fwrapv", "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off"]
         spu_extra = [
             f"-I{ps3recomp_dir / 'runtime' / 'spu'}",
@@ -3101,6 +3105,7 @@ def compile_freestanding_game_module(
             "-DSPU_MXCSR_DAZ_FTZ",
             "/clang:-O3",
             *arch_flags,
+            *lto_flags,
             "/clang:-fdenormal-fp-math=positive-zero",
         ]
         if use_fma and not use_v3:
@@ -3110,6 +3115,7 @@ def compile_freestanding_game_module(
             ["-march=x86-64-v3", "-mprefer-vector-width=128"]
             if use_v3 else ["-msse4.1"]
         )
+        lto_flags = ["-flto=thin"] if use_thinlto else []
         common = [
             "-DDS_NO_SHADOW_STACK",
             "-DPS3_GAME_FREESTANDING",
@@ -3121,6 +3127,7 @@ def compile_freestanding_game_module(
             "-fPIC",
             "-fwrapv",
             *arch_flags,
+            *lto_flags,
             "-fno-strict-aliasing",
             "-ffp-contract=off",
             "-w",
@@ -3216,12 +3223,13 @@ def compile_freestanding_game_module(
         tasks = interleaved
 
     isa_tag = "x86-64-v3" if use_v3 else ("FMA=ON" if use_fma else "SSE4.1")
+    lto_tag = ", ThinLTO" if use_thinlto else ""
     em.emit(
         "step",
         index=step_index,
         total=total_steps,
         name="Compiling Game Module",
-        detail=f"{len(tasks)} translation units ({jobs} parallel workers, {isa_tag}, {ppu_opt})",
+        detail=f"{len(tasks)} translation units ({jobs} parallel workers, {isa_tag}, {ppu_opt}{lto_tag})",
     )
 
     obj_paths: list[Path] = []
@@ -3398,16 +3406,22 @@ def compile_freestanding_game_module(
             link_cmd = [
                 lld_bin, "/dll", "/nodefaultlib", "/noentry", "/opt:ref",
                 f"/threads:{link_threads}",
+                *([f"/opt:lldltojobs={link_threads}"] if use_thinlto else []),
                 f"/implib:{implib_tmp}",
                 f"/out:{tmp_mod}", f"@{rsp}", str(k32_lib),
             ]
-            link_cmd_1t = [a if not a.startswith("/threads:") else "/threads:1" for a in link_cmd]
+            link_cmd_1t = [
+                "/threads:1" if a.startswith("/threads:") else
+                ("/opt:lldltojobs=1" if a.startswith("/opt:lldltojobs=") else a)
+                for a in link_cmd
+            ]
         else:
             link_cmd = [
                 clang_bin,
                 "-fPIC",
                 "-nostdlib",
                 f"-fuse-ld={lld_bin}",
+                *(["-flto=thin", f"-Wl,--thinlto-jobs={link_threads}"] if use_thinlto else []),
                 f"-Wl,--threads={link_threads}",
                 "-Wl,-z,defs",
                 "-Wl,-z,now",
@@ -3416,7 +3430,11 @@ def compile_freestanding_game_module(
                 "-o", str(tmp_mod),
                 f"@{rsp}",
             ]
-            link_cmd_1t = [a if not a.startswith("-Wl,--threads=") else "-Wl,--threads=1" for a in link_cmd]
+            link_cmd_1t = [
+                "-Wl,--threads=1" if a.startswith("-Wl,--threads=") else
+                ("-Wl,--thinlto-jobs=1" if a.startswith("-Wl,--thinlto-jobs=") else a)
+                for a in link_cmd
+            ]
         try:
             _run_logged(link_cmd, title_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...", env=comp_env)
         except RuntimeError as link_err:
