@@ -1,0 +1,50 @@
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -825,8 +825,9 @@
+ 
+ 
+ def find_guest_setjmp(seg_blobs, starts, big_endian: bool = True) -> tuple[set[int], set[int]]:
+-    """The function starts (of `starts`) that begin like the SDK's setjmp, and
+-    those that begin like its longjmp. seg_blobs: [(vaddr, bytes)]."""
++    """The function starts (of `starts`) that begin like the SDK's setjmp (plus
++    any linker TOC-switching stubs / branch islands that tail-branch straight to
++    setjmp), and those that begin like its longjmp. seg_blobs: [(vaddr, bytes)]."""
+     order = ">" if big_endian else "<"
+     found_set: set[int] = set()
+     found_long: set[int] = set()
+@@ -840,6 +841,35 @@
+                 elif words == _LONGJMP_WORDS:
+                     found_long.add(addr)
+                 break
++    # Large multi-TOC PS3 titles (e.g. Armored Core: Verdict Day) call setjmp
++    # through linker-generated TOC stubs:
++    #   [std r2, 0x28(r1)] ; [addis r2, r2, hi] ; [addi r2, r2, lo] ; b <setjmp>
++    # Include those stubs in found_set so callers wrap them in PS3_GUEST_SETJMP
++    # and longjmp can unwind back to the caller's host frame.
++    if found_set:
++        for addr in starts:
++            if addr in found_set:
++                continue
++            for va, blob in seg_blobs:
++                off = addr - va
++                if 0 <= off < len(blob):
++                    max_n = min(5, (len(blob) - off) // 4)
++                    for i in range(max_n):
++                        w = struct.unpack_from(order + "I", blob, off + i * 4)[0]
++                        if (w & 0xFC000003) == 0x48000000:  # unconditional relative b target
++                            li = w & 0x03FFFFFC
++                            if li & 0x02000000:
++                                li -= 0x04000000
++                            tgt = (addr + i * 4 + li) & 0xFFFFFFFF
++                            if tgt in found_set:
++                                found_set.add(addr)
++                            break
++                        if w == 0xF8410028:  # std r2, 0x28(r1)
++                            continue
++                        if (w & 0xFFFF0000) in (0x3C420000, 0x38420000):  # addis/addi r2, r2, imm
++                            continue
++                        break
++                    break
+     return found_set, found_long
+ 
+ 
