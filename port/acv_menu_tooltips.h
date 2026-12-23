@@ -290,7 +290,7 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_CYCLE_PERF_MODE:
         return { "LIVE", "PERFORMANCE MODE",
                  "Reduces CPU draw calls in dense combat (OFF / BALANCED / MAX), applied live.",
-                 "BALANCED skips PS3 Z-prepass & velocity (~42% fewer draws); MAX also trims shadows & distortion.", false, true };
+                 "BALANCED skips Z-prepass, cast shadows & velocity (~45% fewer draws); MAX also strips rain & trails.", false, true };
     case ACT_TOGGLE_VSYNC:
         return { "LIVE", "VSYNC",
                  "Locks frame presentation to display refresh to eliminate screen tearing.",

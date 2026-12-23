@@ -5186,9 +5186,9 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         apply_live_settings_locked();
         save_config_locked();
         const char* detail = g_menu.cfg.performance_mode == 1
-            ? " (live: skips Z-prepass & velocity)"
+            ? " (live: skips Z-prepass, cast shadows & velocity)"
             : (g_menu.cfg.performance_mode == 2
-                ? " (live: skips Z-prepass, shadows, velocity & distortion)"
+                ? " (live: Balanced + skips rain, trails & distortion)"
                 : " (live: all vanilla passes)");
         set_status_locked(std::string("Performance Mode -> ") +
                           acv::performance_mode_label(g_menu.cfg.performance_mode) + detail);

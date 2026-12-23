@@ -28,7 +28,7 @@
 +    u32 dmask = st->depth_mask ? 2u : 0u;
 +    u32 dfunc = st->depth_func & 7u;
 +    if (s_skip_zpass_fix && !dmask && (dfunc == 2u || dfunc == 3u) &&
-+        !st->blend_enable && st->color_mask != 0u) {
++        !st->blend_enable && !st->stencil_test_enable && st->color_mask != 0u) {
 +        dmask = 2u;
 +        dfunc = 3u; /* GL_LEQUAL */
 +    }
