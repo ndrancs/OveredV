@@ -74,11 +74,25 @@ constexpr uint64_t kFpLineNoise      = 0x05006a89be8e200full;
 constexpr uint64_t kFpMakeLineNoise  = 0xa46bf09fbdc2f91aull;
 
 #ifndef ACV_VISUAL_CLARITY_UNIT_TEST
-/* Per-frame cache of ACVD's normal combat color-grade pass (slot before Scan Mode)
- * so Clean/Subtle lerps Scan Mode straight back to the scene's exact HDR grade. */
-uint64_t g_acvd_normal_grade_frame = ~uint64_t(0);
-float    g_acvd_normal_grade_k[13 * 4] = {};
+/* Most-recent cache of ACVD's normal combat color-grade pass so Clean/Subtle/Monochrome
+ * lerps Scan Mode straight back to the current map's exact HDR grade even when Scan Mode
+ * runs before (or instead of) the normal combat pass on a given RSX frame. */
+bool  g_has_acvd_normal_grade = false;
+float g_acvd_normal_grade_k[13 * 4] = {};
 #endif
+
+inline bool is_acvd_scan_grade_fpk(const float* fpk)
+{
+    /* ACVD BLUS31194 v01.02 Scan Mode pass (fp 0x0374C781, 1280x720, blend=0):
+     * Bright maps (AC Test) use k[1].z ~ 0.30, k[10].rgb ~ [-0.410, -0.117, -0.076];
+     * dark/overcast maps (e.g. Mission 06-6) raise exposure with k[1].z ~ 0.10 and
+     * positive k[10].rgb ~ [+0.140, +0.433, +0.474]. In all lighting environments,
+     * Scan Mode injects the same cyan/blue bias shift (B-R ~ +0.334, G-R ~ +0.293),
+     * while normal Combat Mode stays near-neutral (B-R <= +0.11, G-R <= +0.08). */
+    const float* k10 = &fpk[10 * 4];
+    return (k10[2] > k10[0] + 0.15f) &&
+           (k10[1] > k10[0] + 0.12f);
+}
 
 inline uint32_t pack_modes(ScanTintMode s, ScreenDistortionMode d)
 {
@@ -167,14 +181,7 @@ bool visual_clarity_is_scan_mode_draw(const ClarityDrawContext& ctx,
         return false;
     }
     if (ctx.fp_hash64 == kFpScanGradeAcvd) {
-        /* ACVD BLUS31194 v01.02 Scan Mode pass (fp 0x0374C781, 1280x720, blend=0):
-         * Normal combat pass has k[1].z ~ 0.12 and k[10].rgb ~ [-0.156, -0.082, -0.047].
-         * Scan Mode injects a second pass with k[1].z ~ 0.30 and k[10].rgb ~ [-0.410, -0.117, -0.076]. */
-        const float* k1  = &fpk[1 * 4];
-        const float* k10 = &fpk[10 * 4];
-        return (k1[2] > 0.20f) &&
-               (k10[0] < -0.25f) &&
-               (k10[2] > k10[0] + 0.15f);
+        return is_acvd_scan_grade_fpk(fpk);
     }
     if (ctx.fp_hash64 != kFpScanGrade) {
         return false;
@@ -258,7 +265,7 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
             };
             const float* target = kFallbackNormal;
 #ifndef ACV_VISUAL_CLARITY_UNIT_TEST
-            if (g_acvd_normal_grade_frame == g_cur_rsx_frame.load(std::memory_order_relaxed)) {
+            if (g_has_acvd_normal_grade) {
                 target = g_acvd_normal_grade_k;
             }
 #endif
@@ -506,14 +513,12 @@ void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
         info->rt_w >= 1200u && info->rt_h >= 680u &&
         info->fpk && info->fpk_count >= 13) {
         if (info->fp_hash64 == kFpScanGradeAcvd) {
-            const float* k1  = &info->fpk[1 * 4];
-            const float* k10 = &info->fpk[10 * 4];
-            if ((k1[2] > 0.20f) && (k10[0] < -0.25f) && (k10[2] > k10[0] + 0.15f)) {
+            if (is_acvd_scan_grade_fpk(info->fpk)) {
                 g_last_scan_frame.store(info->frame, std::memory_order_relaxed);
                 g_ever_saw_scan.store(true, std::memory_order_release);
-            } else if (k1[2] <= 0.20f && k10[0] >= -0.25f) {
+            } else {
                 std::memcpy(g_acvd_normal_grade_k, info->fpk, sizeof(g_acvd_normal_grade_k));
-                g_acvd_normal_grade_frame = info->frame;
+                g_has_acvd_normal_grade = true;
             }
         } else if (info->fp_hash64 == kFpScanGrade) {
             const float* k2  = &info->fpk[2 * 4];

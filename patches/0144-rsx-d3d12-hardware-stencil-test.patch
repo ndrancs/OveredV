@@ -1,0 +1,403 @@
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -197,12 +197,21 @@
+ #define NV4097_SET_DEPTH_FUNC                   0x00000A6C
+ #define NV4097_SET_DEPTH_MASK                   0x00000A70
+ #define NV4097_SET_STENCIL_TEST_ENABLE          0x00000328
++#define NV4097_SET_STENCIL_MASK                 0x0000032C
+ #define NV4097_SET_STENCIL_FUNC                 0x00000330
+ #define NV4097_SET_STENCIL_FUNC_REF             0x00000334
+ #define NV4097_SET_STENCIL_FUNC_MASK            0x00000338
+ #define NV4097_SET_STENCIL_OP_FAIL              0x0000033C
+ #define NV4097_SET_STENCIL_OP_ZFAIL             0x00000340
+ #define NV4097_SET_STENCIL_OP_ZPASS             0x00000344
++#define NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE 0x00000348
++#define NV4097_SET_BACK_STENCIL_MASK            0x0000034C
++#define NV4097_SET_BACK_STENCIL_FUNC            0x00000350
++#define NV4097_SET_BACK_STENCIL_FUNC_REF        0x00000354
++#define NV4097_SET_BACK_STENCIL_FUNC_MASK       0x00000358
++#define NV4097_SET_BACK_STENCIL_OP_FAIL         0x0000035C
++#define NV4097_SET_BACK_STENCIL_OP_ZFAIL        0x00000360
++#define NV4097_SET_BACK_STENCIL_OP_ZPASS        0x00000364
+ 
+ /* Culling */
+ #define NV4097_SET_CULL_FACE_ENABLE             0x0000183C
+@@ -293,8 +302,11 @@
+ 
+     /* Stencil */
+     int stencil_test_enable;
+-    u32 stencil_func, stencil_ref, stencil_mask;
++    int two_sided_stencil_enable;
++    u32 stencil_func, stencil_ref, stencil_mask, stencil_write_mask;
+     u32 stencil_op_fail, stencil_op_zfail, stencil_op_zpass;
++    u32 back_stencil_func, back_stencil_ref, back_stencil_mask, back_stencil_write_mask;
++    u32 back_stencil_op_fail, back_stencil_op_zfail, back_stencil_op_zpass;
+ 
+     /* Culling */
+     int cull_face_enable;
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -132,9 +132,17 @@
+     state->stencil_func = 0x0207; /* ALWAYS */
+     state->stencil_ref = 0;
+     state->stencil_mask = 0xFF;
++    state->stencil_write_mask = 0xFF;
+     state->stencil_op_fail = 0x1E00;  /* KEEP */
+     state->stencil_op_zfail = 0x1E00; /* KEEP */
+     state->stencil_op_zpass = 0x1E00; /* KEEP */
++    state->back_stencil_func = 0x0207;
++    state->back_stencil_ref = 0;
++    state->back_stencil_mask = 0xFF;
++    state->back_stencil_write_mask = 0xFF;
++    state->back_stencil_op_fail = 0x1E00;
++    state->back_stencil_op_zfail = 0x1E00;
++    state->back_stencil_op_zpass = 0x1E00;
+ 
+     /* Default alpha test */
+     state->alpha_func = 0x0207; /* ALWAYS */
+@@ -881,16 +889,20 @@
+         state->stencil_test_enable = data ? 1 : 0;
+         state->stencil_dirty = 1;
+         return 0;
++    case NV4097_SET_STENCIL_MASK:
++        state->stencil_write_mask = data & 0xFFu;
++        state->stencil_dirty = 1;
++        return 0;
+     case NV4097_SET_STENCIL_FUNC:
+         state->stencil_func = data;
+         state->stencil_dirty = 1;
+         return 0;
+     case NV4097_SET_STENCIL_FUNC_REF:
+-        state->stencil_ref = data;
++        state->stencil_ref = data & 0xFFu;
+         state->stencil_dirty = 1;
+         return 0;
+     case NV4097_SET_STENCIL_FUNC_MASK:
+-        state->stencil_mask = data;
++        state->stencil_mask = data & 0xFFu;
+         state->stencil_dirty = 1;
+         return 0;
+     case NV4097_SET_STENCIL_OP_FAIL:
+@@ -905,6 +917,38 @@
+         state->stencil_op_zpass = data;
+         state->stencil_dirty = 1;
+         return 0;
++    case NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE:
++        state->two_sided_stencil_enable = data ? 1 : 0;
++        state->stencil_dirty = 1;
++        return 0;
++    case NV4097_SET_BACK_STENCIL_MASK:
++        state->back_stencil_write_mask = data & 0xFFu;
++        state->stencil_dirty = 1;
++        return 0;
++    case NV4097_SET_BACK_STENCIL_FUNC:
++        state->back_stencil_func = data;
++        state->stencil_dirty = 1;
++        return 0;
++    case NV4097_SET_BACK_STENCIL_FUNC_REF:
++        state->back_stencil_ref = data & 0xFFu;
++        state->stencil_dirty = 1;
++        return 0;
++    case NV4097_SET_BACK_STENCIL_FUNC_MASK:
++        state->back_stencil_mask = data & 0xFFu;
++        state->stencil_dirty = 1;
++        return 0;
++    case NV4097_SET_BACK_STENCIL_OP_FAIL:
++        state->back_stencil_op_fail = data;
++        state->stencil_dirty = 1;
++        return 0;
++    case NV4097_SET_BACK_STENCIL_OP_ZFAIL:
++        state->back_stencil_op_zfail = data;
++        state->stencil_dirty = 1;
++        return 0;
++    case NV4097_SET_BACK_STENCIL_OP_ZPASS:
++        state->back_stencil_op_zpass = data;
++        state->stencil_dirty = 1;
++        return 0;
+ 
+     /* Culling & Z min/max */
+     case NV4097_SET_CULL_FACE_ENABLE:
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -315,6 +315,8 @@
+     u32   zeta, zfmt, zeta_pitch;
+     u32   ctgt;         /* SET_SURFACE_COLOR_TARGET at record time (0 = none) */
+     u32   depth;        /* packed guest depth state (rsx_depth_key, PSO key) */
++    u64   stencil;      /* packed guest stencil state (rsx_stencil_key, PSO key) */
++    u8    stencil_ref;  /* dynamic OMSetStencilRef value (0..255) */
+     /* GPU vertex fetch (VP_GPU_FETCH): the VS reads the guest's vertex arrays
+      * from vf_buf, and the indices are the guest's own. fdesc is the byte
+      * offset of the draw's attribute records in vf_buf's half. fetch is 1
+@@ -519,6 +521,7 @@
+     u32 cmask;              /* colour write mask (PSO key) */
+     u32 cull;               /* packed face culling (PSO key) */
+     u32 depth;              /* packed depth test/func/write (PSO key) */
++    u64 stencil;            /* packed stencil test/masks/ops (PSO key) */
+     u32 cube_mask;          /* which units are cube textures (PSO key): the HLSL
+                              * declares those samplers as TextureCube, so a cube
+                              * and a 2D variant of the same program are different
+@@ -6707,6 +6710,54 @@
+     return 1u | (st->depth_mask ? 2u : 0u) | ((st->depth_func & 7u) << 2);
+ }
+ 
++/* GL stencil-op enum -> 3-bit code (D3D12_STENCIL_OP minus 1, 0 = KEEP). */
++static u64 rsx_stencil_op_code(u32 op)
++{
++    switch (op) {
++    case 0x0000: return (u64)(D3D12_STENCIL_OP_ZERO     - 1);
++    case 0x1E01: return (u64)(D3D12_STENCIL_OP_REPLACE  - 1);
++    case 0x1E02: return (u64)(D3D12_STENCIL_OP_INCR_SAT - 1);
++    case 0x1E03: return (u64)(D3D12_STENCIL_OP_DECR_SAT - 1);
++    case 0x150A: return (u64)(D3D12_STENCIL_OP_INVERT   - 1);
++    case 0x8507: return (u64)(D3D12_STENCIL_OP_INCR     - 1);
++    case 0x8508: return (u64)(D3D12_STENCIL_OP_DECR     - 1);
++    default:     return (u64)(D3D12_STENCIL_OP_KEEP     - 1);
++    }
++}
++
++/* Pack guest stencil PSO state (0 when stencil test is disabled):
++ *   bit  0     : enable
++ *   bits 1..8  : read mask
++ *   bits 9..16 : write mask
++ *   bits 17..28: front face (func:3, fail:3, zfail:3, zpass:3)
++ *   bits 29..40: back  face (func:3, fail:3, zfail:3, zpass:3) */
++static u64 rsx_stencil_key(const rsx_state* st)
++{
++    if (!st || !st->stencil_test_enable) return 0;
++    const u64 front = ((u64)(st->stencil_func & 7u))
++                    | (rsx_stencil_op_code(st->stencil_op_fail)  << 3)
++                    | (rsx_stencil_op_code(st->stencil_op_zfail) << 6)
++                    | (rsx_stencil_op_code(st->stencil_op_zpass) << 9);
++    const u64 back  = st->two_sided_stencil_enable
++                    ? (((u64)(st->back_stencil_func & 7u))
++                      | (rsx_stencil_op_code(st->back_stencil_op_fail)  << 3)
++                      | (rsx_stencil_op_code(st->back_stencil_op_zfail) << 6)
++                      | (rsx_stencil_op_code(st->back_stencil_op_zpass) << 9))
++                    : front;
++    return 1ull
++         | ((u64)(st->stencil_mask       & 0xFFu) << 1)
++         | ((u64)(st->stencil_write_mask & 0xFFu) << 9)
++         | (front << 17)
++         | (back  << 29);
++}
++
++static int rsx_stencil_writes(u64 sk)
++{
++    if (!(sk & 1ull) || (((sk >> 9) & 0xFFull) == 0)) return 0;
++    /* Any non-KEEP op (bits 3..11 of front or back face) can modify stencil. */
++    return (((sk >> 20) & 0x1FFull) != 0) || (((sk >> 32) & 0x1FFull) != 0);
++}
++
+ static u32 rsx_blend_key(const rsx_state* st, int enable)
+ {
+     { static int _bd = -1; PS3_KNOB(_bd, getenv("BLENDDBG") ? 1 : 0);
+@@ -6835,7 +6886,7 @@
+             q->blend == k->blend && q->nrt == k->nrt &&
+             q->rtfmt == k->rtfmt && q->exp32 == k->exp32 &&
+             q->ucode_hash == k->ucode_hash && q->cmask == k->cmask &&
+-            q->cull == k->cull && q->depth == k->depth &&
++            q->cull == k->cull && q->depth == k->depth && q->stencil == k->stencil &&
+             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
+             q->uvclamp == k->uvclamp && q->hdrv == k->hdrv)
+             return q;
+@@ -7955,7 +8006,7 @@
+ static void vp_fp_desc(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, D3D12_INPUT_ELEMENT_DESC il[16],
+                        const void* vs, SIZE_T vs_len, int fetch, const void* ps, SIZE_T ps_len,
+                        const void* gs, SIZE_T gs_len, u32 blend, int nrt, DXGI_FORMAT rtfmt,
+-                       u32 cmask, u32 cull, u32 depth)
++                       u32 cmask, u32 cull, u32 depth, u64 stencil)
+ {
+     for (int _i = 0; _i < 16; _i++) {
+         il[_i].SemanticName = "ATTR"; il[_i].SemanticIndex = _i;
+@@ -8035,7 +8086,21 @@
+     pd->DepthStencilState.DepthWriteMask = (depth & 2u) ? D3D12_DEPTH_WRITE_MASK_ALL
+                                                         : D3D12_DEPTH_WRITE_MASK_ZERO;
+     pd->DepthStencilState.DepthFunc = (D3D12_COMPARISON_FUNC)(((depth >> 2) & 7u) + 1u);
+-    pd->DepthStencilState.StencilEnable = FALSE;
++    if (stencil & 1ull) {
++        pd->DepthStencilState.StencilEnable = TRUE;
++        pd->DepthStencilState.StencilReadMask  = (UINT8)((stencil >> 1) & 0xFFu);
++        pd->DepthStencilState.StencilWriteMask = (UINT8)((stencil >> 9) & 0xFFu);
++        pd->DepthStencilState.FrontFace.StencilFunc        = (D3D12_COMPARISON_FUNC)(((stencil >> 17) & 7u) + 1u);
++        pd->DepthStencilState.FrontFace.StencilFailOp      = (D3D12_STENCIL_OP)(((stencil >> 20) & 7u) + 1u);
++        pd->DepthStencilState.FrontFace.StencilDepthFailOp = (D3D12_STENCIL_OP)(((stencil >> 23) & 7u) + 1u);
++        pd->DepthStencilState.FrontFace.StencilPassOp      = (D3D12_STENCIL_OP)(((stencil >> 26) & 7u) + 1u);
++        pd->DepthStencilState.BackFace.StencilFunc         = (D3D12_COMPARISON_FUNC)(((stencil >> 29) & 7u) + 1u);
++        pd->DepthStencilState.BackFace.StencilFailOp       = (D3D12_STENCIL_OP)(((stencil >> 32) & 7u) + 1u);
++        pd->DepthStencilState.BackFace.StencilDepthFailOp  = (D3D12_STENCIL_OP)(((stencil >> 35) & 7u) + 1u);
++        pd->DepthStencilState.BackFace.StencilPassOp       = (D3D12_STENCIL_OP)(((stencil >> 38) & 7u) + 1u);
++    } else {
++        pd->DepthStencilState.StencilEnable = FALSE;
++    }
+     /* DEPTH_OFF=1: drop the depth test for guest-FP draws, so submission order
+      * alone decides what is on top. Paired with DRAW_LAST_TEX this puts one
+      * object in front of everything and answers "is it merely occluded?" --
+@@ -8293,7 +8358,7 @@
+                    ps->lpVtbl->GetBufferPointer(ps), ps->lpVtbl->GetBufferSize(ps),
+                    it->clamp ? gs->lpVtbl->GetBufferPointer(gs) : NULL,
+                    it->clamp ? gs->lpVtbl->GetBufferSize(gs) : 0,
+-                   it->blend, (int)it->nrt, (DXGI_FORMAT)it->rtfmt, it->cmask, it->cull, it->depth);
++                   it->blend, (int)it->nrt, (DXGI_FORMAT)it->rtfmt, it->cmask, it->cull, it->depth, 0ull);
+         const u64 key = pso_desc_key(&pd);
+         AcquireSRWLockShared(&s_pso_man_lock);
+         const int known = pso_names_has(key);   /* the manifest's: its startup build saw to it */
+@@ -8382,7 +8447,7 @@
+  * fp_hash_at + s_fph_lock on PSO cache hits (resolving only on miss). */
+ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, int exp32, u32 cmask, u32 cull,
+-                                          u32 depth, u32 cube_mask, u32 d2c_mask, u32 uvclamp,
++                                          u32 depth, u64 stencil, u32 cube_mask, u32 d2c_mask, u32 uvclamp,
+                                           u32 hdrv, int has_uhash, u32 pre_uhash)
+ {
+     s_psj_last = -1;
+@@ -8431,7 +8496,7 @@
+     key.fp_addr = fp_addr; key.vs_idx = vs_idx; key.vs_hash = vs_hash;
+     key.gen = s_d3d.vp_gen; key.blend = blend; key.nrt = nrt;
+     key.rtfmt = (u32)rtfmt; key.exp32 = exp32; key.ucode_hash = uhash;
+-    key.cmask = cmask; key.cull = cull; key.depth = depth; key.cube_mask = cube_mask;
++    key.cmask = cmask; key.cull = cull; key.depth = depth; key.stencil = stencil; key.cube_mask = cube_mask;
+     key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv;
+     key.pso = NULL;
+     { const VPFPEntry* hit = vp_fp_find(&key);
+@@ -8720,7 +8785,7 @@
+                vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch,
+                pb ? pb->lpVtbl->GetBufferPointer(pb) : NULL, pb ? pb->lpVtbl->GetBufferSize(pb) : 0,
+                gsb ? gsb->lpVtbl->GetBufferPointer(gsb) : NULL, gsb ? gsb->lpVtbl->GetBufferSize(gsb) : 0,
+-               blend, nrt, rtfmt, cmask, cull, depth);
++               blend, nrt, rtfmt, cmask, cull, depth, stencil);
+     if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index */
+         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask, gsb != NULL,
+                        blend, nrt, rtfmt, cmask, cull, depth, hdrv);
+@@ -16886,7 +16951,7 @@
+                 }
+             }
+         }
+-        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))) {
++        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->stencil & 1u) || (dr->clr_flags & 3u))) {
+             const u32 _zbpp = (dr->zfmt == 1u) ? 2u : 4u;
+             if (_is_lin && dr->zeta_pitch >= dr->rt_w * _zbpp &&
+                 dr->zeta_pitch <= 4096u * _zbpp) {
+@@ -17344,8 +17409,8 @@
+         if (dr->fp_addr) {
+             s_psj_cur_topo = (dr->fetch == 2) ? 2u : 1u;
+             u8 _zro = 1u;
+-            if (dr->tex_z_mask && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u)) && dr->z_slot >= 0 &&
+-                !(dr->depth & 2u) && !(dr->clr_flags & 3u)) {
++            if (dr->tex_z_mask && dr->zfmt && ((dr->depth & 1u) || (dr->stencil & 1u) || (dr->clr_flags & 3u)) && dr->z_slot >= 0 &&
++                !(dr->depth & 2u) && !rsx_stencil_writes(dr->stencil) && !(dr->clr_flags & 3u)) {
+                 u32 zm = dr->tex_z_mask;
+                 while (zm) {
+                     const int _u = rsx_ctz32(zm);
+@@ -17358,7 +17423,7 @@
+                                     dr_num_rts(dr),
+                                     dr->rt_off ? rt_dxgi(dr->rt_off, dr->rt_fmt)
+                                                : DXGI_FORMAT_R8G8B8A8_UNORM,
+-                                    dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
++                                    dr->fp_exp32, dr->cmask, dr->cull, dr->depth, dr->stencil,
+                                     _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr),
+                                     dr->fp_meta_valid, dr->fp_code_hash);
+             dr->pso_serial = s_rf_serial;
+@@ -17603,6 +17668,7 @@
+             int cur_bf_valid = 0;
+             u32 cur_bf_c1 = 0, cur_bf_c2 = 0;
+             u8  cur_bf_ca = 0;
++            u32 cur_sref = ~0u;
+             int cur_srv_win = -1;
+             int cur_samp_tbl = -1;
+             u32 cur_vcb_slot = ~0u;
+@@ -17770,7 +17836,7 @@
+                                             cur_fdesc_valid = 0;
+                                             cur_vp_valid = 0;
+                                             cur_vp_raw_valid = 0;
+-                                            cur_bf_valid = 0;
++                                            cur_bf_valid = 0; cur_sref = ~0u;
+                                             s_vp_topo_mode = 0;
+                                         }
+                                     }
+@@ -17841,9 +17907,9 @@
+                  * crops the right/bottom of the frame to black. */
+                 const u32 want_hw = (want >= 0) ? s_d3d.off_rt[want].hw : s_d3d.host_w;
+                 const u32 want_hh = (want >= 0) ? s_d3d.off_rt[want].hh : s_d3d.host_h;
+-                int wz = dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))
++                int wz = dr->zfmt && ((dr->depth & 1u) || (dr->stencil & 1u) || (dr->clr_flags & 3u))
+                        ? dr->z_slot : -1;
+-                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->clr_flags & 3u) &&
++                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->stencil & 1u) && !(dr->clr_flags & 3u) &&
+                     s_zeta[cur_z].hw == want_hw && s_zeta[cur_z].hh == want_hh)
+                     wz = cur_z;   /* depth unused: safe to keep matching-size DSV */
+                 /* A draw that samples the depth surface it is bound to and does
+@@ -17851,7 +17917,8 @@
+                  * binds it read-only, so it can be a depth target and a texture
+                  * at once, as on RSX, instead of dropping the depth SRV to NULL. */
+                 int wro = 0;
+-                if (dr->tex_z_mask && wz >= 0 && (!(dr->depth & 1u) || !(dr->depth & 2u)) && !(dr->clr_flags & 3u)) {
++                if (dr->tex_z_mask && wz >= 0 && (!(dr->depth & 1u) || !(dr->depth & 2u)) &&
++                    !rsx_stencil_writes(dr->stencil) && !(dr->clr_flags & 3u)) {
+                     u32 zm = dr->tex_z_mask;
+                     while (zm) {
+                         const int _u = rsx_ctz32(zm);
+@@ -17883,7 +17950,7 @@
+                         cur_fdesc_valid = 0;
+                         cur_vp_valid = 0;
+                         cur_vp_raw_valid = 0;
+-                        cur_bf_valid = 0;
++                        cur_bf_valid = 0; cur_sref = ~0u;
+                     }
+                     if (_vp_prof) s_rf_vp[3] += perf_now() - _t0;
+                 }
+@@ -17918,7 +17985,7 @@
+                         cur_fdesc_valid = 0;
+                         cur_vp_valid = 0;
+                         cur_vp_raw_valid = 0;
+-                        cur_bf_valid = 0;
++                        cur_bf_valid = 0; cur_sref = ~0u;
+                     }
+                 }
+                 if (want != cur_rt || wantm[0] != cur_m[0] ||
+@@ -18138,7 +18205,7 @@
+                                           dr_num_rts(dr),
+                                           dr->rt_off ? rt_dxgi(dr->rt_off, dr->rt_fmt)
+                                                      : DXGI_FORMAT_R8G8B8A8_UNORM,
+-                                          dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
++                                          dr->fp_exp32, dr->cmask, dr->cull, dr->depth, dr->stencil,
+                                           dr_cube_mask(dr), dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr),
+                                           dr->fp_meta_valid, dr->fp_code_hash);
+                         if (_vp_prof) s_rf_vp[0] += perf_now() - _t0;
+@@ -18204,6 +18271,10 @@
+                         cur_bf_valid = 1;
+                     }
+                 }
++                if ((dr->stencil & 1ull) && (!state_dedup || cur_sref != (u32)dr->stencil_ref)) {
++                    s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, (UINT)dr->stencil_ref);
++                    cur_sref = (u32)dr->stencil_ref;
++                }
+                 /* Per-draw viewport and guest scissor: fast-skip rect & 4x lroundf math
+                  * when raw guest vp/scissor and target are unchanged (and UI squeeze inactive). */
+                 {
+@@ -22385,6 +22456,8 @@
+                     ((s_d3d.current_rsx_state->shader_control & 0x40) != 0) : 1;
+                 dr->cull = rsx_cull_key(s_d3d.current_rsx_state);
+                 dr->depth = rsx_depth_key(s_d3d.current_rsx_state);
++        dr->stencil = rsx_stencil_key(s_d3d.current_rsx_state);
++        dr->stencil_ref = s_d3d.current_rsx_state ? (u8)(s_d3d.current_rsx_state->stencil_ref & 0xFFu) : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+             dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+                 dr->cmask = 0xF;
+@@ -22552,6 +22625,8 @@
+                 ((s_d3d.current_rsx_state->shader_control & 0x40) != 0) : 1;
+             dr->cull = rsx_cull_key(s_d3d.current_rsx_state) | (is_line ? 0x10u : 0u);
+             dr->depth = rsx_depth_key(s_d3d.current_rsx_state);
++        dr->stencil = rsx_stencil_key(s_d3d.current_rsx_state);
++        dr->stencil_ref = s_d3d.current_rsx_state ? (u8)(s_d3d.current_rsx_state->stencil_ref & 0xFFu) : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+             dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+             dr->cmask = 0xF;
+@@ -22811,6 +22886,8 @@
+             ((s_d3d.current_rsx_state->shader_control & 0x40) != 0) : 1;
+         dr->cull = rsx_cull_key(s_d3d.current_rsx_state) | (is_line ? 0x10u : 0u);
+         dr->depth = rsx_depth_key(s_d3d.current_rsx_state);
++        dr->stencil = rsx_stencil_key(s_d3d.current_rsx_state);
++        dr->stencil_ref = s_d3d.current_rsx_state ? (u8)(s_d3d.current_rsx_state->stencil_ref & 0xFFu) : 0;
+         dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+         dr->cmask = 0xF;
+         if (s_d3d.current_rsx_state) {

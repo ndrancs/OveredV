@@ -244,13 +244,30 @@ void test_acvd_scan_tint_rules()
     normal_k[10 * 4 + 2] = -0.047f;
     assert(!acv::visual_clarity_is_scan_mode_draw(ctx, normal_k, 13));
 
-    /* ACVD Scan Mode pass (k1.z > 0.20, k10.r < -0.25, k10.b > k10.r + 0.15) matches. */
+    /* ACVD Scan Mode pass on bright maps (AC Test) matches. */
     float scan_k[13 * 4] = {};
     scan_k[1 * 4 + 2]  = 0.30f;
     scan_k[10 * 4 + 0] = -0.410f;
     scan_k[10 * 4 + 1] = -0.117f;
     scan_k[10 * 4 + 2] = -0.076f;
     assert(acv::visual_clarity_is_scan_mode_draw(ctx, scan_k, 13));
+
+    /* ACVD Scan Mode pass on dark/overcast maps (Mission 06-6, #22):
+     * raised base exposure gives k1.z=0.10 and positive k10=[+0.140,+0.433,+0.474],
+     * with the exact same cyan/blue bias shift (B-R=+0.334, G-R=+0.293). */
+    float dark_normal_k[13 * 4] = {};
+    dark_normal_k[1 * 4 + 2]  = 0.07f;
+    dark_normal_k[10 * 4 + 0] = -0.100f;
+    dark_normal_k[10 * 4 + 1] = -0.10344f;
+    dark_normal_k[10 * 4 + 2] = -0.08228f;
+    assert(!acv::visual_clarity_is_scan_mode_draw(ctx, dark_normal_k, 13));
+
+    float dark_scan_k[13 * 4] = {};
+    dark_scan_k[1 * 4 + 2]  = 0.10f;
+    dark_scan_k[10 * 4 + 0] = 0.1397f;
+    dark_scan_k[10 * 4 + 1] = 0.43302f;
+    dark_scan_k[10 * 4 + 2] = 0.47404f;
+    assert(acv::visual_clarity_is_scan_mode_draw(ctx, dark_scan_k, 13));
 
     /* Clean mode lerps k1.z and k10.r straight to the fallback neutral combat grade. */
     float clean_k[13 * 4];
