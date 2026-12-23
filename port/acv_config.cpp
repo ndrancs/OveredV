@@ -2016,7 +2016,8 @@ void config_reset_all_settings(LauncherConfig& cfg)
     cfg.screen_distortion = 0;
     cfg.discord_rpc = true;
     cfg.share_map_region = true;
-    cfg.kbm_enabled = true;
+    const bool on_deck = is_steam_deck_env();
+    cfg.kbm_enabled = !on_deck;
     cfg.kbm_preset = 0;
     cfg.pad_keys_custom.clear();
     cfg.active_control_scheme = "builtin:classic";
@@ -2038,7 +2039,7 @@ void config_reset_all_settings(LauncherConfig& cfg)
     cfg.gyro_mode = 0;
     cfg.gyro_sensitivity = 100;
     cfg.gyro_invert_y = false;
-    cfg.button_glyphs = ButtonGlyphMode::Auto;
+    cfg.button_glyphs = on_deck ? ButtonGlyphMode::SteamDeck : ButtonGlyphMode::Auto;
     cfg.virtual_keyboard = VirtualKeyboardMode::Auto;
     cfg.overlay_pad_shortcut = OverlayPadShortcut::HoldStartSelect;
     // Explicit Reset All Settings exits Safe Mode so clean defaults persist on save.
@@ -5078,7 +5079,10 @@ void config_apply_env(const LauncherConfig& cfg)
     // MP3 stream-decode flag; synthetic round-notify at 187.5 Hz causes choppy ~3-4x BGM).
     // Only apply default when unset so an explicit SPURS_ROUND_NOTIFY_SKIP="" override is respected.
     if (std::getenv("SPURS_ROUND_NOTIFY_SKIP") == nullptr) {
-        ps3_setenv("SPURS_ROUND_NOTIFY_SKIP", "40459180,01D7A980,01D7AA00");
+        const bool is_acvd = (active_title_desc(cfg).id == overed::TitleId::Acvd);
+        ps3_setenv("SPURS_ROUND_NOTIFY_SKIP",
+                   is_acvd ? "48859180,01E28F80,01E29000,01E29080"
+                           : "40459180,01D7A980,01D7AA00");
     }
 
     // Match retail PS3 / RPCS3 main_thread stack layout (0xD0001000..0xD0080FFF,

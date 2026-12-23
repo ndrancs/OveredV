@@ -247,18 +247,25 @@ void hook_acvd_default_battlefield(ppu_context* ctx)
     }
 }
 
-void patch_blus31194_rodata_slots(const acv::WorldModeConfig& cfg)
+bool patch_blus31194_rodata_slots(const acv::WorldModeConfig& cfg)
 {
-    if (!vm_base) return;
+    if (!vm_base) return false;
+    bool ok = true;
 
     /* 1. Default Gate hostname UTF-16BE fallback at 0x01A8DE58 (<= 27 chars). */
-    if (!cfg.gate_host.empty() && cfg.gate_host.size() <= kHostUTF16MaxChars &&
-        guest_range(kVaHostUTF16Slot, (kHostUTF16MaxChars + 1u) * 2u)) {
-        uint8_t* dst = vm_base + kVaHostUTF16Slot;
-        std::memset(dst, 0, (kHostUTF16MaxChars + 1u) * 2u);
-        for (size_t i = 0; i < cfg.gate_host.size(); ++i) {
-            dst[i * 2u]      = 0u;
-            dst[i * 2u + 1u] = static_cast<uint8_t>(cfg.gate_host[i]);
+    if (!cfg.gate_host.empty()) {
+        if (cfg.gate_host.size() > kHostUTF16MaxChars) {
+            std::fprintf(stderr,
+                         "[acvd-world] ERROR: gate host '%s' (%zu chars) exceeds BLUS31194 .rodata slot (%zu chars)\n",
+                         cfg.gate_host.c_str(), cfg.gate_host.size(), kHostUTF16MaxChars);
+            ok = false;
+        } else if (guest_range(kVaHostUTF16Slot, (kHostUTF16MaxChars + 1u) * 2u)) {
+            uint8_t* dst = vm_base + kVaHostUTF16Slot;
+            std::memset(dst, 0, (kHostUTF16MaxChars + 1u) * 2u);
+            for (size_t i = 0; i < cfg.gate_host.size(); ++i) {
+                dst[i * 2u]      = 0u;
+                dst[i * 2u + 1u] = static_cast<uint8_t>(cfg.gate_host[i]);
+            }
         }
     }
 
@@ -267,23 +274,36 @@ void patch_blus31194_rodata_slots(const acv::WorldModeConfig& cfg)
     if (reg_url.empty() && !cfg.gate_host.empty()) {
         reg_url = "http://" + cfg.gate_host + "/regulation/contents_101.bin";
     }
-    if (!reg_url.empty() && reg_url.size() <= kRegulationURLMaxLen &&
-        guest_range(kVaRegulationURLSlot, kRegulationURLMaxLen + 1u)) {
-        uint8_t* dst = vm_base + kVaRegulationURLSlot;
-        std::memset(dst, 0, kRegulationURLMaxLen + 1u);
-        std::memcpy(dst, reg_url.data(), reg_url.size());
-        std::fprintf(stderr, "[acvd-world] patched Regulation CDN URL -> %s\n", reg_url.c_str());
+    if (!reg_url.empty()) {
+        if (reg_url.size() > kRegulationURLMaxLen) {
+            std::fprintf(stderr,
+                         "[acvd-world] ERROR: Regulation URL '%s' (%zu chars) exceeds BLUS31194 .rodata slot (%zu chars)\n",
+                         reg_url.c_str(), reg_url.size(), kRegulationURLMaxLen);
+            ok = false;
+        } else if (guest_range(kVaRegulationURLSlot, kRegulationURLMaxLen + 1u)) {
+            uint8_t* dst = vm_base + kVaRegulationURLSlot;
+            std::memset(dst, 0, kRegulationURLMaxLen + 1u);
+            std::memcpy(dst, reg_url.data(), reg_url.size());
+            std::fprintf(stderr, "[acvd-world] patched Regulation CDN URL -> %s\n", reg_url.c_str());
+        }
     }
 
     /* 3. Embedded Regulation RSA-2048 PKCS#1 public key PEM at 0x01B6B130 (<= 430B + NUL). */
-    if (!cfg.pubkey_pem.empty() && cfg.pubkey_pem.size() <= kRegulationPemMaxLen &&
-        guest_range(kVaRegulationPemSlot, kRegulationPemMaxLen + 1u)) {
-        uint8_t* dst = vm_base + kVaRegulationPemSlot;
-        std::memset(dst, 0, kRegulationPemMaxLen + 1u);
-        std::memcpy(dst, cfg.pubkey_pem.data(), cfg.pubkey_pem.size());
-        std::fprintf(stderr, "[acvd-world] patched embedded Regulation RSA PEM (%zuB)\n",
-                     cfg.pubkey_pem.size());
+    if (!cfg.pubkey_pem.empty()) {
+        if (cfg.pubkey_pem.size() > kRegulationPemMaxLen) {
+            std::fprintf(stderr,
+                         "[acvd-world] ERROR: World RSA PEM (%zuB) exceeds BLUS31194 .rodata slot (%zuB; use PKCS#1 RSA PUBLIC KEY)\n",
+                         cfg.pubkey_pem.size(), kRegulationPemMaxLen);
+            ok = false;
+        } else if (guest_range(kVaRegulationPemSlot, kRegulationPemMaxLen + 1u)) {
+            uint8_t* dst = vm_base + kVaRegulationPemSlot;
+            std::memset(dst, 0, kRegulationPemMaxLen + 1u);
+            std::memcpy(dst, cfg.pubkey_pem.data(), cfg.pubkey_pem.size());
+            std::fprintf(stderr, "[acvd-world] patched embedded Regulation RSA PEM (%zuB)\n",
+                         cfg.pubkey_pem.size());
+        }
     }
+    return ok;
 }
 
 } // namespace
@@ -299,26 +319,17 @@ void world_install_hooks()
         return;
     }
 
-    /* Fail closed if pre-session rolling backup of ACVD savedata fails. */
-    const char* save_root = std::getenv("PS3_SAVEDATA_ROOT");
-    if (save_root && save_root[0]) {
-        std::string bak_path;
-        const auto st = acv::backup_world_savedata_ex(save_root, &bak_path);
-        if (st == acv::WorldBackupStatus::Error) {
-            std::fprintf(stderr,
-                         "[acvd-world] ERROR: failed to back up ACVD World savedata under %s; "
-                         "disabling World Mode (fail-closed)\n",
-                         save_root);
-            g_acvd_world_cfg.enabled = false;
-            return;
-        }
-        if (st == acv::WorldBackupStatus::BackedUp) {
-            std::fprintf(stderr, "[acvd-world] pre-session save backup verified: %s\n",
-                         bak_path.c_str());
-        }
+    /* Enforce foreign-title/account/host marker guard + pre-session rolling backup (fail-closed). */
+    if (!acv::world_guard_and_backup_savedata(g_acvd_world_cfg, /*active_acvd=*/true)) {
+        return;
     }
 
-    patch_blus31194_rodata_slots(g_acvd_world_cfg);
+    if (!patch_blus31194_rodata_slots(g_acvd_world_cfg)) {
+        std::fprintf(stderr,
+                     "[acvd-world] ERROR: .rodata slot patching failed; disabling World Mode (fail-closed)\n");
+        g_acvd_world_cfg.enabled = false;
+        return;
+    }
     ppu_register_function(0x019B7EA8ull, hook_acvd_world_client_init);
     ppu_register_function(0x019C2B40ull, hook_acvd_world_login_tick);
     if (g_acvd_world_cfg.trace) {

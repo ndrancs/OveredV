@@ -37,7 +37,8 @@ bool apply_pvp_ready_to_gprog(std::vector<uint8_t>& buf,
 
 /* Locate the player's mounted PS3_GAME/USRDIR/param (or update USRDIR/param) directory
  * from PS3_HDD0_ROOT / PS3_VFS_ROOT / gamedata_root. Returns empty string if not found. */
-std::string discover_acv_param_dir(const std::string& gamedata_root);
+std::string discover_acv_param_dir(const std::string& gamedata_root,
+                                   bool prefer_acvd = false);
 
 /* Clone `src_profile_id` into a new isolated [INDEP] profile under gamedata/profiles/<dst_name>/,
  * apply the PvP-Ready preset to its GPROG.DAT atomically, and activate the new profile.

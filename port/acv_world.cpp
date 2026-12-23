@@ -1956,16 +1956,8 @@ void hook_part_holder_set_server_param(ppu_context* ctx)
 
 } // namespace
 
-void world_install_hooks()
+bool world_guard_and_backup_savedata(WorldModeConfig& cfg, bool active_acvd)
 {
-    ensure_loaded();
-    /* Mode-independent EBOOT bug fixes (active in Offline, Independent, and World Mode). */
-    ppu_register_function(kAddrSaveDlcValidate,          hook_world_sync_validate);
-    ppu_register_function(kAddrVersusBriefingAction,     hook_versus_briefing_action);
-    ppu_register_function(kAddrPartHolderSetServerParam, hook_part_holder_set_server_param);
-    if (!g_world_cfg.enabled) {
-        return;
-    }
     try {
         const char* save_root = std::getenv("PS3_SAVEDATA_ROOT");
         const std::string root_str = (save_root && save_root[0]) ? save_root : "./gamedata/savedata";
@@ -1973,33 +1965,35 @@ void world_install_hooks()
         const std::filesystem::path marker_path = root_path / "world_synced.marker";
         std::string bound_account, bound_host, bound_title;
         read_world_marker_fields(marker_path, bound_account, bound_host, &bound_title);
-        const bool active_acvd = (overed::active_title_from_env() == overed::TitleId::Acvd);
         const std::string want_title = active_acvd ? std::string("acvd") : std::string("acv");
         if (!bound_title.empty() && effective_marker_title(bound_title) != want_title) {
             std::fprintf(stderr,
                          "[acv-world] REFUSING to arm World Mode on foreign-title save slot (bound=%s, active=%s)\n",
                          bound_title.c_str(), want_title.c_str());
+            cfg.enabled = false;
             g_world_cfg.enabled = false;
-            return;
+            return false;
         }
         const char* raw_account = std::getenv("ACV_WORLD_ACCOUNT");
         const std::string req_account = (raw_account && marker_account_valid(raw_account)) ? raw_account : "";
-        const std::string req_host = marker_lower(g_world_cfg.gate_host);
+        const std::string req_host = marker_lower(cfg.gate_host);
         if (!bound_account.empty() &&
             (req_account.empty() || marker_lower(bound_account) != marker_lower(req_account))) {
             std::fprintf(stderr,
                          "[acv-world] REFUSING to arm World Mode on foreign/unbound save slot (bound=%s, active=%s)\n",
                          bound_account.c_str(), req_account.empty() ? "<unset>" : req_account.c_str());
+            cfg.enabled = false;
             g_world_cfg.enabled = false;
-            return;
+            return false;
         }
         if (!bound_host.empty() && !req_host.empty() &&
             marker_lower(bound_host) != req_host) {
             std::fprintf(stderr,
                          "[acv-world] REFUSING to arm World Mode on foreign-host save slot (bound=%s, active=%s)\n",
                          bound_host.c_str(), req_host.c_str());
+            cfg.enabled = false;
             g_world_cfg.enabled = false;
-            return;
+            return false;
         }
         std::string backup_path;
         const WorldBackupStatus bst = backup_world_savedata_ex(root_str, &backup_path);
@@ -2012,13 +2006,32 @@ void world_install_hooks()
         } else {
             std::fprintf(stderr,
                          "[acv-world] ERROR: pre-session GPROG.DAT backup failed; REFUSING to arm World Mode to protect local save\n");
+            cfg.enabled = false;
             g_world_cfg.enabled = false;
-            return;
+            return false;
         }
     } catch (...) {
         std::fprintf(stderr,
                      "[acv-world] ERROR: exception during pre-session GPROG.DAT backup; REFUSING to arm World Mode\n");
+        cfg.enabled = false;
         g_world_cfg.enabled = false;
+        return false;
+    }
+    return true;
+}
+
+void world_install_hooks()
+{
+    ensure_loaded();
+    /* Mode-independent EBOOT bug fixes (active in Offline, Independent, and World Mode). */
+    ppu_register_function(kAddrSaveDlcValidate,          hook_world_sync_validate);
+    ppu_register_function(kAddrVersusBriefingAction,     hook_versus_briefing_action);
+    ppu_register_function(kAddrPartHolderSetServerParam, hook_part_holder_set_server_param);
+    if (!g_world_cfg.enabled) {
+        return;
+    }
+    const bool active_acvd = (overed::active_title_from_env() == overed::TitleId::Acvd);
+    if (!world_guard_and_backup_savedata(g_world_cfg, active_acvd)) {
         return;
     }
     std::fprintf(stderr,

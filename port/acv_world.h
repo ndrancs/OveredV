@@ -90,6 +90,7 @@ bool     heal_poisoned_explode_param(uint8_t exp[0x24],
                                      const uint8_t base_exp[0x24]);
 
 #ifndef ACV_WORLD_UNIT_TEST
+bool world_guard_and_backup_savedata(WorldModeConfig& cfg, bool active_acvd);
 void world_install_hooks();
 #endif
 

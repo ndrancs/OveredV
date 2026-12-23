@@ -1786,7 +1786,7 @@ def compute_toolkit_fingerprint(
                     continue
                 watch_paths.append(p)
     else:
-        for rel in ("port/acv_game_calls.h",):
+        for rel in ("port/acv_game_calls.h", "port/titles/acvd/acvd_game_calls.h"):
             p = src_root / rel
             if p.is_file():
                 watch_paths.append(p)

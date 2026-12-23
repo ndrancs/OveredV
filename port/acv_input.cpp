@@ -244,9 +244,9 @@ std::string vk_or_mouse_to_pad_key_name(unsigned msg, unsigned long long wp)
     }
     if (msg != 0x0100u /* WM_KEYDOWN */) return {};
 
-    /* Reject reserved overlay & capture toggle hotkeys (Esc, F1, F2). */
+    /* Reject reserved overlay, capture, & screenshot hotkeys (Esc, F1, F2, F12). */
     const unsigned vk = static_cast<unsigned>(wp & 0xFFFFu);
-    if (vk == 0x1Bu || vk == 0x70u || vk == 0x71u) return {};
+    if (vk == 0x1Bu || vk == 0x70u || vk == 0x71u || vk == 0x7Bu) return {};
 
     if (vk >= 'A' && vk <= 'Z') {
         return std::string(1, static_cast<char>(vk - 'A' + 'a'));
@@ -254,7 +254,7 @@ std::string vk_or_mouse_to_pad_key_name(unsigned msg, unsigned long long wp)
     if (vk >= '0' && vk <= '9') {
         return std::string(1, static_cast<char>(vk));
     }
-    if (vk >= 0x72u && vk <= 0x7Bu) { /* F3..F12 */
+    if (vk >= 0x72u && vk <= 0x7Au) { /* F3..F11 */
         return "f" + std::to_string(static_cast<int>(vk - 0x70u + 1u));
     }
     switch (vk) {

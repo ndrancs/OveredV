@@ -449,7 +449,8 @@ bool env_truthy(const char* name)
 bool is_devtools_online_locked()
 {
     if (fps_is_online_locked()) return true;
-    if (env_truthy("PS3_NET_ONLINE") || env_truthy("PS3_RPCN_ENABLE")) return true;
+    if (env_truthy("PS3_NET_ONLINE") || env_truthy("PS3_RPCN_ENABLE") ||
+        env_truthy("PS3_NET_SIGNIN") || env_truthy("PS3_NET_LAN")) return true;
     const char* nm = std::getenv("ACV_NET_MODE");
     if (nm && nm[0] && !iequals_ascii(nm, "offline")) return true;
     const char* rs = std::getenv("RPCN_SERVER");

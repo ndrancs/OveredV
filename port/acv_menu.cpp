@@ -4212,7 +4212,11 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         {
             g_menu.confirm_quit_until_ms = now + 4000ull;
             g_menu.confirm_restart_until_ms = 0;
-            set_status_locked("Press QUIT GAME again within 4s to exit Armored Core V.", true);
+            const bool quit_is_vd = (g_menu.selected_title == overed::TitleId::Acvd) ||
+                                    (overed::active_title_from_env() == overed::TitleId::Acvd);
+            set_status_locked(
+                quit_is_vd ? "Press QUIT GAME again within 4s to exit Armored Core: Verdict Day."
+                           : "Press QUIT GAME again within 4s to exit Armored Core V.", true);
             break;
         }
         save_config_locked();
@@ -8948,7 +8952,7 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         net_btn(5, "Custom TLS Allow Self-Signed", c.custom_insecure_tls ? "ON" : "OFF", ACT_TOGGLE_INSECURE_TLS);
         net_btn(6, "Custom World Host", c.world_server_host, ACT_EDIT_WORLD_HOST);
         net_btn(7, "Custom World Port", std::to_string(c.world_server_port), ACT_EDIT_WORLD_PORT);
-        net_btn(8, "Custom World PublicKey.pem", c.world_pubkey_path.empty() ? "(bundled default)" : c.world_pubkey_path, ACT_EDIT_WORLD_PUBKEY);
+        net_btn(8, "Custom World PublicKey.pem", c.world_pubkey_path.empty() ? "(required for Custom World)" : c.world_pubkey_path, ACT_EDIT_WORLD_PUBKEY);
         const float ntest_y = r0 + nrs * 9 + 6.0f;
         d.acv_button(rx + 12, ntest_y, col_w - 24, 30.0f,
                      g_menu.net_test_busy ? "TESTING OVEREDLINK CONNECTION..." : "TEST OVEREDLINK CONNECTION (TLS / RPCN / UDP)",
@@ -9445,7 +9449,7 @@ void draw_preboot_inline_setup_locked(const DrawCtx& d, uint64_t now)
         } else if (vm == acv::setup::ViewMode::Done) {
             sd.text(bx, 60.0f, 0.80f, kOlOk,
                     is_acvd_setup
-                        ? "ACVD Alpha game files built and verified! Click PLAY VERDICT DAY SINGLEPLAYER below."
+                        ? "ACVD game files built and verified! Choose Verdict War or Independent below."
                         : "Game files built and verified! Choose Log Into OveredV or Launch Independent below.",
                     bw);
         } else {
@@ -9720,7 +9724,20 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                 const float tx = ex + es + 14.0f, tw = bw - es - 36.0f;
                 sd.text(tx, by + 14.0f, 1.20f, 0xFFFFFFFFu, g_menu.cfg.rpcn_username.c_str(), tw - 76.0f);
                 sd.text(bx + bw - 78.0f, by + 18.0f, 0.74f, kOlOk, "VERIFIED");
-                const std::string save_line = "Save: " + active_prof_label;
+                std::string save_line;
+                const int widx = acv::find_world_profile_for_account(g_menu.cfg, g_menu.cfg.rpcn_username);
+                if (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) {
+                    const auto& wp = g_menu.cfg.profiles[static_cast<size_t>(widx)];
+                    if (wp.has_save) {
+                        const std::string& pnm = !wp.online_pilot_name.empty() ? wp.online_pilot_name : wp.display_name;
+                        const uint32_t au = wp.online_money_au > 0 ? wp.online_money_au : wp.money_au;
+                        save_line = "[WORLD] " + pnm + "  (" + format_au_short(au) + ")";
+                    } else {
+                        save_line = "[EMPTY WORLD SLOT] Setup opens on launch";
+                    }
+                } else {
+                    save_line = "[NO WORLD SLOT YET] Setup opens on launch";
+                }
                 sd.text(tx, by + 43.0f, 0.78f, vd_ice, save_line.c_str(), tw);
                 sd.text(tx, by + 65.0f, 0.72f, kOlMuted,
                         "Verdict War World Mode, Free Battle, UNACs & RPCS3 Crossplay", tw);
@@ -9802,14 +9819,16 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.rect(vx, vy, vw, vh, 0x060A0FD0u);
             sd.border(vx, vy, vw, vh, 1.0f, 0x243848CCu);
 
+            /* Hide [WORLD] profiles from Independent list (matches ACV Play Select). */
+            const auto indep_idxs = acv::filter_independent_profile_indices(g_menu.cfg);
             const auto& profs = g_menu.cfg.profiles;
             const float card_h = 86.0f, card_gap = 8.0f, stride = card_h + card_gap;
-            const float content_h = static_cast<float>(std::max<size_t>(1, profs.size())) * stride + 8.0f;
+            const float content_h = static_cast<float>(std::max<size_t>(1, indep_idxs.size())) * stride + 8.0f;
             const float max_scroll = std::max(0.0f, content_h - vh);
 
             if (g_menu.nav.pad_focus_active()) {
-                for (size_t row = 0; row < profs.size(); ++row) {
-                    const int idx = static_cast<int>(row);
+                for (size_t row = 0; row < indep_idxs.size(); ++row) {
+                    const int idx = indep_idxs[row];
                     if (g_menu.nav.is_focused(ACT_PLAY_INDEP_SAVE, idx, acv::kNavZoneContent)) {
                         const float item_top = 8.0f + static_cast<float>(row) * stride;
                         const float item_bot = item_top + card_h;
@@ -9824,14 +9843,14 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
 
             const float inner_w = (max_scroll > 0.5f) ? (vw - 20.0f) : (vw - 12.0f);
             sd.scissor_push(vx + 1.0f, vy + 1.0f, vw - 2.0f, vh - 2.0f);
-            if (profs.empty()) {
-                sd.text(vx + 18.0f, vy + 24.0f, 0.86f, kOlMuted, "No ACVD saves yet.", inner_w - 24.0f);
+            if (indep_idxs.empty()) {
+                sd.text(vx + 18.0f, vy + 24.0f, 0.86f, kOlMuted, "No Independent ACVD saves yet.", inner_w - 24.0f);
                 sd.acv_button(vx + 18.0f, vy + 62.0f, inner_w - 24.0f, 48.0f, "+ CREATE NEW ACVD SAVE",
                               ACT_NEW_PROFILE, 0, 1, 0.90f, 15);
             } else {
-                for (size_t row = 0; row < profs.size(); ++row) {
-                    const int idx = static_cast<int>(row);
-                    const auto& p = profs[row];
+                for (size_t row = 0; row < indep_idxs.size(); ++row) {
+                    const int idx = indep_idxs[row];
+                    const auto& p = profs[static_cast<size_t>(idx)];
                     const float sy = vy + 6.0f + static_cast<float>(row) * stride - g_menu.indep_save_scroll;
                     const bool vis = (sy + card_h > vy) && (sy < vy + vh);
                     if (!vis) {
@@ -9902,7 +9921,7 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         const char* vd_mode_str = (g_menu.indep_net_choice == 0) ? "INDEPENDENT RELAY"
                                 : (g_menu.indep_net_choice == 1) ? "OFFLINE"
                                                                  : "CUSTOM / LAN";
-        const std::string vd_pill = "ACVD [ALPHA]  |  OVERED FREE BATTLE OR " + std::string(vd_mode_str) +
+        const std::string vd_pill = "ACVD  |  VERDICT WAR, FREE BATTLE OR " + std::string(vd_mode_str) +
                                     "  |  SAVE: " + active_prof_label;
         const float pw = acv_ui_text_width(vd_pill.c_str(), 0.76f);
         sd.text(pill_x + std::max(12.0f, (pill_w - pw) * 0.5f), bot_y + 15.0f, 0.76f, 0xFFB85CFFu, vd_pill.c_str(), pill_w - 24.0f);

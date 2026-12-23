@@ -655,9 +655,9 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "TAB", "SYSTEM SETTINGS", "Setup/Install wizard, Portable mode, Geometry threads, SPURS, folders & updates.", "", false, false };
     case ACT_HUB_SELECT_GAME:
         if (param == 1) {
-            return { "ALPHA", "ARMORED CORE: VERDICT DAY [ALPHA]",
+            return { "BETA", "ARMORED CORE: VERDICT DAY",
                      "Setup or play Armored Core: Verdict Day (BLUS31194 v01.02) online or offline.",
-                     "Free Battle, Co-op, RPCS3 crossplay & singleplayer ready; Verdict War in Phase M4.", false, false };
+                     "Verdict War World Mode, Free Battle, Co-op, UNACs & RPCS3 crossplay ready.", false, false };
         }
         return { "BETA", "ARMORED CORE V [BETA]",
                  "Open Armored Core V play modes: OveredV Online/World or Independent multi-save.",
@@ -867,9 +867,9 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Launch immediately with this save (no account login required).",
                  "Independent & Offline saves never sync to or overwrite your Overed World save.", false, false };
     case ACT_PLAY_ACVD_SINGLEPLAYER:
-        return { "PLAY", "PLAY VERDICT DAY SINGLEPLAYER",
-                 "Launch Armored Core: Verdict Day (BLUS31194 v01.02) in offline singleplayer.",
-                 "Early Alpha - saves stay isolated under acvd/gamedata/savedata (ACV untouched).", false, false };
+        return { "PLAY", "PLAY ARMORED CORE: VERDICT DAY",
+                 "Launch Armored Core: Verdict Day (BLUS31194 v01.02) in the selected mode.",
+                 "Saves stay isolated under acvd/gamedata/savedata (ACV untouched).", false, false };
     case ACT_CYCLE_UNAC_SLOT:
         return { "UNAC", "SELECT UNAC SLOT (1 - 9)",
                  "Choose which Verdict Day UNAC slot (AI000.DAT - AI008.DAT) to export or import.",
@@ -883,9 +883,9 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Imports an OVUN1-... UNAC share code from clipboard into the selected slot.",
                  "Automatically saves an AI00X.DAT.bak backup before overwriting.", false, false };
     case ACT_IMPORT_ACV_TO_ACVD:
-        return { "TRANSFER", "IMPORT ACV SAVE -> VERDICT DAY",
-                 "Copies your Armored Core V save (BLUS30516*) into this Verdict Day save profile.",
-                 "Never modifies existing BLUS31194* files - enables ACVD's in-game Transfer Data.", false, false };
+        return { "TRANSFER", "MOUNT ACV SAVE -> VERDICT DAY (READ-ONLY)",
+                 "Mounts your Armored Core V save (BLUS30516*) read-only for ACVD Transfer Data.",
+                 "Never copies or modifies BLUS30516* or existing BLUS31194* files.", false, false };
     case ACT_CYCLE_INDEP_NET:
         return { "MODE", "INDEPENDENT NETWORK MODE",
                  "Switch between Official Relay (no login), Offline (zero network), or Custom/LAN.",

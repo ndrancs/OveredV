@@ -951,6 +951,7 @@ void handle_set_flip_mode(ppu_context* ctx, FpsControllerTracker& tracker, const
     }
     ctx->gpr[4] = static_cast<int64_t>(eff);
     orig(ctx);
+    fps_drain_trampoline(ctx);
 }
 
 void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t interval_off,
@@ -993,6 +994,7 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
                      g_measured_fps.load(std::memory_order_acquire),
                      g_flip_gen.load(std::memory_order_relaxed));
     orig(ctx);
+    fps_drain_trampoline(ctx);
 }
 
 void hook_default_set_flip_mode(ppu_context* ctx)
@@ -1061,6 +1063,7 @@ void hook_move_ctrl_post_update(ppu_context* ctx)
         }
     }
     func_00A8B6F0(ctx);
+    fps_drain_trampoline(ctx);
     if (patched) {
         vm_write32(this_va + 0x1A4u, saved_drag_bits);
     }
@@ -1324,6 +1327,7 @@ void hook_ow_param_rate_getter(ppu_context* ctx)
     const bool is_ow_param  = fps_is_compensating_30fps() && vm_base && valid_guest_ptr(param_va) &&
                               vm_read32(param_va) == kVtOwParam;
     func_001FDD08(ctx);
+    fps_drain_trampoline(ctx);
     if (!is_ow_param) return;
     float scale = 1.0f;
     {
@@ -1345,6 +1349,7 @@ void hook_ac_behavior_timer_set(ppu_context* ctx)
      * existing countdown that happened to tick down to 3. */
     const uint32_t in_val = (vm_base && valid_guest_or_stack_ptr(arg_va)) ? vm_read32(arg_va) : 0u;
     func_00B7C194(ctx);
+    fps_drain_trampoline(ctx);
     if (in_val != 0u && fps_is_compensating_30fps() && vm_base && valid_guest_ptr(this_va) &&
         vm_read32(this_va + 0xDC4u) == 3u) {
         vm_write32(this_va + 0xDC4u, fps_scale_frame_count(3u, get_live_frame_dt(), true));
@@ -1545,6 +1550,7 @@ void hook_kick_move_trace(ppu_context* ctx)
     /* Capture incoming AcMoveCtrl* BEFORE calling func_00A8C4D8 (which overwrites r3 with return code 1). */
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
     func_00A8C4D8(ctx);
+    fps_drain_trampoline(ctx);
     if (!vm_base || !valid_guest_ptr(this_va)) return;
     const float dt      = vm_read_f32(this_va + 0x1ECu);
     const float vx      = vm_read_f32(this_va + 0x260u);

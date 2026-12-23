@@ -627,7 +627,7 @@ std::string verify_gprog_bytes(const std::vector<uint8_t>& buf)
     return {};
 }
 
-std::string discover_acv_param_dir(const std::string& gamedata_root)
+std::string discover_acv_param_dir(const std::string& gamedata_root, bool prefer_acvd)
 {
     std::vector<fs::path> candidates;
     auto push_vfs = [&](const std::string& vfs_str) {
@@ -637,25 +637,29 @@ std::string discover_acv_param_dir(const std::string& gamedata_root)
         candidates.push_back(vp / "USRDIR" / "param");
         candidates.push_back(vp / "param");
     };
+    const char* primary_env   = prefer_acvd ? "acvd_paths.env" : "acv_paths.env";
+    const char* fallback_env  = prefer_acvd ? "acv_paths.env"  : "acvd_paths.env";
+    const char* primary_tid   = prefer_acvd ? "BLUS31194"      : "BLUS30516";
+    const char* fallback_tid  = prefer_acvd ? "BLUS30516"      : "BLUS31194";
     if (!gamedata_root.empty()) {
         const fs::path gp = u8_path(gamedata_root);
         /* Title-scoped paths.env takes precedence over ambient process env so
-         * cloning an ACVD save in the monorepo Hub never picks up ACV's param/. */
-        push_vfs(read_env_var_from_file(gp / "acvd_paths.env", "PS3_VFS_ROOT"));
-        push_vfs(read_env_var_from_file(gp / "acv_paths.env",  "PS3_VFS_ROOT"));
+         * cloning an ACV or ACVD save in the monorepo Hub picks the matching title's param/. */
+        push_vfs(read_env_var_from_file(gp / primary_env,  "PS3_VFS_ROOT"));
+        push_vfs(read_env_var_from_file(gp / fallback_env, "PS3_VFS_ROOT"));
         candidates.push_back(gp / "PS3_GAME" / "USRDIR" / "param");
-        candidates.push_back(gp / "dev_hdd0" / "game" / "BLUS31194" / "USRDIR" / "param");
-        candidates.push_back(gp / "hdd0" / "game" / "BLUS31194" / "USRDIR" / "param");
-        candidates.push_back(gp / "dev_hdd0" / "game" / "BLUS30516" / "USRDIR" / "param");
-        candidates.push_back(gp / "hdd0" / "game" / "BLUS30516" / "USRDIR" / "param");
+        candidates.push_back(gp / "dev_hdd0" / "game" / primary_tid  / "USRDIR" / "param");
+        candidates.push_back(gp / "hdd0"     / "game" / primary_tid  / "USRDIR" / "param");
+        candidates.push_back(gp / "dev_hdd0" / "game" / fallback_tid / "USRDIR" / "param");
+        candidates.push_back(gp / "hdd0"     / "game" / fallback_tid / "USRDIR" / "param");
         if (gp.has_parent_path()) {
             candidates.push_back(gp.parent_path() / "game" / "PS3_GAME" / "USRDIR" / "param");
         }
     }
     if (const char* hdd0 = std::getenv("PS3_HDD0_ROOT"); hdd0 && hdd0[0]) {
         const fs::path hp = u8_path(hdd0);
-        candidates.push_back(hp / "game" / "BLUS31194" / "USRDIR" / "param");
-        candidates.push_back(hp / "game" / "BLUS30516" / "USRDIR" / "param");
+        candidates.push_back(hp / "game" / primary_tid  / "USRDIR" / "param");
+        candidates.push_back(hp / "game" / fallback_tid / "USRDIR" / "param");
     }
     if (const char* vfs = std::getenv("PS3_VFS_ROOT"); vfs && vfs[0]) {
         push_vfs(vfs);
@@ -1011,9 +1015,11 @@ bool profile_create_pvp_ready(LauncherConfig& cfg,
         return rollback("Could not read cloned GPROG.DAT");
     }
 
+    const bool is_acvd_save =
+        (gprog.parent_path().filename().string().find("BLUS31194") != std::string::npos);
     const std::string pdir = !param_dir_override.empty()
                                  ? param_dir_override
-                                 : discover_acv_param_dir(cfg.gamedata_root);
+                                 : discover_acv_param_dir(cfg.gamedata_root, is_acvd_save);
     std::string edit_err;
     if (!apply_pvp_ready_to_gprog(raw, pdir, out_summary, &edit_err)) {
         return rollback(edit_err.empty() ? "Failed applying PvP-Ready unlocks" : edit_err);
@@ -1022,6 +1028,12 @@ bool profile_create_pvp_ready(LauncherConfig& cfg,
     std::string wr_err;
     if (!write_bytes_atomic(gprog, raw, &wr_err)) {
         return rollback(wr_err.empty() ? "Failed saving updated GPROG.DAT" : wr_err);
+    }
+
+    /* Strip any inherited World Mode binding so a PvP-unlocked clone is strictly Independent. */
+    {
+        std::error_code rm_ec;
+        fs::remove(dst_dir / "world_synced.marker", rm_ec);
     }
 
     cfg.active_profile = dst_name;
