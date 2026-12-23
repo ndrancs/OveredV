@@ -284,8 +284,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Applied live across all modes; sniper zoom FOV is always preserved.", false, true };
     case ACT_TOGGLE_60FPS:
         return { "LIVE", "FRAME RATE",
-                 "Toggles native PS3 30 FPS and 60 FPS gameplay mode (applied live).",
-                 "Includes experimental 60 FPS kick-physics parity fixes; 30 FPS matches vanilla PS3.", false, true };
+                 "Cycles 30 FPS (Native), 60 FPS, and 120 FPS (Offline only), applied live.",
+                 "120 FPS requires Offline mode (clamped to 60 FPS online); VSync OFF recommended.", false, true };
     case ACT_TOGGLE_VSYNC:
         return { "LIVE", "VSYNC",
                  "Locks frame presentation to display refresh to eliminate screen tearing.",

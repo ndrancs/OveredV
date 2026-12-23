@@ -1,0 +1,260 @@
+From: OveredV <overedv@local>
+Subject: [PATCH] rsx(pso): persist 64-bit stencil state in pso_index_seen.tsv and prebuild
+
+Hardware stencil pipelines (patch 0144) passed stencil=0ull inside
+pxi_build_one() and omitted the stencil key from pso_index_seen.tsv, causing
+every stencil-enabled PSO to miss the startup prebuild and compile on first
+draw.
+
+Append optional 16th hex column (stencil) to pso_index_seen.tsv (fully
+backward-compatible with existing 14- and 15-column files), thread uint64_t
+stencil through rsx_shader_precompile -> rsx_out -> rsx_d3d12_pso_index_add,
+and pass it->stencil to vp_fp_desc() in pxi_build_one(). (Line topology is
+already persisted in bit 4 of the cull column.)
+---
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -285,7 +285,7 @@ void rsx_d3d12_pso_index_game(const char* game);
+ u64  rsx_d3d12_program_hash64(int fragment, const u8* ucode, u32 ucode_len);
+ u64  rsx_d3d12_shader_key(int fragment, const char* hlsl);
+ void rsx_d3d12_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
+-                             u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth);
++                             u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth, u64 stencil);
+ void rsx_d3d12_pso_index_ready(u64 hash);
+ 
+ /* Optional host per-draw constant inspection / override callback (called from
+--- a/libs/video/rsx_out.h
++++ b/libs/video/rsx_out.h
+@@ -99,8 +99,8 @@
+     V(             pso_index_game,        rsx_d3d12_pso_index_game,        (const char* game), (game)) \
+     R(uint64_t,    program_hash64,        rsx_d3d12_program_hash64,        (int fragment, const uint8_t* ucode, uint32_t ucode_len), (fragment, ucode, ucode_len)) \
+     R(uint64_t,    shader_key,            rsx_d3d12_shader_key,            (int fragment, const char* hlsl), (fragment, hlsl)) \
+-    V(             pso_index_add,         rsx_d3d12_pso_index_add,         (int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend, int nrt, \
+-                                                                            uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth), \
+-                                                                           (vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth)) \
++    V(             pso_index_add,         rsx_d3d12_pso_index_add,         (int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend, int nrt, \
++                                                                            uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth, uint64_t stencil), \
++                                                                           (vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth, stencil)) \
+     V(             pso_index_ready,       rsx_d3d12_pso_index_ready,       (uint64_t hash), (hash)) \
+     V(             composite_from_offscreen, rsx_d3d12_composite_from_offscreen, (uint32_t raw_off), (raw_off)) \
+--- a/libs/video/rsx_shader_precompile.h
++++ b/libs/video/rsx_shader_precompile.h
+@@ -149,7 +149,7 @@ typedef struct {
+     int         (*shader_fp_variants)(const uint8_t* ucode, uint32_t ucode_len, uint32_t* out, int max);
+     uint64_t    (*program_hash64)(int fragment, const uint8_t* ucode, uint32_t ucode_len);
+     void        (*pso_index_add)(int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend,
+-                                 int nrt, uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth);
++                                 int nrt, uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth, uint64_t stencil);
+     void        (*pso_index_ready)(uint64_t hash);
+     const char* route;        /* the route (rsx_out_renderer) whose renderer takes the rows */
+     const char* index_mark;   /* its mark that the index is built, under the cache; NULL: pso_index.built */
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -8219,21 +8219,24 @@ static void pxr_load(void)
+     free(t);
+ }
+ 
+ static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u32 cube, u32 d2c, int clamp,
+-                           u32 blend, int nrt, DXGI_FORMAT rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv)
++                           u32 blend, int nrt, DXGI_FORMAT rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv, u64 stencil)
+ {
+     if (!pso_index_on() || !vs->code64 || s_fp_baked || !shader_cache_dir()[0]) return;
+     const u32 used = rsx_fp_texture_units(fp_ucode, RSX_FP_MAX_BYTES);
+     cube &= used | (used << 16); d2c &= used;
+     if ((hdrv & HDRV_SAT) && !(hdrv & used)) hdrv = 0;   /* no promoted target sampled: the plain text */
+     else if (hdrv & HDRV_SAT) hdrv &= HDRV_SAT | used;
+-    char row[192];
++    char row[224];
+     int n = snprintf(row, sizeof row, "%016llx\t%x\t%d\t%016llx\t%d\t%x\t%x\t%d\t%x\t%d\t%x\t%x\t%x\t%x",
+                      (unsigned long long)vs->code64, vs->start, vs->fetch ? 1 : 0,
+                      (unsigned long long)rsx_fp_code_hash64(fp_ucode, RSX_FP_MAX_BYTES),
+                      exp32 ? 1 : 0, cube, d2c, clamp ? 1 : 0, blend, nrt, (u32)rtfmt, cmask & 0xFu,
+                      cull, depth);
+-    if (n > 0 && n < (int)sizeof row && hdrv) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
++    if (n > 0 && n < (int)sizeof row && (hdrv || stencil))
++        n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
++    if (n > 0 && n < (int)sizeof row && stencil)
++        n += snprintf(row + n, sizeof row - (size_t)n, "\t%llx", (unsigned long long)stencil);
+     if (n <= 0 || n >= (int)sizeof row) return;
+     AcquireSRWLockExclusive(&s_pxr_lock);
+     if (!s_pxr_loaded) pxr_load();
+@@ -8300,7 +8303,7 @@ static void pso_index_tick(void)
+ 
+ /* A row to build: its shaders by their cache keys (the pass has put them in
+  * the cache) and its draw state. */
+-typedef struct { u64 vs_key, ps_key; u32 fetch, clamp, blend, nrt, rtfmt, cmask, cull, depth; } PxiItem;
++typedef struct { u64 vs_key, ps_key, stencil; u32 fetch, clamp, blend, nrt, rtfmt, cmask, cull, depth; } PxiItem;
+ static PxiItem*      s_pxb;
+ static u32           s_pxb_n, s_pxb_cap;
+ static SRWLOCK       s_pxb_lock = SRWLOCK_INIT;   /* the list, until the build starts */
+@@ -8310,14 +8313,15 @@ static volatile LONG s_pxb_next, s_pxb_built, s_pxb_had, s_pxb_failed;
+ static int           s_pxb_started;
+ static double        s_pxb_t0;
+ 
+ void rsx_d3d12_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
+-                             u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth)
++                             u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth, u64 stencil)
+ {
+     if (!pso_index_on()) return;
+     PxiItem it;
+     memset(&it, 0, sizeof it);
+     it.vs_key = vs_key;
+     it.ps_key = ps_key;
++    it.stencil = stencil;
+     it.fetch = vs_fetch ? 1u : 0u; it.clamp = clamp ? 1u : 0u;
+     it.blend = blend; it.nrt = (u32)nrt; it.rtfmt = rtfmt; it.cmask = cmask; it.cull = cull; it.depth = depth;
+     AcquireSRWLockExclusive(&s_pxb_lock);
+@@ -8357,7 +8361,7 @@ static int pxi_build_one(const PxiItem* it, ID3DBlob* gs)
+                    ps->lpVtbl->GetBufferPointer(ps), ps->lpVtbl->GetBufferSize(ps),
+                    it->clamp ? gs->lpVtbl->GetBufferPointer(gs) : NULL,
+                    it->clamp ? gs->lpVtbl->GetBufferSize(gs) : 0,
+-                   it->blend, (int)it->nrt, (DXGI_FORMAT)it->rtfmt, it->cmask, it->cull, it->depth, 0ull);
++                   it->blend, (int)it->nrt, (DXGI_FORMAT)it->rtfmt, it->cmask, it->cull, it->depth, it->stencil);
+         const u64 key = pso_desc_key(&pd);
+         AcquireSRWLockShared(&s_pso_man_lock);
+         const int known = pso_names_has(key);   /* the manifest's: its startup build saw to it */
+@@ -8788,7 +8792,7 @@ static ID3D12PipelineState* vp_get_fp_pso(u32 fp_addr, int vs_idx, u32 blend, in
+                blend, nrt, rtfmt, cmask, cull, depth, stencil);
+     if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index */
+         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask, gsb != NULL,
+-                       blend, nrt, rtfmt, cmask, cull, depth, hdrv);
++                       blend, nrt, rtfmt, cmask, cull, depth, hdrv, stencil);
+ 
+     /* In the draw pre-pass: built with the frame's other missing pipelines
+      * (psj_finish), which has pb (or deferred_hlsl) from here. */
+@@ -24298,10 +24302,10 @@ int      rsx_d3d12_display_mode_mhz(void) { return 0; }
+ int      rsx_d3d12_display_shown_mhz(void) { return 0; }
+ void     rsx_d3d12_pso_index_game(const char* game) { (void)game; }
+ void     rsx_d3d12_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
+-                                 u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth)
++                                 u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth, u64 stencil)
+ {
+     (void)vs_fetch; (void)vs_key; (void)clamp; (void)ps_key; (void)blend; (void)nrt; (void)rtfmt;
+-    (void)cmask; (void)cull; (void)depth;
++    (void)cmask; (void)cull; (void)depth; (void)stencil;
+ }
+ void     rsx_d3d12_pso_index_ready(u64 hash) { (void)hash; }
+ u64      rsx_d3d12_program_hash64(int fragment, const u8* ucode, u32 ucode_len)
+--- a/libs/video/rsx_shader_precompile.c
++++ b/libs/video/rsx_shader_precompile.c
+@@ -47,7 +47,7 @@ uint64_t rsx_d3d12_program_hash64(int fragment, const uint8_t* ucode, uint32_t u
+ uint64_t rsx_d3d12_shader_key(int fragment, const char* hlsl);
+ void rsx_d3d12_pso_index_add(int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key,
+                              uint32_t blend, int nrt, uint32_t rtfmt, uint32_t cmask, uint32_t cull,
+-                             uint32_t depth);
++                             uint32_t depth, uint64_t stencil);
+ void rsx_d3d12_pso_index_ready(uint64_t hash);
+ #if defined(PS3RECOMP_RSX_HAL)
+ /* ---- The sinks (rsx_shader_precompile.h's targets) ----
+@@ -73,9 +73,9 @@ void rsx_d3d12_pso_index_ready(uint64_t hash);
+ #if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D)
+ static int s_rows_taken;
+ static void rows_add(int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend, int nrt,
+-                     uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth)
++                     uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth, uint64_t stencil)
+ {
+-    if (s_rows_taken) rsx_out_pso_index_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth);
++    if (s_rows_taken) rsx_out_pso_index_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth, stencil);
+ }
+ static void rows_ready(uint64_t hash)
+ {
+@@ -197,6 +197,7 @@ typedef struct {
+     uint64_t vp, fp;
+     uint32_t vstart, vfetch, exp32, cube, d2c, clamp, blend, nrt, rtfmt, cmask, cull, depth;
+     uint32_t hdrv;   /* the 15th field, 0 when the row has none */
++    uint64_t stencil; /* the 16th field, 0 when the row has none */
+ } IndexRow;
+ static IndexRow* s_rows;
+ static unsigned  s_nrows, s_rows_found;
+@@ -527,7 +528,7 @@ static void index_resolve(void)
+         const uint64_t pk = vk ? form_key(fp, w->clamp ? 3 : 1, w->exp32, w->cube, w->d2c, w->hdrv, buf) : 0;
+         if (!pk) continue;
+         rsx_d3d12_pso_index_add((int)w->vfetch, vk, (int)w->clamp, pk, w->blend, (int)w->nrt, w->rtfmt,
+-                                w->cmask, w->cull, w->depth);
++                                w->cmask, w->cull, w->depth, w->stencil);
+         s_rows_found++;
+     }
+     free(t); free(buf);
+@@ -561,12 +562,12 @@ int rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
+             memcpy(line, rows + i, n);
+             line[n] = 0;
+             IndexRow w;
+-            unsigned long long vp, fp;
++            unsigned long long vp, fp, st = 0;
+             memset(&w, 0, sizeof w);
+-            if (sscanf(line, "%llx %x %x %llx %x %x %x %x %x %x %x %x %x %x %x", &vp, &w.vstart, &w.vfetch, &fp,
++            if (sscanf(line, "%llx %x %x %llx %x %x %x %x %x %x %x %x %x %x %x %llx", &vp, &w.vstart, &w.vfetch, &fp,
+                        &w.exp32, &w.cube, &w.d2c, &w.clamp, &w.blend, &w.nrt, &w.rtfmt, &w.cmask, &w.cull,
+-                       &w.depth, &w.hdrv) >= 14) {   /* hdrv: an optional 15th field */
+-                w.vp = vp; w.fp = fp;
++                       &w.depth, &w.hdrv, &st) >= 14) {   /* hdrv (15th) & stencil (16th): optional */
++                w.vp = vp; w.fp = fp; w.stencil = st;
+                 if (s_nrows == cap) {
+                     const unsigned c = cap ? cap * 2 : 1024;
+                     IndexRow* g = (IndexRow*)realloc(s_rows, sizeof *g * c);
+--- a/libs/video/rsxcore/rsxc_pipeline.inc
++++ b/libs/video/rsxcore/rsxc_pipeline.inc
+@@ -281,8 +281,9 @@ static int           s_pxb_started;
+ static double        s_pxb_t0;
+ 
+ static void rc_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
+-                             u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth)
++                             u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth, u64 stencil)
+ {
++    (void)stencil;
+     if (!pso_index_on()) return;
+     PxiItem it;
+     memset(&it, 0, sizeof it);
+--- a/libs/video/tests/precompile_compare.c
++++ b/libs/video/tests/precompile_compare.c
+@@ -267,9 +267,9 @@ static rsx_shader_precompile_sink g_rec;
+ static const rsx_shader_precompile_sink* g_orig;
+ static void rec_add(int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend, int nrt,
+-                    uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth)
++                    uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth, uint64_t stencil)
+ {
+     rows_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth);
+-    if (g_orig->pso_index_add) g_orig->pso_index_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth);
++    if (g_orig->pso_index_add) g_orig->pso_index_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth, stencil);
+ }
+ static void rec_ready(uint64_t hash)
+ {
+@@ -281,13 +281,13 @@ static void rec_ready(uint64_t hash)
+ /* Today's pass, compiled into this program (precompile_compare_today.c),
+  * calls these in place of the renderer's; they go on to it. */
+ void rsx_d3d12_pso_index_add(int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend, int nrt,
+-                             uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth);
++                             uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth, uint64_t stencil);
+ void rsx_d3d12_pso_index_ready(uint64_t hash);
+ void pcc_index_add(int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend, int nrt,
+-                   uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth)
++                   uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth, uint64_t stencil)
+ {
+     rows_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth);
+-    rsx_d3d12_pso_index_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth);
++    rsx_d3d12_pso_index_add(vs_fetch, vs_key, clamp, ps_key, blend, nrt, rtfmt, cmask, cull, depth, stencil);
+ }
+ void pcc_index_ready(uint64_t hash)
+ {
+--- a/libs/video/tests/test_rsx_synth.c
++++ b/libs/video/tests/test_rsx_synth.c
+@@ -1107,7 +1107,7 @@
+             unsigned blend, rtfmt, cmask, cull, depth;
+             if (sscanf(line, "add %d %llx %d %llx %x %d %x %x %x %x", &fetch, &vk, &clamp, &pk, &blend, &nrt, &rtfmt,
+                        &cmask, &cull, &depth) == 10) {
+-                ROUTE(pso_index_add)(fetch, vk, clamp, pk, blend, nrt, rtfmt, cmask, cull, depth);
++                ROUTE(pso_index_add)(fetch, vk, clamp, pk, blend, nrt, rtfmt, cmask, cull, depth, 0ull);
+                 rows++;
+             } else
+                 (void)sscanf(line, "ready %llx", &hash);
+--- a/libs/video/tests/rsx_replay_main.c
++++ b/libs/video/tests/rsx_replay_main.c
+@@ -289,7 +289,7 @@
+               unsigned blend, rtfmt, cmask, cull, depth;
+               if (sscanf(line, "add %d %llx %d %llx %x %d %x %x %x %x", &fetch, &vk, &clamp, &pk, &blend, &nrt,
+                          &rtfmt, &cmask, &cull, &depth) == 10) {
+-                  rsx_out_pso_index_add(fetch, vk, clamp, pk, blend, nrt, rtfmt, cmask, cull, depth);
++                  rsx_out_pso_index_add(fetch, vk, clamp, pk, blend, nrt, rtfmt, cmask, cull, depth, 0ull);
+                   rows++;
+               } else if (sscanf(line, "ready %llx", &hash) == 1) ready = 1;
+           }
