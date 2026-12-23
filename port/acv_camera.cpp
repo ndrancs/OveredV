@@ -434,6 +434,7 @@ std::atomic<int>   g_fov_offset{0};
 std::atomic<bool>  g_fov_online_locked{false};
 std::atomic<float> g_last_orig_fov_deg{45.0f};
 std::atomic<int>   g_performance_mode{0}; /* 0=Off, 1=Balanced, 2=Max */
+std::atomic<int>   g_detail_level{0};     /* 0=Vanilla, 1=High, 2=Max */
 
 /* Accessed on ACV's main and render PPU threads (protected by mutex). */
 std::mutex        g_cache_mtx;
@@ -975,6 +976,36 @@ void hook_world_frustum_a06ed8(ppu_context* ctx)
                     bits_to_float(vm_read32(frustum + 0xC0u)), cur_w, wf.width);
 }
 
+struct ScopedCsmSplitScale {
+    uint32_t base = 0u;
+    uint32_t saved[4]{};
+    bool     active = false;
+
+    ScopedCsmSplitScale(uint32_t split_base, float scale)
+    {
+        if (scale <= 1.001f || !valid_guest_ptr(split_base)) return;
+        base = split_base;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ea = base + static_cast<uint32_t>(i) * 4u;
+            const uint32_t raw = vm_read32(ea);
+            saved[i] = raw;
+            const float v = bits_to_float(raw);
+            if (std::isfinite(v) && v > 0.0f && v < 100000.0f) {
+                vm_write32(ea, float_to_bits(v * scale));
+            }
+        }
+        active = true;
+    }
+
+    ~ScopedCsmSplitScale()
+    {
+        if (!active) return;
+        for (int i = 0; i < 4; ++i) {
+            vm_write32(base + static_cast<uint32_t>(i) * 4u, saved[i]);
+        }
+    }
+};
+
 void hook_combat_csm_a30070(ppu_context* ctx)
 {
     const float target_ar = camera_effective_target_aspect(
@@ -983,6 +1014,35 @@ void hook_combat_csm_a30070(ppu_context* ctx)
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
     ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + 0x44Cu : 0u,
                                  valid_guest_ptr(render_ctx) ? render_ctx + 0x450u : 0u, target_ar);
+
+    /* Model & Shadow Detail (live): force highest-detail AC LOD0 via g_DebugSetting.lod_all_off
+     * (0x01D12F0C) and scale CSM shadow cascade split distances at shadow_mgr + 0xCFA4..+0xCFB0
+     * using RAII restore so toggling back to Vanilla restores exact authored values. */
+    constexpr uint32_t kAddrDebugLodAllOff = 0x01D12F0Cu;
+    const int detail = camera_get_detail_level();
+    static bool s_detail_lod_owned = false;
+    if (detail >= 1) {
+        if (vm_read32(kAddrDebugLodAllOff) == 0u) {
+            vm_write32(kAddrDebugLodAllOff, 1u);
+            s_detail_lod_owned = true;
+        }
+    } else if (s_detail_lod_owned) {
+        vm_write32(kAddrDebugLodAllOff, 0u);
+        s_detail_lod_owned = false;
+    }
+
+    uint32_t split_base = 0u;
+    const float csm_scale = (detail >= 2) ? 2.0f : (detail == 1 ? 1.5f : 1.0f);
+    if (csm_scale > 1.001f) {
+        const uint32_t r2 = static_cast<uint32_t>(ctx->gpr[2]);
+        const uint32_t toc_slot  = valid_guest_ptr(r2 - 0x6D38u) ? vm_read32(r2 - 0x6D38u) : 0u;
+        const uint32_t mgr_slot  = valid_guest_ptr(toc_slot - 0x7F10u) ? vm_read32(toc_slot - 0x7F10u) : 0u;
+        const uint32_t mgr_outer = valid_guest_ptr(mgr_slot) ? vm_read32(mgr_slot) : 0u;
+        if (valid_guest_ptr(mgr_outer)) {
+            split_base = mgr_outer + 0x10u + 0xCFA4u;
+        }
+    }
+    ScopedCsmSplitScale sc_csm(split_base, csm_scale);
     func_00A30070(ctx);
 }
 
@@ -1322,6 +1382,23 @@ int camera_get_performance_mode()
     return g_performance_mode.load(std::memory_order_acquire);
 }
 
+void camera_set_detail_level(int level)
+{
+    const int clamped = std::clamp(level, 0, 2);
+    g_detail_level.store(clamped, std::memory_order_release);
+}
+
+int camera_get_detail_level()
+{
+    static const int s_env_override = []() {
+        const char* env = std::getenv("ACV_DETAIL_LEVEL");
+        if (!env || !env[0]) return -1;
+        return std::clamp(std::atoi(env), 0, 2);
+    }();
+    if (s_env_override >= 0) return s_env_override;
+    return g_detail_level.load(std::memory_order_acquire);
+}
+
 #else
 
 void  camera_install_hooks() {}
@@ -1342,6 +1419,8 @@ void  camera_sync_backend_ui_letterbox() {}
 void  camera_register_title_sync(void (*)()) {}
 void  camera_set_performance_mode(int) {}
 int   camera_get_performance_mode() { return 0; }
+void  camera_set_detail_level(int) {}
+int   camera_get_detail_level() { return 0; }
 
 #endif /* ACV_CAMERA_UNIT_TEST */
 

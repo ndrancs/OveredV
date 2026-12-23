@@ -899,12 +899,69 @@ void hook_world_vis_a81ec0(ppu_context* ctx)
     }
 }
 
+struct ScopedCsmSplitScale {
+    uint32_t base = 0u;
+    uint32_t saved[4]{};
+    bool     active = false;
+
+    ScopedCsmSplitScale(uint32_t split_base, float scale)
+    {
+        if (scale <= 1.001f || !valid_guest_ptr(split_base)) return;
+        base = split_base;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ea = base + static_cast<uint32_t>(i) * 4u;
+            const uint32_t raw = vm_read32(ea);
+            saved[i] = raw;
+            const float v = bits_to_float(raw);
+            if (std::isfinite(v) && v > 0.0f && v < 100000.0f) {
+                vm_write32(ea, float_to_bits(v * scale));
+            }
+        }
+        active = true;
+    }
+
+    ~ScopedCsmSplitScale()
+    {
+        if (!active) return;
+        for (int i = 0; i < 4; ++i) {
+            vm_write32(base + static_cast<uint32_t>(i) * 4u, saved[i]);
+        }
+    }
+};
+
 void hook_combat_csm_a3a580(ppu_context* ctx)
 {
     const float target_ar     = effective_target_aspect();
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
     ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
                                  valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+
+    /* Model & Shadow Detail (live): force highest-detail AC LOD0 via g_DebugSetting.lod_all_off
+     * (0x01DF59B8) and scale CSM shadow cascade split distances at shadow_mgr + 0xD174..+0xD180. */
+    constexpr uint32_t kAddrDebugLodAllOff = 0x01DF59B8u;
+    const int detail = acv::camera_get_detail_level();
+    static bool s_detail_lod_owned = false;
+    if (detail >= 1) {
+        if (vm_read32(kAddrDebugLodAllOff) == 0u) {
+            vm_write32(kAddrDebugLodAllOff, 1u);
+            s_detail_lod_owned = true;
+        }
+    } else if (s_detail_lod_owned) {
+        vm_write32(kAddrDebugLodAllOff, 0u);
+        s_detail_lod_owned = false;
+    }
+
+    uint32_t split_base = 0u;
+    const float csm_scale = (detail >= 2) ? 2.0f : (detail == 1 ? 1.5f : 1.0f);
+    if (csm_scale > 1.001f) {
+        const uint32_t r2 = static_cast<uint32_t>(ctx->gpr[2]);
+        const uint32_t mgr_slot  = valid_guest_ptr(r2 - 0x7F4Cu) ? vm_read32(r2 - 0x7F4Cu) : 0u;
+        const uint32_t mgr_outer = valid_guest_ptr(mgr_slot) ? vm_read32(mgr_slot) : 0u;
+        if (valid_guest_ptr(mgr_outer)) {
+            split_base = mgr_outer + 0x10u + 0xD174u;
+        }
+    }
+    ScopedCsmSplitScale sc_csm(split_base, csm_scale);
     ACVD_LIFTED_FN(00A3A580)(ctx);
     drain_trampoline(ctx);
 }

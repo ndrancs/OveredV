@@ -153,4 +153,10 @@ void  camera_register_title_sync(void (*cb)());
 void  camera_set_performance_mode(int mode);
 int   camera_get_performance_mode();
 
+/* Model & Shadow Detail (0=Vanilla, 1=High [LOD0 + 1.5x CSM], 2=Max [LOD0 + 2.0x CSM]):
+ * live PPU-driven AC model LOD override & CSM shadow cascade distance scaling shared
+ * across ACV and ACVD. Safe to call from any thread. */
+void  camera_set_detail_level(int level);
+int   camera_get_detail_level();
+
 } // namespace acv

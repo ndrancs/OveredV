@@ -173,6 +173,7 @@ enum MenuActionId : int {
     ACT_CYCLE_SHADOW_SCALE,
     ACT_CYCLE_MIP_BIAS,
     ACT_CYCLE_PERF_MODE,
+    ACT_CYCLE_DETAIL_LEVEL,
     ACT_EXPORT_SAVE_ZIP,
     ACT_IMPORT_SAVE_ZIP,
     ACT_COPY_AC_CODE,
@@ -291,6 +292,10 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "LIVE", "PERFORMANCE MODE",
                  "Reduces CPU draw calls in dense combat (OFF / BALANCED / MAX), applied live.",
                  "BALANCED skips Z-prepass, cast shadows & velocity (~45% fewer draws); MAX also strips rain & trails.", false, true };
+    case ACT_CYCLE_DETAIL_LEVEL:
+        return { "LIVE", "MODEL & SHADOW DETAIL",
+                 "Locks AC models to full LOD0 detail and extends CSM shadow cascade draw distances (live).",
+                 "HIGH = LOD0 + 1.5x shadow range; MAX = LOD0 + 2.0x shadow range; VANILLA = stock PS3.", false, true };
     case ACT_TOGGLE_VSYNC:
         return { "LIVE", "VSYNC",
                  "Locks frame presentation to display refresh to eliminate screen tearing.",

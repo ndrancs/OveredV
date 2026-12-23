@@ -244,6 +244,7 @@ struct LauncherConfig {
     int         scan_tint = 0;           // 0=Vanilla, 1=Subtle (35%), 2=Clean (Neutral), 3=Monochrome (UAV)
     int         screen_distortion = 0;   // 0=Vanilla, 1=Reduced (35%), 2=Off
     int         performance_mode = 0;    // 0=Off (Vanilla), 1=Balanced, 2=Max (live Dantelion2 draw budgeting)
+    int         detail_level = 0;        // 0=Vanilla, 1=High (LOD0 + 1.5x CSM), 2=Max (LOD0 + 2.0x CSM)
     bool        discord_rpc = true;      // optional local Discord IPC Rich Presence (silent no-op if absent)
     bool        share_map_region = true; // opt-in coarse regional dot on live server tactical map
     bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
@@ -385,6 +386,7 @@ const char* window_mode_to_ini(int mode);         // "windowed" / "borderless" /
 const char* graphics_preset_label(int preset);    // "Steam Deck" / "Balanced" / "High" / "Custom"
 const char* shadow_scale_label(int scale);        // "50%" / "100%" / "200%"
 const char* performance_mode_label(int mode);     // "OFF (Vanilla)" / "BALANCED" / "MAX"
+const char* detail_level_label(int level);        // "VANILLA" / "HIGH (1.5x)" / "MAX (2.0x)"
 std::string mip_bias_label(int bias);             // "-1.00" .. "0.00" .. "+1.00"
 std::string display_index_label(int index);       // "Auto" / "1" .. "16"
 const char* perf_overlay_label(int level);        // "Off" / "FPS" / "Compact" / "Detailed"
