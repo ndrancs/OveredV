@@ -1,0 +1,34 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -19705,13 +19705,16 @@
+                 s_ls_why_clr = dr->is_clear; s_ls_why_dma = dr->rt_dma[0]; s_ls_why_idx = i;
+                 break;
+             }
+-            /* Square RGBA8 LOCAL texture bakes (e.g. ACV TexCreateThread 512x512 /
+-             * 1024x1024 decal bakes compressed via SPURS right after label 0xFF)
+-             * and NV3089 GPU blits. Normal 16:9 scene/post RTs are non-square so
+-             * regular combat frames never stall here. */
++            /* Power-of-two RGBA8 LOCAL texture bakes (matching off_rt_is_local_bake():
++             * 32..1024, both square like 512x512/1024x1024 and non-square like
++             * 1024x512/512x256 baked by ACV/ACVD TexCreateThread and DXT-compressed
++             * via SPURS right after label 0xFF, #19) and NV3089 GPU blits. Normal
++             * 16:9 scene/post RTs (1280x720, 640x360, 320x180, 160x90, 512x288)
++             * have non-pow2 dimensions so regular combat frames never stall here. */
+             if (dr->is_vp && dr->rt_off != 0) {
+                 if (dr->is_clear == 2 &&
+-                    dr->vp_w >= 64u && dr->vp_w <= 1024u && dr->vp_w == dr->vp_h &&
++                    dr->vp_w >= 32u && dr->vp_w <= 1024u && (dr->vp_w & (dr->vp_w - 1u)) == 0u &&
++                    dr->vp_h >= 32u && dr->vp_h <= 1024u && (dr->vp_h & (dr->vp_h - 1u)) == 0u &&
+                     dr->rt_w <= 1024u && dr->rt_h <= 1024u) {
+                     s_label_sync_found = 1;
+                     s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;
+@@ -19719,7 +19722,8 @@
+                     break;
+                 }
+                 if (!dr->is_clear && dr->ctgt &&
+-                    dr->rt_w >= 64u && dr->rt_w <= 1024u && dr->rt_w == dr->rt_h &&
++                    dr->rt_w >= 32u && dr->rt_w <= 1024u && (dr->rt_w & (dr->rt_w - 1u)) == 0u &&
++                    dr->rt_h >= 32u && dr->rt_h <= 1024u && (dr->rt_h & (dr->rt_h - 1u)) == 0u &&
+                     (dr->rt_fmt & 0x1Fu) == 8u) {
+                     s_label_sync_found = 1;
+                     s_ls_why_off = dr->rt_off; s_ls_why_w = dr->rt_w; s_ls_why_h = dr->rt_h;

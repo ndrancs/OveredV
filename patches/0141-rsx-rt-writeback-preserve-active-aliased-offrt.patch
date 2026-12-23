@@ -1,0 +1,34 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -13030,12 +13030,16 @@
+         if (has_cpu_overlap) r->gsum_ok = 0;
+     }
+     /* Checksums after every store, so targets that share memory do not
+-     * count each other's write-back as a foreign write. Only refresh another
+-     * resident target when it shares the same base offset and height (e.g. a
+-     * 1280x720 slot aliased by a 1024x720 slot written this frame); a newly
+-     * allocated target with different layout/height (e.g. a 256x256 emblem RT
+-     * overwriting 128x128/128x64 cubemap faces) must leave the stale faces
+-     * with mismatched checksums so off_rt_drop_rewritten() drops them cleanly. */
++     * count each other's write-back as a foreign write. When a target `r`
++     * was actively rendered in this same frame (`r->used`), any overlapping
++     * write-back from another target `s` in the same scratch VRAM pool (e.g.
++     * ACV's 320x128 / 64x64 post-process targets overlapping 640x360 FP16 at
++     * 0x15F1000) must refresh `r->gsum` so `off_rt_drop_rewritten()` does not
++     * destroy and re-create 300%-scaled active RTs every single frame (#15).
++     * When `r` was NOT used this frame (`!r->used`), only refresh exact
++     * `(off, h)` aliases (e.g. 1280x720 aliased by 1024x720) so stale unused
++     * targets (e.g. 128x128/128x64 cubemap faces overwritten by a 256x256
++     * emblem RT) still mismatch and get dropped cleanly. */
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || !r->gsum_ok || r->gsum_new || !r->glen) continue;
+@@ -13043,7 +13047,7 @@
+         for (int j = 0; j < MAX_OFF_RTS; j++) {
+             OffRT* s = &s_d3d.off_rt[j];
+             if (!s->gsum_new || !s->glen) continue;
+-            if (s->off != r->off || s->h != r->h) continue;
++            if (!r->used && (s->off != r->off || s->h != r->h)) continue;
+             u64 s0 = s->gaddr, s1 = s0 + s->glen;
+             if (r0 < s1 && s0 < r1) {
+                 r->gsum = tex_csum(vm_base + r->gaddr, r->glen);
