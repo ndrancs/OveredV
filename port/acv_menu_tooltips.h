@@ -172,6 +172,7 @@ enum MenuActionId : int {
     ACT_CYCLE_GFX_PRESET,
     ACT_CYCLE_SHADOW_SCALE,
     ACT_CYCLE_MIP_BIAS,
+    ACT_CYCLE_PERF_MODE,
     ACT_EXPORT_SAVE_ZIP,
     ACT_IMPORT_SAVE_ZIP,
     ACT_COPY_AC_CODE,
@@ -286,6 +287,10 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "LIVE", "FRAME RATE",
                  "Cycles 30 FPS (Native), 60 FPS, and 120 FPS (Offline only), applied live.",
                  "120 FPS requires Offline mode (clamped to 60 FPS online); VSync OFF recommended.", false, true };
+    case ACT_CYCLE_PERF_MODE:
+        return { "LIVE", "PERFORMANCE MODE",
+                 "Reduces CPU draw calls in dense combat (OFF / BALANCED / MAX), applied live.",
+                 "BALANCED skips PS3 Z-prepass & velocity (~42% fewer draws); MAX also trims shadows & distortion.", false, true };
     case ACT_TOGGLE_VSYNC:
         return { "LIVE", "VSYNC",
                  "Locks frame presentation to display refresh to eliminate screen tearing.",

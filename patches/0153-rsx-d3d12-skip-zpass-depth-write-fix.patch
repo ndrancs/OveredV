@@ -1,0 +1,57 @@
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -164,6 +164,9 @@
+ /* Live output filter override (0=bilinear, 1=area/bicubic, 2=FSR 1.0, 3=CAS,
+  * <0=defer to RSX_OUTFILTER env). Any thread; avoids setenv/ps3_env_gen storms. */
+ void     rsx_d3d12_set_outfilter(int mode);
++/* Promote opaque EQUAL+nowrite depth draws to LEQUAL+write when a title skips
++ * its depth prepass (Performance Mode). Any thread; live-toggleable. */
++void     rsx_d3d12_set_skip_zpass_fix(int on);
+ /* The display the window is on: 0..n-1 (the primary first, as SDL and
+  * rsx_d3d12_display_name number them) moves it there, keeping its mode; -1
+  * leaves it where it is. Any thread; before the window opens it sets the
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -6701,13 +6701,22 @@
+     return k;
+ }
+ 
++static volatile LONG s_skip_zpass_fix = 0;
++
+ /* Pack the guest's depth state for the PSO key: bit0 test enabled, bit1
+  * writes on, bits 2-4 the compare function (GL enum 0x0200 NEVER .. 0x0207
+  * ALWAYS, in the same order as D3D12_COMPARISON_FUNC minus one). */
+ static u32 rsx_depth_key(const rsx_state* st)
+ {
+     if (!st || !st->depth_test_enable) return 0;
+-    return 1u | (st->depth_mask ? 2u : 0u) | ((st->depth_func & 7u) << 2);
++    u32 dmask = st->depth_mask ? 2u : 0u;
++    u32 dfunc = st->depth_func & 7u;
++    if (s_skip_zpass_fix && !dmask && (dfunc == 2u || dfunc == 3u) &&
++        !st->blend_enable && st->color_mask != 0u) {
++        dmask = 2u;
++        dfunc = 3u; /* GL_LEQUAL */
++    }
++    return 1u | dmask | (dfunc << 2);
+ }
+ 
+ /* GL stencil-op enum -> 3-bit code (D3D12_STENCIL_OP minus 1, 0 = KEEP). */
+@@ -23898,6 +23907,10 @@
+     const LONG v = (mode < 0) ? -1 : (mode > 3 ? 3 : mode);
+     InterlockedExchange(&s_outfilter_override, v);
+ }
++void rsx_d3d12_set_skip_zpass_fix(int on)
++{
++    InterlockedExchange(&s_skip_zpass_fix, on ? 1 : 0);
++}
+ void rsx_d3d12_set_display(int display_index)
+ {
+     if (display_index < -1 || display_index >= RSX_DISPLAY_MAX) display_index = -1;
+@@ -24328,6 +24341,7 @@
+ void     rsx_d3d12_set_window_mode(int mode) { (void)mode; }
+ int      rsx_d3d12_window_mode(void) { return 0; }
+ void     rsx_d3d12_set_outfilter(int mode) { (void)mode; }
++void     rsx_d3d12_set_skip_zpass_fix(int on) { (void)on; }
+ void     rsx_d3d12_set_display(int display_index) { (void)display_index; }
+ int      rsx_d3d12_display_count(void) { return 0; }
+ int      rsx_d3d12_display_name(int index, char* buf, int cap) { (void)index; if (buf && cap > 0) buf[0] = 0; return 0; }

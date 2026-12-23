@@ -1512,6 +1512,9 @@ void apply_live_settings_locked()
             static_cast<acv::ScanTintMode>(eff_scan),
             static_cast<acv::ScreenDistortionMode>(std::clamp(cur.screen_distortion, 0, 2)));
     }
+    if (first || cur.performance_mode != prev.performance_mode) {
+        acv::camera_set_performance_mode(std::clamp(cur.performance_mode, 0, 2));
+    }
     if (first || cur.discord_rpc != prev.discord_rpc) {
         acv::discord_set_enabled(cur.discord_rpc);
     }
@@ -5175,6 +5178,20 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         save_config_locked();
         const auto m = static_cast<acv::ScreenDistortionMode>(g_menu.cfg.screen_distortion);
         set_status_locked(std::string("Boost Screen Distortion -> ") + acv::distortion_mode_label(m) + " (live)");
+        break;
+    }
+    case ACT_CYCLE_PERF_MODE: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.cfg.performance_mode = (std::clamp(g_menu.cfg.performance_mode, 0, 2) + 3 + dir) % 3;
+        apply_live_settings_locked();
+        save_config_locked();
+        const char* detail = g_menu.cfg.performance_mode == 1
+            ? " (live: skips Z-prepass & velocity)"
+            : (g_menu.cfg.performance_mode == 2
+                ? " (live: skips Z-prepass, shadows, velocity & distortion)"
+                : " (live: all vanilla passes)");
+        set_status_locked(std::string("Performance Mode -> ") +
+                          acv::performance_mode_label(g_menu.cfg.performance_mode) + detail);
         break;
     }
     case ACT_CYCLE_PERF_OVERLAY: {
@@ -8853,13 +8870,13 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, rh, "Field of View (FOV)",
                           fov_lbl.c_str(), ACT_CYCLE_FOV_OFFSET, fov_frac);
         d.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, rh, "Frame Rate", fps_mode_label(c), ACT_TOGGLE_60FPS);
-        d.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "VSync", vsync_lbl.c_str(), ACT_TOGGLE_VSYNC);
-        d.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "Perf Monitor",
+        d.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "Performance Mode",
+                          acv::performance_mode_label(std::clamp(c.performance_mode, 0, 2)), ACT_CYCLE_PERF_MODE);
+        d.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "VSync", vsync_lbl.c_str(), ACT_TOGGLE_VSYNC);
+        d.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "Perf Monitor",
                           acv::perf_overlay_label(c.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
-        d.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "UI Text Scale",
+        d.acv_setting_row(lx + 12, r0 + rs * 11, col_w - 24, rh, "UI Text Scale",
                           (std::to_string(c.ui_scale) + "%").c_str(), ACT_CYCLE_UI_SCALE);
-        d.text(lx + 16, r0 + rs * 11 + 6, 0.74f, kOlMuted,
-               "F12 saves a PNG screenshot to screenshots/  |  Alt+Enter toggles Borderless", col_w - 32);
 
         d.acv_bracket_group(rx, top_y, col_w, grp_h);
         d.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "GRAPHICS QUALITY, CLARITY & AUDIO", kColCyan, 0.82f);
@@ -12076,14 +12093,15 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                            ov_fov.c_str(), ACT_CYCLE_FOV_OFFSET, ov_fov_frac);
         pd.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, rh, "Frame Rate",
                            fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
-        pd.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "VSync",
+        pd.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "Performance Mode",
+                           acv::performance_mode_label(std::clamp(g_menu.cfg.performance_mode, 0, 2)),
+                           ACT_CYCLE_PERF_MODE);
+        pd.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "VSync",
                            ov_vsync.c_str(), ACT_TOGGLE_VSYNC);
-        pd.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "Perf Monitor",
+        pd.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "Perf Monitor",
                            acv::perf_overlay_label(g_menu.cfg.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
-        pd.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "UI Text Scale",
+        pd.acv_setting_row(lx + 12, r0 + rs * 11, col_w - 24, rh, "UI Text Scale",
                            (std::to_string(g_menu.cfg.ui_scale) + "%").c_str(), ACT_CYCLE_UI_SCALE);
-        pd.text(lx + 16, r0 + rs * 11 + 6, 0.72f, kOlMuted,
-                "Press F12 anytime to save a PNG screenshot to screenshots/", col_w - 32);
 
         pd.acv_bracket_group(rx, top_y, col_w, grp_h);
         pd.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "GRAPHICS QUALITY, CLARITY & AUDIO (LIVE)", kColCyan, 0.82f);
@@ -13356,6 +13374,7 @@ extern "C" void acv_launcher_options_init(void)
     acv::visual_clarity_set_modes(
         static_cast<acv::ScanTintMode>(acv::effective_scan_tint(g_menu.cfg)),
         static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+    acv::camera_set_performance_mode(std::clamp(g_menu.cfg.performance_mode, 0, 2));
     if (const char* app_id = std::getenv("ACV_DISCORD_APP_ID"); app_id && app_id[0] && !ps3_no_user_input()) {
         acv::discord_init(app_id, g_menu.cfg.discord_rpc);
         acv::DiscordActivity act;
@@ -13567,6 +13586,7 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         acv::visual_clarity_set_modes(
             static_cast<acv::ScanTintMode>(acv::effective_scan_tint(g_menu.cfg)),
             static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+        acv::camera_set_performance_mode(std::clamp(g_menu.cfg.performance_mode, 0, 2));
         g_menu.reticle_style_fast.store(static_cast<int>(g_menu.cfg.reticle_style), std::memory_order_release);
         g_menu.reticle_opacity_fast.store(acv::effective_reticle_opacity(g_menu.cfg), std::memory_order_release);
         acv::input_apply_config(g_menu.cfg);

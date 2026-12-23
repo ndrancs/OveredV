@@ -1896,6 +1896,15 @@ const char* shadow_scale_label(int scale)
     }
 }
 
+const char* performance_mode_label(int mode)
+{
+    switch (mode) {
+    case 1:  return "BALANCED";
+    case 2:  return "MAX";
+    default: return "OFF (Vanilla)";
+    }
+}
+
 std::string mip_bias_label(int bias)
 {
     const int b = std::clamp(bias, -100, 100);
@@ -2015,6 +2024,7 @@ void config_reset_all_settings(LauncherConfig& cfg)
     cfg.check_updates = true;
     cfg.scan_tint = 0;
     cfg.screen_distortion = 0;
+    cfg.performance_mode = 0;
     cfg.discord_rpc = true;
     cfg.share_map_region = true;
     const bool on_deck = is_steam_deck_env();
@@ -4566,6 +4576,11 @@ bool config_load(LauncherConfig& cfg)
             if (lv == "reduced" || lv == "1") cfg.screen_distortion = 1;
             else if (lv == "off" || lv == "2") cfg.screen_distortion = 2;
             else cfg.screen_distortion = 0;
+        } else if (key == "performance_mode") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "balanced" || lv == "1") cfg.performance_mode = 1;
+            else if (lv == "max" || lv == "2") cfg.performance_mode = 2;
+            else cfg.performance_mode = 0;
         } else if (key == "discord_rpc") {
             cfg.discord_rpc = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "share_map_region") {
@@ -4811,8 +4826,10 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
                        : cfg.scan_tint == 2 ? "clean"
                        : cfg.scan_tint == 3 ? "monochrome" : "vanilla";
     const char* sd_str = cfg.screen_distortion == 1 ? "reduced" : (cfg.screen_distortion == 2 ? "off" : "vanilla");
+    const char* pm_str = cfg.performance_mode == 1 ? "balanced" : (cfg.performance_mode == 2 ? "max" : "off");
     oss << "scan_tint=" << st_str << "\n";
     oss << "screen_distortion=" << sd_str << "\n";
+    oss << "performance_mode=" << pm_str << "\n";
     oss << "discord_rpc=" << (cfg.discord_rpc ? 1 : 0) << "\n";
     oss << "share_map_region=" << (cfg.share_map_region ? 1 : 0) << "\n";
     oss << "kbm_enabled=" << (cfg.kbm_enabled ? 1 : 0) << "\n";
@@ -5220,6 +5237,8 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
                          : (eff_scan == 2) ? "Clean"
                          : (eff_scan == 3) ? "Monochrome" : "Vanilla";
     const char* dist_lbl = (cfg.screen_distortion == 1) ? "Reduced" : (cfg.screen_distortion == 2 ? "Off" : "Vanilla");
+    const char* perf_lbl = (cfg.performance_mode == 1) ? "Balanced" : (cfg.performance_mode == 2 ? "Max" : "Off");
+    (void)perf_lbl;
     const char* glyph_lbl = "Auto";
     if (cfg.button_glyphs == ButtonGlyphMode::Kbm) glyph_lbl = "KB+M";
     else if (cfg.button_glyphs == ButtonGlyphMode::PlayStation) glyph_lbl = "PlayStation";

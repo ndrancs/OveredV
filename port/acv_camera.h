@@ -148,4 +148,9 @@ void  camera_set_runtime_letterbox(bool sniper_active, bool cutscene_active);
 void  camera_sync_backend_ui_letterbox();
 void  camera_register_title_sync(void (*cb)());
 
+/* Performance Mode (0=Off/Vanilla, 1=Balanced, 2=Max): live Dantelion2 draw-phase
+ * budgeting shared across ACV and ACVD. Safe to call from any thread. */
+void  camera_set_performance_mode(int mode);
+int   camera_get_performance_mode();
+
 } // namespace acv
