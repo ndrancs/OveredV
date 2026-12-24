@@ -798,17 +798,16 @@ void hook_scene_cull_a3cc1c(ppu_context* ctx)
 }
 
 /* Performance Mode draw-phase skip masks for ACV (BLUS30516):
- *   Balanced (1): skips ACV's redundant PS3 Z-prepass (phase 7), screen-space pre-shadow
- *                 (phase 8), unused CSM shadow cascades (phases 1..4), and velocity map
- *                 (phase 32). Keeps phase 31 (helicopter rotor blades / alpha cutouts),
- *                 phase 14 (street markings/decals), phase 41 (rain/bullet trails/projectiles),
- *                 and water reflections intact. RSX promotes opaque non-stencil LEQUAL+nowrite
- *                 draws in phases 11/12 to write depth directly (~45% fewer draw calls).
- *   Max      (2): Balanced + skips phase 41 (rain, bullet trails, projectiles, heat distortion)
- *                 for maximum CPU headroom on low-end / handheld hardware. */
+ *   Balanced (1): skips CSM shadow cascades (phases 1..4), screen-space pre-shadow (phase 8),
+ *                 and velocity map (phase 32). Keeps Z-prepass (phase 7) intact so water,
+ *                 reflections, decals, rotor blades (phase 31), and rain/trails (phase 41)
+ *                 render with 100% vanilla depth/lighting accuracy and zero flicker.
+ *   Max      (2): Balanced + skips Z-prepass (phase 7, using RSX depth-write promotion) and
+ *                 phase 41 (rain, bullet trails, projectiles, heat distortion) for maximum
+ *                 CPU headroom on low-end / handheld hardware. */
 constexpr uint64_t kAcvPerfMaskBalanced = (1ULL << 1u) | (1ULL << 2u) | (1ULL << 3u) | (1ULL << 4u) |
-                                          (1ULL << 7u) | (1ULL << 8u) | (1ULL << 32u);
-constexpr uint64_t kAcvPerfMaskMax      = kAcvPerfMaskBalanced | (1ULL << 41u);
+                                          (1ULL << 8u) | (1ULL << 32u);
+constexpr uint64_t kAcvPerfMaskMax      = kAcvPerfMaskBalanced | (1ULL << 7u) | (1ULL << 41u);
 
 uint64_t active_acv_skip_phase_mask()
 {

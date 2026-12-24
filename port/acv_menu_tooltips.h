@@ -291,7 +291,7 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_CYCLE_PERF_MODE:
         return { "LIVE", "PERFORMANCE MODE",
                  "Reduces CPU draw calls in dense combat (OFF / BALANCED / MAX), applied live.",
-                 "BALANCED skips Z-prepass, cast shadows & velocity (~45% fewer draws); MAX also strips rain & trails.", false, true };
+                 "BALANCED skips cast shadows & velocity (clean water/Z); MAX also skips Z-prepass, rain & trails.", false, true };
     case ACT_CYCLE_DETAIL_LEVEL:
         return { "LIVE", "MODEL & SHADOW DETAIL",
                  "Locks AC models to full LOD0 detail and extends CSM shadow cascade draw distances (live).",
