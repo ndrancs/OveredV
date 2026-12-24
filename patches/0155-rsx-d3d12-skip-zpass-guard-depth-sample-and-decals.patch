@@ -1,0 +1,33 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -6731,9 +6731,27 @@
+     u32 dmask = st->depth_mask ? 2u : 0u;
+     u32 dfunc = st->depth_func & 7u;
+     if (s_skip_zpass_fix && !dmask && (dfunc == 2u || dfunc == 3u) &&
+-        !st->blend_enable && !st->stencil_test_enable && st->color_mask != 0u) {
+-        dmask = 2u;
+-        dfunc = 3u; /* GL_LEQUAL */
++        !st->blend_enable && !st->stencil_test_enable &&
++        !st->poly_offset_fill_enable && st->color_mask != 0u) {
++        /* Never promote draws that sample the active depth buffer (e.g. ACV
++         * water refraction/shoreline, fog, light scattering) to depth-write:
++         * doing so disables zeta_dsv_ro and unbinds the depth SRV, causing
++         * water flicker. */
++        int samples_zeta = 0;
++        const u32 zoff = st->surface_zeta_offset;
++        if (zoff) {
++            for (int u = 0; u < RSX_MAX_TEXTURES; u++) {
++                if ((st->textures[u].control0 & 0x80000000u) &&
++                    st->textures[u].offset == zoff) {
++                    samples_zeta = 1;
++                    break;
++                }
++            }
++        }
++        if (!samples_zeta) {
++            dmask = 2u;
++            dfunc = 3u; /* GL_LEQUAL */
++        }
+     }
+     return 1u | dmask | (dfunc << 2);
+ }
