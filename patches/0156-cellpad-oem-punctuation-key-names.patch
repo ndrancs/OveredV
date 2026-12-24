@@ -1,0 +1,12 @@
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -440,6 +440,9 @@
+     { "mouse1", PAD_IN_MOUSE + 0 }, { "mouse2", PAD_IN_MOUSE + 1 }, { "mouse3", PAD_IN_MOUSE + 2 },
+     { "mouse4", PAD_IN_MOUSE + 3 }, { "mouse5", PAD_IN_MOUSE + 4 },
+     { "wheelup", PAD_IN_WHEEL_UP }, { "wheeldown", PAD_IN_WHEEL_DN },
++    { "semicolon", 0xBA },   { "equals", 0xBB },     { "comma", 0xBC },      { "minus", 0xBD },
++    { "period", 0xBE },      { "slash", 0xBF },      { "grave", 0xC0 },      { "lbracket", 0xDB },
++    { "backslash", 0xDC },   { "rbracket", 0xDD },   { "apostrophe", 0xDE },
+ };
+ 
+ /* One input's code from the n characters at s, or 0. */

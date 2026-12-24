@@ -282,6 +282,17 @@ std::string vk_or_mouse_to_pad_key_name(unsigned msg, unsigned long long wp)
     case 0xA3u: return "rctrl";
     case 0xA4u: return "lalt";
     case 0xA5u: return "ralt";
+    case 0xBAu: return "semicolon";
+    case 0xBBu: return "equals";
+    case 0xBCu: return "comma";
+    case 0xBDu: return "minus";
+    case 0xBEu: return "period";
+    case 0xBFu: return "slash";
+    case 0xC0u: return "grave";
+    case 0xDBu: return "lbracket";
+    case 0xDCu: return "backslash";
+    case 0xDDu: return "rbracket";
+    case 0xDEu: return "apostrophe";
     default:    return {};
     }
 }
@@ -1379,7 +1390,8 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         /* Clamp pathological spikes (e.g. compositor warp on capture start). */
         dx = std::clamp(dx, -2000, 2000);
         dy = std::clamp(dy, -2000, 2000);
-        if (cfg_.chase_reticle) {
+        const bool use_chase = cfg_.chase_reticle && !sniper_mode_;
+        if (use_chase) {
             apply_chase_delta(dx, dy);
         } else {
             accum_dx_ = std::clamp(accum_dx_ + dx, -4000, 4000);
@@ -1408,7 +1420,8 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
         const int dy = std::clamp(static_cast<int>(raw.data.mouse.lLastY), -2000, 2000);
         if (dx != 0 || dy != 0) {
             record_mouse_motion(false, 0, 0);
-            if (cfg_.chase_reticle) {
+            const bool use_chase = cfg_.chase_reticle && !sniper_mode_;
+            if (use_chase) {
                 apply_chase_delta(dx, dy);
             } else {
                 accum_dx_ = std::clamp(accum_dx_ + dx, -4000, 4000);
@@ -1447,7 +1460,8 @@ int InputController::handle_window_msg(void* hwnd, unsigned msg, unsigned long l
                 int dx = std::clamp(mx - win_center_x_, -2000, 2000);
                 int dy = std::clamp(my - win_center_y_, -2000, 2000);
                 if (dx != 0 || dy != 0) {
-                    if (cfg_.chase_reticle) {
+                    const bool use_chase = cfg_.chase_reticle && !sniper_mode_;
+                    if (use_chase) {
                         apply_chase_delta(dx, dy);
                     } else {
                         accum_dx_ = std::clamp(accum_dx_ + dx, -4000, 4000);
@@ -1666,23 +1680,32 @@ unsigned InputController::poll_pad_hook()
     dt = std::clamp(dt, 0.004f, 0.050f);
     last_poll_us_ = now;
 
-    const bool prev_scan_mode = scan_mode_;
+    const bool prev_scan_mode   = scan_mode_;
+    const bool prev_sniper_mode = sniper_mode_;
     const bool has_cam_now = (ops_.query_lock_sight != nullptr && cam.active);
     scan_mode_   = has_cam_now && cam.scan_mode;
     sniper_mode_ = has_cam_now && cam.sniper_mode;
     zoomed_      = has_cam_now && (cam.sniper_mode || cam.camera_fov_deg < 32.0f || cam.px_per_deg > 20.0f);
+    if (sniper_mode_ != prev_sniper_mode) {
+        /* Clear residual chase/direct velocity on Sniper/Scope mode transitions so
+         * scoped 1:1 Direct Stick aiming starts dead-steady with zero drift. */
+        aim_x_ = aim_y_ = 0.0f;
+        vel_x_ = vel_y_ = 0.0f;
+        accum_dx_ = accum_dy_ = 0;
+    }
+    const bool use_chase = cfg_.chase_reticle && !sniper_mode_;
     /* In Scan Mode, ACV's LockSight projection sits high above center (y ~ 241),
      * whereas the Scan Mode optics are centered on screen; pin the cursor anchor to
      * exact screen center (640, 360) in Scan Mode and follow LockSight in Combat Mode. */
     const float target_rx = scan_mode_ ? 640.0f : std::clamp(cam.screen_x, 160.0f, 1120.0f);
     const float target_ry = scan_mode_ ? 360.0f : std::clamp(cam.screen_y, 90.0f, 630.0f);
-    if (!cfg_.chase_reticle && has_cam_now) {
+    if (!use_chase && has_cam_now) {
         reticle_x_   = target_rx;
         reticle_y_   = target_ry;
         cam_coupled_ = true;
     }
 
-    if (cfg_.chase_reticle) {
+    if (use_chase) {
         const bool has_cam = (ops_.query_lock_sight != nullptr && cam.active);
         const StickBytePair st = compute_chase_stick(aim_x_, aim_y_, cfg_);
 

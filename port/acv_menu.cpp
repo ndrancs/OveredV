@@ -6527,6 +6527,14 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             return 1;
         } else if (msg == kMsgMouseWheel) {
             int16_t delta = static_cast<int16_t>((wp >> 16) & 0xFFFF);
+            if (g_menu.modal == ModalKind::RebindKey &&
+                g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount &&
+                delta != 0) {
+                apply_kbm_rebind_locked(g_menu.rebind_action_idx, delta > 0 ? "wheelup" : "wheeldown");
+                close_modal_locked();
+                restore_focus_after_modal_locked(false);
+                return 1;
+            }
             if (g_menu.modal == ModalKind::BackupsRestore) {
                 const int max_s = std::max(0, static_cast<int>(g_menu.restore_backups.size()) - 5);
                 g_menu.restore_backups_scroll = std::clamp(g_menu.restore_backups_scroll + (delta < 0 ? 1 : -1), 0, max_s);
@@ -11275,10 +11283,10 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
     if (is_rebind) {
         const char* act_lbl = (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount)
             ? acv::kRemapActions[g_menu.rebind_action_idx].label : "Action";
-        std::string l1 = std::string("Press any keyboard key or RMB / MMB / Mouse4 / Mouse5 for: ") + act_lbl;
+        std::string l1 = std::string("Press any key, mouse button, or scroll wheel for: ") + act_lbl;
         d.text(mx + 28, my + 78, 0.94f, kColText, l1.c_str(), mw - 56.0f);
         d.text(mx + 28, my + 112, 0.88f, kColCyanSoft,
-               "Esc, F1, and F2 stay reserved for Overlay and Mouse-Look capture.", mw - 56.0f);
+               "Esc, F1, F2, and F12 stay reserved for Overlay, Mouse-Look, and Screenshots.", mw - 56.0f);
         if (!g_menu.modal_err.empty()) {
             d.text(mx + 28, my + 144, 0.88f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
         }
@@ -12101,7 +12109,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                            acv::window_res_label(g_menu.cfg.window_res), ACT_CYCLE_WINDOW_RES);
         pd.acv_setting_row(lx + 12, r0 + rs * 2, col_w - 24, rh, "Monitor",
                            ov_disp.c_str(), ACT_CYCLE_DISPLAY);
-        pd.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, rh, "GPU Adapter",
+        pd.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, rh, "GPU Adapter [Restart]",
                            ov_gpu.c_str(), ACT_CYCLE_GPU_ADAPTER);
         pd.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, rh, "Internal Resolution",
                            acv::rsx_scale_label(g_menu.cfg.rsx_scale), ACT_CYCLE_SCALE,

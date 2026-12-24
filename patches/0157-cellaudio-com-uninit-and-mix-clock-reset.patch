@@ -1,0 +1,33 @@
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -1351,6 +1351,7 @@
+ {
+     const long long period = (long long)CELL_AUDIO_BLOCK_SAMPLES * 1000000000LL / CELL_AUDIO_SAMPLE_RATE;
+     long long t0 = mix_clock_ns();
++    long long last_mix = 0;
+     unsigned long long blocks = 0;
+     int gain_left = 0;   /* quarters of a block still to gain */
+     while (s_mix_thread_running) {
+@@ -1373,7 +1374,7 @@
+         if (!gain_left && blocks > 8 && audio_backend_starving()) { gain_left = 4; g_mix_gain++; }
+         if (gain_left) { t0 -= period / 4; gain_left--; }
+         blocks++;
+-        { static long long last_mix; const long long m = mix_clock_ns();
++        { const long long m = mix_clock_ns();
+           if (last_mix && m - last_mix < period / 2) g_mix_b2b++;
+           last_mix = m; }
+         /* Mix and submit one block */
+@@ -1443,9 +1444,12 @@
+ #if AUDIO_BACKEND_WASAPI
+     /* The mixer reopens the stream itself (audio_backend_follow): COM calls,
+      * in the process's multithreaded apartment like the first open. */
+-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    const HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+ #endif
+     audio_mix_loop();
++#if AUDIO_BACKEND_WASAPI
++    if (SUCCEEDED(co_hr)) CoUninitialize();
++#endif
+     if (s_mix_timer) { CloseHandle(s_mix_timer); s_mix_timer = NULL; }
+     printf("[cellAudio] Mixing thread stopped\n");
+     return 0;
