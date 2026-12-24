@@ -1022,7 +1022,7 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
     ps3_setenv("PS3_NP_COMM_ID", tdesc.np_comm_id);
     ps3_setenv("PS3_NP_SERVICE_ID", tdesc.np_service_id);
     ps3_setenv("PS3_NP_PRESENCE_TITLE", tdesc.presence_title);
-    ps3_setenv("PS3_TITLE", is_acvd ? "OveredV - Armored Core: Verdict Day [ALPHA]"
+    ps3_setenv("PS3_TITLE", is_acvd ? "OveredV - Armored Core: Verdict Day"
                                     : "OveredV - Armored Core V");
     set_default_env("SPU_INTERP_UNLIFTED", "1");
     set_default_env("YDKJ_NO_REENTRY_ISO", "1");
@@ -9779,10 +9779,12 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.border(bx, by, bw, bh, 1.1f, g_menu.cfg.rpcn_verified ? vd_ember : 0x3D586EFFu);
 
             if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
+                const int widx = acv::find_world_profile_for_account(g_menu.cfg, g_menu.cfg.rpcn_username);
+                const int emb_idx = (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) ? widx : vd_pidx;
                 const float ex = bx + 12.0f, ey = by + 12.0f, es = 72.0f;
                 sd.rect(ex, ey, es, es, 0x05080CFFu);
-                if (vd_pidx >= 0 && vd_pidx < static_cast<int>(g_menu.cfg.profiles.size())) {
-                    const int etex = get_profile_emblem_tex_locked(sd.ui, g_menu.cfg.profiles[static_cast<size_t>(vd_pidx)]);
+                if (emb_idx >= 0 && emb_idx < static_cast<int>(g_menu.cfg.profiles.size())) {
+                    const int etex = get_profile_emblem_tex_locked(sd.ui, g_menu.cfg.profiles[static_cast<size_t>(emb_idx)]);
                     if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
                 }
                 sd.border(ex, ey, es, es, 1.1f, vd_ember);
@@ -9791,7 +9793,6 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                 sd.text(tx, by + 14.0f, 1.20f, 0xFFFFFFFFu, g_menu.cfg.rpcn_username.c_str(), tw - 76.0f);
                 sd.text(bx + bw - 78.0f, by + 18.0f, 0.74f, kOlOk, "VERIFIED");
                 std::string save_line;
-                const int widx = acv::find_world_profile_for_account(g_menu.cfg, g_menu.cfg.rpcn_username);
                 if (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) {
                     const auto& wp = g_menu.cfg.profiles[static_cast<size_t>(widx)];
                     if (wp.has_save) {
@@ -11838,20 +11839,24 @@ void draw_ingame_controls_page_locked(const DrawCtx& d, float px, float pw, floa
         d.acv_setting_row(rx + 12, r0 + rs * 1, col_w - 24, rh, "Analog Stick Deadzone",
                           (std::to_string(sdz) + "%").c_str(), ACT_CYCLE_STICK_DEADZONE,
                           static_cast<float>(sdz - 5) / 35.0f);
-        const auto ov_gyro = static_cast<acv::GyroAimMode>(std::clamp(c.gyro_mode, 0, 3));
 #ifdef _WIN32
-        d.acv_setting_row(rx + 12, r0 + rs * 2, col_w - 24, rh, "Gyro Aim (Linux/SteamOS only)",
-                          acv::gyro_aim_mode_label(ov_gyro), ACT_CYCLE_GYRO_MODE);
+        d.acv_setting_row(rx + 12, r0 + rs * 2, col_w - 24, rh, "Gyro Aim",
+                          "Linux / SteamOS only", ACT_NONE);
+        d.acv_setting_row(rx + 12, r0 + rs * 3, col_w - 24, rh, "Gyro Sensitivity",
+                          "--", ACT_NONE);
+        d.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, rh, "Gyro Invert Y",
+                          "--", ACT_NONE);
 #else
+        const auto ov_gyro = static_cast<acv::GyroAimMode>(std::clamp(c.gyro_mode, 0, 3));
         d.acv_setting_row(rx + 12, r0 + rs * 2, col_w - 24, rh, "Gyro Aim (Deck / DualSense)",
                           acv::gyro_aim_mode_label(ov_gyro), ACT_CYCLE_GYRO_MODE);
-#endif
         d.acv_setting_row(rx + 12, r0 + rs * 3, col_w - 24, rh, "Gyro Sensitivity",
                           (std::to_string(std::clamp(c.gyro_sensitivity, 25, 300)) + "%").c_str(),
                           ACT_CYCLE_GYRO_SENS,
                           static_cast<float>(std::clamp(c.gyro_sensitivity, 50, 300) - 50) / 250.0f);
         d.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, rh, "Gyro Invert Y",
                           c.gyro_invert_y ? "ON" : "OFF", ACT_TOGGLE_GYRO_INVERT_Y);
+#endif
         d.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, rh, "On-Screen Keyboard",
                           acv::virtual_keyboard_mode_label(c.virtual_keyboard), ACT_CYCLE_VIRTUAL_KEYBOARD);
 
@@ -11861,7 +11866,7 @@ void draw_ingame_controls_page_locked(const DrawCtx& d, float px, float pw, floa
         d.acv_bracket_group(bx, ref_y, bw, ref_h);
         d.acv_section_header(bx + 10, ref_y + 6, bw - 20, 22,
                              c.kbm_enabled ? "ACTIVE KB+M SCHEME  //  OPEN KB+M BINDS ABOVE TO CHANGE PRESET OR REMAP"
-                                           : "GAMEPAD MODE ACTIVE  //  CONFIGURE COMBAT CONTROLS IN ACV OPTIONS -> KEY ASSIGN",
+                                           : "GAMEPAD MODE ACTIVE  //  CONFIGURE COMBAT CONTROLS IN IN-GAME OPTIONS -> KEY ASSIGN",
                              kColCyan, 0.80f);
         if (c.kbm_enabled) {
             std::string l1, l2;
@@ -13409,7 +13414,9 @@ extern "C" void acv_launcher_options_init(void)
     if (const char* app_id = std::getenv("ACV_DISCORD_APP_ID"); app_id && app_id[0] && !ps3_no_user_input()) {
         acv::discord_init(app_id, g_menu.cfg.discord_rpc);
         acv::DiscordActivity act;
-        act.details = "Armored Core V";
+        act.details = (g_menu.selected_title == overed::TitleId::Acvd)
+                          ? "Armored Core: Verdict Day"
+                          : "Armored Core V";
         act.state   = is_online_mode(g_menu.cfg) ? "Online - OveredV" : "Offline - Workshop / Sortie";
         acv::discord_set_activity(act);
     }
