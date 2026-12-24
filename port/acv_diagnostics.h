@@ -23,4 +23,15 @@ std::string scrub_diagnostic_text(const std::string& text,
     const std::vector<std::string>& redact = {}, std::size_t max_bytes = 1500);
 std::string build_github_bug_report_url(const std::string& version, const std::string& os,
     const std::string& logs, const std::vector<std::string>& redact = {});
+
+struct BugReportLogExport {
+    std::string key_excerpt;    // scrubbed high-signal log lines ([cellAudio]/[D3D12]/errors/panics)
+    std::string exported_path;  // full scrubbed overedv_bug_report.log path (empty on write failure)
+    std::string exported_dir;   // parent folder of exported_path
+};
+BugReportLogExport diagnostics_export_bug_report_log(
+    const std::string& log_path,
+    const std::string& prev_log_path,
+    const std::string& summary_header,
+    const std::vector<std::string>& redact = {});
 } // namespace acv

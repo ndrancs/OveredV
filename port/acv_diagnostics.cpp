@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <regex>
 #include <sstream>
@@ -515,5 +516,161 @@ void diagnostics_end_session_clean(const std::string& data_dir) {
         fs::remove(marker, ec);
     }
     release_session_lock();
+}
+
+namespace {
+bool is_key_diagnostic_line(const std::string& line) {
+    if (line.empty()) return false;
+    static const char* const kNeedles[] = {
+        "[cellAudio]", "flashMP3", "cellMP3Decoder", "Multistream:",
+        "[D3D12]", "PSO FAIL", "Device removed", "DXGI_ERROR",
+        "[boot]", "[prx]", "Dantelion2 Panic", "DL_PANIC",
+        "UNRES-guest", "ERROR:", "FATAL", "[acv-world]", "[acvd-world]",
+    };
+    for (const char* needle : kNeedles) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::string scrub_large_log(const std::string& raw, const std::vector<std::string>& redact) {
+    // Preserve both boot init (first 128 KB) and recent tail (last 384 KB) if log > 512 KB.
+    constexpr std::size_t kHeadCap = 131072;
+    constexpr std::size_t kTailCap = 393216;
+    std::string combined;
+    if (raw.size() <= kHeadCap + kTailCap) {
+        combined = raw;
+    } else {
+        combined.reserve(kHeadCap + kTailCap + 64);
+        combined.append(raw, 0, kHeadCap);
+        combined += "\n... [middle truncated for bug report] ...\n";
+        combined.append(raw, raw.size() - kTailCap, kTailCap);
+    }
+    // Scrub in 32 KB line-aligned chunks so scrub_diagnostic_text's 64 KB cap never truncates.
+    std::string out;
+    out.reserve(combined.size());
+    std::size_t pos = 0;
+    while (pos < combined.size()) {
+        std::size_t end = std::min(combined.size(), pos + static_cast<std::size_t>(32768));
+        if (end < combined.size()) {
+            const std::size_t nl = combined.rfind('\n', end);
+            if (nl != std::string::npos && nl > pos) end = nl + 1;
+        }
+        std::string chunk = scrub_diagnostic_text(combined.substr(pos, end - pos), redact, 65536);
+        if (!out.empty() && !chunk.empty() && out.back() != '\n') out += '\n';
+        out += chunk;
+        pos = end;
+    }
+    return out;
+}
+
+std::string read_whole_file_capped(const fs::path& p, std::size_t max_bytes = 2u * 1024u * 1024u) {
+    std::error_code ec;
+    const auto sz = fs::file_size(p, ec);
+    if (ec || sz == 0) return {};
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return {};
+    if (sz <= max_bytes) {
+        std::string buf(static_cast<std::size_t>(sz), '\0');
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        buf.resize(static_cast<std::size_t>(in.gcount()));
+        return buf;
+    }
+    // Larger than 2 MB: read first 128 KB + last 384 KB directly.
+    constexpr std::size_t kHead = 131072;
+    constexpr std::size_t kTail = 393216;
+    std::string head(kHead, '\0');
+    in.read(head.data(), static_cast<std::streamsize>(kHead));
+    head.resize(static_cast<std::size_t>(in.gcount()));
+    in.seekg(static_cast<std::streamoff>(sz - kTail), std::ios::beg);
+    std::string tail(kTail, '\0');
+    in.read(tail.data(), static_cast<std::streamsize>(kTail));
+    tail.resize(static_cast<std::size_t>(in.gcount()));
+    return head + "\n... [middle truncated for bug report] ...\n" + tail;
+}
+
+fs::path pick_report_export_dir(const fs::path& fallback_dir) {
+    std::error_code ec;
+#ifdef _WIN32
+    if (const char* up = std::getenv("USERPROFILE"); up && up[0]) {
+        fs::path desk = path(up) / "Desktop";
+        if (fs::is_directory(desk, ec)) return desk;
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home && home[0]) {
+        fs::path desk = path(home) / "Desktop";
+        if (fs::is_directory(desk, ec)) return desk;
+    }
+#endif
+    return fallback_dir;
+}
+} // namespace
+
+BugReportLogExport diagnostics_export_bug_report_log(
+    const std::string& log_path,
+    const std::string& prev_log_path,
+    const std::string& summary_header,
+    const std::vector<std::string>& redact) {
+    BugReportLogExport out;
+    const fs::path lp = log_path.empty() ? fs::path{} : path(log_path);
+    const fs::path plp = prev_log_path.empty() ? fs::path{} : path(prev_log_path);
+    std::string raw = !lp.empty() ? read_whole_file_capped(lp) : std::string{};
+    if (raw.empty() && !plp.empty()) raw = read_whole_file_capped(plp);
+
+    if (!raw.empty()) {
+        std::istringstream iss(raw);
+        std::string line, prev_line, excerpt;
+        int count = 0;
+        while (std::getline(iss, line) && count < 36 && excerpt.size() < 2400) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!is_key_diagnostic_line(line) || line == prev_line) continue;
+            prev_line = line;
+            if (!excerpt.empty()) excerpt += '\n';
+            excerpt += line;
+            ++count;
+        }
+        if (!excerpt.empty()) {
+            out.key_excerpt = scrub_diagnostic_text(excerpt, redact, 2200);
+        }
+    }
+
+    fs::path fallback = !lp.empty() ? lp.parent_path() : (!plp.empty() ? plp.parent_path() : fs::path{});
+    fs::path dest_dir = pick_report_export_dir(fallback);
+    if (!dest_dir.empty()) {
+        fs::path dest = dest_dir / "overedv_bug_report.log";
+        std::ofstream f(dest, std::ios::binary | std::ios::trunc);
+        if (!f && dest_dir != fallback && !fallback.empty()) {
+            dest_dir = fallback;
+            dest = dest_dir / "overedv_bug_report.log";
+            f.open(dest, std::ios::binary | std::ios::trunc);
+        }
+        if (f) {
+            f << "=== OveredV Scrubbed Bug Report ===\n";
+            if (!summary_header.empty()) f << scrub_diagnostic_text(summary_header, redact, 12000) << "\n";
+            if (!raw.empty()) {
+                f << "\n=== overedv.log (scrubbed) ===\n" << scrub_large_log(raw, redact) << "\n";
+            }
+            if (!plp.empty() && plp != lp) {
+                std::string prev_tail = read_tail(plp, 65536);
+                if (!prev_tail.empty()) {
+                    f << "\n=== overedv.prev.log tail (scrubbed) ===\n"
+                      << scrub_large_log(prev_tail, redact) << "\n";
+                }
+            }
+            f.flush();
+            if (f.good()) {
+#ifdef _WIN32
+                auto u8p = dest.u8string();
+                auto u8d = dest_dir.u8string();
+                out.exported_path.assign(reinterpret_cast<const char*>(u8p.data()), u8p.size());
+                out.exported_dir.assign(reinterpret_cast<const char*>(u8d.data()), u8d.size());
+#else
+                out.exported_path = dest.string();
+                out.exported_dir = dest_dir.string();
+#endif
+            }
+        }
+    }
+    return out;
 }
 } // namespace acv

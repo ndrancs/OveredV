@@ -5242,6 +5242,10 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const auto crash = acv::diagnostics_last_run_crash_info();
         if (crash.crashed)
             summary += "\nLast run crash:\n" + acv::scrub_diagnostic_text(crash.scrubbed_summary, redact);
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        const auto exp = acv::diagnostics_export_bug_report_log(paths.log_path, paths.prev_log_path, summary, redact);
+        if (!exp.key_excerpt.empty())
+            summary += "\nKey log lines:\n" + exp.key_excerpt;
         summary = acv::scrub_diagnostic_text(summary, redact, 12000);
 #ifdef _WIN32
         const char *os = "Windows 11 (x64)";
@@ -5253,10 +5257,19 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         {
             ScopedMutexUnlock unlock(g_menu.mtx);
             copied = acv::input_set_clipboard_text(summary.c_str());
+            if (!exp.exported_dir.empty()) {
+                (void)acv::open_folder_external(exp.exported_dir, acv::is_steam_deck_env());
+            }
         }
-        set_status_locked(copied ? "Bug summary copied to clipboard - paste on GitHub Issues"
-                                 : "Clipboard unavailable - bug report opened in browser",
-                          !copied);
+        if (!exp.exported_path.empty()) {
+            set_status_locked(copied ? "Bug summary copied + scrubbed overedv_bug_report.log saved (drag & drop onto GitHub)"
+                                     : "Scrubbed overedv_bug_report.log saved + GitHub issue opened",
+                              false);
+        } else {
+            set_status_locked(copied ? "Bug summary copied to clipboard - paste on GitHub Issues"
+                                     : "Clipboard unavailable - bug report opened in browser",
+                              !copied);
+        }
         break;
     }
     case ACT_DISMISS_CRASH:
