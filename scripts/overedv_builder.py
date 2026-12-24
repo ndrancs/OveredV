@@ -4221,7 +4221,23 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         "PS3_NP_PRESENCE_TITLE": display_name,
     }
     if info["firmware"]["dev_flash"]:
-        env_kv["PS3_DEV_FLASH"] = info["firmware"]["dev_flash"]
+        src_df = Path(info["firmware"]["dev_flash"])
+        local_df = title_dir / "gamedata" / "dev_flash"
+        src_mp3 = src_df / "sys" / "external" / "flashMP3.pic"
+        if src_mp3.is_file():
+            dst_mp3 = local_df / "sys" / "external" / "flashMP3.pic"
+            dst_mp3.parent.mkdir(parents=True, exist_ok=True)
+            if src_mp3.resolve() != dst_mp3.resolve():
+                shutil.copy2(src_mp3, dst_mp3)
+            src_ver = src_df / "vsh" / "etc" / "version.txt"
+            if src_ver.is_file():
+                dst_ver = local_df / "vsh" / "etc" / "version.txt"
+                dst_ver.parent.mkdir(parents=True, exist_ok=True)
+                if src_ver.resolve() != dst_ver.resolve():
+                    shutil.copy2(src_ver, dst_ver)
+            env_kv["PS3_DEV_FLASH"] = str(local_df)
+        else:
+            env_kv["PS3_DEV_FLASH"] = info["firmware"]["dev_flash"]
     if info["rpcs3"]["dirs"]:
         env_kv["RPCS3_DIR"] = info["rpcs3"]["dirs"][0]
     write_env_file(title_dir / "gamedata" / spec["paths_env_name"], env_kv)
