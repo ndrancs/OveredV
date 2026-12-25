@@ -9154,6 +9154,32 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.border(36, 18, 300, 32, 1.0f, kColTitleOrange);
         sd.rect(37, 19, 4, 30, kColTitleOrange);
         sd.text(48, 27, 0.76f, kColTitleOrange, "SAFE MODE  //  720p WINDOWED / BALANCED", 280);
+    } else {
+        /* Warn immediately if a title is installed but PS3 firmware flashMP3.pic is missing
+         * (e.g. user moved/uninstalled RPCS3 after an older setup -> silent game audio). */
+        static uint64_t s_mp3_check_ms = 0;
+        static bool     s_mp3_missing  = false;
+        const uint64_t now_mp3 = now_steady_ms();
+        if (s_mp3_check_ms == 0 || (now_mp3 - s_mp3_check_ms) > 2000u) {
+            s_mp3_check_ms = now_mp3;
+            const auto rt_acv  = probe_game_files_locked(overed::TitleId::Acv);
+            const auto rt_acvd = probe_game_files_locked(overed::TitleId::Acvd);
+            const bool any_installed = rt_acv.ready || rt_acvd.ready;
+            auto has_mp3 = [](const std::string& df) {
+                if (df.empty()) return false;
+                std::error_code ec;
+                return std::filesystem::is_regular_file(acv::setup::u8_path(df) / "sys" / "external" / "flashMP3.pic", ec);
+            };
+            s_mp3_missing = any_installed && !has_mp3(rt_acv.dev_flash) && !has_mp3(rt_acvd.dev_flash);
+        }
+        if (s_mp3_missing) {
+            sd.focus_zone = acv::kNavZoneTopBar;
+            sd.grad(36, 18, 412, 34, 0x4A2E0AE8u, 0x241604E8u);
+            sd.border(36, 18, 412, 34, 1.0f, kColTitleOrange);
+            sd.rect(37, 19, 4, 32, kColTitleOrange);
+            sd.text(48, 27, 0.76f, kColTitleOrange, "! NO AUDIO: flashMP3.pic MISSING (dev_flash)", 280);
+            sd.acv_button(336, 22, 104, 26, "OPEN DATA", ACT_OPEN_FOLDER, 0, 0, 0.74f);
+        }
     }
 
     /* Compact last-run crash pill top-right if applicable */
