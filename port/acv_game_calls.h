@@ -76,6 +76,7 @@
     X(00A0BF80) /* Combat camera controller Update virtual (60 FPS 0x01BE71FC lerp bracket -> 00DCA860) */ \
     X(00A2E238) /* Occlusion query buffer update virtual entrypoint */ \
     X(00A30070) /* Combat CSM shadow cascade splitter virtual (vtbl 0x01B4E8D0 +0x00) */ \
+    X(001CA8F8) /* DrawThread render queue executor (per-DRAWPHASE compaction) */ \
     X(00A3CC1C) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
     X(00A51A30) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
     X(00A88120) /* AcMoveCtrl::vt[+0x80] approach stick (60 FPS O(1/dt) denominator fix) */ \
@@ -205,6 +206,7 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00A0BF80 acv_game_calls::f_00A0BF80
 #define func_00A2E238 acv_game_calls::f_00A2E238
 #define func_00A30070 acv_game_calls::f_00A30070
+#define func_001CA8F8 acv_game_calls::f_001CA8F8
 #define func_00A3CC1C acv_game_calls::f_00A3CC1C
 #define func_00A51A30 acv_game_calls::f_00A51A30
 #define func_00A88120 acv_game_calls::f_00A88120

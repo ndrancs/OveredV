@@ -1,0 +1,48 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -6694,6 +6694,25 @@
+     if (!st) return 0;
+     const u32 z = st->zminmax_control;
+     u32 k = ((z & 0xF0u) || !(z & 0xFu)) ? 8u : 0u;
++    if (st->poly_offset_fill_enable) {
++        /* Pack NV4097 polygon offset into bits 5..31 (0 when disabled or zero,
++         * keeping existing PSO cache keys 100% unchanged for normal draws):
++         *   bit  5     : poly_offset_fill_enable
++         *   bits 6..18 : signed 13-bit DepthBias (-4096..4095)
++         *   bits 19..31: signed 13-bit SlopeScaledDepthBias * 16 (-256..+255.9375) */
++        const float fb = isfinite(st->poly_offset_bias)  ? st->poly_offset_bias  : 0.0f;
++        const float fs = isfinite(st->poly_offset_scale) ? st->poly_offset_scale : 0.0f;
++        int db = (int)(fb >= 0.0f ? (fb + 0.5f) : (fb - 0.5f));
++        if (db < -4096) db = -4096; else if (db > 4095) db = 4095;
++        const float fsq = fs * 16.0f;
++        int sq = (int)(fsq >= 0.0f ? (fsq + 0.5f) : (fsq - 0.5f));
++        if (sq < -4096) sq = -4096; else if (sq > 4095) sq = 4095;
++        if (db != 0 || sq != 0) {
++            k |= 0x20u
++              | (((u32)(db & 0x1FFF)) << 6)
++              | (((u32)(sq & 0x1FFF)) << 19);
++        }
++    }
+     if (!st->cull_face_enable) return k;
+     k |= 1u;
+     if (st->cull_face == 0x0404u || st->cull_face == 0x0408u) k |= 2u;  /* FRONT */
+@@ -8052,6 +8071,19 @@
+       static int _cfl = -1; PS3_KNOB(_cfl, getenv("CULL_FLIP") ? 1 : 0);
+       pd->RasterizerState.FrontCounterClockwise =
+           (((cull & 4u) ? 1 : 0) ^ _cfl) ? TRUE : FALSE; }
++    /* Guest hardware polygon offset (NV4097_SET_POLY_OFFSET_FILL_ENABLE /
++     * SCALE_FACTOR / BIAS) packed into bits 5..31 of cull. Used by shadow-map
++     * passes (acne prevention) and coplanar world/road decals (Z-fighting). */
++    { static int _po = -1; PS3_KNOB(_po, getenv("POLY_OFF_DISABLE") ? 1 : 0);
++      if (!_po && (cull & 0x20u)) {
++          int raw_db = (int)((cull >> 6) & 0x1FFFu);
++          if (raw_db & 0x1000) raw_db -= 0x2000;
++          int raw_sq = (int)((cull >> 19) & 0x1FFFu);
++          if (raw_sq & 0x1000) raw_sq -= 0x2000;
++          pd->RasterizerState.DepthBias            = (INT)raw_db;
++          pd->RasterizerState.DepthBiasClamp       = 0.0f;
++          pd->RasterizerState.SlopeScaledDepthBias = (FLOAT)raw_sq * (1.0f / 16.0f);
++      } }
+     /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
+      * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
+      * light accumulation is additive ONE,ONE. */

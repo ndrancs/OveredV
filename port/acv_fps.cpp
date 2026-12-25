@@ -748,34 +748,35 @@ bool fps_havok_dt_enabled()
 /* Optional high-refresh gameplay vblank rate (millihertz) for 120 FPS / uncapped
  * stretch mode. Applied ONLY while overriding native 30 FPS gameplay (native_mode == 2)
  * so menus, title screens, Garage (mode 1), and FMVs remain at 59.94 Hz. */
+static std::atomic<int> g_target_vblank_mhz{-1};
+
 int fps_gameplay_target_vblank_mhz()
 {
-    static int s_mhz = -1;
-    if (s_mhz < 0) {
+    int mhz = g_target_vblank_mhz.load(std::memory_order_acquire);
+    if (mhz < 0) {
         if (const char* e = std::getenv("ACV_GAMEPLAY_VBLANK_MHZ")) {
             const int v = std::atoi(e);
-            s_mhz = (v >= 59940 && v <= 240000) ? v : 0;
+            mhz = (v >= 59940 && v <= 240000) ? v : 0;
         } else if (const char* e120 = std::getenv("ACV_120FPS")) {
-            s_mhz = (e120[0] && e120[0] != '0') ? 120000 : 0;
+            mhz = (e120[0] && e120[0] != '0') ? 120000 : 0;
         } else {
-            s_mhz = 0;
+            mhz = 0;
         }
+        g_target_vblank_mhz.store(mhz, std::memory_order_release);
     }
-    return s_mhz;
+    return mhz;
 }
 
 inline bool fps_is_compensating_30fps();
 
-void sync_gameplay_vblank(bool gameplay_active)
+void sync_gameplay_vblank_impl(bool gameplay_active)
 {
     const int target = fps_gameplay_target_vblank_mhz();
-    if (target <= 0) return;
-    (void)gameplay_active;
     static std::mutex s_vblank_mtx;
     static int s_applied_mhz = 0;
     std::lock_guard<std::mutex> lk(s_vblank_mtx);
-    const bool active_now = fps_is_compensating_30fps();
-    const int want = active_now ? target : 0;
+    const bool active_now = gameplay_active && !g_fps_online_locked.load(std::memory_order_acquire);
+    const int want = (active_now && target > 0) ? target : 0;
     if (s_applied_mhz != want) {
         s_applied_mhz = want;
         ps3_vblank_set_mhz(want);
@@ -784,6 +785,12 @@ void sync_gameplay_vblank(bool gameplay_active)
                          want, active_now ? 1 : 0);
         }
     }
+}
+
+void sync_gameplay_vblank(bool gameplay_active)
+{
+    (void)gameplay_active;
+    sync_gameplay_vblank_impl(fps_is_compensating_30fps());
 }
 
 /* True ONLY when ACV natively requested 30 FPS (mode 2 combat/missions) AND
@@ -844,7 +851,7 @@ void sync_runtime_patches_for_fps(bool compensate_active, float live_dt)
     const bool crossed_30 = s_have_sync &&
                             ((eff_dt >= kDt30Threshold) != (s_last_dt >= kDt30Threshold));
     if (s_have_sync && s_last_comp == effective_comp && !crossed_30 &&
-        (!effective_comp || std::fabs(eff_dt - s_last_dt) < 0.0005f)) {
+        (!effective_comp || std::fabs(eff_dt - s_last_dt) < 0.0001f)) {
         return;
     }
     s_have_sync = true;
@@ -1830,12 +1837,26 @@ void fps_publish_title_state(float measured_fps, int32_t native_mode, float live
     sync_gameplay_vblank(fps_is_compensating_30fps());
 }
 
+void fps_sync_gameplay_vblank(bool gameplay_active)
+{
+    sync_gameplay_vblank_impl(gameplay_active);
+}
+
+void fps_set_target_vblank_mhz(int mhz)
+{
+    const int clamped = (mhz >= 59940 && mhz <= 240000) ? mhz : 0;
+    g_target_vblank_mhz.store(clamped, std::memory_order_release);
+    sync_gameplay_vblank_impl(fps_is_compensating_30fps());
+}
+
 #else /* ACV_FPS_UNIT_TEST */
 
 void fps_install_hooks() {}
 void fps_record_present_frame() {}
 FpsTelemetry fps_get_telemetry() { return FpsTelemetry{}; }
 void fps_set_60fps(bool) {}
+void fps_set_target_vblank_mhz(int) {}
+void fps_sync_gameplay_vblank(bool) {}
 void fps_set_online_locked(bool) {}
 bool fps_is_online_locked() { return false; }
 bool fps_is_60fps_active() { return false; }

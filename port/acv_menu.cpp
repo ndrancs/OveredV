@@ -1022,7 +1022,7 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
     ps3_setenv("PS3_NP_COMM_ID", tdesc.np_comm_id);
     ps3_setenv("PS3_NP_SERVICE_ID", tdesc.np_service_id);
     ps3_setenv("PS3_NP_PRESENCE_TITLE", tdesc.presence_title);
-    ps3_setenv("PS3_TITLE", is_acvd ? "OveredV - Armored Core: Verdict Day [ALPHA]"
+    ps3_setenv("PS3_TITLE", is_acvd ? "OveredV - Armored Core: Verdict Day"
                                     : "OveredV - Armored Core V");
     set_default_env("SPU_INTERP_UNLIFTED", "1");
     set_default_env("YDKJ_NO_REENTRY_ISO", "1");
@@ -1486,10 +1486,14 @@ void apply_live_settings_locked()
     }
     const bool en60 = acv::effective_60fps(cur);
     const bool prev_en60 = acv::effective_60fps(prev);
-    if (first || en60 != prev_en60) {
+    const bool en120 = en60 && cur.fps_120 && !acv::is_online_session(cur);
+    const bool prev_en120 = prev_en60 && prev.fps_120 && !acv::is_online_session(prev);
+    if (first || en60 != prev_en60 || en120 != prev_en120) {
         ps3_setenv("ACV_60FPS", en60 ? "1" : "0");
         ps3_setenv("ACV_SP_60FPS", en60 ? "1" : "0");
+        ps3_setenv("ACV_120FPS", en120 ? "1" : "0");
         acv::fps_set_60fps(en60);
+        acv::fps_set_target_vblank_mhz(en120 ? 120000 : 0);
     }
     const int eff_fov = acv::effective_fov_offset(cur);
     const int prev_fov = acv::effective_fov_offset(prev);
@@ -1507,6 +1511,12 @@ void apply_live_settings_locked()
         acv::visual_clarity_set_modes(
             static_cast<acv::ScanTintMode>(eff_scan),
             static_cast<acv::ScreenDistortionMode>(std::clamp(cur.screen_distortion, 0, 2)));
+    }
+    if (first || cur.performance_mode != prev.performance_mode) {
+        acv::camera_set_performance_mode(std::clamp(cur.performance_mode, 0, 2));
+    }
+    if (first || cur.detail_level != prev.detail_level) {
+        acv::camera_set_detail_level(std::clamp(cur.detail_level, 0, 2));
     }
     if (first || cur.discord_rpc != prev.discord_rpc) {
         acv::discord_set_enabled(cur.discord_rpc);
@@ -4507,14 +4517,27 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                           " (negative=sharper, positive=softer, applied live)");
         break;
     }
-    case ACT_TOGGLE_60FPS:
-        g_menu.cfg.fps_60 = !g_menu.cfg.fps_60;
+    case ACT_TOGGLE_60FPS: {
+        const bool locked_online = acv::fps_is_online_locked();
+        if (!g_menu.cfg.fps_60) {
+            g_menu.cfg.fps_60 = true;
+            g_menu.cfg.fps_120 = false;
+        } else if (!g_menu.cfg.fps_120 && !locked_online) {
+            g_menu.cfg.fps_120 = true;
+        } else {
+            g_menu.cfg.fps_60 = false;
+            g_menu.cfg.fps_120 = false;
+        }
         apply_live_settings_locked();
         save_config_locked();
-        set_status_locked(g_menu.cfg.fps_60
-            ? "Frame Rate: 60 FPS (physics-adjusted, applied live)"
-            : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)");
+        set_status_locked(
+            (g_menu.cfg.fps_60 && g_menu.cfg.fps_120 && !locked_online)
+                ? "Frame Rate: 120 FPS (Offline high-refresh; 60 FPS online)"
+                : (g_menu.cfg.fps_60
+                    ? "Frame Rate: 60 FPS (physics-adjusted, applied live)"
+                    : "Frame Rate: 30 FPS (Native PS3 cadence, applied live)"));
         break;
+    }
     case ACT_TOGGLE_BORDERLESS:
         acv::config_set_window_mode(g_menu.cfg, rsx_d3d12_borderless() == 0 ? 1 : 0);
         apply_live_settings_locked();
@@ -5160,6 +5183,34 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         set_status_locked(std::string("Boost Screen Distortion -> ") + acv::distortion_mode_label(m) + " (live)");
         break;
     }
+    case ACT_CYCLE_PERF_MODE: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.cfg.performance_mode = (std::clamp(g_menu.cfg.performance_mode, 0, 2) + 3 + dir) % 3;
+        apply_live_settings_locked();
+        save_config_locked();
+        const char* detail = g_menu.cfg.performance_mode == 1
+            ? " (live: skips cast shadows & velocity; keeps water & Z-prepass)"
+            : (g_menu.cfg.performance_mode == 2
+                ? " (live: skips shadows, Z-prepass, velocity, rain & trails)"
+                : " (live: all vanilla passes)");
+        set_status_locked(std::string("Performance Mode -> ") +
+                          acv::performance_mode_label(g_menu.cfg.performance_mode) + detail);
+        break;
+    }
+    case ACT_CYCLE_DETAIL_LEVEL: {
+        const int dir = (param < 0) ? -1 : 1;
+        g_menu.cfg.detail_level = (std::clamp(g_menu.cfg.detail_level, 0, 2) + 3 + dir) % 3;
+        apply_live_settings_locked();
+        save_config_locked();
+        const char* detail = g_menu.cfg.detail_level == 1
+            ? " (live: AC LOD0 + 1.5x shadow cascade range)"
+            : (g_menu.cfg.detail_level == 2
+                ? " (live: AC LOD0 + 2.0x shadow cascade range)"
+                : " (live: vanilla PS3 LOD & shadow distances)");
+        set_status_locked(std::string("Model & Shadow Detail -> ") +
+                          acv::detail_level_label(g_menu.cfg.detail_level) + detail);
+        break;
+    }
     case ACT_CYCLE_PERF_OVERLAY: {
         const int dir = (param < 0) ? -1 : 1;
         const int cur = acv::valid_perf_overlay(g_menu.cfg.perf_overlay)
@@ -5191,6 +5242,10 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const auto crash = acv::diagnostics_last_run_crash_info();
         if (crash.crashed)
             summary += "\nLast run crash:\n" + acv::scrub_diagnostic_text(crash.scrubbed_summary, redact);
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        const auto exp = acv::diagnostics_export_bug_report_log(paths.log_path, paths.prev_log_path, summary, redact);
+        if (!exp.key_excerpt.empty())
+            summary += "\nKey log lines:\n" + exp.key_excerpt;
         summary = acv::scrub_diagnostic_text(summary, redact, 12000);
 #ifdef _WIN32
         const char *os = "Windows 11 (x64)";
@@ -5202,10 +5257,19 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         {
             ScopedMutexUnlock unlock(g_menu.mtx);
             copied = acv::input_set_clipboard_text(summary.c_str());
+            if (!exp.exported_dir.empty()) {
+                (void)acv::open_folder_external(exp.exported_dir, acv::is_steam_deck_env());
+            }
         }
-        set_status_locked(copied ? "Bug summary copied to clipboard - paste on GitHub Issues"
-                                 : "Clipboard unavailable - bug report opened in browser",
-                          !copied);
+        if (!exp.exported_path.empty()) {
+            set_status_locked(copied ? "Bug summary copied + scrubbed overedv_bug_report.log saved (drag & drop onto GitHub)"
+                                     : "Scrubbed overedv_bug_report.log saved + GitHub issue opened",
+                              false);
+        } else {
+            set_status_locked(copied ? "Bug summary copied to clipboard - paste on GitHub Issues"
+                                     : "Clipboard unavailable - bug report opened in browser",
+                              !copied);
+        }
         break;
     }
     case ACT_DISMISS_CRASH:
@@ -6476,6 +6540,14 @@ int overlay_wndproc(void* /*user*/, void* hwnd, unsigned msg,
             return 1;
         } else if (msg == kMsgMouseWheel) {
             int16_t delta = static_cast<int16_t>((wp >> 16) & 0xFFFF);
+            if (g_menu.modal == ModalKind::RebindKey &&
+                g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount &&
+                delta != 0) {
+                apply_kbm_rebind_locked(g_menu.rebind_action_idx, delta > 0 ? "wheelup" : "wheeldown");
+                close_modal_locked();
+                restore_focus_after_modal_locked(false);
+                return 1;
+            }
             if (g_menu.modal == ModalKind::BackupsRestore) {
                 const int max_s = std::max(0, static_cast<int>(g_menu.restore_backups.size()) - 5);
                 g_menu.restore_backups_scroll = std::clamp(g_menu.restore_backups_scroll + (delta < 0 ? 1 : -1), 0, max_s);
@@ -7221,7 +7293,12 @@ float aniso_gauge_frac(int aniso)
 
 const char* fps_mode_label(const acv::LauncherConfig& cfg)
 {
-    return acv::effective_60fps(cfg) ? "60 FPS" : "30 FPS (Native)";
+    if (!acv::effective_60fps(cfg)) return "30 FPS (Native)";
+    if (cfg.fps_120) {
+        if (acv::fps_is_online_locked()) return "60 FPS (120 Offline)";
+        return "120 FPS (Offline)";
+    }
+    return "60 FPS";
 }
 
 /* Crisp mitered caret (4 non-overlapping triangles, zero double-alpha seam at the
@@ -8789,9 +8866,9 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         const float col_w = 544.0f;
         const float lx = px + 16.0f;
         const float rx = lx + col_w + 16.0f;
-        const float r0 = top_y + 32.0f;
-        const float rs = 35.5f;
-        const float rh = 28.5f;
+        const float r0 = top_y + 31.0f;
+        const float rs = 32.5f;
+        const float rh = 26.5f;
 
         d.acv_bracket_group(lx, top_y, col_w, grp_h);
         d.acv_section_header(lx + 10, top_y + 6, col_w - 20, 22, "DISPLAY, HARDWARE & FRAME RATE", kColTitleOrange, 0.82f);
@@ -8831,13 +8908,13 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, rh, "Field of View (FOV)",
                           fov_lbl.c_str(), ACT_CYCLE_FOV_OFFSET, fov_frac);
         d.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, rh, "Frame Rate", fps_mode_label(c), ACT_TOGGLE_60FPS);
-        d.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "VSync", vsync_lbl.c_str(), ACT_TOGGLE_VSYNC);
-        d.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "Perf Monitor",
+        d.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "Performance Mode",
+                          acv::performance_mode_label(std::clamp(c.performance_mode, 0, 2)), ACT_CYCLE_PERF_MODE);
+        d.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "VSync", vsync_lbl.c_str(), ACT_TOGGLE_VSYNC);
+        d.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "Perf Monitor",
                           acv::perf_overlay_label(c.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
-        d.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "UI Text Scale",
+        d.acv_setting_row(lx + 12, r0 + rs * 11, col_w - 24, rh, "UI Text Scale",
                           (std::to_string(c.ui_scale) + "%").c_str(), ACT_CYCLE_UI_SCALE);
-        d.text(lx + 16, r0 + rs * 11 + 6, 0.74f, kOlMuted,
-               "F12 saves a PNG screenshot to screenshots/  |  Alt+Enter toggles Borderless", col_w - 32);
 
         d.acv_bracket_group(rx, top_y, col_w, grp_h);
         d.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "GRAPHICS QUALITY, CLARITY & AUDIO", kColCyan, 0.82f);
@@ -8851,26 +8928,28 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
                           acv::rsx_aniso_label(c.rsx_aniso), ACT_CYCLE_ANISO, aniso_gauge_frac(c.rsx_aniso));
         d.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, rh, "Shadow Map Resolution",
                           acv::shadow_scale_label(c.shadow_scale), ACT_CYCLE_SHADOW_SCALE);
-        d.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, rh, "Texture LOD Bias",
+        d.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, rh, "Model & Shadow Detail",
+                          acv::detail_level_label(std::clamp(c.detail_level, 0, 2)), ACT_CYCLE_DETAIL_LEVEL);
+        d.acv_setting_row(rx + 12, r0 + rs * 6, col_w - 24, rh, "Texture LOD Bias",
                           acv::mip_bias_label(c.mip_bias).c_str(), ACT_CYCLE_MIP_BIAS);
         const std::string scan_lbl = online_lock ? std::string("VANILLA (Online Lock)")
             : std::string(acv::scan_tint_mode_label(static_cast<acv::ScanTintMode>(std::clamp(c.scan_tint, 0, 3))));
-        d.acv_setting_row(rx + 12, r0 + rs * 6, col_w - 24, rh, "Scan Mode Filter",
+        d.acv_setting_row(rx + 12, r0 + rs * 7, col_w - 24, rh, "Scan Mode Filter",
                           scan_lbl.c_str(), ACT_CYCLE_SCAN_TINT);
-        d.acv_setting_row(rx + 12, r0 + rs * 7, col_w - 24, rh, "Boost Screen Distortion",
+        d.acv_setting_row(rx + 12, r0 + rs * 8, col_w - 24, rh, "Boost Screen Distortion",
                           acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(c.screen_distortion, 0, 2))),
                           ACT_CYCLE_DISTORTION);
         const int mv = std::clamp(c.master_volume, 0, 100);
-        d.acv_setting_row(rx + 12, r0 + rs * 8, col_w - 24, rh, "Master Volume",
+        d.acv_setting_row(rx + 12, r0 + rs * 9, col_w - 24, rh, "Master Volume",
                           (std::to_string(mv) + "%").c_str(), ACT_CYCLE_MASTER_VOLUME,
                           static_cast<float>(mv) / 100.0f);
-        d.acv_setting_row(rx + 12, r0 + rs * 9, col_w - 24, rh, "Audio Output Device",
+        d.acv_setting_row(rx + 12, r0 + rs * 10, col_w - 24, rh, "Audio Output Device",
                           c.audio_device.empty() ? "System Default" : c.audio_device.c_str(),
                           ACT_CYCLE_AUDIO_DEVICE);
-        d.acv_setting_row(rx + 12, r0 + rs * 10, col_w - 24, rh, "Audio Buffer Lag",
+        d.acv_setting_row(rx + 12, r0 + rs * 11, col_w - 24, rh, "Audio Buffer Lag",
                           (std::to_string(c.audio_lag_blocks) + " blocks").c_str(),
                           ACT_CYCLE_AUDIO_LAG, static_cast<float>(c.audio_lag_blocks) / 4.0f);
-        d.acv_setting_row(rx + 12, r0 + rs * 11, col_w - 24, rh, "Mute When Unfocused",
+        d.acv_setting_row(rx + 12, r0 + rs * 12, col_w - 24, rh, "Mute When Unfocused",
                           c.mute_unfocused ? "ON" : "OFF", ACT_TOGGLE_MUTE_UNFOCUSED);
     } else if (g_menu.settings_tab == 1) {
         /* Tab 1: Full-width Controls (exact parity with Running Game Menu) */
@@ -9075,6 +9154,32 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.border(36, 18, 300, 32, 1.0f, kColTitleOrange);
         sd.rect(37, 19, 4, 30, kColTitleOrange);
         sd.text(48, 27, 0.76f, kColTitleOrange, "SAFE MODE  //  720p WINDOWED / BALANCED", 280);
+    } else {
+        /* Warn immediately if a title is installed but PS3 firmware flashMP3.pic is missing
+         * (e.g. user moved/uninstalled RPCS3 after an older setup -> silent game audio). */
+        static uint64_t s_mp3_check_ms = 0;
+        static bool     s_mp3_missing  = false;
+        const uint64_t now_mp3 = now_steady_ms();
+        if (s_mp3_check_ms == 0 || (now_mp3 - s_mp3_check_ms) > 2000u) {
+            s_mp3_check_ms = now_mp3;
+            const auto rt_acv  = probe_game_files_locked(overed::TitleId::Acv);
+            const auto rt_acvd = probe_game_files_locked(overed::TitleId::Acvd);
+            const bool any_installed = rt_acv.ready || rt_acvd.ready;
+            auto has_mp3 = [](const std::string& df) {
+                if (df.empty()) return false;
+                std::error_code ec;
+                return std::filesystem::is_regular_file(acv::setup::u8_path(df) / "sys" / "external" / "flashMP3.pic", ec);
+            };
+            s_mp3_missing = any_installed && !has_mp3(rt_acv.dev_flash) && !has_mp3(rt_acvd.dev_flash);
+        }
+        if (s_mp3_missing) {
+            sd.focus_zone = acv::kNavZoneTopBar;
+            sd.grad(36, 18, 412, 34, 0x4A2E0AE8u, 0x241604E8u);
+            sd.border(36, 18, 412, 34, 1.0f, kColTitleOrange);
+            sd.rect(37, 19, 4, 32, kColTitleOrange);
+            sd.text(48, 27, 0.76f, kColTitleOrange, "! NO AUDIO: flashMP3.pic MISSING (dev_flash)", 280);
+            sd.acv_button(336, 22, 104, 26, "OPEN DATA", ACT_OPEN_FOLDER, 0, 0, 0.74f);
+        }
     }
 
     /* Compact last-run crash pill top-right if applicable */
@@ -9713,10 +9818,12 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.border(bx, by, bw, bh, 1.1f, g_menu.cfg.rpcn_verified ? vd_ember : 0x3D586EFFu);
 
             if (g_menu.cfg.rpcn_verified && !g_menu.rpcn_switch_account) {
+                const int widx = acv::find_world_profile_for_account(g_menu.cfg, g_menu.cfg.rpcn_username);
+                const int emb_idx = (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) ? widx : vd_pidx;
                 const float ex = bx + 12.0f, ey = by + 12.0f, es = 72.0f;
                 sd.rect(ex, ey, es, es, 0x05080CFFu);
-                if (vd_pidx >= 0 && vd_pidx < static_cast<int>(g_menu.cfg.profiles.size())) {
-                    const int etex = get_profile_emblem_tex_locked(sd.ui, g_menu.cfg.profiles[static_cast<size_t>(vd_pidx)]);
+                if (emb_idx >= 0 && emb_idx < static_cast<int>(g_menu.cfg.profiles.size())) {
+                    const int etex = get_profile_emblem_tex_locked(sd.ui, g_menu.cfg.profiles[static_cast<size_t>(emb_idx)]);
                     if (etex > 0) sd.image(etex, ex + 1.0f, ey + 1.0f, es - 2.0f, es - 2.0f);
                 }
                 sd.border(ex, ey, es, es, 1.1f, vd_ember);
@@ -9725,7 +9832,6 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                 sd.text(tx, by + 14.0f, 1.20f, 0xFFFFFFFFu, g_menu.cfg.rpcn_username.c_str(), tw - 76.0f);
                 sd.text(bx + bw - 78.0f, by + 18.0f, 0.74f, kOlOk, "VERIFIED");
                 std::string save_line;
-                const int widx = acv::find_world_profile_for_account(g_menu.cfg, g_menu.cfg.rpcn_username);
                 if (widx >= 0 && widx < static_cast<int>(g_menu.cfg.profiles.size())) {
                     const auto& wp = g_menu.cfg.profiles[static_cast<size_t>(widx)];
                     if (wp.has_save) {
@@ -11217,10 +11323,10 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
     if (is_rebind) {
         const char* act_lbl = (g_menu.rebind_action_idx >= 0 && g_menu.rebind_action_idx < acv::kRemapActionCount)
             ? acv::kRemapActions[g_menu.rebind_action_idx].label : "Action";
-        std::string l1 = std::string("Press any keyboard key or RMB / MMB / Mouse4 / Mouse5 for: ") + act_lbl;
+        std::string l1 = std::string("Press any key, mouse button, or scroll wheel for: ") + act_lbl;
         d.text(mx + 28, my + 78, 0.94f, kColText, l1.c_str(), mw - 56.0f);
         d.text(mx + 28, my + 112, 0.88f, kColCyanSoft,
-               "Esc, F1, and F2 stay reserved for Overlay and Mouse-Look capture.", mw - 56.0f);
+               "Esc, F1, F2, and F12 stay reserved for Overlay, Mouse-Look, and Screenshots.", mw - 56.0f);
         if (!g_menu.modal_err.empty()) {
             d.text(mx + 28, my + 144, 0.88f, kColDangerHover, g_menu.modal_err.c_str(), mw - 56.0f);
         }
@@ -11772,20 +11878,24 @@ void draw_ingame_controls_page_locked(const DrawCtx& d, float px, float pw, floa
         d.acv_setting_row(rx + 12, r0 + rs * 1, col_w - 24, rh, "Analog Stick Deadzone",
                           (std::to_string(sdz) + "%").c_str(), ACT_CYCLE_STICK_DEADZONE,
                           static_cast<float>(sdz - 5) / 35.0f);
-        const auto ov_gyro = static_cast<acv::GyroAimMode>(std::clamp(c.gyro_mode, 0, 3));
 #ifdef _WIN32
-        d.acv_setting_row(rx + 12, r0 + rs * 2, col_w - 24, rh, "Gyro Aim (Linux/SteamOS only)",
-                          acv::gyro_aim_mode_label(ov_gyro), ACT_CYCLE_GYRO_MODE);
+        d.acv_setting_row(rx + 12, r0 + rs * 2, col_w - 24, rh, "Gyro Aim",
+                          "Linux / SteamOS only", ACT_NONE);
+        d.acv_setting_row(rx + 12, r0 + rs * 3, col_w - 24, rh, "Gyro Sensitivity",
+                          "--", ACT_NONE);
+        d.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, rh, "Gyro Invert Y",
+                          "--", ACT_NONE);
 #else
+        const auto ov_gyro = static_cast<acv::GyroAimMode>(std::clamp(c.gyro_mode, 0, 3));
         d.acv_setting_row(rx + 12, r0 + rs * 2, col_w - 24, rh, "Gyro Aim (Deck / DualSense)",
                           acv::gyro_aim_mode_label(ov_gyro), ACT_CYCLE_GYRO_MODE);
-#endif
         d.acv_setting_row(rx + 12, r0 + rs * 3, col_w - 24, rh, "Gyro Sensitivity",
                           (std::to_string(std::clamp(c.gyro_sensitivity, 25, 300)) + "%").c_str(),
                           ACT_CYCLE_GYRO_SENS,
                           static_cast<float>(std::clamp(c.gyro_sensitivity, 50, 300) - 50) / 250.0f);
         d.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, rh, "Gyro Invert Y",
                           c.gyro_invert_y ? "ON" : "OFF", ACT_TOGGLE_GYRO_INVERT_Y);
+#endif
         d.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, rh, "On-Screen Keyboard",
                           acv::virtual_keyboard_mode_label(c.virtual_keyboard), ACT_CYCLE_VIRTUAL_KEYBOARD);
 
@@ -11795,7 +11905,7 @@ void draw_ingame_controls_page_locked(const DrawCtx& d, float px, float pw, floa
         d.acv_bracket_group(bx, ref_y, bw, ref_h);
         d.acv_section_header(bx + 10, ref_y + 6, bw - 20, 22,
                              c.kbm_enabled ? "ACTIVE KB+M SCHEME  //  OPEN KB+M BINDS ABOVE TO CHANGE PRESET OR REMAP"
-                                           : "GAMEPAD MODE ACTIVE  //  CONFIGURE COMBAT CONTROLS IN ACV OPTIONS -> KEY ASSIGN",
+                                           : "GAMEPAD MODE ACTIVE  //  CONFIGURE COMBAT CONTROLS IN IN-GAME OPTIONS -> KEY ASSIGN",
                              kColCyan, 0.80f);
         if (c.kbm_enabled) {
             std::string l1, l2;
@@ -12004,9 +12114,9 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         const float col_w = 544.0f;
         const float lx = px + 16.0f;
         const float rx = px + 16.0f + col_w + 16.0f;
-        const float r0 = top_y + 33.0f;
-        const float rs = 34.0f;
-        const float rh = 27.5f;
+        const float r0 = top_y + 31.0f;
+        const float rs = 31.5f;
+        const float rh = 26.0f;
 
         pd.acv_bracket_group(lx, top_y, col_w, grp_h);
         pd.acv_section_header(lx + 10, top_y + 6, col_w - 20, 22, "DISPLAY, HARDWARE & FRAME RATE (LIVE)", kColTitleOrange, 0.82f);
@@ -12043,7 +12153,7 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                            acv::window_res_label(g_menu.cfg.window_res), ACT_CYCLE_WINDOW_RES);
         pd.acv_setting_row(lx + 12, r0 + rs * 2, col_w - 24, rh, "Monitor",
                            ov_disp.c_str(), ACT_CYCLE_DISPLAY);
-        pd.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, rh, "GPU Adapter",
+        pd.acv_setting_row(lx + 12, r0 + rs * 3, col_w - 24, rh, "GPU Adapter [Restart]",
                            ov_gpu.c_str(), ACT_CYCLE_GPU_ADAPTER);
         pd.acv_setting_row(lx + 12, r0 + rs * 4, col_w - 24, rh, "Internal Resolution",
                            acv::rsx_scale_label(g_menu.cfg.rsx_scale), ACT_CYCLE_SCALE,
@@ -12054,14 +12164,15 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                            ov_fov.c_str(), ACT_CYCLE_FOV_OFFSET, ov_fov_frac);
         pd.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, rh, "Frame Rate",
                            fps_mode_label(g_menu.cfg), ACT_TOGGLE_60FPS);
-        pd.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "VSync",
+        pd.acv_setting_row(lx + 12, r0 + rs * 8, col_w - 24, rh, "Performance Mode",
+                           acv::performance_mode_label(std::clamp(g_menu.cfg.performance_mode, 0, 2)),
+                           ACT_CYCLE_PERF_MODE);
+        pd.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "VSync",
                            ov_vsync.c_str(), ACT_TOGGLE_VSYNC);
-        pd.acv_setting_row(lx + 12, r0 + rs * 9, col_w - 24, rh, "Perf Monitor",
+        pd.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "Perf Monitor",
                            acv::perf_overlay_label(g_menu.cfg.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
-        pd.acv_setting_row(lx + 12, r0 + rs * 10, col_w - 24, rh, "UI Text Scale",
+        pd.acv_setting_row(lx + 12, r0 + rs * 11, col_w - 24, rh, "UI Text Scale",
                            (std::to_string(g_menu.cfg.ui_scale) + "%").c_str(), ACT_CYCLE_UI_SCALE);
-        pd.text(lx + 16, r0 + rs * 11 + 6, 0.72f, kOlMuted,
-                "Press F12 anytime to save a PNG screenshot to screenshots/", col_w - 32);
 
         pd.acv_bracket_group(rx, top_y, col_w, grp_h);
         pd.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "GRAPHICS QUALITY, CLARITY & AUDIO (LIVE)", kColCyan, 0.82f);
@@ -12076,29 +12187,32 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                            aniso_gauge_frac(g_menu.cfg.rsx_aniso));
         pd.acv_setting_row(rx + 12, r0 + rs * 4, col_w - 24, rh, "Shadow Map Resolution",
                            acv::shadow_scale_label(g_menu.cfg.shadow_scale), ACT_CYCLE_SHADOW_SCALE);
-        pd.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, rh, "Texture LOD Bias",
+        pd.acv_setting_row(rx + 12, r0 + rs * 5, col_w - 24, rh, "Model & Shadow Detail",
+                           acv::detail_level_label(std::clamp(g_menu.cfg.detail_level, 0, 2)),
+                           ACT_CYCLE_DETAIL_LEVEL);
+        pd.acv_setting_row(rx + 12, r0 + rs * 6, col_w - 24, rh, "Texture LOD Bias",
                            acv::mip_bias_label(g_menu.cfg.mip_bias).c_str(), ACT_CYCLE_MIP_BIAS);
         const std::string ov_scan_lbl = ov_online
             ? std::string("VANILLA (Online Lock)")
             : std::string(acv::scan_tint_mode_label(
                   static_cast<acv::ScanTintMode>(std::clamp(g_menu.cfg.scan_tint, 0, 3))));
-        pd.acv_setting_row(rx + 12, r0 + rs * 6, col_w - 24, rh, "Scan Mode Filter",
+        pd.acv_setting_row(rx + 12, r0 + rs * 7, col_w - 24, rh, "Scan Mode Filter",
                            ov_scan_lbl.c_str(),
                            ACT_CYCLE_SCAN_TINT);
-        pd.acv_setting_row(rx + 12, r0 + rs * 7, col_w - 24, rh, "Boost Screen Distortion",
+        pd.acv_setting_row(rx + 12, r0 + rs * 8, col_w - 24, rh, "Boost Screen Distortion",
                            acv::distortion_mode_label(static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2))),
                            ACT_CYCLE_DISTORTION);
         const int ov_mv = std::clamp(g_menu.cfg.master_volume, 0, 100);
-        pd.acv_setting_row(rx + 12, r0 + rs * 8, col_w - 24, rh, "Master Volume",
+        pd.acv_setting_row(rx + 12, r0 + rs * 9, col_w - 24, rh, "Master Volume",
                            (std::to_string(ov_mv) + "%").c_str(), ACT_CYCLE_MASTER_VOLUME,
                            static_cast<float>(ov_mv) / 100.0f);
-        pd.acv_setting_row(rx + 12, r0 + rs * 9, col_w - 24, rh, "Audio Output Device",
+        pd.acv_setting_row(rx + 12, r0 + rs * 10, col_w - 24, rh, "Audio Output Device",
                            g_menu.cfg.audio_device.empty() ? "System Default" : g_menu.cfg.audio_device.c_str(),
                            ACT_CYCLE_AUDIO_DEVICE);
-        pd.acv_setting_row(rx + 12, r0 + rs * 10, col_w - 24, rh, "Audio Buffer Lag",
+        pd.acv_setting_row(rx + 12, r0 + rs * 11, col_w - 24, rh, "Audio Buffer Lag",
                            (std::to_string(g_menu.cfg.audio_lag_blocks) + " blocks").c_str(),
                            ACT_CYCLE_AUDIO_LAG, static_cast<float>(g_menu.cfg.audio_lag_blocks) / 4.0f);
-        pd.acv_setting_row(rx + 12, r0 + rs * 11, col_w - 24, rh, "Mute When Unfocused",
+        pd.acv_setting_row(rx + 12, r0 + rs * 12, col_w - 24, rh, "Mute When Unfocused",
                            g_menu.cfg.mute_unfocused ? "ON" : "OFF", ACT_TOGGLE_MUTE_UNFOCUSED);
     } else if (g_menu.overlay_page == acv::kOverlayPageControls) {
         draw_ingame_controls_page_locked(pd, px, pw, top_y, grp_h);
@@ -13327,14 +13441,21 @@ extern "C" void acv_launcher_options_init(void)
         apply_runtime_env_and_creds_locked(g_menu.cfg);
     }
     acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
     sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
     acv::visual_clarity_set_modes(
         static_cast<acv::ScanTintMode>(acv::effective_scan_tint(g_menu.cfg)),
         static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+    acv::camera_set_performance_mode(std::clamp(g_menu.cfg.performance_mode, 0, 2));
+    acv::camera_set_detail_level(std::clamp(g_menu.cfg.detail_level, 0, 2));
     if (const char* app_id = std::getenv("ACV_DISCORD_APP_ID"); app_id && app_id[0] && !ps3_no_user_input()) {
         acv::discord_init(app_id, g_menu.cfg.discord_rpc);
         acv::DiscordActivity act;
-        act.details = "Armored Core V";
+        act.details = (g_menu.selected_title == overed::TitleId::Acvd)
+                          ? "Armored Core: Verdict Day"
+                          : "Armored Core V";
         act.state   = is_online_mode(g_menu.cfg) ? "Online - OveredV" : "Offline - Workshop / Sortie";
         acv::discord_set_activity(act);
     }
@@ -13530,6 +13651,9 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         acv::camera_set_online_locked(launch_online_lock);
         acv::visual_clarity_set_online_locked(launch_online_lock);
         acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
         sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
         sync_perf_overlay_fast_locked();
         acv::camera_set_config(
@@ -13539,6 +13663,8 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         acv::visual_clarity_set_modes(
             static_cast<acv::ScanTintMode>(acv::effective_scan_tint(g_menu.cfg)),
             static_cast<acv::ScreenDistortionMode>(std::clamp(g_menu.cfg.screen_distortion, 0, 2)));
+        acv::camera_set_performance_mode(std::clamp(g_menu.cfg.performance_mode, 0, 2));
+    acv::camera_set_detail_level(std::clamp(g_menu.cfg.detail_level, 0, 2));
         g_menu.reticle_style_fast.store(static_cast<int>(g_menu.cfg.reticle_style), std::memory_order_release);
         g_menu.reticle_opacity_fast.store(acv::effective_reticle_opacity(g_menu.cfg), std::memory_order_release);
         acv::input_apply_config(g_menu.cfg);
@@ -13637,6 +13763,9 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
                 acv::camera_set_online_locked(launch_online_lock);
                 acv::visual_clarity_set_online_locked(launch_online_lock);
                 acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
                 sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
                 sync_perf_overlay_fast_locked();
                 acv::camera_set_config(
@@ -13723,6 +13852,9 @@ extern "C" void acv_launcher_prework(void)
             acv::camera_set_online_locked(launch_online_lock);
             acv::visual_clarity_set_online_locked(launch_online_lock);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
             sync_welcome_skip_boot_nags(g_menu.cfg.skip_boot_nags);
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
@@ -13921,6 +14053,9 @@ extern "C" void acv_launcher_prework(void)
             if (!cli_savedata.empty()) ps3_setenv("PS3_SAVEDATA_ROOT", cli_savedata.c_str());
             if (!cli_hdd0.empty())     ps3_setenv("PS3_HDD0_ROOT", cli_hdd0.c_str());
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
             sync_perf_overlay_fast_locked();
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),
@@ -14019,6 +14154,9 @@ extern "C" void acv_launcher_prework(void)
             acv::visual_clarity_set_online_locked(launch_online_lock);
             apply_runtime_env_and_creds_locked(g_menu.cfg);
             acv::fps_set_60fps(acv::effective_60fps(g_menu.cfg));
+    acv::fps_set_target_vblank_mhz(
+        (acv::effective_60fps(g_menu.cfg) && g_menu.cfg.fps_120 && !acv::is_online_session(g_menu.cfg))
+            ? 120000 : 0);
             sync_perf_overlay_fast_locked();
             acv::camera_set_config(
                 static_cast<acv::AspectMode>(std::clamp(g_menu.cfg.aspect_mode, 0, 4)),

@@ -615,6 +615,7 @@ TITLE_SPECS: dict[str, dict] = {
         "module_stem": "overedvd_game",
         "paths_env_name": "acvd_paths.env",
         "ppu_native_hooks": (
+            "0x0018225C=acv_hook_ppu_memcpy",
             "0x01A64B14=acvd_hook_scene_cull_frustum",
             "0x01A5AD34=acvd_hook_world_frustum_rebuild",
             "0x01A55C34=acvd_hook_garage_frustum",
@@ -638,6 +639,14 @@ TITLE_SPECS: dict[str, dict] = {
             "0x12680=0x12684:4",
         ),
         "spu_disp_native_hooks": (
+            "0x6230=acv_hook_spu1_flush_rs0",
+            "0x67E0=acv_hook_spu1_flush_rs",
+            "0x6FB8=acv_hook_spu1_flush_fp",
+            "0x7798=acv_hook_spu1_flush_rs3",
+            "0x7A88=acv_hook_spu1_flush_rs2",
+            "0x8288=acv_hook_spu1_flush_tex",
+            "0x8F10=acv_hook_spu1_flush_vp_rt",
+            "0x9EA8=acv_hook_spu1_flush_vp",
             "0xA6D8=spu_hook_put_wait",
             "0xA848=acv_hook_get_wait",
             "0x13110=acv_hook_jq_push",
@@ -1825,6 +1834,40 @@ def host_has_fma() -> bool:
         try:
             text = cpuinfo.read_text(encoding="utf-8", errors="ignore")[:8192]
             return bool(re.search(r"[ \t]fma([ \t\r\n]|$)", text))
+        except OSError:
+            pass
+    return False
+
+
+def host_has_x86_64_v3() -> bool:
+    """Return True if the build host supports x86-64-v3 (AVX2+FMA+BMI1+BMI2+MOVBE+F16C+POPCNT).
+
+    Because the game module is compiled locally on the user's machine, targeting
+    x86-64-v3 lets Clang emit single-uop `movbe` for big-endian PowerPC guest
+    loads/stores, BMI1/2 shifts/rotates for PPC `rlwinm`/`rldicl`, and 3-operand
+    VEX/FMA instructions for VMX128/SPU math. Set OVEREDV_ARCH=sse4.1 to force
+    the portable SSE4.1 baseline.
+    """
+    override = os.environ.get("OVEREDV_ARCH", "").strip().lower()
+    if override in ("sse4.1", "v2", "baseline"):
+        return False
+    if override in ("v3", "x86-64-v3"):
+        return True
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE (40): every x86-64 AVX2 CPU (Haswell+/Zen+) is full x86-64-v3.
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+        except Exception:
+            return False
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        try:
+            text = cpuinfo.read_text(encoding="utf-8", errors="ignore")[:8192]
+            req = ("avx2", "fma", "bmi1", "bmi2", "movbe", "f16c", "popcnt")
+            return all(re.search(rf"[ \t]{f}([ \t\r\n]|$)", text) for f in req)
         except OSError:
             pass
     return False
@@ -3019,7 +3062,8 @@ def compile_freestanding_game_module(
     spu_dir = work / "spu-lifted"
     game_libc_inc = ps3recomp_dir / "include" / "ps3emu" / "game_libc"
     freestanding_h = ps3recomp_dir / "include" / "ps3emu" / "game_freestanding.h"
-    use_fma = host_has_fma()
+    use_v3 = host_has_x86_64_v3()
+    use_fma = use_v3 or host_has_fma()
 
     # Optimisation level of the lifted PPU sources. -O2 costs about 8% more build time than
     # -O1 at the same peak compiler memory, and the two guest threads that set the frame rate
@@ -3028,7 +3072,15 @@ def compile_freestanding_game_module(
     if ppu_opt not in ("-O1", "-O2", "-O3"):
         ppu_opt = "-O2"
 
+    lto_mode = os.environ.get("OVEREDV_LTO", "").strip().lower()
+    use_thinlto = lto_mode in ("1", "thin", "thinlto", "on", "true")
+
     if is_win:
+        arch_flags = (
+            ["/clang:-march=x86-64-v3", "/clang:-mprefer-vector-width=128"]
+            if use_v3 else ["/clang:-msse4.1"]
+        )
+        lto_flags = ["/clang:-flto=thin"] if use_thinlto else []
         common = [
             "-DDS_NO_SHADOW_STACK",
             "-DPS3_GAME_FREESTANDING",
@@ -3042,22 +3094,28 @@ def compile_freestanding_game_module(
             f"/FI{freestanding_h}",
         ]
         cpp_flags = [*common, "/std:c++20", "/EHs-c-", "/GR-", "/bigobj",
-                     f"/clang:{ppu_opt}", "/clang:-msse4.1", "/clang:-fwrapv",
+                     f"/clang:{ppu_opt}", *arch_flags, *lto_flags, "/clang:-fwrapv",
                      "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off",
                      "/clang:-mllvm", "/clang:-capture-tracking-max-uses-to-explore=4096"]
-        c_flags = [*common, "/std:c17", "/clang:-O2", "/clang:-msse4.1",
+        c_flags = [*common, "/std:c17", "/clang:-O2", *arch_flags, *lto_flags,
                    "/clang:-fwrapv", "/clang:-fno-strict-aliasing", "/clang:-ffp-contract=off"]
         spu_extra = [
             f"-I{ps3recomp_dir / 'runtime' / 'spu'}",
             "-DSPU_USE_DISPATCH_MT",
             "-DSPU_MXCSR_DAZ_FTZ",
             "/clang:-O3",
-            "/clang:-msse4.1",
+            *arch_flags,
+            *lto_flags,
             "/clang:-fdenormal-fp-math=positive-zero",
         ]
-        if use_fma:
+        if use_fma and not use_v3:
             spu_extra.extend(["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
     else:
+        arch_flags = (
+            ["-march=x86-64-v3", "-mprefer-vector-width=128"]
+            if use_v3 else ["-msse4.1"]
+        )
+        lto_flags = ["-flto=thin"] if use_thinlto else []
         common = [
             "-DDS_NO_SHADOW_STACK",
             "-DPS3_GAME_FREESTANDING",
@@ -3068,7 +3126,8 @@ def compile_freestanding_game_module(
             f"-I{src_root / 'port'}",
             "-fPIC",
             "-fwrapv",
-            "-msse4.1",
+            *arch_flags,
+            *lto_flags,
             "-fno-strict-aliasing",
             "-ffp-contract=off",
             "-w",
@@ -3086,10 +3145,9 @@ def compile_freestanding_game_module(
             "-DSPU_USE_DISPATCH_MT",
             "-DSPU_MXCSR_DAZ_FTZ",
             "-O3",
-            "-msse4.1",
             "-fdenormal-fp-math=positive-zero",
         ]
-        if use_fma:
+        if use_fma and not use_v3:
             spu_extra.extend(["-mfma", "-mprefer-vector-width=128"])
 
     # Gather every TU for the freestanding game module
@@ -3127,7 +3185,7 @@ def compile_freestanding_game_module(
 
     # 5. Native title-specific SPU, EdgeGeometry SIMD, and optional PPU hooks
     spu_hook_flags = [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"]
-    if use_fma:
+    if use_fma and not use_v3:
         spu_hook_flags.extend(["-mfma", "-mprefer-vector-width=128"] if not is_win else ["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
     tasks.append(("acv_spu_hooks", src_root / spec["spu_hooks_src"], spu_hook_flags))
     tasks.append(("acv_edge_hooks", src_root / spec["edge_hooks_src"], list(spu_hook_flags)))
@@ -3164,12 +3222,14 @@ def compile_freestanding_game_module(
                 hi -= 1
         tasks = interleaved
 
+    isa_tag = "x86-64-v3" if use_v3 else ("FMA=ON" if use_fma else "SSE4.1")
+    lto_tag = ", ThinLTO" if use_thinlto else ""
     em.emit(
         "step",
         index=step_index,
         total=total_steps,
         name="Compiling Game Module",
-        detail=f"{len(tasks)} translation units ({jobs} parallel workers, FMA={'ON' if use_fma else 'OFF'})",
+        detail=f"{len(tasks)} translation units ({jobs} parallel workers, {isa_tag}, {ppu_opt}{lto_tag})",
     )
 
     obj_paths: list[Path] = []
@@ -3346,16 +3406,22 @@ def compile_freestanding_game_module(
             link_cmd = [
                 lld_bin, "/dll", "/nodefaultlib", "/noentry", "/opt:ref",
                 f"/threads:{link_threads}",
+                *([f"/opt:lldltojobs={link_threads}"] if use_thinlto else []),
                 f"/implib:{implib_tmp}",
                 f"/out:{tmp_mod}", f"@{rsp}", str(k32_lib),
             ]
-            link_cmd_1t = [a if not a.startswith("/threads:") else "/threads:1" for a in link_cmd]
+            link_cmd_1t = [
+                "/threads:1" if a.startswith("/threads:") else
+                ("/opt:lldltojobs=1" if a.startswith("/opt:lldltojobs=") else a)
+                for a in link_cmd
+            ]
         else:
             link_cmd = [
                 clang_bin,
                 "-fPIC",
                 "-nostdlib",
                 f"-fuse-ld={lld_bin}",
+                *(["-flto=thin", f"-Wl,--thinlto-jobs={link_threads}"] if use_thinlto else []),
                 f"-Wl,--threads={link_threads}",
                 "-Wl,-z,defs",
                 "-Wl,-z,now",
@@ -3364,7 +3430,11 @@ def compile_freestanding_game_module(
                 "-o", str(tmp_mod),
                 f"@{rsp}",
             ]
-            link_cmd_1t = [a if not a.startswith("-Wl,--threads=") else "-Wl,--threads=1" for a in link_cmd]
+            link_cmd_1t = [
+                "-Wl,--threads=1" if a.startswith("-Wl,--threads=") else
+                ("-Wl,--thinlto-jobs=1" if a.startswith("-Wl,--thinlto-jobs=") else a)
+                for a in link_cmd
+            ]
         try:
             _run_logged(link_cmd, title_dir, em, label=f"Linking {mod_name} ({len(obj_paths)} objects)...", env=comp_env)
         except RuntimeError as link_err:

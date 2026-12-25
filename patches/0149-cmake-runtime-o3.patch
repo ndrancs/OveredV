@@ -1,0 +1,17 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 429f72ef..a0356c04 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -407,8 +407,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+         # Explicit, because the per-config defaults cannot be trusted: this
+         # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
+         # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
+-        # was unoptimised without a word. Duplicating a default -O2 is harmless.
+-        $<$<CONFIG:Release,RelWithDebInfo>:-O2>
++        # was unoptimised without a word. Use -O3 for Release/RelWithDebInfo so
++        # hot RSX/GCM/PPU runtime loops (gcm_rsx_process_fifo_unlocked,
++        # render_frame_exec, ps3_indirect_call) aren't downgraded from CMake's -O3.
++        $<$<CONFIG:Release,RelWithDebInfo>:-O3>
+     )
+     # SSE4.1 (any x86-64 since ~2008): pshufb/blendv for spu_shufb, the
+     # hottest SPU op in lifted audio code. Probed rather than assumed: recent

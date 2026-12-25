@@ -70,8 +70,9 @@ std::atomic<bool>     g_ever_saw_scan{false};
 
 constexpr uint64_t kFpScanGrade      = 0x732df126817cf0f3ull; /* ACV BLUS30516 v01.03 */
 constexpr uint64_t kFpScanGradeAcvd  = 0xc939086d8cffb56eull; /* ACVD BLUS31194 v01.02 (fp 0x0374C781) */
-constexpr uint64_t kFpLineNoise      = 0x05006a89be8e200full;
-constexpr uint64_t kFpMakeLineNoise  = 0xa46bf09fbdc2f91aull;
+constexpr uint64_t kFpLineNoise         = 0x05006a89be8e200full;
+constexpr uint64_t kFpMakeLineNoise     = 0xa46bf09fbdc2f91aull;
+constexpr uint64_t kFpMakeLineNoiseAcvd = 0x2b95d5ad7220c1d6ull; /* ACVD BLUS31194 v01.02 (VS 0x2d046510d8b3d887, 64x72 R32F line) */
 
 #ifndef ACV_VISUAL_CLARITY_UNIT_TEST
 /* Most-recent cache of ACVD's normal combat color-grade pass so Clean/Subtle/Monochrome
@@ -199,7 +200,7 @@ bool visual_clarity_should_clip_damage_line(const ClaritySettings& cfg,
                                             const ClarityDrawContext& ctx)
 {
     if (cfg.distortion == ScreenDistortionMode::Vanilla) return false;
-    if (ctx.fp_hash64 != kFpMakeLineNoise || ctx.blend != 0u) return false;
+    if ((ctx.fp_hash64 != kFpMakeLineNoise && ctx.fp_hash64 != kFpMakeLineNoiseAcvd) || ctx.blend != 0u) return false;
     if (ctx.rt_w != 64u || ctx.rt_h != 72u) return false;
     if (cfg.distortion == ScreenDistortionMode::Off) return true;
     /* Reduced (~35%): keep 1 of every 3 horizontal tear segments deterministically. */

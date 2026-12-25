@@ -72,6 +72,7 @@
     X(00A38350) /* Occlusion query buffer update virtual entrypoint */ \
     X(00A39510) /* Occlusion query buffer update #2 virtual entrypoint */ \
     X(00A3A580) /* Combat CSM shadow cascade splitter virtual */ \
+    X(00F76C18) /* DrawThread render queue executor (Performance Mode compaction) */ \
     X(00A47A58) /* Combat scene frustum & occlusion cull virtual entrypoint */ \
     X(00A5B7C0) /* Combat scene render/occlusion dispatch virtual entrypoint */ \
     X(00A81500) /* WorldVisibilityTester::FrustumCullBvh (BVH frustum culler) */ \

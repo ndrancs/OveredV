@@ -1,0 +1,101 @@
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -191,4 +191,7 @@
+ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes);
+ /* The same bytes as FNV-1a 64: the pipeline index's fingerprint (rsx_d3d12_backend.c). */
+ u64 rsx_fp_code_hash64(const u8* ucode, u32 max_bytes);
++/* Single-pass extraction of inline constants + code_hash + texture_units + hash64. */
++int rsx_fp_extract_meta(const u8* ucode, u32 max_bytes, float* out, int max_out,
++                        u32* code_hash_out, u32* units_out, u64* hash64_out);
+ #endif /* PS3RECOMP_RSX_FP_DECOMPILER_H */
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1418,6 +1418,59 @@
+     return h;
+ }
+ 
++int rsx_fp_extract_meta(const u8* ucode, u32 max_bytes, float* out, int max_out,
++                        u32* code_hash_out, u32* units_out, u64* hash64_out)
++{
++    u32 h32 = 2166136261u;
++    u64 h64 = 14695981039346656037ull;
++    u32 mask = 0;
++    int n = 0;
++    if (!ucode) {
++        if (code_hash_out) *code_hash_out = h32;
++        if (units_out)     *units_out     = 0;
++        if (hash64_out)    *hash64_out    = h64;
++        return 0;
++    }
++    u32 off = 0;
++    while (off + 16 <= max_bytes) {
++        const u8* p = ucode + off;
++        u32 w0 = rsx_fp_read_word(p + 0);
++        u32 w1 = rsx_fp_read_word(p + 4);
++        u32 w2 = rsx_fp_read_word(p + 8);
++        u32 w3 = rsx_fp_read_word(p + 12);
++        for (u32 i = 0; i < 16; i++) {
++            const u8 b = p[i];
++            h32 ^= b; h32 *= 16777619u;
++            h64 ^= b; h64 *= 1099511628211ull;
++        }
++        off += 16;
++        if (!(w2 & FP_BRANCH)) {
++            const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
++            if (op == 0x17 || op == 0x18 || op == 0x19 || op == 0x2F || op == 0x31 ||
++                op == 0x33 || op == 0x34)
++                mask |= 1u << ((w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT);
++        }
++        if (fp_instruction_has_constant(w1, w2, w3)) {
++            if (off + 16 <= max_bytes) {
++                if (out && n < max_out) {
++                    for (int i = 0; i < 4; i++) {
++                        u32 cw = rsx_fp_sanitize_constant_word(
++                            rsx_fp_read_word(ucode + off + i * 4));
++                        memcpy(&out[n * 4 + i], &cw, 4);
++                    }
++                }
++                off += 16;
++            }
++            if (n < max_out) n++;
++        }
++        if (w0 & FP_END) break;
++    }
++    if (code_hash_out) *code_hash_out = h32;
++    if (units_out)     *units_out     = mask;
++    if (hash64_out)    *hash64_out    = h64;
++    return n;
++}
++
+ /* Scale texel-space coordinates to the 0..1 range HLSL sampling expects.
+  *
+  * An RSX texture whose format carries RSX_TEX_FMT_UNNORM (0x40) is addressed in
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -10741,11 +10741,17 @@
+     const u8* src = snap ? snap : up;
+     if (snap) memcpy(snap, up, snap_sz);
+-    const int n = rsx_fp_extract_consts(src, snap_sz ? snap_sz : RSX_FP_MAX_BYTES, k, FPCB_KMAX);
+-    if (n) memcpy(out, k, sizeof(float) * 4 * (size_t)n);
+-    const u32 hsz = snap_sz ? snap_sz : 64u;
+-    const u32 ch  = rsx_fp_code_hash(src, hsz);
+-    const u32 un  = rsx_fp_texture_units(src, hsz);
+-    const u64 h64 = rsx_fp_code_hash64(src, snap_sz ? snap_sz : RSX_FP_MAX_BYTES);
++    int n;
++    u32 ch, un;
++    u64 h64;
++    if (snap_sz) {
++        n = rsx_fp_extract_meta(src, snap_sz, k, FPCB_KMAX, &ch, &un, &h64);
++    } else {
++        n   = rsx_fp_extract_consts(src, RSX_FP_MAX_BYTES, k, FPCB_KMAX);
++        ch  = rsx_fp_code_hash(src, 64u);
++        un  = rsx_fp_texture_units(src, 64u);
++        h64 = rsx_fp_code_hash64(src, RSX_FP_MAX_BYTES);
++    }
++    if (n) memcpy(out, k, sizeof(float) * 4 * (size_t)n);
+     if (snap_sz) {
+         u8* b = (m->bytes && m->size >= snap_sz) ? m->bytes : (u8*)realloc(m->bytes, snap_sz);
+         if (b) {

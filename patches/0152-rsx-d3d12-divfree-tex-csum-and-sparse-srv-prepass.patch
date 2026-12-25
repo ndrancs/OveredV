@@ -1,0 +1,115 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -8884,17 +8884,29 @@
+ static u32 tex_csum(const u8* base, u32 nbytes)
+ {
+     u32 h = 2166136261u;
+-    u32 step = nbytes > 4096u ? nbytes / 1024u : 4u;
++    const u32 step = nbytes > 4096u ? nbytes / 1024u : 4u;
+     /* The word read moves through each step (k*28 mod step): texture sizes
+      * are powers of two, so a fixed stride always landed on the same bytes
+      * of every compressed block -- a 128x128 DXT5 read only its alpha
+-     * endpoints, a DXT1 only its colour endpoints, never the indices. */
+-    u32 k = 0;
+-    for (u32 i = 0; i + 3 < nbytes; i += step, k++) {
+-        u32 at = step > 4u ? i + ((k * 28u) % step & ~3u) : i;
+-        if (at + 3 >= nbytes) at = i;
+-        u32 w32; memcpy(&w32, base + at, sizeof w32);
+-        h ^= w32; h *= 16777619u;
++     * endpoints, a DXT1 only its colour endpoints, never the indices.
++     * Maintain rem = (k * 28) % step via add/sub to avoid a hardware div
++     * per iteration (100% bit-identical to (k * 28u) % step). */
++    if (step > 4u) {
++        const u32 inc = 28u % step;
++        u32 rem = 0;
++        for (u32 i = 0; i + 3 < nbytes; i += step) {
++            u32 at = i + (rem & ~3u);
++            if (at + 3 >= nbytes) at = i;
++            u32 w32; memcpy(&w32, base + at, sizeof w32);
++            h ^= w32; h *= 16777619u;
++            rem += inc;
++            if (rem >= step) rem -= step;
++        }
++    } else {
++        for (u32 i = 0; i + 3 < nbytes; i += 4u) {
++            u32 w32; memcpy(&w32, base + i, sizeof w32);
++            h ^= w32; h *= 16777619u;
++        }
+     }
+     return h;
+ }
+@@ -17158,33 +17167,53 @@
+         dr->fp_used_units = (u16)(_used & 0xFFFFu);
+         SrvWinKey _wkey;
+-        if (use_srv_cache) memset(&_wkey, 0, sizeof _wkey);
++        if (use_srv_cache) {
++            static const SrvWinKey s_def_wkey = {
++                { NULL },
++                { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
++                  DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
++                  DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
++                  DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM },
++                { D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                  D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                  D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                  D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING },
++                0ull
++            };
++            memcpy(&_wkey, &s_def_wkey, sizeof _wkey);
++            _wkey.cube_mask = (u64)(_cmask & 0xFFFFu);
++        }
+ #define SET_UNIT_SRV(u_idx, r_ptr, r_fmt, r_map, r_cube) do {           \
+     ID3D12Resource* _rp = (r_ptr);                                      \
+     if (use_srv_cache) {                                                \
+         if (_rp) {                                                      \
+             _wkey.res[(u_idx)]     = _rp;                               \
+             _wkey.fmt[(u_idx)]     = (u32)(r_fmt);                      \
+             _wkey.mapping[(u_idx)] = (u32)(r_map);                      \
+             if (r_cube) _wkey.cube_mask |= (1ull << (u_idx));           \
++            else        _wkey.cube_mask &= ~(1ull << (u_idx));          \
+         } else {                                                        \
+             _wkey.res[(u_idx)]     = NULL;                              \
+             _wkey.fmt[(u_idx)]     = (u32)DXGI_FORMAT_R8G8B8A8_UNORM;   \
+             _wkey.mapping[(u_idx)] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; \
+             if (r_cube) _wkey.cube_mask |= (1ull << (u_idx));           \
++            else        _wkey.cube_mask &= ~(1ull << (u_idx));          \
+         }                                                               \
+     } else {                                                            \
+         srv_write_ex(DRAW_SRV_BASE + _d * RSX_FP_UNITS + (u32)(u_idx),  \
+                      _rp, (r_fmt), (r_map), (r_cube));                  \
+     }                                                                   \
+ } while (0)
+         dr->tex_cube_mask = 0;
+-        for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
+-            dr->tex_rt[_u] = -1;
+-            dr->tex_z[_u] = -1;
+-            dr->tex_cube_slot[_u] = -1;
+-            if (!(_used & (1u << _u))) {
++        memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);
++        memset(dr->tex_z, 0xFF, sizeof dr->tex_z);
++        memset(dr->tex_cube_slot, 0xFF, sizeof dr->tex_cube_slot);
++        u32 _um = use_srv_cache ? (_used & 0xFFFFu) : 0xFFFFu;
++        while (_um) {
++            const int _u = rsx_ctz32(_um);
++            _um &= _um - 1u;
++            if (!use_srv_cache && !(_used & (1u << _u))) {
+                 SET_UNIT_SRV(_u, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                              (int)((_cmask >> _u) & 1u));
+                 continue;
+             }
+@@ -17752,5 +17784,13 @@
+             for (u32 d = 0; d < s_rf_draw_count && d < MAX_DRAWS; d++) {
+                 const D3D12DrawRecord* dr = &s_rf_draws[d];
++#if defined(__GNUC__) || defined(__clang__)
++                if (d + 1 < s_rf_draw_count) {
++                    const char* _np = (const char*)(dr + 1);
++                    __builtin_prefetch(_np, 0, 1);
++                    __builtin_prefetch(_np + 128, 0, 1);
++                    __builtin_prefetch(_np + 1216, 0, 1);
++                }
++#endif
+                 if (!dr->is_vp) continue;
+                 /* The pass binds its own pipeline. Then the VP pass's state
+                  * goes back: its root signature, which drops every root

@@ -1896,6 +1896,24 @@ const char* shadow_scale_label(int scale)
     }
 }
 
+const char* performance_mode_label(int mode)
+{
+    switch (mode) {
+    case 1:  return "BALANCED";
+    case 2:  return "MAX";
+    default: return "OFF (Vanilla)";
+    }
+}
+
+const char* detail_level_label(int level)
+{
+    switch (level) {
+    case 1:  return "HIGH (1.5x)";
+    case 2:  return "MAX (2.0x)";
+    default: return "VANILLA";
+    }
+}
+
 std::string mip_bias_label(int bias)
 {
     const int b = std::clamp(bias, -100, 100);
@@ -2000,6 +2018,7 @@ void config_reset_all_settings(LauncherConfig& cfg)
     apply_graphics_preset(cfg, is_steam_deck_env() ? kGraphicsPresetSteamDeck : kGraphicsPresetBalanced);
     cfg.perf_overlay = kPerfOverlayOff;
     cfg.fps_60 = false;
+    cfg.fps_120 = false;
     cfg.master_volume = 100;
     cfg.audio_device.clear();
     cfg.audio_lag_blocks = 2;
@@ -2014,6 +2033,8 @@ void config_reset_all_settings(LauncherConfig& cfg)
     cfg.check_updates = true;
     cfg.scan_tint = 0;
     cfg.screen_distortion = 0;
+    cfg.performance_mode = 0;
+    cfg.detail_level = 0;
     cfg.discord_rpc = true;
     cfg.share_map_region = true;
     const bool on_deck = is_steam_deck_env();
@@ -2060,6 +2081,7 @@ void apply_safe_mode_overrides(LauncherConfig& cfg)
     cfg.aspect_mode = 0;
     cfg.vsync = 1;
     cfg.fps_60 = false;
+    cfg.fps_120 = false;
     apply_graphics_preset(cfg, kGraphicsPresetBalanced);
     cfg.audio_device.clear();
     cfg.skip_menu_on_boot = false;
@@ -2573,6 +2595,10 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
         cfg.fps_60 = (std::strcmp(e, "1") == 0 || to_lower_ascii(e) == "true");
     } else if (const char* e2 = std::getenv("ACV_SP_60FPS"); e2 && *e2) {
         cfg.fps_60 = (std::strcmp(e2, "1") == 0 || to_lower_ascii(e2) == "true");
+    }
+    if (const char* e120 = std::getenv("ACV_120FPS"); e120 && *e120) {
+        cfg.fps_120 = (std::strcmp(e120, "1") == 0 || to_lower_ascii(e120) == "true");
+        if (cfg.fps_120) cfg.fps_60 = true;
     }
     if (const char* e = std::getenv("PS3_NP_ONLINE_ID"); e && *e) {
         if (validate_online_id(e)) cfg.online_id = e;
@@ -4497,6 +4523,9 @@ bool config_load(LauncherConfig& cfg)
             cfg.perf_overlay = perf_overlay_from_ini(val.c_str());
         } else if (key == "fps_60" || key == "sp_60fps_test") {
             cfg.fps_60 = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "fps_120") {
+            cfg.fps_120 = (val == "1" || to_lower_ascii(val) == "true");
+            if (cfg.fps_120) cfg.fps_60 = true;
         } else if (key == "audio_lag_blocks") {
             int a = std::atoi(val.c_str());
             if (a >= 1 && a <= 4) cfg.audio_lag_blocks = a;
@@ -4557,6 +4586,16 @@ bool config_load(LauncherConfig& cfg)
             if (lv == "reduced" || lv == "1") cfg.screen_distortion = 1;
             else if (lv == "off" || lv == "2") cfg.screen_distortion = 2;
             else cfg.screen_distortion = 0;
+        } else if (key == "performance_mode") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "balanced" || lv == "1") cfg.performance_mode = 1;
+            else if (lv == "max" || lv == "2") cfg.performance_mode = 2;
+            else cfg.performance_mode = 0;
+        } else if (key == "detail_level") {
+            std::string lv = to_lower_ascii(val);
+            if (lv == "high" || lv == "1") cfg.detail_level = 1;
+            else if (lv == "max" || lv == "2") cfg.detail_level = 2;
+            else cfg.detail_level = 0;
         } else if (key == "discord_rpc") {
             cfg.discord_rpc = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "share_map_region") {
@@ -4785,6 +4824,7 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "mip_bias=" << mip_bias << "\n";
     oss << "perf_overlay=" << perf_overlay_to_ini(valid_perf_overlay(cfg.perf_overlay) ? cfg.perf_overlay : kPerfOverlayOff) << "\n";
     oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
+    oss << "fps_120=" << ((cfg.fps_60 && cfg.fps_120) ? 1 : 0) << "\n";
     oss << "master_volume=" << std::clamp(cfg.master_volume, 0, 100) << "\n";
     oss << "audio_device=" << sanitize_single_line_device_name(cfg.audio_device, 120) << "\n";
     oss << "audio_lag_blocks=" << cfg.audio_lag_blocks << "\n";
@@ -4801,8 +4841,12 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
                        : cfg.scan_tint == 2 ? "clean"
                        : cfg.scan_tint == 3 ? "monochrome" : "vanilla";
     const char* sd_str = cfg.screen_distortion == 1 ? "reduced" : (cfg.screen_distortion == 2 ? "off" : "vanilla");
+    const char* pm_str = cfg.performance_mode == 1 ? "balanced" : (cfg.performance_mode == 2 ? "max" : "off");
+    const char* dl_str = cfg.detail_level == 1 ? "high" : (cfg.detail_level == 2 ? "max" : "vanilla");
     oss << "scan_tint=" << st_str << "\n";
     oss << "screen_distortion=" << sd_str << "\n";
+    oss << "performance_mode=" << pm_str << "\n";
+    oss << "detail_level=" << dl_str << "\n";
     oss << "discord_rpc=" << (cfg.discord_rpc ? 1 : 0) << "\n";
     oss << "share_map_region=" << (cfg.share_map_region ? 1 : 0) << "\n";
     oss << "kbm_enabled=" << (cfg.kbm_enabled ? 1 : 0) << "\n";
@@ -5035,6 +5079,8 @@ void config_apply_env(const LauncherConfig& cfg)
     const char* fps_val = effective_60fps(cfg) ? "1" : "0";
     ps3_setenv("ACV_60FPS", fps_val);
     ps3_setenv("ACV_SP_60FPS", fps_val);
+    const bool en120 = effective_60fps(cfg) && cfg.fps_120 && !is_online_session(cfg);
+    ps3_setenv("ACV_120FPS", en120 ? "1" : "0");
 
     std::snprintf(num, sizeof(num), "%d", std::clamp(cfg.master_volume, 0, 100));
     ps3_setenv("AUDIO_MASTER_VOLUME", num);
@@ -5208,6 +5254,8 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
                          : (eff_scan == 2) ? "Clean"
                          : (eff_scan == 3) ? "Monochrome" : "Vanilla";
     const char* dist_lbl = (cfg.screen_distortion == 1) ? "Reduced" : (cfg.screen_distortion == 2 ? "Off" : "Vanilla");
+    const char* perf_lbl = (cfg.performance_mode == 1) ? "Balanced" : (cfg.performance_mode == 2 ? "Max" : "Off");
+    (void)perf_lbl;
     const char* glyph_lbl = "Auto";
     if (cfg.button_glyphs == ButtonGlyphMode::Kbm) glyph_lbl = "KB+M";
     else if (cfg.button_glyphs == ButtonGlyphMode::PlayStation) glyph_lbl = "PlayStation";

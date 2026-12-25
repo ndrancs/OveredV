@@ -1,0 +1,48 @@
+From: OveredV <overedv@local>
+Subject: [PATCH] runtime(vblank): use clock_nanosleep(TIMER_ABSTIME) + 200us spin-tail on Linux
+
+Plain usleep() in vblank_clock has 50-500us timer slack on Linux, causing
+visible frame-pacing jitter at 60/120/240 Hz. Use absolute CLOCK_MONOTONIC
+clock_nanosleep() with a sub-250us pause spin-tail and best-effort nice(-5).
+---
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -661,6 +661,9 @@
+      * rounds to the scheduler tick. */
+     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002u, TIMER_ALL_ACCESS);
+     if (!timer) timer = CreateWaitableTimerW(NULL, TRUE, NULL);
++#elif defined(__linux__)
++    /* Best-effort priority boost so the vblank clock doesn't get delayed by SPU/RSX bursts. */
++    (void)nice(-5);
+ #endif
+     LARGE_INTEGER qpf, qpc;
+     QueryPerformanceFrequency(&qpf);
+@@ -709,7 +712,27 @@
+                 WaitForSingleObject(timer, INFINITE);
+             } else Sleep((DWORD)(us / 1000));
+ #else
+-            usleep((useconds_t)us);
++            if (us > 250) {
++                struct timespec ts;
++                clock_gettime(CLOCK_MONOTONIC, &ts);
++                const long long sleep_ns = (us - 200) * 1000LL;
++                ts.tv_sec  += (time_t)(sleep_ns / 1000000000LL);
++                ts.tv_nsec += (long)(sleep_ns % 1000000000LL);
++                if (ts.tv_nsec >= 1000000000L) {
++                    ts.tv_sec += 1;
++                    ts.tv_nsec -= 1000000000L;
++                }
++                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
++            } else {
++                /* Sub-250us spin-tail eliminates kernel timer slack at 60/120/240 Hz. */
++#if defined(__x86_64__) || defined(__i386__)
++                __builtin_ia32_pause();
++#elif defined(__aarch64__)
++                __asm__ __volatile__("yield");
++#else
++                sched_yield();
++#endif
++            }
+ #endif
+             continue;   /* re-check: a timer can wake a little early */
+         }

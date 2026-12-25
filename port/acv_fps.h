@@ -230,8 +230,10 @@ void fps_install_hooks();
 void         fps_record_present_frame();
 FpsTelemetry fps_get_telemetry();
 
-/* Update 60 FPS mode live (thread-safe; supported both offline and online). */
+/* Update 60 FPS / 120 FPS mode live (thread-safe; 120 FPS is offline-only). */
 void fps_set_60fps(bool enabled);
+void fps_set_target_vblank_mhz(int mhz);
+void fps_sync_gameplay_vblank(bool gameplay_active);
 void fps_set_online_locked(bool locked);
 bool fps_is_online_locked();
 

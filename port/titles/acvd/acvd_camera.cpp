@@ -35,6 +35,8 @@ constexpr float kNativeAspect = 16.0f / 9.0f;
  * (+0x3D0 instead of +0x400): fov=+0x410, near=+0x414, far=+0x418,
  * w=+0x41C, h=+0x420, aspect=+0x490, P=+0x4A0, VP=+0x520. */
 constexpr uint32_t kAddrCamDescGetView   = 0x01141F18u; /* CamDesc::GetViewMatrix inside SetCamera 0x00F68C04 */
+constexpr uint32_t kAddrDrawExecThunk    = 0x00F76C14u; /* tail-jump thunk -> func_00F76C18 */
+constexpr uint32_t kAddrDrawExec         = 0x00F76C18u; /* virtual: DrawThread render queue executor */
 constexpr uint32_t kAddrSceneCullMain    = 0x00A47A58u; /* pure virtual: scene frustum + occ cull + pass setup */
 constexpr uint32_t kAddrSceneDispatch    = 0x00A5B7C0u; /* pure virtual: combat dispatch -> scene cull */
 constexpr uint32_t kAddrSceneDispatchT1  = 0x00A5B934u; /* tail-jump thunk -> func_00A5B7C0 */
@@ -484,6 +486,65 @@ void run_scene_cull_with_aspect(ppu_context* ctx, const char* tag, void (*orig)(
     trace_cull_hook(tag, occ_mgr, render_ctx, target_ar, ar_before, ar_after, occ_w_orig, occ_w_new);
 }
 
+/* ACVD (BLUS31194) Performance Mode draw-phase skip masks:
+ * ACVD already removed ACV's Z-prepass; Balanced skips velocity map (phase 31),
+ * and Max additionally skips far shadow cascades (phases 2..4) and SFX distortion /
+ * radial blur (phases 39..40). */
+constexpr uint64_t kAcvdPerfMaskBalanced = (1ULL << 31u);
+constexpr uint64_t kAcvdPerfMaskMax      = kAcvdPerfMaskBalanced |
+                                           (1ULL << 2u) | (1ULL << 3u) | (1ULL << 4u) |
+                                           (1ULL << 39u) | (1ULL << 40u);
+
+void hook_draw_exec_f76c18(ppu_context* ctx)
+{
+    const int mode = acv::camera_get_performance_mode();
+    const uint64_t skip_mask = (mode >= 2) ? kAcvdPerfMaskMax
+                             : (mode == 1) ? kAcvdPerfMaskBalanced : 0ULL;
+    if (skip_mask != 0ULL) {
+        const uint32_t buf_mgr = vm_read32(static_cast<uint32_t>(ctx->gpr[2] - 0x6CD0u));
+        if (valid_guest_ptr(buf_mgr)) {
+            const uint32_t buf_idx = vm_read32(buf_mgr + 0x14u);
+            if (buf_idx < 4u) {
+                const uint32_t buf = vm_read32(buf_mgr + 4u + buf_idx * 4u);
+                if (valid_guest_ptr(buf)) {
+                    const uint32_t n_queues = vm_read32(buf + 0x1408u);
+                    if (n_queues > 0 && n_queues <= 64u) {
+                        for (uint32_t q = 0; q < n_queues; ++q) {
+                            const uint32_t rq = buf + 8u + q * 0x50u;
+                            const uint32_t cnt = vm_read32(rq + 0x08u);
+                            if (cnt == 0 || cnt > 65536u) continue;
+                            if (!valid_guest_ptr(vm_read32(rq + 0x14u))) continue;
+                            const uint32_t tasks_ea = vm_read32(rq + 0x24u);
+                            const uint32_t keys_ea  = vm_read32(rq + 0x28u);
+                            if (!valid_guest_ptr(tasks_ea) || !valid_guest_ptr(keys_ea)) continue;
+                            uint32_t dst = 0;
+                            for (uint32_t i = 0; i < cnt; ++i) {
+                                const uint32_t key   = vm_read32(keys_ea + i * 4u);
+                                const uint32_t phase = key >> 26u;
+                                const uint32_t sub   = (key >> 24u) & 3u;
+                                if (phase < 64u && ((skip_mask >> phase) & 1ULL) && (sub == 1u || sub == 2u)) {
+                                    continue;
+                                }
+                                if (dst != i) {
+                                    vm_write32(keys_ea + dst * 4u, key);
+                                    std::memcpy(vm_base + tasks_ea + dst * 12u,
+                                                vm_base + tasks_ea + i * 12u, 12u);
+                                }
+                                ++dst;
+                            }
+                            if (dst != cnt) {
+                                vm_write32(rq + 0x08u, dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ACVD_LIFTED_FN(00F76C18)(ctx);
+    drain_trampoline(ctx);
+}
+
 void hook_scene_cull_a47a58(ppu_context* ctx)
 {
     run_scene_cull_with_aspect(ctx, "A47A58", ACVD_LIFTED_FN(00A47A58));
@@ -838,12 +899,69 @@ void hook_world_vis_a81ec0(ppu_context* ctx)
     }
 }
 
+struct ScopedCsmSplitScale {
+    uint32_t base = 0u;
+    uint32_t saved[4]{};
+    bool     active = false;
+
+    ScopedCsmSplitScale(uint32_t split_base, float scale)
+    {
+        if (scale <= 1.001f || !valid_guest_ptr(split_base)) return;
+        base = split_base;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ea = base + static_cast<uint32_t>(i) * 4u;
+            const uint32_t raw = vm_read32(ea);
+            saved[i] = raw;
+            const float v = bits_to_float(raw);
+            if (std::isfinite(v) && v > 0.0f && v < 100000.0f) {
+                vm_write32(ea, float_to_bits(v * scale));
+            }
+        }
+        active = true;
+    }
+
+    ~ScopedCsmSplitScale()
+    {
+        if (!active) return;
+        for (int i = 0; i < 4; ++i) {
+            vm_write32(base + static_cast<uint32_t>(i) * 4u, saved[i]);
+        }
+    }
+};
+
 void hook_combat_csm_a3a580(ppu_context* ctx)
 {
     const float target_ar     = effective_target_aspect();
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
     ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + kRctxWidthOff : 0u,
                                  valid_guest_ptr(render_ctx) ? render_ctx + kRctxHeightOff : 0u, target_ar);
+
+    /* Model & Shadow Detail (live): force highest-detail AC LOD0 via g_DebugSetting.lod_all_off
+     * (0x01DF59B8) and scale CSM shadow cascade split distances at shadow_mgr + 0xD174..+0xD180. */
+    constexpr uint32_t kAddrDebugLodAllOff = 0x01DF59B8u;
+    const int detail = acv::camera_get_detail_level();
+    static bool s_detail_lod_owned = false;
+    if (detail >= 1) {
+        if (vm_read32(kAddrDebugLodAllOff) == 0u) {
+            vm_write32(kAddrDebugLodAllOff, 1u);
+            s_detail_lod_owned = true;
+        }
+    } else if (s_detail_lod_owned) {
+        vm_write32(kAddrDebugLodAllOff, 0u);
+        s_detail_lod_owned = false;
+    }
+
+    uint32_t split_base = 0u;
+    const float csm_scale = (detail >= 2) ? 2.0f : (detail == 1 ? 1.5f : 1.0f);
+    if (csm_scale > 1.001f) {
+        const uint32_t r2 = static_cast<uint32_t>(ctx->gpr[2]);
+        const uint32_t mgr_slot  = valid_guest_ptr(r2 - 0x7F4Cu) ? vm_read32(r2 - 0x7F4Cu) : 0u;
+        const uint32_t mgr_outer = valid_guest_ptr(mgr_slot) ? vm_read32(mgr_slot) : 0u;
+        if (valid_guest_ptr(mgr_outer)) {
+            split_base = mgr_outer + 0x10u + 0xD174u;
+        }
+    }
+    ScopedCsmSplitScale sc_csm(split_base, csm_scale);
     ACVD_LIFTED_FN(00A3A580)(ctx);
     drain_trampoline(ctx);
 }
@@ -1146,6 +1264,8 @@ void camera_install_hooks()
     acv::camera_register_title_sync(sync_aspect_mailbox_from_host);
 
     ppu_register_function(kAddrCamDescGetView,   hook_cam_desc_get_view);
+    ppu_register_function(kAddrDrawExecThunk,    hook_draw_exec_f76c18);
+    ppu_register_function(kAddrDrawExec,         hook_draw_exec_f76c18);
     ppu_register_function(kAddrSceneCullMain,    hook_scene_cull_a47a58);
     ppu_register_function(kAddrSceneDispatch,    hook_scene_dispatch_a5b7c0);
     ppu_register_function(kAddrSceneDispatchT1,  hook_scene_dispatch_a5b7c0);

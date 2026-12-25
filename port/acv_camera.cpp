@@ -22,6 +22,7 @@ void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_setenv(const char* name, const char* value);
 void rsx_d3d12_set_ui_letterbox(int full_frame_16x9);
 int  rsx_d3d12_ui_letterbox_active(void);
+void rsx_d3d12_set_skip_zpass_fix(int on);
 }
 #endif
 
@@ -432,6 +433,8 @@ inline void sync_backend_ui_letterbox()
 std::atomic<int>   g_fov_offset{0};
 std::atomic<bool>  g_fov_online_locked{false};
 std::atomic<float> g_last_orig_fov_deg{45.0f};
+std::atomic<int>   g_performance_mode{0}; /* 0=Off, 1=Balanced, 2=Max */
+std::atomic<int>   g_detail_level{0};     /* 0=Vanilla, 1=High, 2=Max */
 
 /* Accessed on ACV's main and render PPU threads (protected by mutex). */
 std::mutex        g_cache_mtx;
@@ -794,6 +797,92 @@ void hook_scene_cull_a3cc1c(ppu_context* ctx)
     run_scene_cull_with_aspect(ctx, "A3CC1C", func_00A3CC1C);
 }
 
+/* Performance Mode draw-phase skip masks for ACV (BLUS30516):
+ *   Balanced (1): skips CSM shadow cascades (phases 1..4), screen-space pre-shadow (phase 8),
+ *                 and velocity map (phase 32). Keeps Z-prepass (phase 7) intact so water,
+ *                 reflections, decals, rotor blades (phase 31), and rain/trails (phase 41)
+ *                 render with 100% vanilla depth/lighting accuracy and zero flicker.
+ *   Max      (2): Balanced + skips Z-prepass (phase 7, using RSX depth-write promotion) and
+ *                 phase 41 (rain, bullet trails, projectiles, heat distortion) for maximum
+ *                 CPU headroom on low-end / handheld hardware. */
+constexpr uint64_t kAcvPerfMaskBalanced = (1ULL << 1u) | (1ULL << 2u) | (1ULL << 3u) | (1ULL << 4u) |
+                                          (1ULL << 8u) | (1ULL << 32u);
+constexpr uint64_t kAcvPerfMaskMax      = kAcvPerfMaskBalanced | (1ULL << 7u) | (1ULL << 41u);
+
+uint64_t active_acv_skip_phase_mask()
+{
+    static int      s_env_checked = 0;
+    static uint64_t s_env_mask    = 0ULL;
+    static bool     s_has_env     = false;
+    if (!s_env_checked) {
+        s_env_checked = 1;
+        const char* e = std::getenv("ACV_SKIP_PHASES");
+        if (e && *e) {
+            s_env_mask = std::strtoull(e, nullptr, 16);
+            s_has_env  = true;
+        }
+    }
+    if (s_has_env) return s_env_mask;
+    const int mode = g_performance_mode.load(std::memory_order_acquire);
+    if (mode >= 2) return kAcvPerfMaskMax;
+    if (mode == 1) return kAcvPerfMaskBalanced;
+    return 0ULL;
+}
+
+void hook_draw_exec_1ca8f8(ppu_context* ctx)
+{
+    const uint64_t skip_mask = active_acv_skip_phase_mask();
+    static int s_last_zfix = -1;
+    const int want_zfix = ((skip_mask >> 7u) & 1ULL) ? 1 : 0;
+    if (want_zfix != s_last_zfix) {
+        s_last_zfix = want_zfix;
+        rsx_d3d12_set_skip_zpass_fix(want_zfix);
+    }
+    if (skip_mask != 0ULL) {
+        const uint32_t r30 = vm_read32(static_cast<uint32_t>(ctx->gpr[2] - 0x7F78u));
+        const uint32_t buf_mgr = valid_guest_ptr(r30) ? vm_read32(r30 - 0x7F8Cu) : 0u;
+        if (valid_guest_ptr(buf_mgr)) {
+            const uint32_t buf_idx = vm_read32(buf_mgr + 0x14u);
+            if (buf_idx < 4u) {
+                const uint32_t buf = vm_read32(buf_mgr + 4u + buf_idx * 4u);
+                if (valid_guest_ptr(buf)) {
+                    const uint32_t n_queues = vm_read32(buf + 0x1408u);
+                    if (n_queues > 0 && n_queues <= 64u) {
+                        for (uint32_t q = 0; q < n_queues; ++q) {
+                            const uint32_t rq = buf + 8u + q * 0x50u;
+                            const uint32_t cnt = vm_read32(rq + 0x08u);
+                            if (cnt == 0 || cnt > 65536u) continue;
+                            if (!valid_guest_ptr(vm_read32(rq + 0x14u))) continue;
+                            const uint32_t tasks_ea = vm_read32(rq + 0x24u);
+                            const uint32_t keys_ea  = vm_read32(rq + 0x28u);
+                            if (!valid_guest_ptr(tasks_ea) || !valid_guest_ptr(keys_ea)) continue;
+                            uint32_t dst = 0;
+                            for (uint32_t i = 0; i < cnt; ++i) {
+                                const uint32_t key = vm_read32(keys_ea + i * 4u);
+                                const uint32_t phase = key >> 26u;
+                                const uint32_t sub   = (key >> 24u) & 3u;
+                                if (phase < 64u && ((skip_mask >> phase) & 1ULL) && (sub == 1u || sub == 2u)) {
+                                    continue;
+                                }
+                                if (dst != i) {
+                                    vm_write32(keys_ea + dst * 4u, key);
+                                    std::memcpy(vm_base + tasks_ea + dst * 12u,
+                                                vm_base + tasks_ea + i * 12u, 12u);
+                                }
+                                ++dst;
+                            }
+                            if (dst != cnt) {
+                                vm_write32(rq + 0x08u, dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    func_001CA8F8(ctx);
+}
+
 void hook_scene_dispatch_a51a30(ppu_context* ctx)
 {
     run_scene_cull_with_aspect(ctx, "A51A30", func_00A51A30);
@@ -802,7 +891,7 @@ void hook_scene_dispatch_a51a30(ppu_context* ctx)
 void hook_scene_dispatch_a51bb8(ppu_context* ctx)
 {
     ctx->gpr[5] = 0;
-    run_scene_cull_with_aspect(ctx, "A51BB8", func_00A51A30);
+    hook_scene_dispatch_a51a30(ctx);
 }
 
 void hook_aux_occ_10d3640(ppu_context* ctx)
@@ -886,6 +975,36 @@ void hook_world_frustum_a06ed8(ppu_context* ctx)
                     bits_to_float(vm_read32(frustum + 0xC0u)), cur_w, wf.width);
 }
 
+struct ScopedCsmSplitScale {
+    uint32_t base = 0u;
+    uint32_t saved[4]{};
+    bool     active = false;
+
+    ScopedCsmSplitScale(uint32_t split_base, float scale)
+    {
+        if (scale <= 1.001f || !valid_guest_ptr(split_base)) return;
+        base = split_base;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ea = base + static_cast<uint32_t>(i) * 4u;
+            const uint32_t raw = vm_read32(ea);
+            saved[i] = raw;
+            const float v = bits_to_float(raw);
+            if (std::isfinite(v) && v > 0.0f && v < 100000.0f) {
+                vm_write32(ea, float_to_bits(v * scale));
+            }
+        }
+        active = true;
+    }
+
+    ~ScopedCsmSplitScale()
+    {
+        if (!active) return;
+        for (int i = 0; i < 4; ++i) {
+            vm_write32(base + static_cast<uint32_t>(i) * 4u, saved[i]);
+        }
+    }
+};
+
 void hook_combat_csm_a30070(ppu_context* ctx)
 {
     const float target_ar = camera_effective_target_aspect(
@@ -894,6 +1013,35 @@ void hook_combat_csm_a30070(ppu_context* ctx)
     const uint32_t render_ctx = static_cast<uint32_t>(ctx->gpr[5]);
     ScopedGuestCullWidth sc_rctx(valid_guest_ptr(render_ctx) ? render_ctx + 0x44Cu : 0u,
                                  valid_guest_ptr(render_ctx) ? render_ctx + 0x450u : 0u, target_ar);
+
+    /* Model & Shadow Detail (live): force highest-detail AC LOD0 via g_DebugSetting.lod_all_off
+     * (0x01D12F0C) and scale CSM shadow cascade split distances at shadow_mgr + 0xCFA4..+0xCFB0
+     * using RAII restore so toggling back to Vanilla restores exact authored values. */
+    constexpr uint32_t kAddrDebugLodAllOff = 0x01D12F0Cu;
+    const int detail = camera_get_detail_level();
+    static bool s_detail_lod_owned = false;
+    if (detail >= 1) {
+        if (vm_read32(kAddrDebugLodAllOff) == 0u) {
+            vm_write32(kAddrDebugLodAllOff, 1u);
+            s_detail_lod_owned = true;
+        }
+    } else if (s_detail_lod_owned) {
+        vm_write32(kAddrDebugLodAllOff, 0u);
+        s_detail_lod_owned = false;
+    }
+
+    uint32_t split_base = 0u;
+    const float csm_scale = (detail >= 2) ? 2.0f : (detail == 1 ? 1.5f : 1.0f);
+    if (csm_scale > 1.001f) {
+        const uint32_t r2 = static_cast<uint32_t>(ctx->gpr[2]);
+        const uint32_t toc_slot  = valid_guest_ptr(r2 - 0x6D38u) ? vm_read32(r2 - 0x6D38u) : 0u;
+        const uint32_t mgr_slot  = valid_guest_ptr(toc_slot - 0x7F10u) ? vm_read32(toc_slot - 0x7F10u) : 0u;
+        const uint32_t mgr_outer = valid_guest_ptr(mgr_slot) ? vm_read32(mgr_slot) : 0u;
+        if (valid_guest_ptr(mgr_outer)) {
+            split_base = mgr_outer + 0x10u + 0xCFA4u;
+        }
+    }
+    ScopedCsmSplitScale sc_csm(split_base, csm_scale);
     func_00A30070(ctx);
 }
 
@@ -1095,6 +1243,8 @@ void hook_scene_clear_garage(ppu_context* ctx)
 void camera_install_hooks()
 {
     ppu_register_function(kAddrCamDescGetView,   hook_cam_desc_get_view);
+    ppu_register_function(0x001CA8F4u,           hook_draw_exec_1ca8f8);
+    ppu_register_function(0x001CA8F8u,           hook_draw_exec_1ca8f8);
     ppu_register_function(kAddrSceneCullMain,    hook_scene_cull_a3cc1c);
     ppu_register_function(kAddrSceneDispatch,    hook_scene_dispatch_a51a30);
     ppu_register_function(kAddrSceneDispatchT1,  hook_scene_dispatch_a51a30);
@@ -1220,6 +1370,34 @@ void camera_register_title_sync(void (*cb)())
     g_title_sync_cb.store(cb, std::memory_order_release);
 }
 
+void camera_set_performance_mode(int mode)
+{
+    const int clamped = std::clamp(mode, 0, 2);
+    g_performance_mode.store(clamped, std::memory_order_release);
+}
+
+int camera_get_performance_mode()
+{
+    return g_performance_mode.load(std::memory_order_acquire);
+}
+
+void camera_set_detail_level(int level)
+{
+    const int clamped = std::clamp(level, 0, 2);
+    g_detail_level.store(clamped, std::memory_order_release);
+}
+
+int camera_get_detail_level()
+{
+    static const int s_env_override = []() {
+        const char* env = std::getenv("ACV_DETAIL_LEVEL");
+        if (!env || !env[0]) return -1;
+        return std::clamp(std::atoi(env), 0, 2);
+    }();
+    if (s_env_override >= 0) return s_env_override;
+    return g_detail_level.load(std::memory_order_acquire);
+}
+
 #else
 
 void  camera_install_hooks() {}
@@ -1238,6 +1416,10 @@ void  camera_publish_orig_fov_deg(float) {}
 void  camera_set_runtime_letterbox(bool, bool) {}
 void  camera_sync_backend_ui_letterbox() {}
 void  camera_register_title_sync(void (*)()) {}
+void  camera_set_performance_mode(int) {}
+int   camera_get_performance_mode() { return 0; }
+void  camera_set_detail_level(int) {}
+int   camera_get_detail_level() { return 0; }
 
 #endif /* ACV_CAMERA_UNIT_TEST */
 
