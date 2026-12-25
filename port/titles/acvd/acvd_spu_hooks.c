@@ -345,18 +345,31 @@ int acv_hook_jq_push(spu_context* ctx)
     if ((size != 64u && (size & 127u) != 0u) || size > 1023u) return 0;
     if (tag > 15u || dma_tag > 31u) return 0;
     if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u &&
-        eal <= 0xDFFFFF00u && acv_jq_port_accepts_native(vm_base + eal, size)) {
-        /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
-        int r = acv_jqn_submit(ctx->ls + job_ls, size);
-        if (r == 2) {
-            for (int k = 0; k < 64; k++) ACV_PAUSE();
-            r = acv_jqn_submit(ctx->ls + job_ls, size);
-            if (r == 2 && acv_jqn_wait_space(500u)) r = acv_jqn_submit(ctx->ls + job_ls, size);
+        eal <= 0xDFFFFF00u) {
+        int port_ok = acv_jq_port_accepts_native(vm_base + eal, size);
+        if (!port_ok) {
+            for (int k = 0; k < 64 && !port_ok; k++) {
+                ACV_PAUSE();
+                port_ok = acv_jq_port_accepts_native(vm_base + eal, size);
+            }
         }
-        if (r) {
-            ctx->gpr[3] = spu_splat_u32(r == 1 ? 0u : 0x80410A01u);
-            return 1;
+        if (port_ok) {
+            /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
+            int r = acv_jqn_submit(ctx->ls + job_ls, size);
+            if (r == 2) {
+                for (int k = 0; k < 64; k++) ACV_PAUSE();
+                r = acv_jqn_submit(ctx->ls + job_ls, size);
+                if (r == 2 && acv_jqn_wait_space(500u)) r = acv_jqn_submit(ctx->ls + job_ls, size);
+            }
+            if (r) {
+                ctx->gpr[3] = spu_splat_u32(r == 1 ? 0u : 0x80410A01u);
+                return 1;
+            }
         }
+        /* Falling back to the SPURS JobQueue while native jobs are in flight:
+         * drain all earlier native jobs first so the SPURS worker cannot race
+         * them on the shared EdgeGeom ring allocator or deadlock s_alloc_lock. */
+        while (acv_jqn_outstanding() > 0) acv_jqn_wait_drained(500u);
     }
     if (!spu_coh_is_reserved(eal)) return 0;
 

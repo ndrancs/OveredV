@@ -287,6 +287,7 @@ typedef struct JQN_ALIGN64 {
 static JqnWorkerSlot   s_w[JQN_MAX_THREADS];
 static JQN_TLS spu_context* t_jqn_ctx = NULL;
 static JQN_TLS int          t_jqn_idx = -1;
+static JQN_TLS int          t_ext_holding = 0;
 /* Ring transactions in push order: s_alloc_next is the seq whose turn it is, s_adone marks
  * jobs that have made theirs (or ended without one), s_alloc_lock is held for the length
  * of one transaction (and to move s_alloc_next), s_w[idx].holding says the thread has it. */
@@ -812,7 +813,20 @@ int acv_jqn_alloc_gate(spu_context* ctx)
         __atomic_store_n(&on, enabled, __ATOMIC_RELEASE);
     }
     const int t = t_jqn_idx;
-    if (__builtin_expect(t < 0 || t_jqn_ctx != ctx || !enabled, 0)) return 0;
+    if (__builtin_expect(!enabled, 0)) return 0;
+    if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) {
+        /* Non-runner SPURS worker entering the EdgeGeom ring transaction while
+         * the native runner is active: serialize on s_alloc_lock so its
+         * GETLLAR -> allocate -> PUTLLUC cannot race native runner workers and
+         * rewind ringRecord->current when the 512 KB output ring wraps.
+         * (acv_hook_jq_push drains all earlier native jobs before falling back
+         * to SPURS, so holding s_alloc_lock here cannot block an earlier job.) */
+        if (__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) > 0 && !t_ext_holding) {
+            jqn_alloc_lock();
+            t_ext_holding = 1;
+        }
+        return 0;
+    }
     if (__builtin_expect(s_w[t].holding != 0, 0)) return 1;
     const unsigned seq = s_w[t].cur_seq;
     const unsigned next0 = __atomic_load_n(&s_alloc_next, __ATOMIC_ACQUIRE);
@@ -855,7 +869,13 @@ int acv_jqn_alloc_gate(spu_context* ctx)
 void acv_jqn_alloc_done(spu_context* ctx)
 {
     const int t = t_jqn_idx;
-    if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) return;
+    if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) {
+        if (t_ext_holding) {
+            t_ext_holding = 0;
+            __atomic_store_n(&s_alloc_lock, 0, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     if (s_w[t].holding) jqn_alloc_release((unsigned)t, s_w[t].cur_seq);
 }
 

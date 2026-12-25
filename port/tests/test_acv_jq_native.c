@@ -176,11 +176,17 @@ static void test_multithread_push_order(void)
         assert(s_order_log[i] == i + 1u);
     }
 
-    /* Unrelated context is ignored by alloc gate & rsx_parked */
+    /* Non-runner SPURS context still serializes on s_alloc_lock so it cannot
+     * race native workers on GETLLAR -> allocate -> PUTLLUC when the ring wraps,
+     * and releases s_alloc_lock cleanly in acv_jqn_alloc_done(). */
     static spu_context other;
     spu_context_init(&other, 99);
+    assert(__atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE) == 0);
     assert(acv_jqn_alloc_gate(&other) == 0);
+    assert(__atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE) == 1);
     assert(acv_jqn_rsx_parked(&other) == 0);
+    acv_jqn_alloc_done(&other);
+    assert(__atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE) == 0);
 
     printf("  [PASS] test_multithread_push_order (%u jobs strictly ordered across 4 threads, wait_mode=%d)\n",
            N, jqn_wait_mode());
