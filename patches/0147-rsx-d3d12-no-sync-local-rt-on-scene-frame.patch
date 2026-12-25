@@ -1,4 +1,3 @@
-From: OveredV <overedv@local>
 Subject: [PATCH] rsx(d3d12): skip local pow2 bake label-sync/writeback on 3D scene frames
 
 Patch 0142 extended off_rt_is_local_bake() and d3d12_backend_label_sync() to

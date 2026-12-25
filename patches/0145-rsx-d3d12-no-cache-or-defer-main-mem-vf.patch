@@ -1,4 +1,3 @@
-From: OveredV <overedv@local>
 Subject: [PATCH] rsx(d3d12): do not VF_ONCE-cache or defer-copy IO-mapped main-memory vertex spans
 
 Dynamic PPU/SPU vertex buffers and inline command-ring buffers in IO-mapped

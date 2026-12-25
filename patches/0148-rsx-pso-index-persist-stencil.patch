@@ -1,4 +1,3 @@
-From: OveredV <overedv@local>
 Subject: [PATCH] rsx(pso): persist 64-bit stencil state in pso_index_seen.tsv and prebuild
 
 Hardware stencil pipelines (patch 0144) passed stencil=0ull inside

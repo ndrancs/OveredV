@@ -1,4 +1,3 @@
-From: OveredV <overedv@local>
 Subject: [PATCH] runtime(vblank): use clock_nanosleep(TIMER_ABSTIME) + 200us spin-tail on Linux
 
 Plain usleep() in vblank_clock has 50-500us timer slack on Linux, causing
