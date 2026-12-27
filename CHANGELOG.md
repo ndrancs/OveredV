@@ -3,6 +3,16 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.6-beta] - 2026-12-27
+
+### Hotfix: `BUILD GAME` / `--setup` SPU Dispatcher Lift Failure (`#30`)
+- **Fixed `spu_lifter.py --bi-switch 0x5548=0x554C:43` Failure During Setup / Game Rebuild (`#30`, `patches/0165`, `port/acv_spu_hooks.c`):**
+  - Removed a stray `tools/find_spu_functions.py` hunk from `v0.9.5-beta` (`patches/0165`) that shifted absolute SPU jump-table targets `< code_size` by `code_start` (`+0x3000`), breaking `BUILD GAME` / `--setup` when lifting the ACV (`spu_0001_at_01A20380`) and ACVD (`spu_0000_at_01B87900`) graphics dispatchers.
+  - Added a CI regression assertion for `collect_function_pointer_tables` on `code_start > 0` SPU segments and tidied freestanding header/macro hygiene in `port/acv_spu_hooks.c`.
+- Includes all features and fixes from **`v0.9.5-beta`** below (90 FPS Online, startup & background PSO/Shader Precompilation, tank-explosion `[LBL-SYNC]` stall fix, and `#28`, `#27`, `#25`, `#21`, `#18`, `#14`).
+
+---
+
 ## [v0.9.5-beta] - 2026-12-27
 
 > **Heads-up:** `v0.9.5-beta` is a large under-the-hood rendering, shader-precompile, memory/threading, and online high-framerate overhaul across both titles. If anything got borked along the way on your setup, please let us know on GitHub Issues with `overedv.log` attached!

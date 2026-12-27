@@ -143,6 +143,7 @@ jobs:
           python3 -B ps3recomp/tools/test_ppu_lift_header.py
           python3 -B ps3recomp/tools/test_ppu_stack_stores.py
           python3 -B ps3recomp/tools/test_ppu_setjmp.py
+          python3 -B -c "import struct, sys; sys.path.insert(0, 'ps3recomp/tools'); import find_spu_functions as f; ins = {a: type('I', (), {'addr': a, 'raw': 0x40200000, 'mnemonic': 'nop'})() for a in range(0x3000, 0x16740, 4)}; seg = struct.pack('>4I', 0x55F8, 0x56B8, 0x5EF8, 0x6090); got = f.collect_function_pointer_tables(seg, [{'type': 1, 'off': 0, 'filesz': len(seg), 'vaddr': 0x554C}], 0x3000, 0x16740, ins); assert got == {0x55F8, 0x56B8, 0x5EF8, 0x6090}, got"
           clang -std=gnu17 -w -O2 -Ips3recomp/include -Ips3recomp/runtime/spu ps3recomp/runtime/spu/tests/test_spu_rejoin_depth.c ps3recomp/runtime/spu/spu_drain.c -o /tmp/test_spu_rejoin_depth
           /tmp/test_spu_rejoin_depth
           clang -std=gnu17 -w -O1 -fsanitize=address,undefined -Ips3recomp/include -Ips3recomp/runtime/spu ps3recomp/runtime/spu/tests/test_spu_rejoin_depth.c ps3recomp/runtime/spu/spu_drain.c -o /tmp/test_spu_rejoin_depth_asan

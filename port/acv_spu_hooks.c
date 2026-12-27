@@ -41,6 +41,7 @@
  *   ACV_RING_HIST=<n>          (default 0) print ring command histogram every n commands
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,7 +75,7 @@ void* acv_host_malloc(size_t sz);
 #ifdef PS3_GAME_FREESTANDING
 #define ACV_DEF_TLS(type, var, getter)                                  \
     static SPU_THREAD_LOCAL type* s_ptr_##var = 0;                      \
-    static ACV_NOINLINE type* getter##_alloc(void) {                    \
+    ACV_NOINLINE type* getter##_alloc(void) {                           \
         type* p = (type*)ACV_HOOK_MALLOC(sizeof(type));                 \
         if (p) memset(p, 0, sizeof(type));                              \
         s_ptr_##var = p;                                                \

@@ -9319,6 +9319,7 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
+        "- Hotfix: fixed v0.9.5 BUILD GAME / Setup SPU dispatcher lift error (#30)",
         "- 90 FPS Online (3x physics/netcode + OveredLink 90Hz) & 120 FPS Offline",
         "- Startup & background PSO/Shader Precompilation + Rebuild Shader Cache",
         "- Fixed Story 00 tank-destruction [LBL-SYNC] stalls & water flicker in Max",
@@ -9328,7 +9329,6 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
         "- Hardened EdgeGeom 512 KB output ring wraparound for ACVD 07-8 (#21)",
         "- Hardened Windows 120Hz SPURS pacing, 1MB P2P Winsock & D3D12 queue locks",
         "- Cleaned up Frame Rate & Combat Pass Budget menus with online safety locks",
-        "- 7-Wave 60/90 FPS foundation, 4-cascade shadows & 30,720-entry SRV cache",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {
