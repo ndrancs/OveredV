@@ -3,11 +3,23 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
+#include <vector>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#  ifndef __builtin_expect
+#    define __builtin_expect(x, v) (x)
+#  endif
+#  ifndef __builtin_bswap32
+#    define __builtin_bswap32(x) _byteswap_ulong(x)
+#  endif
+#endif
 
 #ifndef ACV_CAMERA_UNIT_TEST
 #  ifndef NOMINMAX
@@ -19,11 +31,16 @@
 #  include "acv_game_calls.h"
 extern "C" {
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+void ps3_indirect_call(ppu_context* ctx);
 void ps3_setenv(const char* name, const char* value);
 void rsx_d3d12_set_ui_letterbox(int full_frame_16x9);
 int  rsx_d3d12_ui_letterbox_active(void);
 void rsx_d3d12_set_skip_zpass_fix(int on);
+extern unsigned g_vm_inl_rd_lim, g_vm_inl_rd_hole;
 }
+#ifndef g_trampoline_fn
+extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
 #endif
 
 namespace acv {
@@ -88,6 +105,50 @@ void CameraFloatCache::clear()
 {
     for (int i = 0; i < kCapacity; ++i) entries[i] = Entry{};
     next_evict = 0;
+}
+
+void radix_sort_render_keys(const uint32_t* keys, uint32_t count,
+                            uint32_t* out_indices, uint32_t* scratch_indices)
+{
+    if (count == 0 || !out_indices) return;
+    if (count == 1 || !keys || !scratch_indices) {
+        for (uint32_t i = 0; i < count; ++i) out_indices[i] = i;
+        return;
+    }
+    uint32_t hist[4][256]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t k = keys[i];
+        out_indices[i] = i;
+        ++hist[0][ k        & 0xFFu];
+        ++hist[1][(k >>  8) & 0xFFu];
+        ++hist[2][(k >> 16) & 0xFFu];
+        ++hist[3][(k >> 24) & 0xFFu];
+    }
+    const uint32_t k0 = keys[0];
+    uint32_t* src = out_indices;
+    uint32_t* dst = scratch_indices;
+    for (int pass = 0; pass < 4; ++pass) {
+        const unsigned shift = static_cast<unsigned>(pass * 8);
+        if (hist[pass][(k0 >> shift) & 0xFFu] == count) {
+            continue;
+        }
+        uint32_t off[256];
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t c = hist[pass][b];
+            off[b] = sum;
+            sum += c;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t idx = src[i];
+            const uint32_t byte = (keys[idx] >> shift) & 0xFFu;
+            dst[off[byte]++] = idx;
+        }
+        std::swap(src, dst);
+    }
+    if (src != out_indices) {
+        std::memcpy(out_indices, src, static_cast<size_t>(count) * sizeof(uint32_t));
+    }
 }
 
 float RenderCtxFovCache::resolve_from_render_ctx(uint32_t render_ctx, float cur_fov_deg) const
@@ -802,12 +863,11 @@ void hook_scene_cull_a3cc1c(ppu_context* ctx)
  *                 and velocity map (phase 32). Keeps Z-prepass (phase 7) intact so water,
  *                 reflections, decals, rotor blades (phase 31), and rain/trails (phase 41)
  *                 render with 100% vanilla depth/lighting accuracy and zero flicker.
- *   Max      (2): Balanced + skips Z-prepass (phase 7, using RSX depth-write promotion) and
- *                 phase 41 (rain, bullet trails, projectiles, heat distortion) for maximum
- *                 CPU headroom on low-end / handheld hardware. */
+ *   Max      (2): Balanced + skips phase 41 (rain, bullet trails, projectiles, heat distortion)
+ *                 while keeping Z-prepass (phase 7) intact so water never flickers. */
 constexpr uint64_t kAcvPerfMaskBalanced = (1ULL << 1u) | (1ULL << 2u) | (1ULL << 3u) | (1ULL << 4u) |
                                           (1ULL << 8u) | (1ULL << 32u);
-constexpr uint64_t kAcvPerfMaskMax      = kAcvPerfMaskBalanced | (1ULL << 7u) | (1ULL << 41u);
+constexpr uint64_t kAcvPerfMaskMax      = kAcvPerfMaskBalanced | (1ULL << 41u);
 
 uint64_t active_acv_skip_phase_mask()
 {
@@ -829,8 +889,250 @@ uint64_t active_acv_skip_phase_mask()
     return 0ULL;
 }
 
+inline uint32_t fast_vm_read32(uint32_t ea)
+{
+    if (__builtin_expect(ea - 0x10000u < g_vm_inl_rd_lim && ea != g_vm_inl_rd_hole, 1)) {
+        uint32_t v;
+        std::memcpy(&v, vm_base + ea, sizeof(v));
+        return __builtin_bswap32(v);
+    }
+    return vm_read32(ea);
+}
+
+inline void drain_trampoline_camera(ppu_context* ctx)
+{
+    while (g_trampoline_fn) {
+        void (*tf)(void*) = g_trampoline_fn;
+        g_trampoline_fn = nullptr;
+        tf(ctx);
+    }
+}
+
+void native_exec_render_queue_1c9a38(ppu_context* ctx, uint32_t rq, uint32_t draw_ctx, uint32_t toc_r30)
+{
+    const int32_t cnt = static_cast<int32_t>(fast_vm_read32(rq + 0x08u));
+    if (cnt == 0) return;
+
+    const uint64_t saved_r22 = ctx->gpr[22];
+    const uint64_t saved_r23 = ctx->gpr[23];
+    const uint64_t saved_r24 = ctx->gpr[24];
+    const uint64_t saved_r25 = ctx->gpr[25];
+    const uint64_t saved_r26 = ctx->gpr[26];
+    const uint64_t saved_r27 = ctx->gpr[27];
+    const uint64_t saved_r28 = ctx->gpr[28];
+    const uint64_t saved_r29 = ctx->gpr[29];
+    const uint64_t saved_r30 = ctx->gpr[30];
+    const uint64_t saved_r31 = ctx->gpr[31];
+    const uint64_t saved_lr  = ctx->lr;
+    const uint8_t  saved_cr4 = ctx->crf[4];
+    const uint64_t sp0       = ctx->gpr[1];
+    const uint64_t sp1       = sp0 - 0xC0ULL;
+    vm_write64(static_cast<uint32_t>(sp1), sp0);
+    vm_write64(static_cast<uint32_t>(sp1 + 0xD0ULL), saved_lr);
+    ctx->gpr[1] = sp1;
+
+    const uint32_t tasks_ea   = fast_vm_read32(rq + 0x24u);
+    const uint32_t keys_ea    = fast_vm_read32(rq + 0x28u);
+    const uint32_t idx_out_ea = fast_vm_read32(toc_r30 - 0x7FD0u);
+
+    if (cnt > 0 && cnt <= 65536 &&
+        valid_guest_ptr(tasks_ea) && valid_guest_ptr(keys_ea) && valid_guest_ptr(idx_out_ea)) {
+        const uint32_t ucnt = static_cast<uint32_t>(cnt);
+        thread_local std::vector<uint32_t> tl_keys;
+        thread_local std::vector<uint32_t> tl_idx;
+        thread_local std::vector<uint32_t> tl_tmp;
+        if (tl_keys.size() < ucnt) {
+            tl_keys.resize(ucnt);
+            tl_idx.resize(ucnt);
+            tl_tmp.resize(ucnt);
+        }
+        if (__builtin_expect(keys_ea - 0x10000u < g_vm_inl_rd_lim &&
+                             (keys_ea + ucnt * 4u) - 0x10000u < g_vm_inl_rd_lim, 1)) {
+            const uint8_t* kp = vm_base + keys_ea;
+            for (uint32_t i = 0; i < ucnt; ++i) {
+                uint32_t v;
+                std::memcpy(&v, kp + i * 4u, 4u);
+                tl_keys[i] = __builtin_bswap32(v);
+            }
+        } else {
+            for (uint32_t i = 0; i < ucnt; ++i) {
+                tl_keys[i] = fast_vm_read32(keys_ea + i * 4u);
+            }
+        }
+
+        radix_sort_render_keys(tl_keys.data(), ucnt, tl_idx.data(), tl_tmp.data());
+
+        /* Mirror sorted big-endian index table into guest [toc_r30 - 0x7FD0] */
+        for (uint32_t i = 0; i < ucnt; ++i) {
+            vm_write32(idx_out_ea + i * 4u, tl_idx[i]);
+        }
+
+        vm_write32(rq + 0x10u, 0xFFFFFFFFu);
+
+        int32_t cur_phase = -1;
+        for (uint32_t step = 0; step < ucnt; ++step) {
+            uint32_t idx = fast_vm_read32(idx_out_ea + step * 4u);
+            const uint32_t cur_keys_ea = fast_vm_read32(rq + 0x28u);
+            const uint32_t key = fast_vm_read32(cur_keys_ea + idx * 4u);
+            const int32_t phase = static_cast<int32_t>(key >> 26u);
+            if (cur_phase != phase) {
+                cur_phase = phase;
+                const uint32_t phase_tbl = fast_vm_read32(rq + 0x1Cu);
+                vm_write32(rq + 0x10u, static_cast<uint32_t>(cur_phase));
+                const uint32_t phase_val = valid_guest_ptr(phase_tbl)
+                    ? fast_vm_read32(phase_tbl + static_cast<uint32_t>(cur_phase) * 12u + 4u)
+                    : 0u;
+                vm_write32(draw_ctx + 0x920u, static_cast<uint32_t>(cur_phase));
+                vm_write32(draw_ctx + 0x91Cu, phase_val);
+                ctx->gpr[3] = draw_ctx;
+                ctx->lr = 0x001C9B6Cu;
+                func_00199738(ctx);
+                drain_trampoline_camera(ctx);
+                idx = fast_vm_read32(idx_out_ea + step * 4u);
+            }
+
+            const uint32_t task_ea = tasks_ea + idx * 12u;
+            const uint32_t obj_ea  = fast_vm_read32(task_ea + 0u);
+            const uint32_t arg1    = fast_vm_read32(task_ea + 4u);
+            const uint32_t arg2    = fast_vm_read32(task_ea + 8u);
+            vm_write32(draw_ctx + 0x968u, arg1);
+            vm_write32(draw_ctx + 0x96Cu, arg2);
+            if (!valid_guest_ptr(obj_ea)) continue;
+            const uint32_t vtbl_ea = fast_vm_read32(obj_ea);
+            if (!valid_guest_ptr(vtbl_ea)) continue;
+            const uint32_t opd_ea  = fast_vm_read32(vtbl_ea + 8u);
+            if (!valid_guest_ptr(opd_ea)) continue;
+            const uint32_t fn_ea   = fast_vm_read32(opd_ea + 0u);
+            const uint32_t fn_toc  = fast_vm_read32(opd_ea + 4u);
+
+            const uint64_t caller_toc = ctx->gpr[2];
+            vm_write64(static_cast<uint32_t>(sp1 + 0x28ULL), caller_toc);
+            ctx->gpr[3] = obj_ea;
+            ctx->gpr[4] = arg1;
+            ctx->gpr[5] = draw_ctx;
+            ctx->gpr[6] = arg2;
+            ctx->ctr    = fn_ea;
+            ctx->gpr[2] = fn_toc;
+            ctx->lr     = 0x001C9BC4u;
+            ps3_indirect_call(ctx);
+            drain_trampoline_camera(ctx);
+            ctx->gpr[2] = vm_read64(static_cast<uint32_t>(sp1 + 0x28ULL));
+        }
+    } else {
+        vm_write32(rq + 0x10u, 0xFFFFFFFFu);
+    }
+
+    ctx->gpr[3] = draw_ctx;
+    ctx->gpr[4] = 0;
+    ctx->lr = 0x001C9BE0u;
+    func_001A09A0(ctx);
+    drain_trampoline_camera(ctx);
+
+    ctx->crf[4]  = saved_cr4;
+    ctx->lr      = saved_lr;
+    ctx->gpr[22] = saved_r22;
+    ctx->gpr[23] = saved_r23;
+    ctx->gpr[24] = saved_r24;
+    ctx->gpr[25] = saved_r25;
+    ctx->gpr[26] = saved_r26;
+    ctx->gpr[27] = saved_r27;
+    ctx->gpr[28] = saved_r28;
+    ctx->gpr[29] = saved_r29;
+    ctx->gpr[30] = saved_r30;
+    ctx->gpr[31] = saved_r31;
+    ctx->gpr[1]  = sp0;
+}
+
+bool try_native_draw_exec_1ca8f8(ppu_context* ctx)
+{
+    const uint32_t r30 = fast_vm_read32(static_cast<uint32_t>(ctx->gpr[2] - 0x7F78u));
+    if (!valid_guest_ptr(r30)) return false;
+    const uint32_t r26 = fast_vm_read32(r30 - 0x7FB8u);
+    const uint32_t mgr_probe = fast_vm_read32(r30 - 0x7F8Cu);
+    const uint32_t dst_probe = fast_vm_read32(r30 - 0x7F80u);
+    const uint32_t post_probe = fast_vm_read32(r30 - 0x7FBCu);
+    if (!valid_guest_ptr(mgr_probe) || !valid_guest_ptr(dst_probe) || !valid_guest_ptr(post_probe)) {
+        return false;
+    }
+
+    const uint64_t saved_r26 = ctx->gpr[26];
+    const uint64_t saved_r27 = ctx->gpr[27];
+    const uint64_t saved_r28 = ctx->gpr[28];
+    const uint64_t saved_r29 = ctx->gpr[29];
+    const uint64_t saved_r30 = ctx->gpr[30];
+    const uint64_t saved_r31 = ctx->gpr[31];
+    const uint64_t saved_lr  = ctx->lr;
+    const uint64_t sp0       = ctx->gpr[1];
+    const uint64_t sp1       = sp0 - 0xA0ULL;
+    vm_write64(static_cast<uint32_t>(sp1), sp0);
+    vm_write64(static_cast<uint32_t>(sp1 + 0xB0ULL), saved_lr);
+    ctx->gpr[1] = sp1;
+
+    ctx->gpr[3] = r26;
+    ctx->lr = 0x001CA92Cu;
+    func_002349AC(ctx);
+    drain_trampoline_camera(ctx);
+
+    ctx->lr = 0x001CA934u;
+    func_010A3910(ctx);
+    drain_trampoline_camera(ctx);
+
+    const uint32_t r11_mgr = fast_vm_read32(r30 - 0x7F8Cu);
+    const uint32_t r10_dst = fast_vm_read32(r30 - 0x7F80u);
+    const uint32_t buf_idx = fast_vm_read32(r11_mgr + 0x14u);
+    const uint32_t draw_ctx = fast_vm_read32(r11_mgr + 0x0Cu);
+    vm_write32(r10_dst, static_cast<uint32_t>(ctx->gpr[3]));
+    const int64_t idx_off = static_cast<int32_t>((buf_idx << 2) & 0xFFFFFFFCu);
+    const uint32_t buf = fast_vm_read32(static_cast<uint32_t>(idx_off + r11_mgr + 4u));
+    if (valid_guest_ptr(buf)) {
+        const int32_t n_queues = static_cast<int32_t>(fast_vm_read32(buf + 0x1408u));
+        if (n_queues > 0 && n_queues <= 64) {
+            uint32_t rq = buf + 8u;
+            for (int32_t q = 0; q < n_queues; ++q, rq += 0x50u) {
+                const uint32_t cnt = fast_vm_read32(rq + 0x08u);
+                if (cnt == 0u) continue;
+                const uint32_t owner = fast_vm_read32(rq + 0x14u);
+                if (!valid_guest_ptr(owner)) continue;
+                vm_write32(owner + 0x37Cu, rq);
+                native_exec_render_queue_1c9a38(ctx, rq, draw_ctx, r30);
+            }
+        }
+    }
+
+    const uint32_t post_ea = fast_vm_read32(r30 - 0x7FBCu);
+    if (valid_guest_ptr(post_ea) && fast_vm_read32(post_ea + 0x2C0u) != 0u) {
+        ctx->gpr[3] = r26;
+        ctx->lr = 0x001CA9CCu;
+        func_00237370(ctx);
+        drain_trampoline_camera(ctx);
+    }
+
+    ctx->gpr[3] = r26;
+    ctx->lr = 0x001CA9D8u;
+    func_00235948(ctx);
+    drain_trampoline_camera(ctx);
+
+    ctx->lr      = saved_lr;
+    ctx->gpr[26] = saved_r26;
+    ctx->gpr[27] = saved_r27;
+    ctx->gpr[28] = saved_r28;
+    ctx->gpr[29] = saved_r29;
+    ctx->gpr[30] = saved_r30;
+    ctx->gpr[31] = saved_r31;
+    ctx->gpr[1]  = sp0;
+    return true;
+}
+
 void hook_draw_exec_1ca8f8(ppu_context* ctx)
 {
+    static const bool s_hist_en = []() {
+        const char* e = std::getenv("ACV_DRAWPHASE_HIST");
+        return e && e[0] && e[0] != '0';
+    }();
+    static const bool s_native_en = []() {
+        const char* e = std::getenv("ACV_NATIVE_DRAW_EXEC");
+        return !e || !e[0] || e[0] != '0';
+    }();
     const uint64_t skip_mask = active_acv_skip_phase_mask();
     static int s_last_zfix = -1;
     const int want_zfix = ((skip_mask >> 7u) & 1ULL) ? 1 : 0;
@@ -838,40 +1140,80 @@ void hook_draw_exec_1ca8f8(ppu_context* ctx)
         s_last_zfix = want_zfix;
         rsx_d3d12_set_skip_zpass_fix(want_zfix);
     }
-    if (skip_mask != 0ULL) {
-        const uint32_t r30 = vm_read32(static_cast<uint32_t>(ctx->gpr[2] - 0x7F78u));
-        const uint32_t buf_mgr = valid_guest_ptr(r30) ? vm_read32(r30 - 0x7F8Cu) : 0u;
+
+    uint32_t phase_counts[64]{};
+    struct FnBucket { uint32_t fn; uint32_t cnt; uint32_t phase_mask; };
+    FnBucket fn_buckets[32]{};
+    uint32_t total_in = 0, total_out = 0, active_q = 0;
+
+    if (skip_mask != 0ULL || s_hist_en) {
+        const uint32_t r30 = fast_vm_read32(static_cast<uint32_t>(ctx->gpr[2] - 0x7F78u));
+        const uint32_t buf_mgr = valid_guest_ptr(r30) ? fast_vm_read32(r30 - 0x7F8Cu) : 0u;
         if (valid_guest_ptr(buf_mgr)) {
-            const uint32_t buf_idx = vm_read32(buf_mgr + 0x14u);
+            const uint32_t buf_idx = fast_vm_read32(buf_mgr + 0x14u);
             if (buf_idx < 4u) {
-                const uint32_t buf = vm_read32(buf_mgr + 4u + buf_idx * 4u);
+                const uint32_t buf = fast_vm_read32(buf_mgr + 4u + buf_idx * 4u);
                 if (valid_guest_ptr(buf)) {
-                    const uint32_t n_queues = vm_read32(buf + 0x1408u);
+                    const uint32_t n_queues = fast_vm_read32(buf + 0x1408u);
                     if (n_queues > 0 && n_queues <= 64u) {
                         for (uint32_t q = 0; q < n_queues; ++q) {
                             const uint32_t rq = buf + 8u + q * 0x50u;
-                            const uint32_t cnt = vm_read32(rq + 0x08u);
+                            const uint32_t cnt = fast_vm_read32(rq + 0x08u);
                             if (cnt == 0 || cnt > 65536u) continue;
-                            if (!valid_guest_ptr(vm_read32(rq + 0x14u))) continue;
-                            const uint32_t tasks_ea = vm_read32(rq + 0x24u);
-                            const uint32_t keys_ea  = vm_read32(rq + 0x28u);
+                            if (!valid_guest_ptr(fast_vm_read32(rq + 0x14u))) continue;
+                            const uint32_t tasks_ea = fast_vm_read32(rq + 0x24u);
+                            const uint32_t keys_ea  = fast_vm_read32(rq + 0x28u);
                             if (!valid_guest_ptr(tasks_ea) || !valid_guest_ptr(keys_ea)) continue;
+                            ++active_q;
+                            total_in += cnt;
                             uint32_t dst = 0;
                             for (uint32_t i = 0; i < cnt; ++i) {
-                                const uint32_t key = vm_read32(keys_ea + i * 4u);
+                                const uint32_t key = fast_vm_read32(keys_ea + i * 4u);
                                 const uint32_t phase = key >> 26u;
                                 const uint32_t sub   = (key >> 24u) & 3u;
-                                if (phase < 64u && ((skip_mask >> phase) & 1ULL) && (sub == 1u || sub == 2u)) {
-                                    continue;
+                                if (skip_mask != 0ULL && phase < 64u && ((skip_mask >> phase) & 1ULL) && (sub == 1u || sub == 2u)) {
+                                    /* Preserve camera / post-FX render-graph state-machine tasks
+                                     * enqueued via func_001CA7E8 (sub == 1), notably cam_obj+0xEC
+                                     * (fn_ea 0x005E92C8 -> func_005E8158 case 0xF PopColorTarget
+                                     * + Hangar reflection composite on phase 32) and phase 4/6
+                                     * paired state tasks (0x0107D000..0x01081000). Dropping a
+                                     * PopColorTarget task leaves offscreen RTs stuck on Dantelion2's
+                                     * 16-slot Color0 stack and freezes display ping-pong output. */
+                                    const uint32_t obj_ea  = fast_vm_read32(tasks_ea + i * 12u);
+                                    const uint32_t vtbl_ea = valid_guest_ptr(obj_ea)  ? fast_vm_read32(obj_ea) : 0u;
+                                    const uint32_t opd_ea  = valid_guest_ptr(vtbl_ea) ? fast_vm_read32(vtbl_ea + 8u) : 0u;
+                                    const uint32_t fn_ea   = valid_guest_ptr(opd_ea)  ? fast_vm_read32(opd_ea) : 0u;
+                                    const bool is_render_graph_ctrl =
+                                        (fn_ea == 0x005E92C8u || fn_ea == 0x005E8158u ||
+                                         (fn_ea >= 0x0107D000u && fn_ea < 0x01081000u));
+                                    if (!is_render_graph_ctrl) {
+                                        continue;
+                                    }
                                 }
-                                if (dst != i) {
+                                if (s_hist_en) {
+                                    if (phase < 64u) ++phase_counts[phase];
+                                    const uint32_t obj_ea  = fast_vm_read32(tasks_ea + i * 12u);
+                                    const uint32_t vtbl_ea = valid_guest_ptr(obj_ea)  ? fast_vm_read32(obj_ea) : 0u;
+                                    const uint32_t opd_ea  = valid_guest_ptr(vtbl_ea) ? fast_vm_read32(vtbl_ea + 8u) : 0u;
+                                    const uint32_t fn_ea   = valid_guest_ptr(opd_ea)  ? fast_vm_read32(opd_ea) : 0u;
+                                    for (auto& b : fn_buckets) {
+                                        if (b.fn == fn_ea || b.fn == 0u) {
+                                            b.fn = fn_ea;
+                                            ++b.cnt;
+                                            b.phase_mask |= (1u << (phase & 31u));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (skip_mask != 0ULL && dst != i) {
                                     vm_write32(keys_ea + dst * 4u, key);
                                     std::memcpy(vm_base + tasks_ea + dst * 12u,
                                                 vm_base + tasks_ea + i * 12u, 12u);
                                 }
                                 ++dst;
                             }
-                            if (dst != cnt) {
+                            total_out += dst;
+                            if (skip_mask != 0ULL && dst != cnt) {
                                 vm_write32(rq + 0x08u, dst);
                             }
                         }
@@ -880,7 +1222,43 @@ void hook_draw_exec_1ca8f8(ppu_context* ctx)
             }
         }
     }
-    func_001CA8F8(ctx);
+    auto run_exec = [&]() {
+        if (!s_native_en || !try_native_draw_exec_1ca8f8(ctx)) {
+            func_001CA8F8(ctx);
+        }
+    };
+    if (!s_hist_en) {
+        run_exec();
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    run_exec();
+    const auto t1 = std::chrono::steady_clock::now();
+    const double exec_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    static auto s_last_log = t0;
+    static uint32_t s_frames = 0;
+    static double s_sum_ms = 0.0, s_max_ms = 0.0;
+    ++s_frames;
+    s_sum_ms += exec_ms;
+    if (exec_ms > s_max_ms) s_max_ms = exec_ms;
+    if (std::chrono::duration<double>(t1 - s_last_log).count() >= 1.0) {
+        std::fprintf(stderr, "[acv-drawphase] frames=%u avg=%.2fms max=%.2fms last=%.2fms q=%u tasks=%u->%u phases:",
+                     s_frames, s_sum_ms / s_frames, s_max_ms, exec_ms, active_q, total_in, total_out);
+        for (uint32_t p = 0; p < 64u; ++p) {
+            if (phase_counts[p]) std::fprintf(stderr, " %u:%u", p, phase_counts[p]);
+        }
+        std::fprintf(stderr, " | top_fn:");
+        std::sort(std::begin(fn_buckets), std::end(fn_buckets),
+                  [](const FnBucket& a, const FnBucket& b) { return a.cnt > b.cnt; });
+        for (int k = 0; k < 8 && fn_buckets[k].cnt > 0; ++k) {
+            std::fprintf(stderr, " 0x%06X:%u", fn_buckets[k].fn, fn_buckets[k].cnt);
+        }
+        std::fprintf(stderr, "\n");
+        s_last_log = t1;
+        s_frames = 0;
+        s_sum_ms = 0.0;
+        s_max_ms = 0.0;
+    }
 }
 
 void hook_scene_dispatch_a51a30(ppu_context* ctx)

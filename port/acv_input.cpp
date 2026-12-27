@@ -115,7 +115,7 @@ enum : unsigned {
     kVkOemRBrk  = 0xDD,
 };
 
-constexpr uint64_t kPollMinIntervalUs = 8000;   /* <= 125 Hz cadence; prevents duplicate drain double-stepping */
+constexpr uint64_t kPollMinIntervalUs = 5000;   /* <= 200 Hz cadence; blocks <5ms duplicate drains while clearing 120 Hz (8.33ms) */
 #ifdef _WIN32
 std::atomic<bool> g_win32_raw_mouse_active{false};
 #endif

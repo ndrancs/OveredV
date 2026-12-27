@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <numeric>
 
 static bool nearf(float a, float b, float eps = 1e-3f)
 {
@@ -485,6 +488,55 @@ static void test_world_frustum_1610_and_fov()
     std::printf("  [PASS] test_world_frustum_1610_and_fov\n");
 }
 
+static void test_radix_sort_render_keys()
+{
+    /* Empty and single-element edge cases */
+    {
+        uint32_t out[4] = {99, 99, 99, 99};
+        uint32_t tmp[4] = {};
+        acv::radix_sort_render_keys(nullptr, 0, out, tmp);
+        assert(out[0] == 99);
+        const uint32_t k1[1] = {0xAABBCCDDu};
+        acv::radix_sort_render_keys(k1, 1, out, tmp);
+        assert(out[0] == 0u);
+    }
+    /* Odd and even numbers of non-trivial byte passes + strict duplicate stability */
+    {
+        /* Only pass 1 (bits 8..15) varies -> 1 active pass (odd swap back into out_indices) */
+        const uint32_t keys_1pass[6] = {
+            0x2C0300AAu, 0x2C0100AAu, 0x2C0300AAu,
+            0x2C0000AAu, 0x2C0100AAu, 0x2C0200AAu
+        };
+        uint32_t out[6]{}, tmp[6]{};
+        acv::radix_sort_render_keys(keys_1pass, 6, out, tmp);
+        const uint32_t expect[6] = {3u, 1u, 4u, 5u, 0u, 2u};
+        for (int i = 0; i < 6; ++i) assert(out[i] == expect[i]);
+    }
+    /* Large pseudo-random 2048-task render queue with duplicate keys vs std::stable_sort */
+    {
+        constexpr uint32_t N = 2048;
+        std::vector<uint32_t> keys(N), out(N), tmp(N), ref(N);
+        uint32_t s = 0x12345678u;
+        for (uint32_t i = 0; i < N; ++i) {
+            s = s * 1664525u + 1013904223u;
+            /* Mix realistic DRAWPHASE top bits + repeated material/depth keys */
+            const uint32_t phase = ((s >> 26) % 12u) << 26;
+            const uint32_t sub   = ((s >> 24) & 3u) << 24;
+            const uint32_t mat   = (s & 0x7Fu) * 0x0101u;
+            keys[i] = phase | sub | mat;
+        }
+        std::iota(ref.begin(), ref.end(), 0u);
+        std::stable_sort(ref.begin(), ref.end(), [&](uint32_t a, uint32_t b) {
+            return keys[a] < keys[b];
+        });
+        acv::radix_sort_render_keys(keys.data(), N, out.data(), tmp.data());
+        for (uint32_t i = 0; i < N; ++i) {
+            assert(out[i] == ref[i]);
+        }
+    }
+    std::printf("  [PASS] test_radix_sort_render_keys\n");
+}
+
 int main()
 {
     std::printf("Running ACV camera aspect & FOV unit tests...\n");
@@ -497,6 +549,7 @@ int main()
     test_world_frustum_1610_and_fov();
     test_persistent_cache_stability();
     test_render_ctx_multipass_no_compounding();
+    test_radix_sort_render_keys();
     std::printf("ALL ACV CAMERA TESTS PASSED!\n");
     return 0;
 }

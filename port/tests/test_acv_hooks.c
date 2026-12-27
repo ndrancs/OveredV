@@ -70,7 +70,8 @@ int acv_jqn_alloc_gate(void* ctx) { (void)ctx; return 0; }
 void acv_jqn_alloc_done(void* ctx) { (void)ctx; }
 int acv_jqn_wait_space(unsigned usec) { (void)usec; return 0; }
 int acv_jqn_wait_drained(unsigned usec) { (void)usec; return 0; }
-int acv_jqn_rsx_parked(void* ctx) { (void)ctx; return 0; }
+static int s_rsx_parked = 0;
+int acv_jqn_rsx_parked(void* ctx) { (void)ctx; return s_rsx_parked; }
 void spu_coh_notify_write(uint32_t ea) { (void)ea; }
 void spu_coh_notify_write_except(uint32_t ea, const void* self) { (void)ea; (void)self; }
 
@@ -1424,6 +1425,69 @@ static void test_spu1_flush_hooks(void)
     printf("  [PASS] test_spu1_flush_hooks\n");
 }
 
+extern int acv_hook_edge_ring_wait_a(spu_context* ctx);
+
+static void test_edge_ring_wait_issue21(void)
+{
+    spu_context* ctx = make_ctx();
+    memset(s_fake_vm, 0, sizeof(s_fake_vm));
+
+    /* Simulate 512 KB EdgeGeom output ring [0x10000, 0x90000) wrapping on a 0x4000-byte
+     * job: cur = 0x8E000, alloc_end = 0x92000 (> end), wrap_end = 0x14000.
+     * LS ring record at r[12] = 0xAA00 holds stale pre-wrap cachedFree = 0x10000 at +24. */
+    const uint32_t start = 0x10000u;
+    const uint32_t end   = 0x90000u;
+    const uint32_t cur   = 0x8E000u;
+    const uint32_t size  = 0x04000u;
+    const uint32_t ring_ls = 0xAA00u;
+    const uint32_t lbl_ea  = 0x98100u;
+
+    ctx->gpr[12] = spu_make_preferred_u32(ring_ls);
+    ctx->gpr[13] = spu_make_preferred_u32(cur);
+    ctx->gpr[10] = spu_make_preferred_u32(cur + size);
+    ctx->gpr[15] = spu_make_preferred_u32(start);
+    ctx->gpr[16] = spu_make_preferred_u32(end);
+    ctx->gpr[19] = spu_make_preferred_u32(start + size); /* wrap_end = 0x14000 */
+    ctx->gpr[24] = spu_make_preferred_u32(lbl_ea);
+    ctx->gpr[90] = spu_make_preferred_u32(0xFFFF0000u);  /* PUTLLUC compare-mask caller */
+
+    /* 1. RSX finished Shadow pass and advanced label 0x810 to 0x40000 (> wrap_end 0x14000),
+     *    while Z-Prepass + Color-Pass AC vertices/indices in [0x40000, 0x8E000) remain LIVE!
+     *    Even when RSX is parked on our hole, edge_ring_wait_impl MUST NOT force r7 = cur
+     *    or r17 = 0; it must return with r17 = 1 so 0x08244 reloads real label 0x40000! */
+    put_be32(ctx->ls + ring_ls + 24u, start);
+    put_be32(s_fake_vm + lbl_ea, 0x40000u);
+    ctx->gpr[7]  = spu_make_preferred_u32(start);
+    ctx->gpr[17] = spu_make_preferred_u32(0u);
+    s_rsx_parked = 1;
+    assert(acv_hook_edge_ring_wait_a(ctx) == 1);
+    assert(ctx->gpr[17]._u32[0] == 1u);
+    assert(ctx->gpr[7]._u32[0] == start); /* untouched; 0x08244 reloads 0x40000 */
+
+    /* 2. Not parked and label still at 0x12000 (<= wrap_end 0x14000): yields cleanly
+     *    without corrupting r7 or [r12 + 24]. */
+    put_be32(s_fake_vm + lbl_ea, 0x12000u);
+    ctx->gpr[17] = spu_make_preferred_u32(1u);
+    s_rsx_parked = 0;
+    assert(acv_hook_edge_ring_wait_a(ctx) == 1);
+    assert(ctx->gpr[17]._u32[0] == 1u);
+    assert(get_be32(ctx->ls + ring_ls + 24u) == start);
+
+    /* 3. Emergency deadlock breaker (s_rsx_parked == 1 AND label still at 0x12000 <= 0x14000):
+     *    MUST advance ONLY to min_free = wrap_end + 1 (0x14001), NEVER to cur (0x8E000), AND
+     *    MUST update [r12 + 24] (cachedFree in LS) so 0x0A088 PUTLLUC never commits an
+     *    inverted cachedFree (0x10000) < new currentEa (0x14000)! */
+    s_rsx_parked = 1;
+    assert(acv_hook_edge_ring_wait_a(ctx) == 1);
+    assert(ctx->gpr[17]._u32[0] == 0u);
+    assert(ctx->gpr[7]._u32[0] == 0x14001u);
+    assert(get_be32(ctx->ls + ring_ls + 24u) == 0x14001u);
+
+    s_rsx_parked = 0;
+    free(ctx);
+    printf("  [PASS] test_edge_ring_wait_issue21\n");
+}
+
 int main(void)
 {
     printf("Running ACV SPU & EdgeGeometry hook unit tests...\n");
@@ -1438,6 +1502,7 @@ int main(void)
     test_spu_get_and_jq_backoff();
     test_spu_ring_post_and_loop();
     test_spu1_flush_hooks();
+    test_edge_ring_wait_issue21();
     test_fmod_spu_hooks();
     printf("ALL ACV HOOK TESTS PASSED!\n");
     return 0;

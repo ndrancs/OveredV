@@ -9,6 +9,9 @@
  */
 #include "acv_ac_preview_d3d12.h"
 
+extern void rsx_d3d12_queue_lock(void);
+extern void rsx_d3d12_queue_unlock(void);
+
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -1096,9 +1099,12 @@ int acv_ac_preview_upload_scene(AcvAcPreviewD3D12* p, const AcvAcPreviewSceneDes
     if (FAILED(p->cl->lpVtbl->Close(p->cl))) goto fail;
     {
         ID3D12CommandList* lists[1] = { (ID3D12CommandList*)p->cl };
+        rsx_d3d12_queue_lock();
         p->queue->lpVtbl->ExecuteCommandLists(p->queue, 1, lists);
         const uint64_t seq = p->fence_seq + 1;
-        if (FAILED(p->queue->lpVtbl->Signal(p->queue, p->fence, seq))) {
+        const HRESULT sig_hr = p->queue->lpVtbl->Signal(p->queue, p->fence, seq);
+        rsx_d3d12_queue_unlock();
+        if (FAILED(sig_hr)) {
             p->gpu_lost = 1;
             p->fence_seq = UINT64_MAX;
             /* Retain staging buffers if GPU may still be executing copy commands. */
@@ -1386,9 +1392,12 @@ void acv_ac_preview_render(AcvAcPreviewD3D12* p, unsigned frame_index, float tim
 
     if (SUCCEEDED(p->cl->lpVtbl->Close(p->cl))) {
         ID3D12CommandList* lists[1] = { (ID3D12CommandList*)p->cl };
+        rsx_d3d12_queue_lock();
         p->queue->lpVtbl->ExecuteCommandLists(p->queue, 1, lists);
         const uint64_t next_seq = p->fence_seq + 1;
-        if (SUCCEEDED(p->queue->lpVtbl->Signal(p->queue, p->fence, next_seq))) {
+        const HRESULT sig_hr = p->queue->lpVtbl->Signal(p->queue, p->fence, next_seq);
+        rsx_d3d12_queue_unlock();
+        if (SUCCEEDED(sig_hr)) {
             p->fence_seq = next_seq;
             p->slot_fence[slot] = next_seq;
         } else {

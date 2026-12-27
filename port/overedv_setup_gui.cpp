@@ -314,13 +314,69 @@ public:
         if (tex_) SDL_DestroyTexture(tex_);
     }
 
+    static uint32_t utf8_next(const char*& p, const char* end)
+    {
+        if (p >= end) return 0u;
+        const unsigned char c0 = static_cast<unsigned char>(*p++);
+        if (c0 < 0x80u) return c0;
+        if ((c0 & 0xE0u) == 0xC0u && p < end) {
+            const unsigned char c1 = static_cast<unsigned char>(p[0]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                ++p;
+                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x1Fu) << 6) | (c1 & 0x3Fu));
+                return cp >= 0x80u ? cp : 0xFFFDu;
+            }
+            return 0xFFFDu;
+        }
+        if ((c0 & 0xF0u) == 0xE0u && end - p >= 2) {
+            const unsigned char c1 = static_cast<unsigned char>(p[0]);
+            const unsigned char c2 = static_cast<unsigned char>(p[1]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+                p += 2;
+                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x0Fu) << 12) |
+                                     (static_cast<uint32_t>(c1 & 0x3Fu) << 6)  |
+                                     (c2 & 0x3Fu));
+                return (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) ? cp : 0xFFFDu;
+            }
+            return 0xFFFDu;
+        }
+        if ((c0 & 0xF8u) == 0xF0u && end - p >= 3) {
+            const unsigned char c1 = static_cast<unsigned char>(p[0]);
+            const unsigned char c2 = static_cast<unsigned char>(p[1]);
+            const unsigned char c3 = static_cast<unsigned char>(p[2]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+                p += 3;
+                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x07u) << 18) |
+                                     (static_cast<uint32_t>(c1 & 0x3Fu) << 12) |
+                                     (static_cast<uint32_t>(c2 & 0x3Fu) << 6)  |
+                                     (c3 & 0x3Fu));
+                return (cp >= 0x10000u && cp <= 0x10FFFFu) ? cp : 0xFFFDu;
+            }
+            return 0xFFFDu;
+        }
+        return 0xFFFDu;
+    }
+
+    static int glyph_index_for_cp(uint32_t cp)
+    {
+        if (cp >= static_cast<uint32_t>(ACV_FONT_FIRST) &&
+            cp < static_cast<uint32_t>(ACV_FONT_FIRST + ACV_FONT_COUNT)) {
+            return static_cast<int>(cp) - ACV_FONT_FIRST;
+        }
+        if (cp >= 0x80u) {
+            return static_cast<int>('?') - ACV_FONT_FIRST;
+        }
+        return 0;
+    }
+
     float measure(const char* text, float scale) const
     {
         if (!text) return 0.0f;
         float w = 0.0f;
-        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
-            int idx = static_cast<int>(*p) - ACV_FONT_FIRST;
-            if (idx < 0 || idx >= ACV_FONT_COUNT) idx = 0;
+        const char* p = text;
+        const char* end = text + std::strlen(text);
+        while (p < end) {
+            const int idx = glyph_index_for_cp(utf8_next(p, end));
             w += (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
         }
         return w;
@@ -341,30 +397,38 @@ public:
             }
             size_t pos = 0;
             const size_t n = para.size();
+            const char* base = para.data();
+            const char* end  = base + n;
             while (pos < n) {
                 while (pos < n && para[pos] == ' ' && pos > 0) ++pos;
                 if (pos >= n) break;
                 size_t best_end = pos;
                 size_t last_break = std::string::npos;
                 float cur_w = 0.0f;
-                for (size_t i = pos; i < n; ++i) {
-                    unsigned char ch = static_cast<unsigned char>(para[i]);
-                    int idx = static_cast<int>(ch) - ACV_FONT_FIRST;
-                    if (idx < 0 || idx >= ACV_FONT_COUNT) idx = 0;
+                const char* p = base + pos;
+                while (p < end) {
+                    const size_t cp_start = static_cast<size_t>(p - base);
+                    const uint32_t cp = utf8_next(p, end);
+                    const size_t cp_end = static_cast<size_t>(p - base);
+                    const int idx = glyph_index_for_cp(cp);
                     const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
-                    if (cur_w + adv > max_w && i > pos) {
+                    if (cur_w + adv > max_w && cp_start > pos) {
                         break;
                     }
                     cur_w += adv;
-                    best_end = i + 1;
-                    if (ch == ' ' || ch == '/' || ch == '\\' || ch == '-' || ch == ':' || ch == ',') {
-                        last_break = (ch == ' ') ? i : (i + 1);
+                    best_end = cp_end;
+                    if (cp == ' ' || cp == '/' || cp == '\\' || cp == '-' || cp == ':' || cp == ',') {
+                        last_break = (cp == ' ') ? cp_start : cp_end;
                     }
                 }
                 if (best_end < n && last_break != std::string::npos && last_break > pos) {
                     best_end = last_break;
                 }
-                if (best_end <= pos) best_end = pos + 1;
+                if (best_end <= pos) {
+                    const char* step = base + pos;
+                    (void)utf8_next(step, end);
+                    best_end = static_cast<size_t>(step - base);
+                }
                 std::string seg = para.substr(pos, best_end - pos);
                 while (!seg.empty() && seg.back() == ' ') seg.pop_back();
                 out.push_back(std::move(seg));
@@ -405,13 +469,16 @@ public:
         const float ell_w = measure("...", min_scale);
         std::string trimmed;
         float w = 0.0f;
-        for (unsigned char ch : flat) {
-            int idx = static_cast<int>(ch) - ACV_FONT_FIRST;
-            if (idx < 0 || idx >= ACV_FONT_COUNT) idx = 0;
+        const char* p = flat.data();
+        const char* end = p + flat.size();
+        while (p < end) {
+            const char* cp_start = p;
+            const uint32_t cp = utf8_next(p, end);
+            const int idx = glyph_index_for_cp(cp);
             const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * min_scale;
             if (w + adv + ell_w > max_w) break;
             w += adv;
-            trimmed.push_back(static_cast<char>(ch));
+            trimmed.append(cp_start, static_cast<size_t>(p - cp_start));
         }
         trimmed += "...";
         draw(x, y, min_scale, rgba, trimmed.c_str());
@@ -440,9 +507,10 @@ public:
         const float cell_px = (static_cast<float>(ACV_FONT_CELL_W) / 24.0f) * 16.0f * eff_scale;
         const float pad_px  = (static_cast<float>(ACV_FONT_PAD) / 24.0f) * 16.0f * eff_scale;
         float pen_x = x;
-        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
-            int idx = static_cast<int>(*p) - ACV_FONT_FIRST;
-            if (idx < 0 || idx >= ACV_FONT_COUNT) idx = 0;
+        const char* p = text;
+        const char* end = text + std::strlen(text);
+        while (p < end) {
+            const int idx = glyph_index_for_cp(utf8_next(p, end));
             const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * eff_scale;
             if (idx != 0) {
                 const float xoff = (static_cast<float>(g_acv_font_xoff16[idx]) / 16.0f) * eff_scale;
@@ -1635,7 +1703,9 @@ bool win_relaunch_updated_setup(const std::filesystem::path &exe_dir, bool skip_
                                L"ACV_SERVER_PORT",  L"RSX_SCALE",
                                L"RSX_AA",           L"RSX_OUTFILTER",
                                L"RSX_ANISO",        L"ACV_60FPS",
-                               L"ACV_SP_60FPS",     L"ACV_LAUNCHER_PAD_KEYS",
+                               L"ACV_90FPS",        L"ACV_120FPS",
+                               L"ACV_SP_60FPS",
+                               L"ACV_LAUNCHER_PAD_KEYS",
                                L"ACV_LAUNCHER_PAD_MAP", L"ACV_LAUNCHER_JQ_NATIVE",
                                L"PS3_GAME_MODULE",  L"ACV_EBOOT",
                                L"PS3_VFS_ROOT",     L"PS3_LIBSRE_IMAGE",

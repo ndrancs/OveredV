@@ -41,10 +41,19 @@
 /* Verified BLUS31194 v01.02 direct lifted PPU functions hooked or called by port/titles/acvd/ */
 #define ACVD_DIRECT_GAME_CALLS(X) \
     X(002E3790) /* DamageObj::SetTransform virtual (vt[+0x58], 60 FPS Kick reach parity) */ \
+    X(002F4AD0) /* UnacCustomAi virtual caller #1 (calls 003FA8A0 on *(this+0x46C0)) */ \
+    X(002F8BD4) /* UnacCustomAi virtual caller #2 (calls 003FA8A0 on r4) */ \
+    X(002F9FC0) /* UnacCustomAi virtual caller #3 (calls 003FA8A0 on this) */ \
+    X(002FA4E8) /* UnacCustomAi virtual caller #3 secondary-vtable thunk (-> 002F9FC0) */ \
+    X(00303B60) /* UnacTargetEval container Update virtual (loops 003F71B0 over [*(this+0x14)..*(this+0x18))) */ \
+    X(0030D5C0) /* AcAiCtrl::Update virtual #1 (calls 0031DAE8 on this and 0033465C on this+0x2058) */ \
+    X(003163D4) /* AcAiCtrl::Update virtual #2 (calls 0031DAE8 on this) */ \
     X(0031DAE8) /* AcAiContext::Update (UNAC/AC AI +0x2C0 frame countdown) */ \
     X(0033465C) /* AiSubCtrl::Update (UNAC/AI +0x100 frame countdown) */ \
     X(003363F4) /* OwParamRateGetter (vtbl 0x01CCCD90 +0x0C) */ \
     X(003E9A68) /* AiTacticalEval::Update (UNAC/AI +0x30 10-frame cooldown) */ \
+    X(003EA73C) /* AiTacticalEval::Update virtual thunk (-> 003EA740) */ \
+    X(003EA740) /* AiTacticalEval::Update virtual caller (calls 003E9A68 on this) */ \
     X(003F71B0) /* UnacTargetEval::Tick (UNAC +0x34 and +0x38 frame countdowns) */ \
     X(003FA8A0) /* UnacCustomAi::AddEntry (UNAC chip +0x10 3-frame TTL) */ \
     X(004C3484) /* CMenuSliderCtrl::SetPos */ \
@@ -97,6 +106,8 @@
     X(00C983A8) /* DamageObjBase::SetTransform virtual (vt[+0x58] on 5/8 DamageObj subclasses) */ \
     X(00CF8868) /* CLockSightManager::Update */ \
     X(00E94318) /* Battlefield selector getter (unassigned -1 -> Area 1 guard) */ \
+    X(00EA9014) /* NetVsSceneAdminImpl::Update secondary-vtable thunk (-> 00EA9018) */ \
+    X(00EA9018) /* NetVsSceneAdminImpl::Update virtual (120 FPS P2P 58 Hz pacer & ring guard) */ \
     X(00F0BB18) /* SubMoveCtrl direct wrapper #1 (+0xC0 countdown) */ \
     X(00F0BD1C) /* SubMoveCtrl direct wrapper #2 (+0xC0 countdown) */ \
     X(00F91088) /* DLFrustum::BuildPerspective */ \
@@ -117,7 +128,9 @@
     X(0149493C) /* DLFrameSkipFlipController_Ps3Gcm::SetFlipMode */ \
     X(01846CF8) /* Frpg2RpcReply::OnResponse (Verdict War ACV_WORLD_TRACE=1 RPC response logger) */ \
     X(019B7EA8) /* Frpg2ServerClient::Initialize (Verdict War Gate host/port/PEM override) */ \
-    X(019C2B40) /* Frpg2Login::Tick (Verdict War login state trace) */
+    X(019C2B40) /* Frpg2Login::Tick (Verdict War login state trace) */ \
+    X(01A6B7D4) /* UnacCustomAi virtual caller #1 TOC thunk (-> 002F4AD0) */ \
+    X(01A6FFB4) /* UnacTargetEval container Update TOC thunk (-> 00303B60) */
 
 #define ACVD_ALL_GAME_CALLS(X) \
     ACVD_DIRECT_GAME_CALLS(X) \

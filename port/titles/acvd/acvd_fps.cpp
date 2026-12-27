@@ -62,12 +62,22 @@ constexpr uint32_t kAddrCamFollowUpdate2   = 0x011489A0u; /* CamFollowUpdate2 */
 constexpr uint32_t kAddrCamFollowUpdate3   = 0x01148BE4u; /* CamFollowUpdate3 */
 constexpr uint32_t kAddrCamCtrlUpdate      = 0x00A18408u; /* CamCtrlUpdate */
 
-/* Verified BLUS31194 v01.02 UNAC & AI 30 Hz integer frame-countdown functions */
-constexpr uint32_t kAddrUnacCustomAiAdd    = 0x003FA8A0u; /* UNAC active chip entry (+0x10 = 3 TTL) */
-constexpr uint32_t kAddrUnacTargetEvalTick = 0x003F71B0u; /* UNAC target eval (+0x34 & +0x38) */
-constexpr uint32_t kAddrAiTacticalEvalUpd  = 0x003E9A68u; /* AI tactical eval (+0x30 10-frame cd) */
-constexpr uint32_t kAddrAcAiContextUpdate  = 0x0031DAE8u; /* AC AI context update (+0x2C0) */
-constexpr uint32_t kAddrAiSubCtrlUpdate    = 0x0033465Cu; /* AI sub-controller update (+0x100) */
+/* Verified BLUS31194 v01.02 UNAC, AI, & P2P netcode virtual entrypoints + TOC/vtable thunks
+ * (ppu_register_function intercepts indirect virtual dispatches; direct C calls bypass it). */
+constexpr uint32_t kAddrUnacAiCaller1      = 0x002F4AD0u; /* calls 003FA8A0(*(this+0x46C0)) */
+constexpr uint32_t kAddrUnacAiCaller1Thunk = 0x01A6B7D4u; /* TOC thunk -> 002F4AD0 */
+constexpr uint32_t kAddrUnacAiCaller2      = 0x002F8BD4u; /* calls 003FA8A0(r4) */
+constexpr uint32_t kAddrUnacAiCaller3      = 0x002F9FC0u; /* calls 003FA8A0(this) */
+constexpr uint32_t kAddrUnacAiCaller3Thunk = 0x002FA4E8u; /* secondary-vtable thunk -> 002F9FC0 */
+constexpr uint32_t kAddrUnacTargetUpdate   = 0x00303B60u; /* loops 003F71B0 over [*(this+0x14)..*(this+0x18)) */
+constexpr uint32_t kAddrUnacTargetThunk    = 0x01A6FFB4u; /* TOC thunk -> 00303B60 */
+constexpr uint32_t kAddrAiTacticalVirtual  = 0x003EA740u; /* calls 003E9A68(this) (+0x30 10-frame cd) */
+constexpr uint32_t kAddrAiTacticalThunk    = 0x003EA73Cu; /* thunk -> 003EA740 */
+constexpr uint32_t kAddrAcAiCtrlVirtual1   = 0x0030D5C0u; /* calls 0031DAE8(this) & 0033465C(this+0x2058) */
+constexpr uint32_t kAddrAcAiCtrlVirtual2   = 0x003163D4u; /* calls 0031DAE8(this) */
+constexpr uint32_t kAddrNetVsSceneThunk    = 0x00EA9014u; /* thunk -> 00EA9018 */
+constexpr uint32_t kAddrNetVsSceneUpdate   = 0x00EA9018u; /* NetVsSceneAdminImpl::Update */
+constexpr uint32_t kOffAcvdNetVsRateCtrlPtr = 0x000960BCu;
 
 /* Camera lerp TOC constants bracketed strictly across CamFollow/CamCtrl virtuals:
  *  - 0x01DDC2DC (0.20f = 0x3E4CCCCD): 6 camera readers (01143F80..011471A0)
@@ -138,8 +148,8 @@ uint32_t g_fps_window_frames   = 0;
 
 std::mutex                 g_delay_mtx;
 acv::FpsDamageDelayTracker g_delay_tracker{};
-std::mutex                 g_ow_mtx;
-acv::FpsOwChargeTracker    g_ow_tracker{};
+std::mutex                 g_net_pacer_mtx;
+acv::FpsNetRatePacer       g_net_rate_pacer{};
 
 std::mutex g_cam_lerp_mtx;
 int        g_cam_lerp_depth   = 0;
@@ -300,7 +310,7 @@ void sync_runtime_patches(bool compensate_req, float live_dt)
     const bool crossed_30 = s_have_sync &&
                             ((eff_dt >= kDt30Threshold) != (s_last_dt >= kDt30Threshold));
     if (s_have_sync && s_last_comp == eff_comp && !crossed_30 &&
-        (!eff_comp || std::fabs(eff_dt - s_last_dt) < 0.0001f)) {
+        (!eff_comp || std::fabs(eff_dt - s_last_dt) < 0.00002f)) {
         return;
     }
     s_have_sync = true;
@@ -332,7 +342,10 @@ void sync_runtime_patches(bool compensate_req, float live_dt)
 
 void on_fps_toggle(bool enabled)
 {
-    const float snap_dt = enabled ? (1.0f / 60.0f) : (1.0f / 30.0f);
+    const int target_mhz = acv::fps_get_target_vblank_mhz();
+    const float snap_dt = !enabled ? (1.0f / 30.0f)
+                        : (target_mhz >= 90000 ? (1000.0f / static_cast<float>(target_mhz))
+                                               : (1.0f / 60.0f));
     {
         std::lock_guard<std::mutex> lk(g_dt_mtx);
         g_dt_est.snap(snap_dt);
@@ -344,8 +357,8 @@ void on_fps_toggle(bool enabled)
             g_delay_tracker.reset();
         }
         {
-            std::lock_guard<std::mutex> lk(g_ow_mtx);
-            g_ow_tracker.reset();
+            std::lock_guard<std::mutex> lk(g_net_pacer_mtx);
+            g_net_rate_pacer.reset();
         }
     }
     const int32_t nm = g_native_mode.load(std::memory_order_acquire);
@@ -418,14 +431,15 @@ void handle_set_flip_mode(ppu_context* ctx, acv::FpsControllerTracker& tracker, 
 }
 
 void handle_flip(ppu_context* ctx, acv::FpsControllerTracker& tracker, uint32_t interval_off,
-                 const char* kind, void (*orig)(ppu_context*))
+                 const char* kind, void (*orig)(ppu_context*), bool is_skip_flip = false)
 {
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     uint32_t cur_iv = 0u;
     int32_t  native_mode = 0;
     const bool en60 = acv::fps_is_60fps_active();
     const uint64_t flip_gen = g_flip_gen.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-    if (valid_guest_ptr(obj_va)) {
+    const bool valid_obj = valid_guest_ptr(obj_va);
+    if (valid_obj) {
         cur_iv = vm_read32(obj_va + interval_off);
         uint32_t want_iv = 0u;
         {
@@ -441,6 +455,10 @@ void handle_flip(ppu_context* ctx, acv::FpsControllerTracker& tracker, uint32_t 
                              kind, want_iv, obj_va, native_mode, en60 ? 1 : 0);
             }
         }
+        if (is_skip_flip && acv::fps_should_suppress_frameskip(native_mode, en60)) {
+            vm_write8(obj_va + 0x2Cu, 0u);
+            vm_write8(obj_va + 0x2Du, 0u);
+        }
     }
     record_flip_sample(kind, native_mode, cur_iv);
     acv::fps_sync_gameplay_vblank(en60 && native_mode == 2);
@@ -449,6 +467,11 @@ void handle_flip(ppu_context* ctx, acv::FpsControllerTracker& tracker, uint32_t 
                            g_measured_fps.load(std::memory_order_acquire), flip_gen);
     orig(ctx);
     drain_trampoline(ctx);
+    if (is_skip_flip && valid_obj && acv::fps_should_suppress_frameskip(native_mode, en60)) {
+        vm_write8(obj_va + 0x2Cu, 0u);
+        vm_write8(obj_va + 0x2Du, 0u);
+        ctx->gpr[3] = acv::fps_sanitize_skip_flip_return(ctx->gpr[3], native_mode, en60);
+    }
 }
 
 void hook_default_set_flip_mode(ppu_context* ctx)
@@ -458,7 +481,7 @@ void hook_default_set_flip_mode(ppu_context* ctx)
 
 void hook_default_flip(ppu_context* ctx)
 {
-    handle_flip(ctx, g_default_tracker, 0x14u, "DefaultFlip", ACVD_LIFTED_FN(014938A0));
+    handle_flip(ctx, g_default_tracker, 0x14u, "DefaultFlip", ACVD_LIFTED_FN(014938A0), false);
 }
 
 void hook_skip_set_flip_mode(ppu_context* ctx)
@@ -468,7 +491,7 @@ void hook_skip_set_flip_mode(ppu_context* ctx)
 
 void hook_skip_flip(ppu_context* ctx)
 {
-    handle_flip(ctx, g_skip_tracker, 0x10u, "FrameSkipFlip", ACVD_LIFTED_FN(014940A0));
+    handle_flip(ctx, g_skip_tracker, 0x10u, "FrameSkipFlip", ACVD_LIFTED_FN(014940A0), true);
 }
 
 /* Generic 30 Hz int32 countdown pacer: suppresses decrement on fractional sub-ticks and
@@ -850,23 +873,29 @@ void hook_damage_obj_update(ppu_context* ctx)
     }
 }
 
+thread_local acv::FpsOwChargeTracker t_ow_tracker;
+
 void hook_ow_param_rate_getter(ppu_context* ctx)
 {
     const uint32_t param_va = static_cast<uint32_t>(ctx->gpr[3]);
     const uint32_t ow_ctrl  = static_cast<uint32_t>(ctx->gpr[31]);
     const uint32_t sp       = static_cast<uint32_t>(ctx->gpr[1]);
     const float    dt       = static_cast<float>(ctx->fpr[31]);
-    const bool is_ow_param  = is_compensating_30fps() && vm_base && valid_guest_ptr(param_va) &&
+    const bool is_ow_param  = is_compensating_30fps() && vm_base &&
+                              valid_guest_ptr(param_va) && valid_guest_ptr(ow_ctrl) &&
                               vm_read32(param_va) == kVtOwParam;
     ACVD_LIFTED_FN(003363F4)(ctx);
     drain_trampoline(ctx);
     if (!is_ow_param) return;
-    float scale = 1.0f;
-    {
-        std::lock_guard<std::mutex> lk(g_ow_mtx);
-        scale = g_ow_tracker.scale_for_call(
-            ow_ctrl, param_va, sp, g_flip_gen.load(std::memory_order_relaxed), dt, true);
-    }
+    const uint32_t ow_state = vm_read32(ow_ctrl + 0x44u);
+    const bool will_charge  = (vm_read32(ow_ctrl + 0x54u) != 0u) &&
+                              (vm_read32(ow_ctrl + 0x30u) == 0u) &&
+                              (vm_read_f32(ow_ctrl + 0x38u) == 0.0f);
+    const int32_t cur_ap    = static_cast<int32_t>(vm_read32(ow_ctrl + 0x3Cu));
+    const bool have_stk_ap  = valid_guest_or_stack_ptr(sp + 0x80u);
+    const uint64_t stk_ap   = have_stk_ap ? vm_read64(sp + 0x80u) : 0ull;
+    const float scale       = t_ow_tracker.scale_for_ow_state(
+        ow_ctrl, param_va, sp, ow_state, will_charge, cur_ap, have_stk_ap, stk_ap, dt, true);
     if (scale < 0.999f) {
         ctx->fpr[1] = static_cast<double>(static_cast<float>(ctx->fpr[1]) * scale);
     }
@@ -923,8 +952,11 @@ void hook_sub_move_wrap4(ppu_context* ctx)
 void hook_enemy_behav_update(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float guest_dt = static_cast<float>(ctx->fpr[1]);
+    const float dt = (std::isfinite(guest_dt) && guest_dt > 0.0f && guest_dt <= 0.25f)
+                         ? guest_dt : live_frame_dt();
     pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x4F0u) : 0u,
-                            live_frame_dt(), ACVD_LIFTED_FN(00BA1888));
+                            dt, ACVD_LIFTED_FN(00BA1888));
 }
 
 void hook_enemy_weapon_trig(ppu_context* ctx)
@@ -957,8 +989,23 @@ void hook_enemy_blade_wrap0(ppu_context* ctx)
 void hook_enemy_blade_update2(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
-    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0xCu) : 0u,
-                            static_cast<float>(ctx->fpr[1]), ACVD_LIFTED_FN(00C6F4F8));
+    const float dt = static_cast<float>(ctx->fpr[1]);
+    const bool valid_this = vm_base && valid_guest_ptr(this_va);
+    const int32_t pre_0c = valid_this ? static_cast<int32_t>(vm_read32(this_va + 0xCu))  : -1;
+    const int32_t pre_14 = valid_this ? static_cast<int32_t>(vm_read32(this_va + 0x14u)) : -1;
+    pace_i32_countdown_hook(ctx, valid_this ? (this_va + 0xCu) : 0u, dt, ACVD_LIFTED_FN(00C6F4F8));
+    if (valid_this && is_compensating_30fps() && pre_0c == 0 && pre_14 == 0 &&
+        vm_read32(this_va + 0x14u) == 1u && vm_read32(this_va + 0xCu) == 0u) {
+        const float eff_dt = (std::isfinite(dt) && dt > 0.0f) ? dt : live_frame_dt();
+        bool suppress = false;
+        {
+            std::lock_guard<std::mutex> lk(g_delay_mtx);
+            suppress = g_delay_tracker.should_suppress_decrement(this_va + 0xCu, 1, eff_dt, true);
+        }
+        if (suppress) {
+            vm_write32(this_va + 0xCu, 1u);
+        }
+    }
 }
 
 void bracket_cam_lerp_hook(ppu_context* ctx, void (*orig)(ppu_context*))
@@ -1021,52 +1068,204 @@ void hook_cam_follow_update2(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, ACVD
 void hook_cam_follow_update3(ppu_context* ctx) { bracket_cam_lerp_hook(ctx, ACVD_LIFTED_FN(01148BE4)); }
 void hook_cam_ctrl_update(ppu_context* ctx)    { bracket_cam_lerp_hook(ctx, ACVD_LIFTED_FN(00A18408)); }
 
-/* ---- BLUS31194 UNAC & AI 30 Hz integer frame-countdown hooks ---- */
+/* ---- BLUS31194 UNAC, AI, & P2P netcode virtual hooks ---- */
 
-void hook_unac_custom_ai_add(ppu_context* ctx)
+void dispatch_unac_custom_ai_caller(ppu_context* ctx, uint32_t unac_ai_va, void (*orig)(ppu_context*))
 {
-    const uint32_t this_va   = static_cast<uint32_t>(ctx->gpr[3]);
-    const uint32_t list_base = valid_guest_ptr(this_va) ? (this_va + 8u) : 0u;
-    const uint32_t old_cnt   = (vm_base && list_base) ? vm_read32(list_base + 0x500u) : 0u;
-    ACVD_LIFTED_FN(003FA8A0)(ctx);
+    const uint32_t list_base = (vm_base && valid_guest_ptr(unac_ai_va)) ? (unac_ai_va + 8u) : 0u;
+    const uint32_t old_cnt   = (list_base && valid_guest_ptr(list_base + 0x500u))
+                                   ? vm_read32(list_base + 0x500u) : 0u;
+    orig(ctx);
     drain_trampoline(ctx);
-    if (!is_compensating_30fps() || !vm_base || !list_base) return;
+    if (!is_compensating_30fps() || !vm_base || !list_base || !valid_guest_ptr(list_base + 0x500u)) return;
     const uint32_t new_cnt = vm_read32(list_base + 0x500u);
-    if (new_cnt == old_cnt + 1u && old_cnt < 64u) {
-        const uint32_t ttl_ea = list_base + old_cnt * 0x14u + 0x10u;
-        if (vm_read32(ttl_ea) == 3u) {
-            vm_write32(ttl_ea, acv::fps_scale_frame_count(3u, live_frame_dt(), true));
+    if (new_cnt > old_cnt && new_cnt <= 64u) {
+        const uint32_t scaled_ttl = acv::fps_scale_frame_count(3u, live_frame_dt(), true);
+        for (uint32_t idx = old_cnt; idx < new_cnt; ++idx) {
+            const uint32_t ttl_ea = list_base + idx * 0x14u + 0x10u;
+            if (vm_read32(ttl_ea) == 3u) {
+                vm_write32(ttl_ea, scaled_ttl);
+            }
         }
     }
 }
 
-void hook_unac_target_eval_tick(ppu_context* ctx)
+void hook_unac_ai_caller1(ppu_context* ctx)
 {
-    const uint32_t entry_va = static_cast<uint32_t>(ctx->gpr[3]);
-    const float dt = static_cast<float>(ctx->fpr[1]);
-    if (!is_compensating_30fps() || !vm_base || !valid_guest_ptr(entry_va)) {
-        ACVD_LIFTED_FN(003F71B0)(ctx);
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t unac_ai = (vm_base && valid_guest_ptr(this_va) && valid_guest_ptr(this_va + 0x46C0u))
+                                 ? vm_read32(this_va + 0x46C0u) : 0u;
+    dispatch_unac_custom_ai_caller(ctx, unac_ai, ACVD_LIFTED_FN(002F4AD0));
+}
+
+void hook_unac_ai_caller1_thunk(ppu_context* ctx)
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t unac_ai = (vm_base && valid_guest_ptr(this_va) && valid_guest_ptr(this_va + 0x46C0u))
+                                 ? vm_read32(this_va + 0x46C0u) : 0u;
+    dispatch_unac_custom_ai_caller(ctx, unac_ai, ACVD_LIFTED_FN(01A6B7D4));
+}
+
+void hook_unac_ai_caller2(ppu_context* ctx)
+{
+    /* func_002F8BD4 forwards incoming r4 (saved in r27 -> r25) to func_003FA8A0. */
+    dispatch_unac_custom_ai_caller(ctx, static_cast<uint32_t>(ctx->gpr[4]), ACVD_LIFTED_FN(002F8BD4));
+}
+
+void hook_unac_ai_caller3(ppu_context* ctx)
+{
+    dispatch_unac_custom_ai_caller(ctx, static_cast<uint32_t>(ctx->gpr[3]), ACVD_LIFTED_FN(002F9FC0));
+}
+
+void hook_unac_ai_caller3_thunk(ppu_context* ctx)
+{
+    dispatch_unac_custom_ai_caller(ctx, static_cast<uint32_t>(ctx->gpr[3]), ACVD_LIFTED_FN(002FA4E8));
+}
+
+void dispatch_unac_target_container_update(ppu_context* ctx, void (*orig)(ppu_context*))
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float guest_dt   = static_cast<float>(ctx->fpr[1]);
+    const float dt         = (std::isfinite(guest_dt) && guest_dt > 0.0f && guest_dt <= 0.25f)
+                                 ? guest_dt : live_frame_dt();
+    if (!is_compensating_30fps() || !vm_base || !valid_guest_ptr(this_va)) {
+        orig(ctx);
         drain_trampoline(ctx);
         return;
     }
-    const uint32_t ea34 = entry_va + 0x34u;
-    const uint32_t ea38 = entry_va + 0x38u;
-    const int32_t pre34 = static_cast<int32_t>(vm_read32(ea34));
-    const int32_t pre38 = static_cast<int32_t>(vm_read32(ea38));
-    bool sup34 = false, sup38 = false;
-    float prev34 = 0.0f, prev38 = 0.0f;
-    {
-        std::lock_guard<std::mutex> lk(g_delay_mtx);
-        if (pre34 > 0 && pre34 < 0x7FFFFFFE) {
-            sup34 = g_delay_tracker.should_suppress_decrement(ea34, pre34, dt, true, &prev34);
+    const uint32_t begin_pre = vm_read32(this_va + 0x14u);
+    const uint32_t end_pre   = vm_read32(this_va + 0x18u);
+    if (!valid_guest_ptr(begin_pre) || end_pre <= begin_pre ||
+        ((end_pre - begin_pre) & 0x3Fu) != 0u || ((end_pre - begin_pre) >> 6) > 64u) {
+        orig(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+    struct TargetPreState {
+        uint32_t target_id;
+        uint32_t key34;
+        uint32_t key38;
+        int32_t  pre34;
+        int32_t  pre38;
+        float    prev34;
+        float    prev38;
+        bool     sup34;
+        bool     sup38;
+    };
+    TargetPreState saved[64]{};
+    uint32_t n_saved = 0u;
+    for (uint32_t ea = begin_pre; ea < end_pre && n_saved < 64u; ea += 0x40u) {
+        const uint32_t tid = vm_read32(ea + 0x00u);
+        if (tid == 0u) continue;
+        TargetPreState& s = saved[n_saved++];
+        s.target_id = tid;
+        s.key34     = (tid ^ (this_va * 2654435761u)) + 0x34u;
+        s.key38     = (tid ^ (this_va * 2654435761u)) + 0x38u;
+        s.pre34     = static_cast<int32_t>(vm_read32(ea + 0x34u));
+        s.pre38     = static_cast<int32_t>(vm_read32(ea + 0x38u));
+        {
+            std::lock_guard<std::mutex> lk(g_delay_mtx);
+            if (s.pre34 > 0 && s.pre34 < 0x7FFFFFFE) {
+                s.sup34 = g_delay_tracker.should_suppress_decrement(s.key34, s.pre34, dt, true, &s.prev34);
+            }
+            if (s.pre38 > 0 && s.pre38 < 0x7FFFFFFE) {
+                s.sup38 = g_delay_tracker.should_suppress_decrement(s.key38, s.pre38, dt, true, &s.prev38);
+            }
         }
-        if (pre38 > 0 && pre38 < 0x7FFFFFFE) {
-            sup38 = g_delay_tracker.should_suppress_decrement(ea38, pre38, dt, true, &prev38);
+        if (s.sup34) vm_write32(ea + 0x34u, static_cast<uint32_t>(s.pre34 + 1));
+        if (s.sup38) vm_write32(ea + 0x38u, static_cast<uint32_t>(s.pre38 + 1));
+    }
+
+    orig(ctx);
+    drain_trampoline(ctx);
+
+    if (!vm_base || !valid_guest_ptr(this_va)) return;
+    const uint32_t begin_post = vm_read32(this_va + 0x14u);
+    const uint32_t end_post   = vm_read32(this_va + 0x18u);
+    if (!valid_guest_ptr(begin_post) || end_post < begin_post ||
+        ((end_post - begin_post) & 0x3Fu) != 0u || ((end_post - begin_post) >> 6) > 64u) {
+        return;
+    }
+    auto reconcile_field = [](uint32_t field_ea, uint32_t key, int32_t pre, bool sup, float prev_acc) {
+        if (pre <= 0 || pre >= 0x7FFFFFFE) return;
+        const int32_t post = static_cast<int32_t>(vm_read32(field_ea));
+        if (sup && post == pre + 1) {
+            vm_write32(field_ea, static_cast<uint32_t>(pre));
+            std::lock_guard<std::mutex> lk(g_delay_mtx);
+            g_delay_tracker.rollback_last(key, prev_acc);
+        } else if ((!sup && post <= 0) ||
+                   (post != pre && post != pre - 1 && post != pre + 1)) {
+            std::lock_guard<std::mutex> lk(g_delay_mtx);
+            g_delay_tracker.on_completed(key);
+        }
+    };
+    for (uint32_t i = 0u; i < n_saved; ++i) {
+        const TargetPreState& s = saved[i];
+        bool found = false;
+        for (uint32_t ea = begin_post; ea < end_post; ea += 0x40u) {
+            if (vm_read32(ea + 0x00u) == s.target_id) {
+                reconcile_field(ea + 0x34u, s.key34, s.pre34, s.sup34, s.prev34);
+                reconcile_field(ea + 0x38u, s.key38, s.pre38, s.sup38, s.prev38);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::lock_guard<std::mutex> lk(g_delay_mtx);
+            g_delay_tracker.on_completed(s.key34);
+            g_delay_tracker.on_completed(s.key38);
         }
     }
-    if (sup34) vm_write32(ea34, static_cast<uint32_t>(pre34 + 1));
-    if (sup38) vm_write32(ea38, static_cast<uint32_t>(pre38 + 1));
-    ACVD_LIFTED_FN(003F71B0)(ctx);
+}
+
+void hook_unac_target_update(ppu_context* ctx) { dispatch_unac_target_container_update(ctx, ACVD_LIFTED_FN(00303B60)); }
+void hook_unac_target_thunk(ppu_context* ctx)  { dispatch_unac_target_container_update(ctx, ACVD_LIFTED_FN(01A6FFB4)); }
+
+void dispatch_ai_tactical_virtual(ppu_context* ctx, void (*orig)(ppu_context*))
+{
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float guest_dt   = static_cast<float>(ctx->fpr[1]);
+    const float dt         = (std::isfinite(guest_dt) && guest_dt > 0.0f && guest_dt <= 0.25f)
+                                 ? guest_dt : live_frame_dt();
+    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x30u) : 0u, dt, orig);
+}
+
+void hook_ai_tactical_virtual(ppu_context* ctx) { dispatch_ai_tactical_virtual(ctx, ACVD_LIFTED_FN(003EA740)); }
+void hook_ai_tactical_thunk(ppu_context* ctx)   { dispatch_ai_tactical_virtual(ctx, ACVD_LIFTED_FN(003EA73C)); }
+
+void hook_ac_ai_ctrl_virtual1(ppu_context* ctx)
+{
+    /* func_0030D5C0(r3=this, r4=float* dt_ptr) direct-calls BOTH func_0031DAE8(this) (+0x2C0)
+     * and func_0033465C(this + 0x2058) (+0x2158). Pace both fields around the virtual call. */
+    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t dt_ptr  = static_cast<uint32_t>(ctx->gpr[4]);
+    float dt = (vm_base && valid_guest_or_stack_ptr(dt_ptr)) ? vm_read_f32(dt_ptr) : 0.0f;
+    if (!std::isfinite(dt) || dt <= 0.0f || dt > 0.25f) dt = live_frame_dt();
+    if (!is_compensating_30fps() || !vm_base || !valid_guest_ptr(this_va) ||
+        !valid_guest_ptr(this_va + 0x2158u)) {
+        ACVD_LIFTED_FN(0030D5C0)(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+    const uint32_t ea1 = this_va + 0x2C0u;
+    const uint32_t ea2 = this_va + 0x2158u;
+    const int32_t pre1 = static_cast<int32_t>(vm_read32(ea1));
+    const int32_t pre2 = static_cast<int32_t>(vm_read32(ea2));
+    bool sup1 = false, sup2 = false;
+    float prev1 = 0.0f, prev2 = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(g_delay_mtx);
+        if (pre1 > 0 && pre1 < 0x7FFFFFFE) {
+            sup1 = g_delay_tracker.should_suppress_decrement(ea1, pre1, dt, true, &prev1);
+        }
+        if (pre2 > 0 && pre2 < 0x7FFFFFFE) {
+            sup2 = g_delay_tracker.should_suppress_decrement(ea2, pre2, dt, true, &prev2);
+        }
+    }
+    if (sup1) vm_write32(ea1, static_cast<uint32_t>(pre1 + 1));
+    if (sup2) vm_write32(ea2, static_cast<uint32_t>(pre2 + 1));
+
+    ACVD_LIFTED_FN(0030D5C0)(ctx);
     drain_trampoline(ctx);
 
     auto reconcile = [](uint32_t ea, int32_t pre, bool sup, float prev_acc) {
@@ -1082,30 +1281,66 @@ void hook_unac_target_eval_tick(ppu_context* ctx)
             g_delay_tracker.on_completed(ea);
         }
     };
-    reconcile(ea34, pre34, sup34, prev34);
-    reconcile(ea38, pre38, sup38, prev38);
+    reconcile(ea1, pre1, sup1, prev1);
+    reconcile(ea2, pre2, sup2, prev2);
 }
 
-void hook_ai_tactical_eval_update(ppu_context* ctx)
+void hook_ac_ai_ctrl_virtual2(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
-    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x30u) : 0u,
-                            live_frame_dt(), ACVD_LIFTED_FN(003E9A68));
-}
-
-void hook_ac_ai_context_update(ppu_context* ctx)
-{
-    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t dt_ptr  = static_cast<uint32_t>(ctx->gpr[4]);
+    float dt = (vm_base && valid_guest_or_stack_ptr(dt_ptr)) ? vm_read_f32(dt_ptr) : 0.0f;
+    if (!std::isfinite(dt) || dt <= 0.0f || dt > 0.25f) dt = live_frame_dt();
     pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x2C0u) : 0u,
-                            live_frame_dt(), ACVD_LIFTED_FN(0031DAE8));
+                            dt, ACVD_LIFTED_FN(003163D4));
 }
 
-void hook_ai_sub_ctrl_update(ppu_context* ctx)
+void dispatch_net_vs_scene_update(ppu_context* ctx, void (*orig)(ppu_context*))
 {
-    const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
-    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x100u) : 0u,
-                            static_cast<float>(ctx->fpr[1]), ACVD_LIFTED_FN(0033465C));
+    const uint32_t scene_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float guest_dt    = static_cast<float>(ctx->fpr[1]);
+    const float dt          = (std::isfinite(guest_dt) && guest_dt > 0.0f && guest_dt <= 0.25f)
+                                  ? guest_dt : live_frame_dt();
+    uint32_t rc_va = 0u;
+    if (is_compensating_30fps() && vm_base && valid_guest_ptr(scene_va) &&
+        valid_guest_ptr(scene_va + kOffAcvdNetVsRateCtrlPtr)) {
+        const uint32_t cand = vm_read32(scene_va + kOffAcvdNetVsRateCtrlPtr);
+        if (valid_guest_ptr(cand)) rc_va = cand;
+    }
+    bool suppress_p2p_step = false;
+    if (rc_va != 0u) {
+        std::lock_guard<std::mutex> lk(g_net_pacer_mtx);
+        suppress_p2p_step = !g_net_rate_pacer.should_step(rc_va, dt, true);
+    }
+    if (!suppress_p2p_step) {
+        orig(ctx);
+        drain_trampoline(ctx);
+        return;
+    }
+    const uint32_t saved_rate_num = vm_read32(rc_va + 0x04u);
+    const uint32_t saved_accum    = vm_read32(rc_va + 0x0Cu);
+    const uint32_t saved_bytes    = vm_read32(rc_va + 0x208u);
+    const float    saved_timer    = vm_read_f32(rc_va + 0x210u);
+    vm_write32(rc_va + 0x208u, 0u);
+
+    orig(ctx);
+    drain_trampoline(ctx);
+
+    if (vm_base && valid_guest_ptr(scene_va) &&
+        vm_read32(scene_va + kOffAcvdNetVsRateCtrlPtr) == rc_va) {
+        const uint32_t during_bytes = vm_read32(rc_va + 0x208u);
+        vm_write32(rc_va + 0x04u,  saved_rate_num);
+        vm_write32(rc_va + 0x0Cu,  saved_accum);
+        vm_write32(rc_va + 0x10u,  0u);
+        vm_write32(rc_va + 0x208u, saved_bytes + during_bytes);
+        if (std::isfinite(saved_timer)) {
+            vm_write_f32(rc_va + 0x210u, std::max(1e-4f, saved_timer - dt));
+        }
+    }
 }
+
+void hook_net_vs_scene_thunk(ppu_context* ctx)  { dispatch_net_vs_scene_update(ctx, ACVD_LIFTED_FN(00EA9014)); }
+void hook_net_vs_scene_update(ppu_context* ctx) { dispatch_net_vs_scene_update(ctx, ACVD_LIFTED_FN(00EA9018)); }
 
 void guard_blade_hitshape_substep(ppu_context* ctx, void (*orig)(ppu_context*))
 {
@@ -1170,11 +1405,19 @@ void fps_install_hooks()
     ppu_register_function(kAddrCamFollowUpdate2,   hook_cam_follow_update2);
     ppu_register_function(kAddrCamFollowUpdate3,   hook_cam_follow_update3);
     ppu_register_function(kAddrCamCtrlUpdate,      hook_cam_ctrl_update);
-    ppu_register_function(kAddrUnacCustomAiAdd,    hook_unac_custom_ai_add);
-    ppu_register_function(kAddrUnacTargetEvalTick, hook_unac_target_eval_tick);
-    ppu_register_function(kAddrAiTacticalEvalUpd,  hook_ai_tactical_eval_update);
-    ppu_register_function(kAddrAcAiContextUpdate,  hook_ac_ai_context_update);
-    ppu_register_function(kAddrAiSubCtrlUpdate,    hook_ai_sub_ctrl_update);
+    ppu_register_function(kAddrUnacAiCaller1,      hook_unac_ai_caller1);
+    ppu_register_function(kAddrUnacAiCaller1Thunk, hook_unac_ai_caller1_thunk);
+    ppu_register_function(kAddrUnacAiCaller2,      hook_unac_ai_caller2);
+    ppu_register_function(kAddrUnacAiCaller3,      hook_unac_ai_caller3);
+    ppu_register_function(kAddrUnacAiCaller3Thunk, hook_unac_ai_caller3_thunk);
+    ppu_register_function(kAddrUnacTargetUpdate,   hook_unac_target_update);
+    ppu_register_function(kAddrUnacTargetThunk,    hook_unac_target_thunk);
+    ppu_register_function(kAddrAiTacticalVirtual,  hook_ai_tactical_virtual);
+    ppu_register_function(kAddrAiTacticalThunk,    hook_ai_tactical_thunk);
+    ppu_register_function(kAddrAcAiCtrlVirtual1,   hook_ac_ai_ctrl_virtual1);
+    ppu_register_function(kAddrAcAiCtrlVirtual2,   hook_ac_ai_ctrl_virtual2);
+    ppu_register_function(kAddrNetVsSceneThunk,    hook_net_vs_scene_thunk);
+    ppu_register_function(kAddrNetVsSceneUpdate,   hook_net_vs_scene_update);
 }
 
 } // namespace acvd

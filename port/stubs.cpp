@@ -10,12 +10,17 @@
  * no lifted PRX and no overrides needs.
  */
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
+#include "ps3emu/ppu_lift.h"
+#include "vm.h"
 #include "acv_camera.h"
 #include "acv_decal_fix.h"
 #include "acv_devtools.h"
@@ -33,6 +38,225 @@
 #include "titles/acvd/acvd_devtools.h"
 #include "titles/acvd/acvd_game_host.h"
 #include "titles/acvd/acvd_world.h"
+
+extern "C" {
+extern uint8_t* vm_base;
+#ifndef PS3_GAME_SPLIT
+extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
+int32_t vm_commit(uint32_t addr, uint32_t size);
+void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+void (*ppu_lookup_function(uint64_t addr))(ppu_context*);
+extern void (*g_ppu_thread_exit_cleanup_hook)(ppu_context* ctx);
+}
+
+namespace {
+
+/* ---------------------------------------------------------------------------
+ * Dedicated 16 MB guest slab pool [0x4F000000, 0x50000000) for per-thread
+ * Dantelion2 DLTemporaryHeap slabs (GitHub Issue #27 Crash 2).
+ *
+ * ACV (func_001E5F08) and ACVD (func_001DF848) create a fixed 4 MB (0x400000)
+ * DLSystemHeap shared between FMOD (FMOD_NONBLOCKING stream threads), CRT
+ * allocations, and every thread's DLTemporaryHeap ([r13 - 28140] in ACV,
+ * [r13 - 28256] in ACVD). Under heavy mid-mission audio streaming + worker
+ * churn, DLSystemHeap fragments/fills and DLTemporaryHeap.cpp(243) panics.
+ *
+ * DLTemporaryHeap constructs a self-contained in-place DLBiHeap inside the
+ * raw slab returned by DLSystemHeap::Allocate and only ever hands that slab
+ * back to DLSystemHeap::Free. Routing those slab allocations to a coalescing
+ * 16 MB pool inside < 0x50000000 (and reclaiming any leaked per-thread slab
+ * on PPU/callback thread exit before TLS slot recycling) keeps the full 4 MB
+ * DLSystemHeap free for FMOD/CRT and eliminates TLS-recycle slab leaks.
+ * -----------------------------------------------------------------------*/
+constexpr uint32_t kDlTempPoolBase  = 0x4F000000u;
+constexpr uint32_t kDlTempPoolSize  = 0x01000000u; // 16 MB
+constexpr uint32_t kDlTempPoolEnd   = kDlTempPoolBase + kDlTempPoolSize;
+constexpr uint32_t kDlTempChunkStep = 0x00100000u; // 1 MB lazy commit granularity
+constexpr uint32_t kDlTempAlign     = 128u;
+
+struct DlTempSpan {
+    uint32_t addr = 0u;
+    uint32_t size = 0u;
+    bool     used = false;
+};
+
+std::mutex              s_dl_temp_mtx;
+std::vector<DlTempSpan> s_dl_temp_spans;
+uint32_t                s_dl_temp_committed_end = kDlTempPoolBase;
+
+void (*s_orig_dl_sys_alloc)(ppu_context*) = nullptr;
+void (*s_orig_dl_sys_free)(ppu_context*)  = nullptr;
+uint32_t s_dl_temp_alloc_lr_lo = 0u;
+uint32_t s_dl_temp_alloc_lr_hi = 0u;
+uint32_t s_dl_temp_tls_neg_off = 0u;
+
+inline bool dl_temp_slab_owns(uint32_t ea)
+{
+    return ea >= kDlTempPoolBase && ea < kDlTempPoolEnd;
+}
+
+uint32_t dl_temp_slab_alloc(uint32_t req_size)
+{
+    if (!vm_base || req_size == 0u || req_size > kDlTempPoolSize) return 0u;
+    const uint32_t aligned = (req_size + (kDlTempAlign - 1u)) & ~(kDlTempAlign - 1u);
+    if (aligned == 0u || aligned > kDlTempPoolSize) return 0u;
+
+    std::lock_guard<std::mutex> lk(s_dl_temp_mtx);
+    if (s_dl_temp_spans.empty()) {
+        s_dl_temp_spans.push_back(DlTempSpan{kDlTempPoolBase, kDlTempPoolSize, false});
+    }
+
+    size_t pick = s_dl_temp_spans.size();
+    for (size_t i = 0; i < s_dl_temp_spans.size(); ++i) {
+        if (!s_dl_temp_spans[i].used && s_dl_temp_spans[i].size >= aligned) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick >= s_dl_temp_spans.size()) return 0u;
+
+    const uint32_t addr = s_dl_temp_spans[pick].addr;
+    const uint32_t need_end = addr + aligned;
+    if (need_end > s_dl_temp_committed_end) {
+        uint32_t target_end = s_dl_temp_committed_end;
+        while (target_end < need_end) {
+            target_end = std::min(kDlTempPoolEnd, target_end + kDlTempChunkStep);
+        }
+        const uint32_t delta = target_end - s_dl_temp_committed_end;
+        if (delta > 0u && vm_commit(s_dl_temp_committed_end, delta) != CELL_OK) {
+            return 0u;
+        }
+        s_dl_temp_committed_end = target_end;
+    }
+
+    const uint32_t rem = s_dl_temp_spans[pick].size - aligned;
+    s_dl_temp_spans[pick].size = aligned;
+    s_dl_temp_spans[pick].used = true;
+    if (rem > 0u) {
+        s_dl_temp_spans.insert(
+            s_dl_temp_spans.begin() + static_cast<std::ptrdiff_t>(pick + 1u),
+            DlTempSpan{addr + aligned, rem, false});
+    }
+
+    std::memset(vm_base + addr, 0, std::min<uint32_t>(aligned, 64u));
+    return addr;
+}
+
+bool dl_temp_slab_free(uint32_t addr)
+{
+    if (!dl_temp_slab_owns(addr)) return false;
+    std::lock_guard<std::mutex> lk(s_dl_temp_mtx);
+    for (size_t i = 0; i < s_dl_temp_spans.size(); ++i) {
+        if (s_dl_temp_spans[i].addr != addr) continue;
+        if (!s_dl_temp_spans[i].used) return true;
+        if (vm_base && addr + 16u <= s_dl_temp_committed_end) {
+            std::memset(vm_base + addr, 0, 16u);
+        }
+        s_dl_temp_spans[i].used = false;
+        if (i + 1u < s_dl_temp_spans.size() && !s_dl_temp_spans[i + 1u].used) {
+            s_dl_temp_spans[i].size += s_dl_temp_spans[i + 1u].size;
+            s_dl_temp_spans.erase(s_dl_temp_spans.begin() + static_cast<std::ptrdiff_t>(i + 1u));
+        }
+        if (i > 0u && !s_dl_temp_spans[i - 1u].used) {
+            s_dl_temp_spans[i - 1u].size += s_dl_temp_spans[i].size;
+            s_dl_temp_spans.erase(s_dl_temp_spans.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+        return true;
+    }
+    return false;
+}
+
+inline void drain_trampoline_stubs(ppu_context* ctx)
+{
+    while (g_trampoline_fn) {
+        void (*tf)(void*) = g_trampoline_fn;
+        g_trampoline_fn = nullptr;
+        tf(ctx);
+    }
+}
+
+void hook_dl_sys_heap_alloc(ppu_context* ctx)
+{
+    const uint32_t lr = static_cast<uint32_t>(ctx->lr);
+    if (lr >= s_dl_temp_alloc_lr_lo && lr < s_dl_temp_alloc_lr_hi) {
+        const uint32_t req = static_cast<uint32_t>(ctx->gpr[4]);
+        if (const uint32_t slab = dl_temp_slab_alloc(req)) {
+            ctx->gpr[3] = slab;
+            return;
+        }
+    }
+    if (s_orig_dl_sys_alloc) {
+        s_orig_dl_sys_alloc(ctx);
+        drain_trampoline_stubs(ctx);
+    }
+}
+
+void hook_dl_sys_heap_free(ppu_context* ctx)
+{
+    const uint32_t ptr = static_cast<uint32_t>(ctx->gpr[4]);
+    if (dl_temp_slab_owns(ptr)) {
+        dl_temp_slab_free(ptr);
+        return;
+    }
+    if (s_orig_dl_sys_free) {
+        s_orig_dl_sys_free(ctx);
+        drain_trampoline_stubs(ctx);
+    }
+}
+
+void dl_temp_thread_exit_cleanup(ppu_context* ctx)
+{
+    if (!ctx || !vm_base || s_dl_temp_tls_neg_off == 0u) return;
+    const uint32_t r13 = static_cast<uint32_t>(ctx->gpr[13]);
+    /* PPU TLS blocks occupy [0x10000000, 0x11000000) with TP at block + 0x7000. */
+    if (r13 < 0x10007000u || r13 >= 0x11007000u || r13 < s_dl_temp_tls_neg_off + 0x10000u) {
+        return;
+    }
+    const uint32_t slot_ea = r13 - s_dl_temp_tls_neg_off;
+    const uint32_t ptr = vm_read32(slot_ea);
+    if (ptr != 0u && dl_temp_slab_owns(ptr)) {
+        dl_temp_slab_free(ptr);
+        vm_write32(slot_ea, 0u);
+    }
+}
+
+void install_dl_temp_heap_hooks(overed::TitleId tid)
+{
+    uint32_t alloc_fn_ea = 0u;
+    uint32_t free_fn_ea  = 0u;
+    if (tid == overed::TitleId::Acv) {
+        /* BLUS30516 v01.03: DLSystemHeap::Allocate=0x001E83F0, Free=0x001E8210,
+         * DLTemporaryHeap::GetOrCreate=[0x01260D8C, 0x01260EE8), TLS=[r13 - 28140]. */
+        alloc_fn_ea           = 0x001E83F0u;
+        free_fn_ea            = 0x001E8210u;
+        s_dl_temp_alloc_lr_lo = 0x01260D8Cu;
+        s_dl_temp_alloc_lr_hi = 0x01260EE8u;
+        s_dl_temp_tls_neg_off = 28140u;
+    } else if (tid == overed::TitleId::Acvd) {
+        /* BLUS31194 v01.02: DLSystemHeap::Allocate=0x001E2350, Free=0x001E1E14,
+         * DLTemporaryHeap::GetOrCreate=[0x012B8554, 0x012B86A8), TLS=[r13 - 28256]. */
+        alloc_fn_ea           = 0x001E2350u;
+        free_fn_ea            = 0x001E1E14u;
+        s_dl_temp_alloc_lr_lo = 0x012B8554u;
+        s_dl_temp_alloc_lr_hi = 0x012B86A8u;
+        s_dl_temp_tls_neg_off = 28256u;
+    } else {
+        return;
+    }
+
+    auto* orig_alloc = ppu_lookup_function(alloc_fn_ea);
+    auto* orig_free  = ppu_lookup_function(free_fn_ea);
+    if (!orig_alloc || !orig_free) return;
+
+    s_orig_dl_sys_alloc = orig_alloc;
+    s_orig_dl_sys_free  = orig_free;
+    ppu_register_function(alloc_fn_ea, hook_dl_sys_heap_alloc);
+    ppu_register_function(free_fn_ea,  hook_dl_sys_heap_free);
+    g_ppu_thread_exit_cleanup_hook = dl_temp_thread_exit_cleanup;
+}
+
+} // namespace
 
 /* ---------------------------------------------------------------------------
  * PRX loading
@@ -78,6 +302,7 @@ void ps3_title_options_init(void)
     acv_launcher_options_init();
     acvd::register_title_hooks();
     const overed::TitleId tid = overed::active_title_from_env();
+    install_dl_temp_heap_hooks(tid);
     if (tid == overed::TitleId::Acv) {
         acv::camera_install_hooks();
         acv::decal_fix_install_hooks();

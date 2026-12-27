@@ -610,13 +610,12 @@ static uint64_t acv_ms(void)
 {
 #ifdef PS3_GAME_FREESTANDING
     return acv_host_mono_ms();
+#elif defined(_WIN32)
+    __declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
+    return (uint64_t)GetTickCount64();
 #else
     struct timespec ts;
-#ifdef _WIN32
-    timespec_get(&ts, TIME_UTC);
-#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
-#endif
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 #endif
 }

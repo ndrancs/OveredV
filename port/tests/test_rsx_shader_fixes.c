@@ -176,10 +176,43 @@ static void test_vp_gpu_fetch_no_underflow_hlsl(void)
     assert(n2 == 1);
 }
 
+#include "ps3emu/rsx_psprite.h"
+
+static void test_issue25_psprite_output_mask_vs_uc0(void)
+{
+    float cb[4];
+
+    /* 1. ACVD Mission 06-7 dry stage Giga Missile explosion (no water reflection UC0):
+     *    0x1FF4 = 0x402F (POINTSIZE 0x20 enabled, UC0 0x40 OFF), VP writes o[6].x,
+     *    SET_POINT_SIZE = 1.0f -> MUST use positive psprite[2] (+1.0f) so VP o[6].x
+     *    (e.g. 160 px) drives explosion size instead of collapsing to 1x1 pixel! */
+    assert(rsx_vp_hlsl_writes_psize("o[0] = r0;\n    o[6].x = r1.x;\n") == 1u);
+    rsx_calc_psprite_cb(cb, 1280.0f, 720.0f, 1.0f, 0x0000402Fu, 1, 0x00010101u);
+    assert(cb[2] > 0.0f && cb[2] == 1.0f);
+    assert(cb[3] == 257.0f);
+
+    /* 2. Water stage (both POINTSIZE 0x20 and UC0 0x40 enabled: 0x406F) -> also +1.0f. */
+    rsx_calc_psprite_cb(cb, 1280.0f, 720.0f, 1.0f, 0x0000406Fu, 1, 0x00000401u);
+    assert(cb[2] == 1.0f);
+    assert(cb[3] == 4.0f);
+
+    /* 3. Water stage draw with UC0 (0x40) ON but POINTSIZE (0x20) OFF (0x404F) ->
+     *    MUST use fixed -point_size, NOT uninitialized o[6].x! */
+    rsx_calc_psprite_cb(cb, 1280.0f, 720.0f, 12.0f, 0x0000404Fu, 1, 1u);
+    assert(cb[2] == -12.0f);
+
+    /* 4. Fixed-size point sprite where guest leaves 0x20 enabled in 0x1FF4,
+     *    but VP microcode never writes o[6].x -> MUST fall back to -point_size! */
+    assert(rsx_vp_hlsl_writes_psize("o[0] = r0;\n    o[7] = r2;\n") == 0u);
+    rsx_calc_psprite_cb(cb, 1280.0f, 720.0f, 8.5f, 0x0000402Fu, 0, 1u);
+    assert(cb[2] == -8.5f);
+}
+
 int main(void)
 {
     test_fp_branch_walkers_agree();
     test_vp_gpu_fetch_no_underflow_hlsl();
+    test_issue25_psprite_output_mask_vs_uc0();
     printf("ALL RSX SHADER FIX TESTS PASSED\n");
     return 0;
 }

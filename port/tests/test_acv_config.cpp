@@ -744,6 +744,32 @@ static void test_five_modes_and_rpcn_credentials(const fs::path& base)
         cfg.rpcn_token = "tok_abc123";
         cfg.fps_60 = true;
         assert(acv::effective_60fps(cfg)); // user-togglable in Online/OVERED mode by default
+        assert(!acv::effective_90fps(cfg));
+        assert(!acv::effective_120fps(cfg));
+        assert(acv::effective_target_fps(cfg) == 60);
+        assert(acv::effective_vblank_mhz(cfg) == 0);
+        cfg.fps_90 = true;
+        assert(acv::effective_90fps(cfg));
+        assert(!acv::effective_120fps(cfg));
+        assert(acv::effective_target_fps(cfg) == 90);
+        assert(acv::effective_vblank_mhz(cfg) == 90000);
+        assert(acv::build_bug_report_summary(cfg, "0.9.5-test", "Linux x86_64").find("FPS=90") != std::string::npos);
+        cfg.fps_90 = false;
+        cfg.fps_120 = true;
+        assert(!acv::effective_120fps(cfg)); // 120 FPS (Unstable) is restricted to Offline Singleplayer only
+        assert(acv::effective_90fps(cfg));   // Online sessions automatically cap 120 -> 90 FPS (Online Max)
+        assert(acv::effective_target_fps(cfg) == 90);
+        assert(acv::effective_vblank_mhz(cfg) == 90000);
+        assert(acv::build_bug_report_summary(cfg, "0.9.5-test", "Linux x86_64").find("FPS=90") != std::string::npos);
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Offline);
+        assert(acv::effective_120fps(cfg)); // unlocked in Offline Singleplayer
+        assert(!acv::effective_90fps(cfg));
+        assert(acv::effective_target_fps(cfg) == 120);
+        assert(acv::effective_vblank_mhz(cfg) == 120000);
+        assert(acv::build_bug_report_summary(cfg, "0.9.5-test", "Linux x86_64").find("FPS=120") != std::string::npos);
+        cfg.active_server_idx = static_cast<int>(acv::NetMode::Overed);
+        cfg.fps_120 = false;
+        cfg.fps_90 = true;
         assert(acv::config_save(cfg));
 
         /* CRITICAL PRIVACY CHECK: acv_launcher.ini MUST NEVER contain RPCN password, email, or token! */
@@ -2664,6 +2690,47 @@ static void test_wave3_multi_title_world_seams(const fs::path& tmp)
     std::printf("  [PASS] test_wave3_multi_title_world_seams\n");
 }
 
+static void test_fps_90_120_and_perf_mode_labels(const fs::path& tmp)
+{
+    assert(std::string(acv::performance_mode_label(0, false)) == "Full (Shadows + VFX)");
+    assert(std::string(acv::performance_mode_label(1, false)) == "Fast (No Cast Shadows)");
+    assert(std::string(acv::performance_mode_label(1, true))  == "Fast (No Velocity)");
+    assert(std::string(acv::performance_mode_label(2, false)) == "Max FPS (Minimal VFX)");
+    assert(std::string(acv::performance_mode_label(2, true))  == "Max FPS (Minimal VFX)");
+
+    const fs::path dir = tmp / "fps90_perf_ini";
+    fs::create_directories(dir / "savedata");
+    const fs::path ini = dir / "acv_launcher.ini";
+    {
+        std::ofstream out(ini);
+        out << "[launcher]\n"
+            << "fps_90=1\n"
+            << "fps_120=1\n"
+            << "performance_mode=fast\n";
+    }
+    acv::LauncherConfig cfg{};
+    cfg.ini_path = ini.string();
+    cfg.gamedata_root = dir.string();
+    cfg.default_savedata_dir = (dir / "savedata").string();
+    cfg.profiles_root = (dir / "profiles").string();
+    assert(acv::config_load(cfg));
+    assert(cfg.fps_60 && cfg.fps_120 && !cfg.fps_90);
+    assert(cfg.performance_mode == 1);
+
+    {
+        std::ofstream out(ini);
+        out << "[launcher]\n"
+            << "fps_120=1\n"
+            << "fps_90=1\n"
+            << "performance_mode=full\n";
+    }
+    assert(acv::config_load(cfg));
+    assert(cfg.fps_60 && cfg.fps_90 && !cfg.fps_120);
+    assert(cfg.performance_mode == 0);
+
+    std::printf("  [PASS] test_fps_90_120_and_perf_mode_labels\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2690,6 +2757,7 @@ int main()
     test_hw_audio_pad_reset_and_safe_mode(tmp);
     test_acvd_title_save_scope_and_carryover(tmp);
     test_wave3_multi_title_world_seams(tmp);
+    test_fps_90_120_and_perf_mode_labels(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

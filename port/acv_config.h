@@ -225,8 +225,9 @@ struct LauncherConfig {
     int         shadow_scale = 100;      // shadow atlas resolution percent: 50, 100, 200
     int         mip_bias = 0;            // texture LOD bias in hundredths: -100..+100 step 25 (+ = blurrier)
     int         perf_overlay = 0;        // 0=Off, 1=FPS, 2=Compact, 3=Detailed
-    bool        fps_60 = false;          // 60 FPS gameplay mode (togglable; kick-physics parity fixes active)
-    bool        fps_120 = false;         // 120 FPS gameplay mode (offline-only, requires fps_60)
+    bool        fps_60 = false;          // 60+ FPS gameplay mode (togglable; dynamic-dt physics parity active)
+    bool        fps_90 = false;          // 90 FPS gameplay mode (offline + online max, requires fps_60)
+    bool        fps_120 = false;         // 120 FPS gameplay mode (offline singleplayer only, requires fps_60)
     int         master_volume = 100;     // 0..100 percent live host master volume
     std::string audio_device;            // "" = System Default, else SDL2/WASAPI device name
     int         audio_lag_blocks = 2;    // 1..4
@@ -385,7 +386,7 @@ const char* window_mode_label(int mode);          // "Windowed" / "Borderless" /
 const char* window_mode_to_ini(int mode);         // "windowed" / "borderless" / "fullscreen"
 const char* graphics_preset_label(int preset);    // "Steam Deck" / "Balanced" / "High" / "Custom"
 const char* shadow_scale_label(int scale);        // "50%" / "100%" / "200%"
-const char* performance_mode_label(int mode);     // "OFF (Vanilla)" / "BALANCED" / "MAX"
+const char* performance_mode_label(int mode, bool is_acvd = false); // "Full (Shadows + VFX)" / "Fast (...)" / "Max FPS (Minimal VFX)"
 const char* detail_level_label(int level);        // "VANILLA" / "HIGH (1.5x)" / "MAX (2.0x)"
 std::string mip_bias_label(int bias);             // "-1.00" .. "0.00" .. "+1.00"
 std::string display_index_label(int index);       // "Auto" / "1" .. "16"
@@ -456,8 +457,12 @@ int step_preset_int(int cur, const int* steps, int count, int dir);
 // Always locks offline-only DevTools anti-cheat gates regardless of competitive_rules_locked.
 bool is_online_session(const LauncherConfig& cfg);
 bool is_competitive_online(const LauncherConfig& cfg);
-// Effective 60 FPS gameplay mode (user-togglable; locked to 30 FPS only under competitive rules).
+// Effective gameplay frame rate tiers (30, 60, 90 online/offline; 120 offline-only).
+int  effective_target_fps(const LauncherConfig& cfg);
+int  effective_vblank_mhz(const LauncherConfig& cfg);
 bool effective_60fps(const LauncherConfig& cfg);
+bool effective_90fps(const LauncherConfig& cfg);
+bool effective_120fps(const LauncherConfig& cfg);
 // Effective 3D FOV offset (-10..+25 deg; locked to 0 deg only under competitive rules).
 int effective_fov_offset(const LauncherConfig& cfg);
 // Effective Scan Mode filter (0..3 incl. Monochrome UAV; locked to 0 only under competitive rules).

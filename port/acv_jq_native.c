@@ -277,6 +277,7 @@ static uint8_t*        s_fin;                   /* under s_mu: finished flags, b
 static int             s_window;                /* ACV_JQ_NATIVE_WINDOW: see jqn_worker */
 static int             s_sleepers;              /* under s_mu */
 static JQN_ALIGN64 volatile int       s_outstanding;
+static JQN_ALIGN64 volatile int       s_flush_armed = 1;
 static JQN_ALIGN64 unsigned long long s_done;
 static unsigned long long s_declined, s_failed;
 static unsigned        s_since_drain, s_max_since_drain;   /* pushes between drained sync points */
@@ -799,9 +800,26 @@ static int jqn_wait_until(int limit, unsigned usec)
     jqn_mutex_unlock(&s_wmu);
     return __atomic_load_n(&s_outstanding, __ATOMIC_SEQ_CST) < limit;
 }
-/* The feeder's waits (acv_spu_hooks.c): room for a push, or every job finished. */
-int acv_jqn_wait_space(unsigned usec)   { return jqn_wait_until(s_depth, usec); }
-int acv_jqn_wait_drained(unsigned usec) { return jqn_wait_until(1, usec); }
+/* The feeder's waits (acv_spu_hooks.c): room for a push, or every job finished.
+ * When SPU_0001 pushes EdgeGeom jobs in a burst at 0xB6A0, hitting s_depth (40) is
+ * supposed to return EAGAIN immediately so SPU_0001 runs 0x3100 (flushing RSX put
+ * for parallel FIFO/GPU execution) and then drains the batch once in Port2TrySync.
+ * Blocking SPU_0001 inside wait_space on that first full push withheld the RSX flush
+ * and caused ~35,000 single-slot futex ping-pongs/sec. Return 0 immediately once per
+ * full batch so 0xB6A0 flushes RSX; if a caller retries Push directly without TrySync
+ * (s_flush_armed == 0), wait normally so it never busy-spins. */
+int acv_jqn_wait_space(unsigned usec)
+{
+    if (__atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE) < s_depth) return 1;
+    if (__atomic_exchange_n(&s_flush_armed, 0, __ATOMIC_ACQ_REL) != 0) return 0;
+    return jqn_wait_until(s_depth, usec);
+}
+int acv_jqn_wait_drained(unsigned usec)
+{
+    const int ok = jqn_wait_until(1, usec);
+    if (ok) __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
+    return ok;
+}
 
 /* A job enters its ring transaction (acv_edge_hooks.c says why): wait for its turn in push
  * order, then for the transaction lock. A second transaction by the same job only takes the
@@ -825,7 +843,7 @@ int acv_jqn_alloc_gate(spu_context* ctx)
          * rewind ringRecord->current when the 512 KB output ring wraps.
          * (acv_hook_jq_push drains all earlier native jobs before falling back
          * to SPURS, so holding s_alloc_lock here cannot block an earlier job.) */
-        if (__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) > 0 && !t_ext_holding) {
+        if (!t_ext_holding) {
             jqn_alloc_lock();
             t_ext_holding = 1;
         }
@@ -917,9 +935,12 @@ int acv_jqn_outstanding(void)
     if (__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) <= 0) return 0;
     const int n = __atomic_load_n(&s_outstanding, __ATOMIC_ACQUIRE);
     if (n == 0) {
+        __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
         const unsigned run = __atomic_exchange_n(&s_since_drain, 0, __ATOMIC_RELAXED);
         unsigned prev = __atomic_load_n(&s_max_since_drain, __ATOMIC_RELAXED);
         while (run > prev && !__atomic_compare_exchange_n(&s_max_since_drain, &prev, run, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    } else if (n <= (s_depth >> 1)) {
+        __atomic_store_n(&s_flush_armed, 1, __ATOMIC_RELEASE);
     }
     return n;
 }

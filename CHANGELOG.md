@@ -3,6 +3,29 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.5-beta] - 2026-12-27
+
+> **Heads-up:** `v0.9.5-beta` is a large under-the-hood rendering, shader-precompile, memory/threading, and online high-framerate overhaul across both titles. If anything got borked along the way on your setup, please let us know on GitHub Issues with `overedv.log` attached!
+
+### 90 FPS Online, Commercial-Grade PSO/Shader Precompilation, Tank-Explosion Stall Fix & Crash/RSX/Windows Hardening
+- **90 FPS Online & Streamlined High-Framerate Modes (`port/acv_fps.*`, `port/titles/acvd/acvd_fps.cpp`, `port/acv_camera.cpp`, `patches/0162`, OveredLink):**
+  - Added **90 FPS (3x, Online Ready)** support across Armored Core V and Armored Core: Verdict Day with 3x physics/turn-rate/FCS/cooldown parity, P2P `1 MiB` UDP socket buffers + multi-packet receive draining (`patches/0162`), and synchronized OveredLink 90/120 Hz relay rate-limit & `SetMemberData` support.
+  - Locked **120 FPS** strictly to **Offline Singleplayer** (`120 FPS (Offline / Unstable)` — auto-clamping to `90 FPS` whenever entering an online mode) and cleaned up redundant Frame Rate & **Combat Pass Budget** (`Off` / `Balanced` / `Max`) controls so water reflections stay flicker-free even on `Max`.
+- **Startup & Background PSO / Shader Precompilation (`port/acv_shader_prework.*`, `port/data/`, `patches/0163`):**
+  - Embedded title-specific ACV & ACVD RSX shader/PSO pipeline manifests and added a commercial-grade startup precompilation pass with a live progress bar, `Esc`/`Enter`/`Space`/`Start` **Skip to Background** option, non-stalling background worker threads, and a **Rebuild Shader Cache** maintenance button under **Settings → System**.
+- **Combat Explosion Frame-Drop Fix (`patches/0164`, `patches/0165`):**
+  - Eliminated the 15–25 FPS slowdown when tanks fire or explode (such as at the start of ACV Story 00) by restricting synchronous `0xFF0` `[LBL-SYNC]` GPU drains strictly to `TexCreateThread` / thumbnail off-screen bakes that are never sampled by the live 3D scene, pooling transient `OffRT` allocations, and fast-pathing SPURS job-chain dispatch.
+- **Crash, Visual & Windows/AMD Stability Fixes (`#28`, `#27`, `#25`, `#21`, `#18`, `patches/0163`–`0165`):**
+  - **Dynamic-Resolution Frame Flickering (`#28`):** Fixed constant frame-flickering on Windows / RX 6650 XT when ACV drops horizontal dynamic resolution to `1024x720` (`present_src_w` / viewport scaling mismatch).
+  - **Mission-Load & Mid-Mission `DLTemporaryHeap` / Thread-Stack Crashes (`#27`):** Added guest thread stack recycling in `vm_stack_alloc` (`test_vm_stack_alloc`), per-callback-thread PPU TLS isolation with automatic thread-exit cleanup, and a dedicated 16 MiB coalescing `DLTemporaryHeap` guest slab pool (`[0x4F000000, 0x50000000)`) so repeated mission loads and mid-mission `SpuPrintf` / streaming bursts cannot exhaust `DLTemporaryHeap.cpp(243)`.
+  - **Mission 06-7 Giga Missile Point-Sprite Culling (`#25`):** Fixed RSX register `0x1FF4` (`NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK` bit 5 = `POINTSIZE`, previously misdecoded as `UC0` user clip plane 0) so water clip planes in missions like ACVD 06-7 no longer clip out Giga Missile point-sprite explosions, and included point-sprite state in the D3D12 PSO cache key.
+  - **Workshop AC HDR Glow (`#18`):** Added FIFO-time pre-draw `OffRT` guest-VRAM checksum snapshots and full-mip cubemap face writebacks so `CubeMapBlur` never blends against stale or uninitialized guest cubemap mips when returning to the Workshop.
+  - **EdgeGeom 512 KB Output Ring Wraparound (`#21`):** Rewrote native (`acv_jq_native.c`) and SPU (`acv_edge_hooks.c`, `acvd_edge_hooks.c`) RSX ring-space waiting to verify real RSX `GET` head consumption across ring wraps and kick pending RSX segments before waiting.
+  - **Windows 10/11 & D3D12 Hardening:** Added an 8 ms SPURS idle gate before Win32 `Sleep(1)` (preventing 90/120 FPS mid-frame timer-granularity stalls on Windows), `1 MiB` Winsock P2P buffers, D3D12 command-queue locking across SwapChain/Overlay/3D-AC-Preview, automatic `pso_library.bin` invalidation on root-signature changes, and UTF-8 codepoint boundary safety across menus, tooltips, and setup UI.
+- **Game module rebuild note:** Existing `v0.6.0`–`v0.9.4` ACV and `v0.7.0`–`v0.9.4` ACVD builds (`abi=4`, `spu_schema=5`) launch without rebuilding for 90 FPS online, shader precompilation, and `#28`/`#27`/`#25`/`#18`. **Click `BUILD GAME` (or run `--setup`) once** if you want the updated `#21` EdgeGeom SPU ring-wrap hooks compiled into `overedv_game` / `overedvd_game`.
+
+---
+
 ## [v0.9.4-beta] - 2026-12-26
 
 ### RSX Point-Sprite Explosions, Workshop/Thumbnail & Texture-Bake Sync, Enemy-Density & Windows Hybrid-CPU Fixes

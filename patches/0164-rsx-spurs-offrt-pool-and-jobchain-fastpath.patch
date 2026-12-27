@@ -1,0 +1,562 @@
+Subject: [PATCH] rsx_d3d12, cellSpurs, sys_event: OffRT recycle pool, persistent JobChain workers, and q=1 log cap
+
+1. Recycle rewritten/evicted DEFAULT-heap OffRT GPU resources through a 48-slot
+   pool (s_off_rt_pool) and stage initial guest-memory seeds through persistent
+   tex_stage_alloc upload memory with row-deduped, pre-mapped nearest upscaling,
+   eliminating synchronous vkAllocateMemory/vkFreeMemory stalls and 1.18M 64-bit
+   divisions per 1024x512 decal/texture-streaming OffRT burst.
+2. Reuse a persistent condvar-woken worker thread per SPURS JobChain slot instead
+   of spawning and tearing down a 1 MB OS thread on every cellSpursRunJobChain /
+   KickJobChain call during mid-combat texture streaming, and cap uncapped
+   cellSpursJobGuardInitialize stdout logging.
+3. Cap default sys_event_queue_receive q=1 diagnostic logging at 16 lines unless
+   PS3_EVT_RECV is explicitly requested.
+---
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 3e5c997f..8ebfd8c9 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -3212,6 +3212,8 @@ static struct {
+     int run_count;
+     int running;      /* 1 while a host thread walks this chain (guarded by s_jg_lock) */
+     int shutdown;     /* 1 once cellSpursShutdownJobChain() requested stop (guarded by s_jg_lock) */
++    int worker_live;  /* 1 once persistent slot worker thread has been spawned */
++    int pending_run;  /* 1 when a queued run awaits pickup by persistent slot worker */
+     uint64_t gen;     /* monotonically increasing slot generation (guarded by s_jg_lock) */
+ } s_jobchains[MAX_JOBCHAINS];
+ static uint64_t s_jc_next_gen = 1;
+@@ -3592,8 +3594,10 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
+     JG_BROADCAST();
+     JG_UNLOCK();
+ 
+-    printf("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
+-           "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset);
++    { static int _n = 0;
++      if (ps3_log_verbose() || (_n < 8 && ++_n))
++          printf("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
++                 "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset); }
+     return CELL_OK;
+ }
+ 
+@@ -3852,41 +3856,53 @@ static void jc_execute(int slot, uint64_t gen, u32 entry_ea, u32 jc_ea, u32 size
+            jc_ea, jobs);
+ }
+ 
++static void jg_cond_wait(void)
++{
++#ifdef _WIN32
++    SleepConditionVariableSRW(&s_jg_cv, &s_jg_lock, INFINITE, 0);
++#else
++    pthread_cond_wait(&s_jg_cv, &s_jg_lock);
++#endif
++}
++
+ static DWORD WINAPI jc_thread(LPVOID p)
+ {
+     int slot = (int)(intptr_t)p;
+-    u32 entry_ea = 0, jc_ea = 0, size_desc = 0;
+-    uint64_t my_gen = 0;
+-    /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
+-     * picks up jobs as the PPU appends them + fills their descriptors. Our walk
+-     * is one-shot; if it reads descriptors before the PPU populates the I/O
+-     * (n_dma=0, empty ioBuffer), deferring the walk should let real I/O appear.
+-     * Confirms timing-vs-never before committing to the async rewrite. */
+-    { const char* d = getenv("SPURS_JC_DELAY");
+-      if (d && *d) Sleep((unsigned)atoi(d)); }
+-    JG_LOCK();
+-    if (!s_jobchains[slot].running) {
++    for (;;) {
++        u32 entry_ea = 0, jc_ea = 0, size_desc = 0;
++        uint64_t my_gen = 0;
++        JG_LOCK();
++        while (!s_jobchains[slot].pending_run) {
++            jg_cond_wait();
++        }
++        s_jobchains[slot].pending_run = 0;
++        if (!s_jobchains[slot].running) {
++            JG_UNLOCK();
++            continue;
++        }
++        entry_ea  = s_jobchains[slot].entry_ea;
++        jc_ea     = s_jobchains[slot].jc_ea;
++        size_desc = s_jobchains[slot].size_desc;
++        my_gen    = s_jobchains[slot].gen;
+         JG_UNLOCK();
+-        return 0;
+-    }
+-    entry_ea  = s_jobchains[slot].entry_ea;
+-    jc_ea     = s_jobchains[slot].jc_ea;
+-    size_desc = s_jobchains[slot].size_desc;
+-    my_gen    = s_jobchains[slot].gen;
+-    JG_UNLOCK();
+ 
+-    jc_execute(slot, my_gen, entry_ea, jc_ea, size_desc);
+-    /* Tell the application the chain is done BEFORE marking running=0 so
+-     * JoinJobChain / re-registration cannot return while this walker can
+-     * still push a stale completion event. */
+-    jc_signal_done(jc_ea, -1);
++        /* TIMING PROBE (SPURS_JC_DELAY=ms): optional debug delay before walk. */
++        { const char* d = getenv("SPURS_JC_DELAY");
++          if (d && *d) Sleep((unsigned)atoi(d)); }
+ 
+-    JG_LOCK();
+-    if (s_jobchains[slot].gen == my_gen) {
+-        s_jobchains[slot].running = 0;
+-        JG_BROADCAST();
++        jc_execute(slot, my_gen, entry_ea, jc_ea, size_desc);
++        /* Tell the application the chain is done BEFORE marking running=0 so
++         * JoinJobChain / re-registration cannot return while this walker can
++         * still push a stale completion event. */
++        jc_signal_done(jc_ea, -1);
++
++        JG_LOCK();
++        if (s_jobchains[slot].gen == my_gen) {
++            s_jobchains[slot].running = 0;
++            JG_BROADCAST();
++        }
++        JG_UNLOCK();
+     }
+-    JG_UNLOCK();
+     return 0;
+ }
+ 
+@@ -3928,11 +3944,17 @@ static s32 jc_start(u64 jc_ea, const char* who)
+                 do_dump = 1;
+         }
+         /* Coalesce: a chain already being walked must not start twice. */
+-        if (!s_off && entry_ea && !s_jobchains[i].running) {
+-            s_jobchains[i].shutdown = 0;
+-            s_jobchains[i].running  = 1;
+-            my_gen = s_jobchains[i].gen;
+-            spawned = 1;
++        if (!s_off && entry_ea && !s_jobchains[slot].running) {
++            s_jobchains[slot].shutdown    = 0;
++            s_jobchains[slot].running     = 1;
++            s_jobchains[slot].pending_run = 1;
++            my_gen = s_jobchains[slot].gen;
++            if (!s_jobchains[slot].worker_live) {
++                s_jobchains[slot].worker_live = 1;
++                spawned = 1;
++            } else {
++                JG_BROADCAST();
++            }
+         }
+         break;
+     }
+@@ -3952,7 +3974,9 @@ static s32 jc_start(u64 jc_ea, const char* who)
+         if (th) CloseHandle(th);
+         else {
+             JG_LOCK();
++            s_jobchains[slot].worker_live = 0;
+             if (s_jobchains[slot].gen == my_gen) {
++                s_jobchains[slot].pending_run = 0;
+                 s_jobchains[slot].running = 0;
+                 JG_BROADCAST();
+             }
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index b2fae7c5..dea605c1 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -12001,6 +12001,81 @@ static void off_rt_defer_release(ID3D12Resource* res)
+     off_rt_defer_release_ex(res, 1);
+ }
+ 
++/* Reusable DEFAULT-heap OffRT GPU resource pool.
++ * Titles that stream and GPU-swizzle/mipmap textures through scratch VRAM
++ * offsets (e.g. Armored Core V / Verdict Day TexCreateThread cycling 1024x512..
++ * 32x32 mips through 0x100000 and 640x360 through 0x15F1000) drop rewritten
++ * OffRTs in off_rt_drop_rewritten() at the start of render_frame (before any
++ * OffRT is referenced by the newly opened cmd_list) and immediately request
++ * identical-dimension OffRTs on the next line. Because all commands execute in
++ * submission order on the single s_d3d.cmd_queue, transitioning the pooled
++ * resource -> COPY_DEST and seeding it via CopyTextureRegion on the new
++ * cmd_list is ordered strictly after prior command lists finish reading it,
++ * eliminating ~16-30 synchronous vkAllocateMemory/vkFreeMemory driver stalls
++ * per texture-streaming burst. Evictions still retire through the fence-safe
++ * graveyard (off_rt_defer_release_ex). */
++typedef struct {
++    ID3D12Resource*       res;
++    u32                   hw, hh, dxgi;
++    D3D12_RESOURCE_STATES st;
++} OffRtPoolEntry;
++#define OFF_RT_POOL_CAP 48
++static OffRtPoolEntry s_off_rt_pool[OFF_RT_POOL_CAP];
++static int s_off_rt_pool_n = 0;
++
++static void off_rt_pool_put(ID3D12Resource* res, u32 hw, u32 hh, u32 dxgi,
++                            D3D12_RESOURCE_STATES st)
++{
++    if (!res) return;
++    if (!hw || !hh || !dxgi) {
++        off_rt_defer_release_ex(res, 1);
++        return;
++    }
++    if (s_off_rt_pool_n == OFF_RT_POOL_CAP) {
++        off_rt_defer_release_ex(s_off_rt_pool[0].res, 1);
++        memmove(&s_off_rt_pool[0], &s_off_rt_pool[1],
++                (size_t)(OFF_RT_POOL_CAP - 1) * sizeof(s_off_rt_pool[0]));
++        s_off_rt_pool_n = OFF_RT_POOL_CAP - 1;
++    }
++    s_off_rt_pool[s_off_rt_pool_n].res  = res;
++    s_off_rt_pool[s_off_rt_pool_n].hw   = hw;
++    s_off_rt_pool[s_off_rt_pool_n].hh   = hh;
++    s_off_rt_pool[s_off_rt_pool_n].dxgi = dxgi;
++    s_off_rt_pool[s_off_rt_pool_n].st   = st;
++    s_off_rt_pool_n++;
++    /* Invalidate descriptor memo entries referencing this ID3D12Resource* before reuse. */
++    s_res_gen++;
++}
++
++static ID3D12Resource* off_rt_pool_take(u32 hw, u32 hh, u32 dxgi,
++                                        D3D12_RESOURCE_STATES* out_st)
++{
++    for (int i = s_off_rt_pool_n - 1; i >= 0; i--) {
++        if (s_off_rt_pool[i].hw == hw &&
++            s_off_rt_pool[i].hh == hh &&
++            s_off_rt_pool[i].dxgi == dxgi) {
++            ID3D12Resource* res = s_off_rt_pool[i].res;
++            if (out_st) *out_st = s_off_rt_pool[i].st;
++            if (i != s_off_rt_pool_n - 1)
++                s_off_rt_pool[i] = s_off_rt_pool[s_off_rt_pool_n - 1];
++            s_off_rt_pool_n--;
++            return res;
++        }
++    }
++    return NULL;
++}
++
++static void off_rt_pool_flush(void)
++{
++    for (int i = 0; i < s_off_rt_pool_n; i++) {
++        if (s_off_rt_pool[i].res) {
++            off_rt_defer_release_ex(s_off_rt_pool[i].res, 1);
++            s_off_rt_pool[i].res = NULL;
++        }
++    }
++    s_off_rt_pool_n = 0;
++}
++
+ /* 64-bit Bloom filter over live OffRT guest offsets: fast-rejects regular
+  * texture bindings without scanning all MAX_OFF_RTS slots per texture unit.
+  * Conservative superset of live s_d3d.off_rt[].res != NULL offsets (no false
+@@ -12424,8 +12499,15 @@ static int off_rt_get_dma(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 gdma)
+               if (n < 20 && ++n) fprintf(stderr, "[RT] evicted 0x%X (%ux%u) for 0x%X (%ux%u)%c",
+                                     s_d3d.off_rt[slot].off, s_d3d.off_rt[slot].w,
+                                     s_d3d.off_rt[slot].h, off, w, h, 10); }
+-            /* same hazard as above: the open list may still use it */
+-            off_rt_defer_release_ex(s_d3d.off_rt[slot].res, 1); s_d3d.off_rt[slot].res = NULL;
++            /* Recycle when not sampled earlier in this same batch; otherwise fence-retire. */
++            if (s_d3d.off_rt[slot].sampled_scene_frame != s_d3d.frame_count) {
++                off_rt_pool_put(s_d3d.off_rt[slot].res, s_d3d.off_rt[slot].hw,
++                                s_d3d.off_rt[slot].hh, s_d3d.off_rt[slot].dxgi,
++                                s_d3d.off_rt[slot].st);
++            } else {
++                off_rt_defer_release_ex(s_d3d.off_rt[slot].res, 1);
++            }
++            s_d3d.off_rt[slot].res = NULL;
+             off_rt_defer_release_ex(s_d3d.off_rt[slot].up,  0); s_d3d.off_rt[slot].up = NULL;
+         }
+     }
+@@ -12440,13 +12522,27 @@ static int off_rt_get_dma(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 gdma)
+     td.Format = want_fmt; td.SampleDesc.Count = 1;
+     td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+-    D3D12_CLEAR_VALUE cv = {0};
+-    cv.Format = td.Format;
+-    if (FAILED(d3d_create_committed(
+-            s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
+-            D3D12_RESOURCE_STATE_COPY_DEST, &cv,
+-            &IID_ID3D12Resource, (void**)&r->res)))
+-        return -1;
++    D3D12_RESOURCE_STATES pooled_st = D3D12_RESOURCE_STATE_COPY_DEST;
++    r->res = off_rt_pool_take(hw, hh, (u32)want_fmt, &pooled_st);
++    if (r->res) {
++        if (pooled_st != D3D12_RESOURCE_STATE_COPY_DEST) {
++            D3D12_RESOURCE_BARRIER b = {0};
++            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++            b.Transition.pResource   = r->res;
++            b.Transition.StateBefore = pooled_st;
++            b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
++            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
++        }
++    } else {
++        D3D12_CLEAR_VALUE cv = {0};
++        cv.Format = td.Format;
++        if (FAILED(d3d_create_committed(
++                s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
++                D3D12_RESOURCE_STATE_COPY_DEST, &cv,
++                &IID_ID3D12Resource, (void**)&r->res)))
++            return -1;
++    }
+     r->off = off; r->w = w; r->h = h; r->hw = hw; r->hh = hh; r->dxgi = (u32)want_fmt;
+     s_off_rt_bloom |= off_rt_bloom_bit(off);
+     r->gdxgi = (u32)gfmt;
+@@ -12473,79 +12569,143 @@ static int off_rt_get_dma(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 gdma)
+         u32 pitch = (hw * bpp + 255) & ~255u;
+         const int src_local = (gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+         u32 src = cellGcmResolveLocated(src_local, off);
+-        u8* wide = (hw != w) ? (u8*)malloc((size_t)w * bpp) : NULL;
+-        if (vm_base && src != 0xFFFFFFFFu && src >= 0x10000u) {
+-            D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+-            D3D12_RESOURCE_DESC bd = {0};
+-            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+-            bd.Width = (u64)pitch * hh; bd.Height = 1; bd.DepthOrArraySize = 1;
+-            bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+-            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-            if ((hw == w || wide) && SUCCEEDED(d3d_create_committed(
+-                    s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+-                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                    &IID_ID3D12Resource, (void**)&r->up))) {
+-                void* mp = NULL; D3D12_RANGE nr = {0,0};
+-                if (SUCCEEDED(r->up->lpVtbl->Map(r->up, 0, &nr, &mp)) && mp) {
+-                    const u8* sp = vm_base + src;
+-                    for (u32 y = 0; y < hh; y++) {
+-                        const u8* srow = sp + (u64)((u64)y * h / hh) * w * sbpp;
+-                        u8* hrow = (u8*)mp + (u64)y * pitch;
+-                        u8* drow = wide ? wide : hrow;
+-                        if (want_fmt != gfmt) {
+-                            /* promoted (HDR): guest A8R8G8B8 -> R,G,B,A halves */
+-                            for (u32 x = 0; x < w; x++) {
+-                                const u16 hv[4] = {half_of_byte(srow[x*4+1]), half_of_byte(srow[x*4+2]),
+-                                                   half_of_byte(srow[x*4+3]), half_of_byte(srow[x*4+0])};
+-                                memcpy(drow + (u64)x * 8, hv, 8);
+-                            }
+-                        } else if (want_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+-                            /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
+-                            for (u32 x = 0; x < w; x++) {
+-                                drow[x*4+0] = srow[x*4+1];
+-                                drow[x*4+1] = srow[x*4+2];
+-                                drow[x*4+2] = srow[x*4+3];
+-                                drow[x*4+3] = srow[x*4+0];
+-                            }
+-                        } else if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+-                            for (u32 x = 0; x < w * 4; x++) {   /* u16 halves, BE; zero NaN/Inf from uninitialized VRAM */
+-                                u16 h16 = (u16)(((u16)srow[x*2+0] << 8) | (u16)srow[x*2+1]);
+-                                if ((h16 & 0x7C00u) == 0x7C00u) h16 = 0u;
+-                                drow[x*2+0] = (u8)(h16 & 0xFFu);
+-                                drow[x*2+1] = (u8)(h16 >> 8);
+-                            }
+-                        } else {                                 /* u32 floats, BE */
+-                            u32 nw = (w * bpp) / 4;
+-                            for (u32 x = 0; x < nw; x++) {
+-                                drow[x*4+0] = srow[x*4+3];
+-                                drow[x*4+1] = srow[x*4+2];
+-                                drow[x*4+2] = srow[x*4+1];
+-                                drow[x*4+3] = srow[x*4+0];
+-                            }
++        const size_t wide_bytes = (size_t)w * bpp;
++        u8* scratch = (hw != w) ? (u8*)malloc(wide_bytes + (size_t)hw * sizeof(u32)) : NULL;
++        u8* wide = scratch;
++        u32* xmap = scratch ? (u32*)(scratch + wide_bytes) : NULL;
++        if (xmap) {
++            for (u32 x = 0; x < hw; x++)
++                xmap[x] = (u32)(((u64)x * w) / hw);
++        }
++        if (vm_base && src != 0xFFFFFFFFu && src >= 0x10000u && (hw == w || wide)) {
++            const u64 stage_bytes = (u64)pitch * hh;
++            ID3D12Resource* up_res = NULL;
++            u64 up_off = 0;
++            int need_unmap = 0;
++            void* mp = tex_stage_alloc(stage_bytes, &up_res, &up_off);
++            if (!mp) {
++                D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
++                D3D12_RESOURCE_DESC bd = {0};
++                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++                bd.Width = stage_bytes; bd.Height = 1; bd.DepthOrArraySize = 1;
++                bd.MipLevels = 1; bd.SampleDesc.Count = 1;
++                bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++                if (SUCCEEDED(d3d_create_committed(
++                        s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
++                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++                        &IID_ID3D12Resource, (void**)&r->up))) {
++                    D3D12_RANGE nr = {0,0};
++                    if (SUCCEEDED(r->up->lpVtbl->Map(r->up, 0, &nr, &mp)) && mp) {
++                        up_res = r->up;
++                        up_off = 0;
++                        need_unmap = 1;
++                    }
++                }
++            }
++            if (mp && up_res) {
++                const u8* sp = vm_base + src;
++                const size_t row_copy_bytes = (size_t)hw * bpp;
++                u32 prev_sy = ~0u;
++                const u8* prev_hrow = NULL;
++                for (u32 y = 0; y < hh; y++) {
++                    const u32 sy = (u32)(((u64)y * h) / hh);
++                    u8* hrow = (u8*)mp + (u64)y * pitch;
++                    if (sy == prev_sy && prev_hrow) {
++                        memcpy(hrow, prev_hrow, row_copy_bytes);
++                        continue;
++                    }
++                    const u8* srow = sp + (u64)sy * w * sbpp;
++                    u8* drow = wide ? wide : hrow;
++                    if (want_fmt != gfmt) {
++                        /* promoted (HDR): guest A8R8G8B8 -> R,G,B,A halves */
++                        for (u32 x = 0; x < w; x++) {
++                            const u16 hv[4] = {half_of_byte(srow[x*4+1]), half_of_byte(srow[x*4+2]),
++                                               half_of_byte(srow[x*4+3]), half_of_byte(srow[x*4+0])};
++                            memcpy(drow + (u64)x * 8, hv, 8);
++                        }
++                    } else if (want_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
++                        /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
++#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++                        u32* d32 = (u32*)drow;
++                        for (u32 x = 0; x < w; x++) {
++                            u32 v;
++                            memcpy(&v, srow + (size_t)x * 4u, 4u);
++                            d32[x] = (v >> 8) | (v << 24);
+                         }
+-                        if (wide)
++#else
++                        for (u32 x = 0; x < w; x++) {
++                            drow[x*4+0] = srow[x*4+1];
++                            drow[x*4+1] = srow[x*4+2];
++                            drow[x*4+2] = srow[x*4+3];
++                            drow[x*4+3] = srow[x*4+0];
++                        }
++#endif
++                    } else if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++                        const u32 nh = w * 4u;
++                        u16* d16 = (u16*)drow;
++                        for (u32 x = 0; x < nh; x++) {   /* u16 halves, BE; zero NaN/Inf from uninitialized VRAM */
++                            u16 h16 = (u16)(((u16)srow[x*2+0] << 8) | (u16)srow[x*2+1]);
++                            if ((h16 & 0x7C00u) == 0x7C00u) h16 = 0u;
++#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++                            d16[x] = h16;
++#else
++                            drow[x*2+0] = (u8)(h16 & 0xFFu);
++                            drow[x*2+1] = (u8)(h16 >> 8);
++#endif
++                        }
++                    } else {                                 /* u32 floats, BE */
++                        const u32 nw = (w * bpp) / 4u;
++#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++                        u32* d32 = (u32*)drow;
++                        for (u32 x = 0; x < nw; x++) {
++                            u32 v;
++                            memcpy(&v, srow + (size_t)x * 4u, 4u);
++                            d32[x] = __builtin_bswap32(v);
++                        }
++#else
++                        for (u32 x = 0; x < nw; x++) {
++                            drow[x*4+0] = srow[x*4+3];
++                            drow[x*4+1] = srow[x*4+2];
++                            drow[x*4+2] = srow[x*4+1];
++                            drow[x*4+3] = srow[x*4+0];
++                        }
++#endif
++                    }
++                    if (wide) {
++                        if (bpp == 4u) {
++                            u32* h32 = (u32*)hrow;
++                            const u32* w32 = (const u32*)wide;
++                            for (u32 x = 0; x < hw; x++) h32[x] = w32[xmap[x]];
++                        } else if (bpp == 8u) {
++                            u64* h64 = (u64*)hrow;
++                            const u64* w64 = (const u64*)wide;
++                            for (u32 x = 0; x < hw; x++) h64[x] = w64[xmap[x]];
++                        } else {
+                             for (u32 x = 0; x < hw; x++)
+-                                memcpy(hrow + (u64)x * bpp, wide + (u64)((u64)x * w / hw) * bpp, bpp);
++                                memcpy(hrow + (size_t)x * bpp, wide + (size_t)xmap[x] * bpp, bpp);
++                        }
+                     }
+-                    r->up->lpVtbl->Unmap(r->up, 0, NULL);
+-                    D3D12_TEXTURE_COPY_LOCATION cdst = {0}, csrc = {0};
+-                    cdst.pResource = r->res;
+-                    cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+-                    csrc.pResource = r->up;
+-                    csrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+-                    csrc.PlacedFootprint.Footprint.Format   = want_fmt;
+-                    csrc.PlacedFootprint.Footprint.Width    = hw;
+-                    csrc.PlacedFootprint.Footprint.Height   = hh;
+-                    csrc.PlacedFootprint.Footprint.Depth    = 1;
+-                    csrc.PlacedFootprint.Footprint.RowPitch = pitch;
+-                    s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &cdst, 0, 0, 0, &csrc, NULL);
++                    prev_sy = sy;
++                    prev_hrow = hrow;
+                 }
++                if (need_unmap) r->up->lpVtbl->Unmap(r->up, 0, NULL);
++                D3D12_TEXTURE_COPY_LOCATION cdst = {0}, csrc = {0};
++                cdst.pResource = r->res;
++                cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++                csrc.pResource = up_res;
++                csrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++                csrc.PlacedFootprint.Offset             = up_off;
++                csrc.PlacedFootprint.Footprint.Format   = want_fmt;
++                csrc.PlacedFootprint.Footprint.Width    = hw;
++                csrc.PlacedFootprint.Footprint.Height   = hh;
++                csrc.PlacedFootprint.Footprint.Depth    = 1;
++                csrc.PlacedFootprint.Footprint.RowPitch = pitch;
++                s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &cdst, 0, 0, 0, &csrc, NULL);
+             }
+         }
+-        free(wide);
+-        /* One-time initial seed copy is recorded on cmd_list; defer-release
+-         * the upload buffer now instead of retaining 33-66 MB per 4K OffRT
+-         * across ~40 RTs (1.2-2.5 GB on 8 GB GPUs at RSX_SCALE=300%, #14). */
++        free(scratch);
++        /* Fallback dedicated upload buffer (if tex_stage_alloc could not satisfy
++         * the request) is defer-released immediately after CopyTextureRegion. */
+         if (r->up) { off_rt_defer_release_ex(r->up, 0); r->up = NULL; }
+         {
+             D3D12_RESOURCE_BARRIER b = {0};
+@@ -13574,7 +13734,7 @@ static void off_rt_drop_rewritten(void)
+                 }
+             }
+             if (!hit) continue;
+-            off_rt_defer_release_ex(r->res,  1); r->res = NULL;
++            off_rt_pool_put(r->res, r->hw, r->hh, r->dxgi, r->st); r->res = NULL;
+             off_rt_defer_release_ex(r->up,   0); r->up = NULL;
+             off_rt_defer_release_ex(r->snap, 1); r->snap = NULL;
+             off_rt_defer_release_ex(r->down, 1); r->down = NULL;
+@@ -13621,7 +13781,7 @@ static void off_rt_drop_rewritten(void)
+                 if (ca < re && ra < ce) c->cpu_dirty = 1;
+             }
+         }
+-        off_rt_defer_release_ex(r->res,  1); r->res = NULL;
++        off_rt_pool_put(r->res, r->hw, r->hh, r->dxgi, r->st); r->res = NULL;
+         off_rt_defer_release_ex(r->up,   0); r->up = NULL;
+         off_rt_defer_release_ex(r->snap, 1); r->snap = NULL;
+         off_rt_defer_release_ex(r->down, 1); r->down = NULL;
+@@ -15198,6 +15358,7 @@ static void rsx_scale_apply(void)
+     ensure_gpu_drained_this_batch();
+     s_scale_pct = want;
+     printf("[D3D12] RSX_SCALE: render targets at %u%%%c", want, 10);
++    off_rt_pool_flush();
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         off_rt_defer_release_ex(r->res,  1); r->res = NULL;
+@@ -23856,6 +24017,7 @@ void rsx_d3d12_backend_shutdown(void)
+     int zq_safe_release = (zq_drain_pending(1) >= 0);
+     s_rf_cmd_open = 0;
+     wait_for_gpu();
++    off_rt_pool_flush();
+     grave_stamp_pending(s_d3d.fence_seq);
+     off_rt_release_deferred();
+     tex_pool_shutdown();
+diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
+index 3230256c..d0426a9a 100644
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -628,11 +628,15 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
+      * every queue. Default stays queue 1 so existing logs read the same. */
+     {
+         static int _sel = -2;
+-        if (_sel == -2) { const char* e = getenv("PS3_EVT_RECV");
+-                          _sel = !e ? 1 : (strcmp(e, "all") == 0 ? -1 : atoi(e)); }
++        static int _cap = 16;
++        if (_sel == -2) {
++            const char* e = getenv("PS3_EVT_RECV");
++            _cap = e ? 64 : 16;
++            _sel = !e ? 1 : (strcmp(e, "all") == 0 ? -1 : atoi(e));
++        }
+     if (_sel == -1 || (int)queue_id == _sel) {
+         static int _r = 0;
+-        if (_r < 64 && ++_r)
++        if (_r < _cap && ++_r)
+             fprintf(stderr, "[evt] q=%u receive RETURNED to tid=%llu: src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX (qcount now %u)\n",
+                     queue_id,
+                     (unsigned long long)ctx->thread_id, (unsigned long long)evt.source,

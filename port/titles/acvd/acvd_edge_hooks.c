@@ -3422,6 +3422,22 @@ static inline uint32_t edge_vm_be32(uint32_t ea)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static inline uint32_t edge_vm_be32_acq(uint32_t ea)
+{
+    extern uint8_t* vm_base;
+    uint32_t v = __atomic_load_n((const uint32_t*)(vm_base + ea), __ATOMIC_ACQUIRE);
+    return SPU_BSWAP32(v);
+}
+
+static inline int edge_ring_lbl_has_room(uint32_t lbl_val, uint32_t start, uint32_t end,
+                                         uint32_t cur, uint32_t alloc_end, uint32_t wrap_end)
+{
+    if (lbl_val < start || lbl_val > end) return 0;
+    if (lbl_val > cur && lbl_val <= alloc_end) return 0;
+    if (alloc_end > end && lbl_val <= wrap_end) return 0;
+    return 1;
+}
+
 static int acv_edge_ring_wait_on(void)
 {
     ACV_EDGE_TLS_KNOB("ACV_EDGE_RING_WAIT", 1);
@@ -3461,20 +3477,55 @@ static int edge_ring_wait_impl(spu_context* ctx)
             r[10] = spu_make_preferred_u32(cur + size);
         }
     }
+
+    const uint32_t cur       = r[13]._u32[0];
+    const uint32_t alloc_end = r[10]._u32[0];
+    const uint32_t wrap_end  = r[19]._u32[0];
+    const uint32_t lbl_ea    = r[24]._u32[0];
+    const int lbl_ok = (vm_base && lbl_ea >= 0x10000u && lbl_ea <= 0xDFFFFFFCu && !(lbl_ea & 3u));
+
+    /* Fast wakeup: if RSX already advanced label 0x810 enough for this allocation, return
+     * immediately with r17=1 so 0x08244 reloads the real label into r7 and [r12+24]. */
+    if (lbl_ok && edge_ring_lbl_has_room(edge_vm_be32_acq(lbl_ea), start, end, cur, alloc_end, wrap_end)) {
+        r[17] = spu_il(1);
+        r[4] = spu_il(2400); r[5] = spu_il(2400);
+        return 1;
+    }
+
     if (acv_jqn_rsx_parked(ctx)) {
-        const uint32_t bound = r[13]._u32[0];
+        /* acv_jqn_rsx_parked() waited for g_gcm_park_synced (GCM_RSX_SYNC() on RSX_FIFO),
+         * so all label releases prior to this job's hole are now visible. Re-check the real
+         * RSX label FIRST so multi-pass allocations in [lbl_val, cur) are never clobbered. */
+        const uint32_t lbl_val = lbl_ok ? edge_vm_be32_acq(lbl_ea) : 0u;
+        if (lbl_ok && edge_ring_lbl_has_room(lbl_val, start, end, cur, alloc_end, wrap_end)) {
+            r[17] = spu_il(1);
+            r[4] = spu_il(2400); r[5] = spu_il(2400);
+            return 1;
+        }
+
+        /* Emergency deadlock fallback (RSX genuinely parked & synced on our hole, yet label
+         * still cannot satisfy this allocation): advance free pointer ONLY to the minimum
+         * address required for this single job, and write it to [r12+24] (cachedFree in LS)
+         * so 0x0A088's PUTLLUC never stores a stale pre-wrap cachedFree < new currentEa. */
+        uint32_t min_free = cur;
+        if (alloc_end <= end) {
+            min_free = (alloc_end < end) ? (alloc_end + 1u) : start;
+        } else if (wrap_end < cur) {
+            min_free = wrap_end + 1u;
+        }
         static unsigned long long n;
         const int say = acv_edge_jq_stats_on();
         const unsigned long long cur_n = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
         if (say && (cur_n & (cur_n - 1)) == 0) {
-            const uint32_t lbl_ea = r[24]._u32[0];
-            const uint32_t lbl_val = (vm_base && lbl_ea >= 0x10000u && lbl_ea <= 0xDFFFFFFCu && !(lbl_ea & 3u))
-                                         ? edge_vm_be32(lbl_ea) : 0u;
-            fprintf(stderr, "[edge-ring] RSX parked on a waiting job (call site 0x%05X): ring free up to 0x%08X, label 0x%08X at 0x%08X, want 0x%X (%llu)\n",
-                    r[0]._u32[0] & 0x3FFFFu, bound, lbl_val, lbl_ea, r[19]._u32[0] - start, cur_n);
+            fprintf(stderr, "[edge-ring] RSX parked on waiting job (call site 0x%05X): cur=0x%08X min_free=0x%08X label=0x%08X@0x%08X want=0x%X (%llu)\n",
+                    r[0]._u32[0] & 0x3FFFFu, cur, min_free, lbl_val, lbl_ea, wrap_end - start, cur_n);
         }
-        r[7] = spu_make_preferred_u32(bound);
-        r[17] = spu_il(0);    /* use r7, do not read the label again */
+        const uint32_t ring_ls = r[12]._u32[0];
+        if ((ring_ls & 15u) == 0u && ring_ls <= SPU_LS_SIZE - 32u) {
+            eg_put_be32(ctx->ls + ring_ls + 24u, min_free);
+        }
+        r[7] = spu_make_preferred_u32(min_free);
+        r[17] = spu_il(0);
         r[4] = spu_il(2400); r[5] = spu_il(2400);
         return 1;
     }

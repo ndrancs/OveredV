@@ -247,6 +247,7 @@ enum MenuActionId : int {
     ACT_MAINT_ROLLBACK_UPDATE,
     ACT_DISPLAY_REVERT_KEEP,
     ACT_DISPLAY_REVERT_NOW,
+    ACT_SKIP_SHADER_PREWORK,
 };
 
 struct MenuTooltip {
@@ -273,8 +274,8 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Choose which display OveredV opens on, or Auto for your primary monitor.",
                  "Moves the active window immediately on multi-monitor setups.", false, true };
     case ACT_CYCLE_SCALE:
-        return { "LIVE", "INTERNAL RESOLUTION",
-                 "Scales 3D rendering resolution from native 720p (100%) up to 4K (300%).",
+        return { "LIVE", "RENDER RESOLUTION",
+                 "Scales internal 3D render resolution from native 720p (100%) up to 4K (300%).",
                  "Higher scales sharpen edges & distant ACs; mostly GPU-bound on modern PCs.", false, true };
     case ACT_CYCLE_ASPECT_MODE:
         return { "LIVE", "ASPECT RATIO",
@@ -286,12 +287,12 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Applied live across all modes; sniper zoom FOV is always preserved.", false, true };
     case ACT_TOGGLE_60FPS:
         return { "LIVE", "FRAME RATE",
-                 "Cycles 30 FPS (Native), 60 FPS, and 120 FPS (Offline only), applied live.",
-                 "120 FPS requires Offline mode (clamped to 60 FPS online); VSync OFF recommended.", false, true };
+                 "Cycles 30 FPS (PS3 Native), 60 FPS (Recommended), 90 FPS, and 120 FPS (Unstable).",
+                 "Online modes support up to 90 FPS (3x physics tick); 120 FPS is Offline Singleplayer only.", false, true };
     case ACT_CYCLE_PERF_MODE:
-        return { "LIVE", "PERFORMANCE MODE",
-                 "Reduces CPU draw calls in dense combat (OFF / BALANCED / MAX), applied live.",
-                 "BALANCED skips cast shadows & velocity (clean water/Z); MAX also skips Z-prepass, rain & trails.", false, true };
+        return { "LIVE", "COMBAT PASS BUDGET",
+                 "Controls heavy CPU render passes in combat: Full, Fast, or Max FPS (live).",
+                 "ACV Fast skips cast shadows & velocity (velocity in VD); Max FPS skips rain, trails & distortion.", false, true };
     case ACT_CYCLE_DETAIL_LEVEL:
         return { "LIVE", "MODEL & SHADOW DETAIL",
                  "Locks AC models to full LOD0 detail and extends CSM shadow cascade draw distances (live).",
@@ -299,27 +300,27 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_TOGGLE_VSYNC:
         return { "LIVE", "VSYNC",
                  "Locks frame presentation to display refresh to eliminate screen tearing.",
-                 "Turn OFF for lowest input latency on displays that support tearing.", false, true };
+                 "Turn OFF for lowest input latency on VRR / FreeSync / G-Sync displays.", false, true };
     case ACT_CYCLE_GFX_PRESET:
-        return { "LIVE", "GRAPHICS PRESET",
-                 "Quickly sets Anisotropic Filtering, Shadow Map, and Texture LOD together.",
-                 "Steam Deck (fast/clean), Balanced (default), or High (sharpest textures/shadows).", false, true };
+        return { "LIVE", "QUALITY PRESET",
+                 "Sets Anisotropic Filtering, Shadow/LOD Quality, and mipmap sharpness together.",
+                 "Steam Deck (fast/clean), Balanced (default), or High (crispest textures & shadows).", false, true };
     case ACT_CYCLE_AA:
         return { "LIVE", "ANTI-ALIASING",
                  "Applies post-process FXAA or SMAA to the 3D scene before HUD draws.",
                  "SMAA gives cleaner edges with less blur; OFF saves GPU time on handhelds.", false, true };
     case ACT_CYCLE_OUTFILTER:
-        return { "LIVE", "OUTPUT FILTER / UPSCALER",
-                 "Selects final presentation filter: Bilinear, Sharp Bicubic, FSR 1.0, or CAS.",
+        return { "LIVE", "UPSCALER / SHARPENING",
+                 "Selects presentation filter: Bilinear, Sharp Bicubic, FSR 1.0, or CAS Sharpen.",
                  "FSR 1.0 or CAS adds crispness when upscaling 720p/1080p to higher-res screens.", false, true };
     case ACT_CYCLE_ANISO:
         return { "LIVE", "ANISOTROPIC FILTERING",
                  "Improves ground, wall, and hangar texture clarity at oblique viewing angles.",
                  "Auto lets ACV decide; 8x or 16x looks much crisper at minimal GPU cost.", false, true };
     case ACT_CYCLE_SHADOW_SCALE:
-        return { "LIVE", "SHADOW MAP RESOLUTION",
-                 "Scales square depth-shadow atlases (50% performance, 100% native, 200% crisp).",
-                 "Capped at 4096px per side for safety. 200% softens shadow shimmer on PCs.", false, true };
+        return { "LIVE", "SHADOW & LOD QUALITY",
+                 "Sets dynamic shadow map resolution and AC/cascade draw distance (live).",
+                 "Inactive when Combat Pass Budget is Fast or Max FPS (cast shadows skipped).", false, true };
     case ACT_CYCLE_MIP_BIAS:
         return { "LIVE", "TEXTURE LOD BIAS",
                  "Offsets mipmap sharpness (-1.00 sharpest .. 0.00 native .. +1.00 softer).",
@@ -872,6 +873,10 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "ACTION", "REVERT DISPLAY CHANGES",
                  "Immediately restores your previous working display mode and monitor.",
                  "", false, false };
+    case ACT_SKIP_SHADER_PREWORK:
+        return { "ACTION", "SKIP SHADER PRECOMPILATION",
+                 "Proceeds into the game immediately; remaining shaders compile on demand.",
+                 "Completed shaders stay saved in your cache for future launches.", false, false };
     case ACT_PLAY_INDEP_SAVE:
         return { "PLAY", "PLAY THIS SAVE",
                  "Launch immediately with this save (no account login required).",

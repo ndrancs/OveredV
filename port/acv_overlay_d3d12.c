@@ -882,11 +882,46 @@ void acv_ui_border(AcvUiDraw* ui, float x, float y, float w, float h,
     acv_ui_rect(ui, x + w - thickness, y + thickness, thickness, h - 2.0f * thickness, rgba);
 }
 
-static int acv_glyph_index(unsigned char ch)
+static int acv_glyph_index_cp(uint32_t cp)
 {
-    if (ch < ACV_FONT_FIRST || ch >= ACV_FONT_FIRST + ACV_FONT_COUNT)
-        ch = '?';
-    return (int)(ch - ACV_FONT_FIRST);
+    if (cp < (uint32_t)ACV_FONT_FIRST || cp >= (uint32_t)(ACV_FONT_FIRST + ACV_FONT_COUNT))
+        cp = (uint32_t)'?';
+    return (int)(cp - (uint32_t)ACV_FONT_FIRST);
+}
+
+/* Decode one UTF-8 codepoint from *pp (advancing *pp; malformed bytes yield U+FFFD). */
+static uint32_t acv_utf8_next(const unsigned char** pp)
+{
+    const unsigned char* p = *pp;
+    const unsigned char b0 = *p;
+    if (!b0) return 0;
+    if (b0 < 0x80u) {
+        *pp = p + 1;
+        return (uint32_t)b0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        *pp = p + 2;
+        return cp >= 0x80u ? cp : 0xFFFDu;
+    }
+    if ((b0 & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                            ((uint32_t)(p[1] & 0x3Fu) << 6) |
+                            (uint32_t)(p[2] & 0x3Fu);
+        *pp = p + 3;
+        return (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) ? cp : 0xFFFDu;
+    }
+    if ((b0 & 0xF8u) == 0xF0u && (p[1] & 0xC0u) == 0x80u &&
+        (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+        const uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                            ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                            ((uint32_t)(p[2] & 0x3Fu) << 6) |
+                            (uint32_t)(p[3] & 0x3Fu);
+        *pp = p + 4;
+        return (cp >= 0x10000u && cp <= 0x10FFFFu) ? cp : 0xFFFDu;
+    }
+    *pp = p + 1;
+    return 0xFFFDu;
 }
 
 static float acv_glyph_advance(int g, float scale)
@@ -920,8 +955,10 @@ float acv_ui_text_width(const char* text, float scale)
 {
     if (!text || scale <= 0.0f) return 0.0f;
     float w = 0.0f;
-    for (const unsigned char* p = (const unsigned char*)text; *p; p++) {
-        w += acv_glyph_advance(acv_glyph_index(*p), scale);
+    const unsigned char* p = (const unsigned char*)text;
+    while (*p) {
+        const uint32_t cp = acv_utf8_next(&p);
+        w += acv_glyph_advance(acv_glyph_index_cp(cp), scale);
     }
     return w;
 }
@@ -933,15 +970,17 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max
     float c[4];
     acv_ui_unpack_rgba(rgba, c);
 
-    const float dot_adv = acv_glyph_advance(acv_glyph_index('.'), scale);
+    const float dot_adv = acv_glyph_advance(acv_glyph_index_cp('.'), scale);
     const float ellip_w = dot_adv * 3.0f;
     const int need_clip = (max_w > 0.0f && acv_ui_text_width(text, scale) > max_w + 0.5f);
     const float limit = need_clip ? (max_w > ellip_w ? (max_w - ellip_w) : max_w) : 0.0f;
 
     float cx = x;
     int clipped = 0;
-    for (const unsigned char* p = (const unsigned char*)text; *p; p++) {
-        int g = acv_glyph_index(*p);
+    const unsigned char* p = (const unsigned char*)text;
+    while (*p) {
+        const uint32_t cp = acv_utf8_next(&p);
+        int g = acv_glyph_index_cp(cp);
         float adv = acv_glyph_advance(g, scale);
         if (need_clip && (cx + adv - x) > limit) {
             clipped = 1;
@@ -951,7 +990,7 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max
         cx += adv;
     }
     if (clipped && max_w > ellip_w) {
-        int dg = acv_glyph_index('.');
+        int dg = acv_glyph_index_cp('.');
         for (int i = 0; i < 3; i++) {
             acv_push_glyph(ui, dg, cx, y, scale, c);
             cx += dot_adv;
@@ -1207,6 +1246,7 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
 
     if (SUCCEEDED(ui->cl->lpVtbl->Close(ui->cl))) {
         ID3D12CommandList* lists[1] = { (ID3D12CommandList*)ui->cl };
+        rsx_d3d12_queue_lock();
         ui->queue->lpVtbl->ExecuteCommandLists(ui->queue, 1, lists);
         if (uploading_font) ui->font_uploaded = 1;
         for (int k = 0; k < uploaded_tex_n; k++) {
@@ -1216,6 +1256,7 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
         }
         const uint64_t next_seq = ui->fence_seq + 1;
         const int sig_ok = SUCCEEDED(ui->queue->lpVtbl->Signal(ui->queue, ui->fence, next_seq));
+        rsx_d3d12_queue_unlock();
         if (sig_ok) {
             ui->fence_seq = next_seq;
             ui->slot_fence[slot] = next_seq;

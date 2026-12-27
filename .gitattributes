@@ -1,2 +1,4 @@
 *.patch -text
 *.sh text eol=lf
+*.tsv text eol=lf
+*.inc text eol=lf

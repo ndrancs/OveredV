@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(OveredV
-    VERSION 0.9.4
+    VERSION 0.9.5
     LANGUAGES C CXX
     DESCRIPTION "OveredV - Armored Core V (BETA) & Armored Core: Verdict Day (BETA) static recompilation"
 )
@@ -231,6 +231,7 @@ set(OVERED_CORE_SOURCES
     acv_jpgenc.cpp
     acv_social.cpp
     acv_menu.cpp
+    acv_shader_prework.cpp
     acv_save_pvp.cpp
     acv_save_backup.cpp
     acv_share_codes.cpp
@@ -491,6 +492,7 @@ endif()
 # than bare GCC flags like -fno-strict-aliasing.
 if(MSVC)
     target_compile_options(${PROJECT_NAME} PRIVATE
+        /utf-8
         /W3 /wd4100 /wd4244 /wd4267
         /Zc:__cplusplus         # report correct __cplusplus value
     )
@@ -580,7 +582,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
             target_link_libraries(overedv-setup PRIVATE pthread m)
         endif()
         if(MSVC)
-            target_compile_options(overedv-setup PRIVATE /W3 /wd4100 /Zc:__cplusplus)
+            target_compile_options(overedv-setup PRIVATE /utf-8 /W3 /wd4100 /Zc:__cplusplus)
         elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
             target_compile_options(overedv-setup PRIVATE -Wall -Wextra -Wno-unused-parameter)
         endif()

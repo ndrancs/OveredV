@@ -1896,12 +1896,12 @@ const char* shadow_scale_label(int scale)
     }
 }
 
-const char* performance_mode_label(int mode)
+const char* performance_mode_label(int mode, bool is_acvd)
 {
     switch (mode) {
-    case 1:  return "BALANCED";
-    case 2:  return "MAX";
-    default: return "OFF (Vanilla)";
+    case 1:  return is_acvd ? "Fast (No Velocity)" : "Fast (No Cast Shadows)";
+    case 2:  return "Max FPS (Minimal VFX)";
+    default: return "Full (Shadows + VFX)";
     }
 }
 
@@ -2018,6 +2018,7 @@ void config_reset_all_settings(LauncherConfig& cfg)
     apply_graphics_preset(cfg, is_steam_deck_env() ? kGraphicsPresetSteamDeck : kGraphicsPresetBalanced);
     cfg.perf_overlay = kPerfOverlayOff;
     cfg.fps_60 = false;
+    cfg.fps_90 = false;
     cfg.fps_120 = false;
     cfg.master_volume = 100;
     cfg.audio_device.clear();
@@ -2081,6 +2082,7 @@ void apply_safe_mode_overrides(LauncherConfig& cfg)
     cfg.aspect_mode = 0;
     cfg.vsync = 1;
     cfg.fps_60 = false;
+    cfg.fps_90 = false;
     cfg.fps_120 = false;
     apply_graphics_preset(cfg, kGraphicsPresetBalanced);
     cfg.audio_device.clear();
@@ -2276,6 +2278,34 @@ bool effective_60fps(const LauncherConfig& cfg)
     /* 60+ FPS uses dynamic-dt physics parity and remains available online;
      * is_competitive_online() gates DevTools, FOV, and visual clarity only. */
     return cfg.fps_60;
+}
+
+int effective_target_fps(const LauncherConfig& cfg)
+{
+    if (!effective_60fps(cfg)) return 30;
+    if (cfg.fps_120) return is_online_session(cfg) ? 90 : 120;
+    if (cfg.fps_90)  return 90;
+    return 60;
+}
+
+int effective_vblank_mhz(const LauncherConfig& cfg)
+{
+    const int fps = effective_target_fps(cfg);
+    if (fps >= 120) return 120000;
+    if (fps >= 90)  return 90000;
+    return 0;
+}
+
+bool effective_90fps(const LauncherConfig& cfg)
+{
+    return effective_target_fps(cfg) == 90;
+}
+
+bool effective_120fps(const LauncherConfig& cfg)
+{
+    /* 120 FPS (Unstable) is restricted to Offline Singleplayer only;
+     * online sessions cap at 90 FPS. */
+    return effective_target_fps(cfg) == 120;
 }
 
 int effective_fov_offset(const LauncherConfig& cfg)
@@ -2596,9 +2626,19 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     } else if (const char* e2 = std::getenv("ACV_SP_60FPS"); e2 && *e2) {
         cfg.fps_60 = (std::strcmp(e2, "1") == 0 || to_lower_ascii(e2) == "true");
     }
+    if (const char* e90 = std::getenv("ACV_90FPS"); e90 && *e90) {
+        cfg.fps_90 = (std::strcmp(e90, "1") == 0 || to_lower_ascii(e90) == "true");
+        if (cfg.fps_90) {
+            cfg.fps_60 = true;
+            cfg.fps_120 = false;
+        }
+    }
     if (const char* e120 = std::getenv("ACV_120FPS"); e120 && *e120) {
         cfg.fps_120 = (std::strcmp(e120, "1") == 0 || to_lower_ascii(e120) == "true");
-        if (cfg.fps_120) cfg.fps_60 = true;
+        if (cfg.fps_120) {
+            cfg.fps_60 = true;
+            cfg.fps_90 = false;
+        }
     }
     if (const char* e = std::getenv("PS3_NP_ONLINE_ID"); e && *e) {
         if (validate_online_id(e)) cfg.online_id = e;
@@ -4523,9 +4563,18 @@ bool config_load(LauncherConfig& cfg)
             cfg.perf_overlay = perf_overlay_from_ini(val.c_str());
         } else if (key == "fps_60" || key == "sp_60fps_test") {
             cfg.fps_60 = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "fps_90") {
+            cfg.fps_90 = (val == "1" || to_lower_ascii(val) == "true");
+            if (cfg.fps_90) {
+                cfg.fps_60 = true;
+                cfg.fps_120 = false;
+            }
         } else if (key == "fps_120") {
             cfg.fps_120 = (val == "1" || to_lower_ascii(val) == "true");
-            if (cfg.fps_120) cfg.fps_60 = true;
+            if (cfg.fps_120) {
+                cfg.fps_60 = true;
+                cfg.fps_90 = false;
+            }
         } else if (key == "audio_lag_blocks") {
             int a = std::atoi(val.c_str());
             if (a >= 1 && a <= 4) cfg.audio_lag_blocks = a;
@@ -4588,8 +4637,9 @@ bool config_load(LauncherConfig& cfg)
             else cfg.screen_distortion = 0;
         } else if (key == "performance_mode") {
             std::string lv = to_lower_ascii(val);
-            if (lv == "balanced" || lv == "1") cfg.performance_mode = 1;
-            else if (lv == "max" || lv == "2") cfg.performance_mode = 2;
+            if (lv == "balanced" || lv == "fast" || lv == "1") cfg.performance_mode = 1;
+            else if (lv == "max" || lv == "max_fps" || lv == "2") cfg.performance_mode = 2;
+            else if (lv == "full" || lv == "off" || lv == "vanilla" || lv == "0") cfg.performance_mode = 0;
             else cfg.performance_mode = 0;
         } else if (key == "detail_level") {
             std::string lv = to_lower_ascii(val);
@@ -4824,6 +4874,7 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "mip_bias=" << mip_bias << "\n";
     oss << "perf_overlay=" << perf_overlay_to_ini(valid_perf_overlay(cfg.perf_overlay) ? cfg.perf_overlay : kPerfOverlayOff) << "\n";
     oss << "fps_60=" << (cfg.fps_60 ? 1 : 0) << "\n";
+    oss << "fps_90=" << ((cfg.fps_60 && cfg.fps_90 && !cfg.fps_120) ? 1 : 0) << "\n";
     oss << "fps_120=" << ((cfg.fps_60 && cfg.fps_120) ? 1 : 0) << "\n";
     oss << "master_volume=" << std::clamp(cfg.master_volume, 0, 100) << "\n";
     oss << "audio_device=" << sanitize_single_line_device_name(cfg.audio_device, 120) << "\n";
@@ -5079,8 +5130,8 @@ void config_apply_env(const LauncherConfig& cfg)
     const char* fps_val = effective_60fps(cfg) ? "1" : "0";
     ps3_setenv("ACV_60FPS", fps_val);
     ps3_setenv("ACV_SP_60FPS", fps_val);
-    const bool en120 = effective_60fps(cfg) && cfg.fps_120 && !is_online_session(cfg);
-    ps3_setenv("ACV_120FPS", en120 ? "1" : "0");
+    ps3_setenv("ACV_90FPS", effective_90fps(cfg) ? "1" : "0");
+    ps3_setenv("ACV_120FPS", effective_120fps(cfg) ? "1" : "0");
 
     std::snprintf(num, sizeof(num), "%d", std::clamp(cfg.master_volume, 0, 100));
     ps3_setenv("AUDIO_MASTER_VOLUME", num);
@@ -5287,7 +5338,7 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
         << " | AA=" << rsx_aa_label(cfg.rsx_aa)
         << " | Filter=" << rsx_outfilter_label(cfg.rsx_outfilter)
         << " | AF=" << rsx_aniso_label(cfg.rsx_aniso)
-        << " | FPS=" << (effective_60fps(cfg) ? "60" : "30")
+        << " | FPS=" << effective_target_fps(cfg)
         << " | Window=" << window_mode_label(config_window_mode(cfg))
         << " | Monitor=" << display_index_label(cfg.display_index)
         << " | VSync=" << (cfg.vsync ? "ON" : "OFF")

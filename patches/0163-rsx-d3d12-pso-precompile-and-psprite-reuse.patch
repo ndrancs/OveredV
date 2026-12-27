@@ -1,0 +1,489 @@
+Subject: [PATCH] rsx_d3d12: PSO root-sig migration, Linux vkd3d precompile, and VP_CB_REUSE point-sprite guard
+
+1. Preserve cached PSO manifest records across root-signature updates by re-keying
+   pso_prebuild_one() against the active root signature and compacting migrated
+   records instead of dropping 98% of pso_manifest.bin.
+2. Skip redundant rsx_d3d12_reload_pipeline_cache() teardown when PS3_SHADER_CACHE
+   has not changed so prebuilt vkd3d VkPipelines remain hot across Hub launch,
+   and add rsx_d3d12_clear_pipeline_cache() for live cache rebuilds.
+3. Enable rsx_shader_precompile.c on Linux vkd3d (PS3RECOMP_RSX_D3D12_VKD3D) and
+   prebake pipeline-index PSOs + write pso_index.built on vkd3d.
+4. Fix #25 (invisible Giga Missile explosion point sprites) by comparing vp_psprite
+   parameters in VP_CB_REUSE before reusing s_vcb_last.
+---
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 2c83d106..b2fae7c5 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -5660,9 +5660,10 @@ static u32           s_pso_man_read;
+ static u64*          s_pso_names;           /* open-addressed set of record names */
+ static u32           s_pso_names_cap, s_pso_names_n;
+ static u32           s_pso_lib_have;        /* records the loaded library holds */
+-static volatile LONG s_pso_pre_next, s_pso_pre_live, s_pso_pre_built, s_pso_pre_had, s_pso_pre_abort;
++static volatile LONG s_pso_pre_next, s_pso_pre_live, s_pso_pre_built, s_pso_pre_had, s_pso_pre_migrated, s_pso_pre_abort;
+ static int           s_pso_pre_started;
+ static double        s_pso_pre_t0;
++static char          s_pso_open_dir[MAX_PATH];
+ 
+ static u64 pso_desc_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd)
+ {
+@@ -5815,7 +5816,12 @@ static void pso_mem_clear(void)
+ }
+ static void pso_lib_open(void)
+ {
+-    if (!ps3_env_int("PS3_PSO_LIBRARY", 1) || !shader_cache_dir()[0]) return;
++    const char* sc_dir = shader_cache_dir();
++    if (!ps3_env_int("PS3_PSO_LIBRARY", 1) || !sc_dir[0]) {
++        s_pso_open_dir[0] = 0;
++        return;
++    }
++    snprintf(s_pso_open_dir, sizeof s_pso_open_dir, "%s", sc_dir);
+     ID3D12Device1* d1 = NULL;
+     HRESULT hr = E_FAIL;
+     long n = 0;
+@@ -5894,14 +5900,17 @@ static void pso_index_build_start(void);
+ static void pso_manifest_flush(void);
+ static void pso_lib_save(void);
+ 
+-void rsx_d3d12_reload_pipeline_cache(void)
++static void pso_teardown_pipeline_cache(int flush_pending)
+ {
+-    if (!s_d3d.device) return;
+     if (s_pso_lib || s_pso_mem_on) {
+         InterlockedExchange(&s_pso_pre_abort, 1);
+         while (s_pso_lib_saving || s_pso_pre_live || s_pxb_live) Sleep(1);
+-        pso_manifest_flush();
+-        if (s_pso_lib && s_pso_lib_new) pso_lib_save();
++        if (flush_pending) {
++            pso_manifest_flush();
++            if (s_pso_lib && s_pso_lib_new) pso_lib_save();
++        } else {
++            while (s_pso_man_pending) Sleep(1);
++        }
+         if (s_pso_lib) {
+             s_pso_lib->lpVtbl->Release(s_pso_lib);
+             s_pso_lib = NULL;
+@@ -5919,10 +5928,30 @@ void rsx_d3d12_reload_pipeline_cache(void)
+     s_pso_lib_have = 0;
+     s_pso_lib_new = 0;
+     s_pso_lib_quiet = 0;
+-    s_pso_pre_next = s_pso_pre_live = s_pso_pre_built = s_pso_pre_had = 0;
++    s_pso_pre_next = s_pso_pre_live = s_pso_pre_built = s_pso_pre_had = s_pso_pre_migrated = 0;
+     InterlockedExchange(&s_pso_pre_abort, 0);
+     s_pso_pre_started = 0;
+-    (void)shader_cache_dir();
++    s_pso_open_dir[0] = 0;
++}
++
++void rsx_d3d12_clear_pipeline_cache(void)
++{
++    if (!s_d3d.device) return;
++    pso_teardown_pipeline_cache(0);
++}
++
++void rsx_d3d12_reload_pipeline_cache(void)
++{
++    if (!s_d3d.device) return;
++    const char* cur_dir = shader_cache_dir();
++    /* Skip teardown when PS3_SHADER_CACHE still resolves to the active cache
++     * directory so vkd3d's in-memory prebuilt VkPipeline map (s_pso_mem) stays
++     * hot across Hub -> Launch transitions for the same title. */
++    if ((s_pso_lib || s_pso_mem_on) && s_pso_open_dir[0] &&
++        strcmp(cur_dir, s_pso_open_dir) == 0) {
++        return;
++    }
++    pso_teardown_pipeline_cache(1);
+     pso_lib_open();
+     shader_cache_warm();
+ }
+@@ -6131,9 +6160,11 @@ static void vkd3d_prebake_pso_cl(ID3D12CommandAllocator* alloc,
+                                  u8 topo_mask, u8 zro_mask);
+ 
+ /* One startup build: the record's shaders from pso_blobs, its description
+- * back together, and its name checked against the rebuilt description.
++ * back together, and its key refreshed against the active root signature so
++ * engine root-signature upgrades rebind existing cached .dxbc blobs instead
++ * of invalidating the player's entire PSO manifest.
+  * 1: built, 2: the library had it, 0: not built. */
+-static int pso_prebuild_one(const pso_rec* r, ID3D12CommandAllocator* pb_alloc,
++static int pso_prebuild_one(pso_rec* r, ID3D12CommandAllocator* pb_alloc,
+                             ID3D12GraphicsCommandList* pb_cl)
+ {
+     char dir[MAX_PATH + 32];
+@@ -6164,7 +6195,16 @@ static int pso_prebuild_one(const pso_rec* r, ID3D12CommandAllocator* pb_alloc,
+     }
+     for (u32 i = 0; i < r->nel && i < 16; i++) { il[i] = r->el[i].e; il[i].SemanticName = r->el[i].sem; }
+     pd.InputLayout.pInputElementDescs = r->nel ? il : NULL;
+-    if (pso_desc_key(&pd) != r->name) goto out;   /* another build's layout, or a stale root signature */
++    {
++        const u64 live_key = pso_desc_key(&pd);
++        if (live_key != r->name) {
++            r->name = live_key;
++            AcquireSRWLockExclusive(&s_pso_man_lock);
++            pso_names_add(live_key);
++            ReleaseSRWLockExclusive(&s_pso_man_lock);
++            InterlockedIncrement(&s_pso_pre_migrated);
++        }
++    }
+     WCHAR name[20];
+     swprintf(name, 20, L"%016llx", (unsigned long long)r->name);
+     ID3D12PipelineState* pso = NULL;
+@@ -6200,6 +6240,32 @@ out:
+     free(blob[0]); free(blob[1]);
+     return ok;
+ }
++static void pso_manifest_compact_migrated(void)
++{
++    AcquireSRWLockExclusive(&s_pso_man_lock);
++    if (s_pso_man && s_pso_man_read > 0 && s_pso_man_n == s_pso_man_read) {
++        pso_rec* clean = (pso_rec*)malloc((size_t)s_pso_man_read * sizeof(pso_rec));
++        if (clean) {
++            u32 out_n = 0;
++            for (u32 i = 0; i < s_pso_man_read; i++) {
++                const u64 k = s_pso_man[i].name;
++                int dup = 0;
++                for (u32 j = 0; j < out_n; j++) {
++                    if (clean[j].name == k) { dup = 1; break; }
++                }
++                if (!dup) clean[out_n++] = s_pso_man[i];
++            }
++            char mp[MAX_PATH + 32];
++            pso_path(mp, sizeof mp, "pso_manifest.bin");
++            if (pso_write_file(mp, clean, (size_t)out_n * sizeof(pso_rec))) {
++                memcpy(s_pso_man, clean, (size_t)out_n * sizeof(pso_rec));
++                s_pso_man_n = s_pso_man_read = out_n;
++            }
++            free(clean);
++        }
++    }
++    ReleaseSRWLockExclusive(&s_pso_man_lock);
++}
+ static DWORD WINAPI pso_prebuild_thread(LPVOID unused)
+ {
+     (void)unused;
+@@ -6228,10 +6294,14 @@ static DWORD WINAPI pso_prebuild_thread(LPVOID unused)
+     }
+     if (pb_cl) pb_cl->lpVtbl->Release(pb_cl);
+     if (pb_alloc) pb_alloc->lpVtbl->Release(pb_alloc);
+-    if (InterlockedDecrement(&s_pso_pre_live) == 0)
+-        printf("[D3D12] pipeline prebuild: %ld of %u built, %ld there already, in %.0f ms\n",
+-               s_pso_pre_built, s_pso_man_read - s_pso_lib_have, s_pso_pre_had,
++    if (InterlockedDecrement(&s_pso_pre_live) == 0) {
++        const u32 total = s_pso_man_read - s_pso_lib_have;
++        if (s_pso_pre_migrated > 0 && !s_pso_pre_abort) pso_manifest_compact_migrated();
++        printf("[D3D12] pipeline prebuild: %ld of %u built, %ld there already%s, in %.0f ms\n",
++               s_pso_pre_built, total, s_pso_pre_had,
++               s_pso_pre_migrated > 0 ? " (migrated to current root sig)" : "",
+                1000.0 * (perf_now() - s_pso_pre_t0));
++    }
+     return 0;
+ }
+ /* Once per present, on the render thread. Starts the startup build once the
+@@ -8481,7 +8551,8 @@ void rsx_d3d12_pso_index_ready(u64 hash)
+ 
+ /* 1 built, 0 there already, -1 not built (a shader missing from the cache, or
+  * the driver refused it). */
+-static int pxi_build_one(const PxiItem* it, ID3DBlob* gs)
++static int pxi_build_one(const PxiItem* it, ID3DBlob* gs,
++                         ID3D12CommandAllocator* pb_alloc, ID3D12GraphicsCommandList* pb_cl)
+ {
+     char path[MAX_PATH + 64];
+     snprintf(path, sizeof path, "%s/vs_5_0_%016llx.dxbc", shader_cache_dir(), (unsigned long long)it->vs_key);
+@@ -8520,6 +8591,11 @@ static int pxi_build_one(const PxiItem* it, ID3DBlob* gs)
+                 pso = NULL;
+                 if (SUCCEEDED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+                         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso))) {
++                    if (s_pso_mem_on && pb_alloc && pb_cl) {
++                        const u8 pre_zro = (pd.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO)
++                                               ? 3u : 1u;
++                        vkd3d_prebake_pso_cl(pb_alloc, pb_cl, pso, &pd, 3u, pre_zro);
++                    }
+                     if (s_pso_lib) pso_lib_store(name, &pd, pso);
+                     else if (s_pso_mem_on) pso_mem_store(key, pso);
+                     pso_manifest_add(key, &pd);
+@@ -8537,17 +8613,37 @@ static int pxi_build_one(const PxiItem* it, ID3DBlob* gs)
+ static DWORD WINAPI pxi_build_thread(LPVOID gs)
+ {
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++    ID3D12CommandAllocator* pb_alloc = NULL;
++    ID3D12GraphicsCommandList* pb_cl = NULL;
++    if (s_pso_mem_on && s_d3d.device) {
++        vkd3d_prebake_init(1);
++        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommandAllocator(
++                s_d3d.device, D3D12_COMMAND_LIST_TYPE_DIRECT,
++                &IID_ID3D12CommandAllocator, (void**)&pb_alloc))) {
++            if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommandList(
++                    s_d3d.device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, pb_alloc, NULL,
++                    &IID_ID3D12GraphicsCommandList, (void**)&pb_cl))) {
++                pb_cl->lpVtbl->Close(pb_cl);
++            } else {
++                pb_alloc->lpVtbl->Release(pb_alloc);
++                pb_alloc = NULL;
++            }
++        }
++    }
+     for (;;) {
+         const u32 i = (u32)(InterlockedIncrement(&s_pxb_next) - 1);
+         if (i >= s_pxb_n || s_pso_pre_abort) break;
+-        const int r = pxi_build_one(&s_pxb[i], (ID3DBlob*)gs);
++        const int r = pxi_build_one(&s_pxb[i], (ID3DBlob*)gs, pb_alloc, pb_cl);
+         InterlockedIncrement(r > 0 ? &s_pxb_built : r == 0 ? &s_pxb_had : &s_pxb_failed);
+     }
++    if (pb_cl) pb_cl->lpVtbl->Release(pb_cl);
++    if (pb_alloc) pb_alloc->lpVtbl->Release(pb_alloc);
+     if (InterlockedDecrement(&s_pxb_live) == 0) {
+         const u32 done = (u32)(s_pxb_built + s_pxb_had + s_pxb_failed);
+         printf("[D3D12] pipeline index: %ld built, %ld there already, %ld not built, of %u, in %.0f ms\n",
+                s_pxb_built, s_pxb_had, s_pxb_failed, s_pxb_n, 1000.0 * (perf_now() - s_pxb_t0));
+-        if (s_pso_lib && done == s_pxb_n && s_pxb_hash) {
++        if ((s_pso_lib || s_pso_mem_on) && !s_pxb_failed && done == s_pxb_n && s_pxb_hash) {
++            if (s_pso_mem_on) pso_manifest_flush();
+             char path[MAX_PATH + 32], txt[24];
+             pso_path(path, sizeof path, "pso_index.built");
+             pso_write_file(path, txt, (size_t)snprintf(txt, sizeof txt, "%016llx\n",
+@@ -10928,6 +11024,7 @@ static int fpk_extract_meta_at(u32 off, float* out, u32* code_hash_out, u32* uni
+ static u32 s_vcb_last = ~0u, s_vcb_gen;
+ static const rsx_state* s_vcb_st;
+ static float s_vcb_z[2];
++static float s_vcb_psprite[4];
+ static int s_vcb_vs = -1, s_vcb_full = 0;
+ 
+ /* Per-parity vp_fpcb deduplication pool (RSX_FPCB_REUSE=1, default on).
+@@ -11271,6 +11368,19 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+      * below (DBG_ZOOM, the projection fallbacks) need their own copy. */
+     int vcb_sparse = 0;
+     const VPVSEntry* vcb_vse = NULL;
++    float psprite_cur[4];
++    {
++        const float gvw = (dr && dr->vp_w > 0) ? (float)dr->vp_w : (float)(s_d3d.width ? s_d3d.width : 1280u);
++        const float gvh = (dr && dr->vp_h > 0) ? (float)dr->vp_h : (float)(s_d3d.height ? s_d3d.height : 720u);
++        const float ps  = (st->point_size > 0.0f) ? st->point_size : 1.0f;
++        const int vp_ps = (st->vertex_attrib_output_mask & 0x40u) != 0;
++        psprite_cur[0] = 2.0f / gvw;
++        psprite_cur[1] = 2.0f / gvh;
++        psprite_cur[2] = vp_ps ? ps : -ps;
++        psprite_cur[3] = (st->point_sprite_control & 1u)
++                         ? (float)((st->point_sprite_control >> 8) & 0x3FFu)
++                         : 0.0f;
++    }
+     { static int reuse = -1, dbgk = -1, sparse_en = -1, fp_off_vcb = -1;
+       PS3_KNOB(reuse, ps3_env_int("VP_CB_REUSE", 1));
+       PS3_KNOB(sparse_en, ps3_env_int("RSX_VCB_SPARSE", 1));
+@@ -11280,7 +11390,8 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+       if (reuse && !dbgk && !has_vp_ov && s_vcb_last < MAX_DRAWS && s_vcb_st == st &&
+           s_vcb_gen == st->vertex_constants_gen &&
+           (s_vcb_full || (!fp_off_vcb && s_vcb_vs == vs_idx)) &&
+-          s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2])
++          s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2] &&
++          memcmp(s_vcb_psprite, psprite_cur, sizeof psprite_cur) == 0)
+           return s_vcb_last;
+       if (sparse_en && !dbgk && !fp_off_vcb && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+           const VPVSEntry* e = &s_d3d.vp_vs[vs_idx];
+@@ -11289,6 +11400,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+       if (!has_vp_ov) {
+           s_vcb_last = slot; s_vcb_st = st; s_vcb_gen = st->vertex_constants_gen;
+           s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2];
++          memcpy(s_vcb_psprite, psprite_cur, sizeof psprite_cur);
+           s_vcb_vs = vs_idx; s_vcb_full = !vcb_sparse;
+       } }
+     char* dst = (char*)s_d3d.vp_cb_mapped
+@@ -11360,18 +11472,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+     /* vp_psprite (b0 offset 8224, inside VP_CB_STRIDE=8448): guest-pixel-to-NDC
+      * scale, point size (+ => VP writes o[6].x, - => fixed NV4097_SET_POINT_SIZE),
+      * and NV4097_SET_POINT_SPRITE_CONTROL texcoord replace mask. */
+-    {
+-        const float gvw = (dr && dr->vp_w > 0) ? (float)dr->vp_w : (float)(s_d3d.width ? s_d3d.width : 1280u);
+-        const float gvh = (dr && dr->vp_h > 0) ? (float)dr->vp_h : (float)(s_d3d.height ? s_d3d.height : 720u);
+-        const float ps  = (st->point_size > 0.0f) ? st->point_size : 1.0f;
+-        const int vp_ps = (st->vertex_attrib_output_mask & 0x40u) != 0;
+-        vpx[8]  = 2.0f / gvw;
+-        vpx[9]  = 2.0f / gvh;
+-        vpx[10] = vp_ps ? ps : -ps;
+-        vpx[11] = (st->point_sprite_control & 1u)
+-                  ? (float)((st->point_sprite_control >> 8) & 0x3FFu)
+-                  : 0.0f;
+-    }
++    memcpy(&vpx[8], psprite_cur, sizeof psprite_cur);
+     /* DBG_ZOOM=<k> with DBG_CENTER="cx,cy": a debug camera applied in CLIP space,
+      * not a framebuffer crop -- the geometry is re-rasterized at full resolution.
+      * The shader epilogue already computes
+@@ -24688,6 +24789,8 @@ long long rsx_d3d12_display_timing(long long* vblank) { *vblank = 0; return 0; }
+ int      rsx_d3d12_display_refresh_mhz(void) { return 0; }
+ int      rsx_d3d12_display_mode_mhz(void) { return 0; }
+ int      rsx_d3d12_display_shown_mhz(void) { return 0; }
++void     rsx_d3d12_reload_pipeline_cache(void) {}
++void     rsx_d3d12_clear_pipeline_cache(void) {}
+ void     rsx_d3d12_pso_index_game(const char* game) { (void)game; }
+ void     rsx_d3d12_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
+                                  u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth, u64 stencil)
+diff --git a/libs/video/rsx_d3d12_backend.h b/libs/video/rsx_d3d12_backend.h
+index 88fdd180..0adb3f58 100644
+--- a/libs/video/rsx_d3d12_backend.h
++++ b/libs/video/rsx_d3d12_backend.h
+@@ -270,6 +270,9 @@ const char* rsx_d3d12_shader_cache_path(void);
+ /* Reload the PSO library / manifest / shader cache warm-up after PS3_SHADER_CACHE
+  * changes (e.g. when the multi-title Hub selects ACV vs ACVD before booting). */
+ void rsx_d3d12_reload_pipeline_cache(void);
++/* Tear down in-memory PSO / manifest / pipeline-index state so the host can
++ * safely delete on-disk shader cache files and trigger a fresh rebuild. */
++void rsx_d3d12_clear_pipeline_cache(void);
+ /* Variants (exp32, cube mask, d2c mask: 3 words each) that earlier runs
+  * compiled this fragment program with, from the cache's fp_variants.txt.
+  * Returns how many were written to out (at most max). */
+diff --git a/libs/video/rsx_shader_precompile.c b/libs/video/rsx_shader_precompile.c
+index 4cec24c0..792b85a0 100644
+--- a/libs/video/rsx_shader_precompile.c
++++ b/libs/video/rsx_shader_precompile.c
+@@ -11,7 +11,7 @@
+  * pass calls through a sink (rsx_shader_precompile.h's targets), and builds
+  * off Windows too, for the spv target; without it, it is the pass it was.
+  */
+-#if defined(PS3RECOMP_RSX_HAL) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
++#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+ #define _POSIX_C_SOURCE 200809L   /* strdup, clock_gettime, pthreads, under -std=c99 too */
+ #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+ #define _DARWIN_C_SOURCE          /* and macOS's _SC_NPROCESSORS_ONLN beside it */
+@@ -19,7 +19,7 @@
+ #endif
+ #include "rsx_shader_precompile.h"
+ 
+-#if defined(_WIN32) || defined(PS3RECOMP_RSX_HAL)
++#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || defined(PS3RECOMP_RSX_HAL)
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -88,14 +88,16 @@ static void rows_ready(uint64_t hash)
+ #define ROWS_READY NULL
+ #endif
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D)
+ static const rsx_shader_precompile_sink s_sink_d3d12 = {
+     "d3d12", "FXC", NULL,
+     rsx_d3d12_shader_hlsl, rsx_d3d12_shader_hdr, rsx_d3d12_shader_key, rsx_d3d12_shader_cache_put,
+     rsx_d3d12_shader_cache_path, rsx_d3d12_shader_fp_variants, rsx_d3d12_program_hash64,
+     ROWS_ADD, ROWS_READY, "legacy", NULL
+ };
++#endif
+ 
++#ifdef _WIN32
+ static int dxbc_put(int fragment, const char* hlsl)
+ {
+     return gpu_sc_put(GPU_SC_DXBC, fragment ? GPU_SC_PS : GPU_SC_VS, hlsl);
+@@ -144,7 +146,7 @@ static const rsx_shader_precompile_sink s_sink_spv = {
+ };
+ #endif
+ 
+-#if defined(_WIN32)
++#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D)
+ static const rsx_shader_precompile_sink* s_sink = &s_sink_d3d12;
+ #elif defined(PS3RECOMP_RSX_HAL_SPV)
+ static const rsx_shader_precompile_sink* s_sink = &s_sink_spv;
+@@ -207,7 +209,6 @@ static volatile rsx_pc_counter s_done, s_built, s_cached, s_failed, s_cancel, s_
+ static int    s_threads;
+ static rsx_pc_thread s_handles[MAX_THREADS + 1];
+ static int    s_nhandles;
+-#if defined(PS3RECOMP_RSX_HAL)
+ static double s_t0, s_t1;   /* pc_seconds() */
+ 
+ /* A monotonic clock in seconds, and the logical processors. */
+@@ -235,9 +236,6 @@ static int pc_cpus(void)
+     return n > 0 ? (int)n : 1;
+ #endif
+ }
+-#else
+-static LARGE_INTEGER s_t0, s_t1;
+-#endif
+ 
+ static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+ 
+@@ -613,11 +611,7 @@ int rsx_shader_precompile_index_built(const char* rows, size_t len)
+ static void thread_done(void)
+ {
+     if (rsx_pc_dec(&s_live) == 0) {
+-#if defined(PS3RECOMP_RSX_HAL)
+         s_t1 = pc_seconds();
+-#else
+-        QueryPerformanceCounter(&s_t1);
+-#endif
+         if (s_nrows) rsx_d3d12_pso_index_ready(s_cancel ? 0 : s_rows_hash);
+     }
+ }
+@@ -675,21 +669,13 @@ int rsx_shader_precompile_start(int threads)
+ #endif
+     const char* dir = rsx_d3d12_shader_cache_path();   /* also creates it */
+     if (!dir || !dir[0]) return -1;
+-#if defined(PS3RECOMP_RSX_HAL)
+     if (threads <= 0) threads = pc_cpus();
+     /* With the decompile thread, at most the 64 a wait takes on Windows
+      * (_reset frees what the threads use once the wait returns). */
+     if (threads > MAX_THREADS - 1) threads = MAX_THREADS - 1;
+-#else
+-    if (threads <= 0) { SYSTEM_INFO si; GetSystemInfo(&si); threads = (int)si.dwNumberOfProcessors; }
+-#endif
+-    if (threads > MAX_THREADS) threads = MAX_THREADS;
++    if (threads < 1) threads = 1;
+     s_threads = threads;
+-#if defined(PS3RECOMP_RSX_HAL)
+     s_t0 = pc_seconds();
+-#else
+-    QueryPerformanceCounter(&s_t0);
+-#endif
+     s_live = threads + 1;
+     s_handles[s_nhandles] = rsx_pc_thread_start(decompile_thread);
+     if (!s_handles[s_nhandles]) { s_live = 0; return -1; }
+@@ -723,14 +709,7 @@ void rsx_shader_precompile_get(rsx_shader_precompile_stats* st)
+     st->index_rows   = s_nrows;
+     st->index_found  = s_rows_found;
+     if (s_nhandles) {
+-#if defined(PS3RECOMP_RSX_HAL)
+         st->seconds = (st->running ? pc_seconds() : s_t1) - s_t0;
+-#else
+-        LARGE_INTEGER f, now;
+-        QueryPerformanceFrequency(&f);
+-        if (st->running) QueryPerformanceCounter(&now); else now = s_t1;
+-        st->seconds = (double)(now.QuadPart - s_t0.QuadPart) / (double)f.QuadPart;
+-#endif
+     }
+ }
+ 
+@@ -780,6 +759,7 @@ int rsx_shader_precompile_use(const rsx_shader_precompile_sink* sink)
+     s_sink = sink;
+     return 1;
+ }
++#endif
+ 
+ void rsx_shader_precompile_reset(void)
+ {
+@@ -808,9 +788,8 @@ void rsx_shader_precompile_reset(void)
+     s_done = s_built = s_cached = s_failed = s_cancel = s_live = 0;
+     s_t0 = s_t1 = 0.0;
+ }
+-#endif
+ 
+-#else  /* neither Windows nor the portable renderer */
++#else  /* neither Windows, vkd3d, nor the portable renderer */
+ 
+ int  rsx_shader_precompile_kinds(const char* units, const char* alts) { (void)units; (void)alts; return 1; }
+ void rsx_shader_precompile_add(const char* name, const uint8_t* cg, size_t n) { (void)name; (void)cg; (void)n; }
+@@ -829,5 +808,6 @@ void rsx_shader_precompile_get(rsx_shader_precompile_stats* st) { if (st) { stat
+ float rsx_shader_precompile_fraction(void) { return 1.0f; }
+ void rsx_shader_precompile_cancel(void) {}
+ void rsx_shader_precompile_wait(void) {}
++void rsx_shader_precompile_reset(void) {}
+ 
+ #endif
+diff --git a/libs/video/rsx_shader_precompile.h b/libs/video/rsx_shader_precompile.h
+index d3195dc6..279b6c4c 100644
+--- a/libs/video/rsx_shader_precompile.h
++++ b/libs/video/rsx_shader_precompile.h
+@@ -109,6 +109,9 @@ float rsx_shader_precompile_fraction(void);
+ /* Stop early: the shaders not yet compiled are compiled at draw time. */
+ void rsx_shader_precompile_cancel(void);
+ void rsx_shader_precompile_wait(void);
++/* Waits for any active pass, frees queued programs/HLSL/index rows, and resets
++ * counters so a subsequent pass (e.g. title switch or cache rebuild) can run. */
++void rsx_shader_precompile_reset(void);
+ 
+ #if defined(PS3RECOMP_RSX_HAL)
+ /* ---- Targets (built with the portable renderer) ----

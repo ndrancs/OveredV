@@ -159,4 +159,11 @@ int   camera_get_performance_mode();
 void  camera_set_detail_level(int level);
 int   camera_get_detail_level();
 
+/* 4-pass 8-bit stable ascending LSD radix sort for Dantelion2 32-bit DRAWPHASE sort keys
+ * (host C++ replacement for lifted func_010B7820 inside DrawThread func_001CA8F8).
+ * Skips single-bucket byte passes in O(1) and writes sorted task indices [0..count-1]
+ * into `out_indices`. `scratch_indices` must have capacity >= `count`. */
+void  radix_sort_render_keys(const uint32_t* keys, uint32_t count,
+                             uint32_t* out_indices, uint32_t* scratch_indices);
+
 } // namespace acv

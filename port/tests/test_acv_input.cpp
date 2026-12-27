@@ -352,14 +352,14 @@ void test_direct_stick_and_capture_buttons()
     assert(g_mock.last_sx > 165 && g_mock.last_sy < 128 && g_mock.last_reads == 4);
     assert(!ic.aim_reticle().visible); /* never shows reticle in direct mode */
 
-    /* Sub-8ms poll does not drop stick mid-motion */
+    /* Sub-5ms duplicate drain does not drop stick mid-motion */
     g_mock.clock_us += 4000;
     ic.handle_window_msg(fake_hwnd, 0x8053, 10, 0);
     ic.poll_pad_hook();
     assert(g_mock.stick_calls == 1);
 
-    /* After >=8ms, accumulated counts flush */
-    g_mock.clock_us += 12000;
+    /* Slightly jittered 120 FPS frame (+3.5ms -> 7.5ms total < 8.33ms) flushes cleanly without beat aliasing */
+    g_mock.clock_us += 3500;
     ic.poll_pad_hook();
     assert(g_mock.stick_calls == 2 && g_mock.last_sx > 165 && g_mock.last_reads == 4);
 

@@ -235,9 +235,19 @@ int main()
         /* 60 FPS @ 100 m/s -> +1.6667 m (restoring 1.67 + 1.67 = 3.33 m = 30 FPS reach) */
         assert(acv::fps_kick_reach_compensation(0.0f, 0.0f, v100_60, 1.0f / 60.0f, &dx, &dy, &dz));
         assert(std::fabs(dz - (100.0f / 60.0f)) < 1e-3f && std::fabs(dx) < 1e-6f);
-        /* 120 FPS @ 100 m/s -> +2.50 m (clamped at 2.5 m) */
+        /* 120 FPS @ 100 m/s -> +2.50 m (0.833 + 2.500 = 3.333 m = 30 FPS reach) */
         assert(acv::fps_kick_reach_compensation(0.0f, 0.0f, v100_60, 1.0f / 120.0f, &dx, &dy, &dz));
         assert(std::fabs(dz - 2.5f) < 1e-3f);
+
+        /* High-speed 150 m/s (540 km/h) kick reach invariance:
+         * 150 * dt + dz MUST equal 5.00 m across 30, 60, 90, 120, and 240 FPS! */
+        const float v150_60 = 150.0f / 60.0f;
+        for (float fps : { 45.0f, 60.0f, 90.0f, 120.0f, 240.0f }) {
+            const float dt = 1.0f / fps;
+            assert(acv::fps_kick_reach_compensation(0.0f, 0.0f, v150_60, dt, &dx, &dy, &dz));
+            const float total_reach = 150.0f * dt + dz;
+            assert(std::fabs(total_reach - 5.00f) < 1e-3f);
+        }
 
         /* ActiveKickTracker: pairs KickMove <-> PostUpdate -> DamageObj::SetTransform on same AC,
          * survives async DrawThread flip_gen increments, works in either KickMove/PostUpdate order,
@@ -265,9 +275,21 @@ int main()
         assert(kt.query_reach(102ull, &dx, &dy, &dz));
         kt.on_post_update(0x31001000u, 103ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
         assert(!kt.query_reach(103ull, &dx, &dy, &dz));
-        /* Stale flip_gen (>2 flips without update) also expires */
+        /* Stale flip_gen (> kMaxFlipGenLag flips without update) also expires */
         kt.on_kick_move(0x31001000u, 104ull, 1.0f / 60.0f, 0.0f, 0.0f, v100_60);
-        assert(!kt.query_reach(107ull, &dx, &dy, &dz));
+        assert(kt.query_reach(110ull, &dx, &dy, &dz));  /* 120 Hz DrawThread 6-flip lead survives */
+        assert(!kt.query_reach(114ull, &dx, &dy, &dz)); /* >8 flips expires cleanly */
+
+        /* 120 FPS sustained Tank BodyCol contact: holds full pre-contact reach across 12 ticks (100 ms)! */
+        kt.reset();
+        kt.on_kick_move(0x31001000u, 200ull, 1.0f / 120.0f, 0.0f, 0.0f, v150_60);
+        kt.on_post_update(0x31001000u, 200ull, 1.0f / 120.0f, 0.0f, 0.0f, v150_60);
+        for (int tick = 1; tick <= 11; ++tick) {
+            kt.on_kick_move(0x31001000u, 200ull + static_cast<uint64_t>(tick), 1.0f / 120.0f, 0.0f, 0.0f, 0.02f);
+            kt.on_post_update(0x31001000u, 200ull + static_cast<uint64_t>(tick), 1.0f / 120.0f, 0.0f, 0.0f, 0.02f);
+            assert(kt.query_reach(200ull + static_cast<uint64_t>(tick), &dx, &dy, &dz));
+            assert(std::fabs((150.0f / 120.0f + dz) - 5.00f) < 1e-3f);
+        }
     }
 
     /* KickAction TAE ID 15 [40.0..46.0] phase/exit parity + Kick DamageObj filter (ACV & ACVD). */
@@ -571,6 +593,79 @@ int main()
         assert(std::fabs(est.smooth_dt - dt120) < 1e-6f);
         est.reset();
         assert(std::fabs(est.smooth_dt - (1.0f / 30.0f)) < 1e-6f);
+    }
+
+    /* Multiplayer 120 FPS: deterministic state-6 OwCtrl charge tracker (zero flip_gen race)
+     * and 58 Hz P2P NetVsRateController / 59-slot BandwidthRing pacer. */
+    {
+        acv::FpsOwChargeTracker ow{};
+        const uint32_t ctrl = 0x32001000u, param = 0x32002000u, sp = 0xD002A000u;
+        const float dt120 = 1.0f / 120.0f;
+
+        /* State 7 (active armed OW, 1-call AP drain only) across 10 consecutive sim ticks at
+         * identical sp MUST ALWAYS return 1.0f (never cut AP self-damage by 75%)! */
+        for (int i = 0; i < 10; ++i) {
+            const int32_t ap = 30000 - i * 120;
+            const float s = ow.scale_for_ow_state(ctrl, param, sp, 7u, true, ap, true,
+                                                  static_cast<uint64_t>(ap), dt120, true);
+            assert(std::fabs(s - 1.0f) < 1e-6f);
+        }
+
+        /* State 6 (charging OW, 2 calls/tick): Call 1 (AP drain) returns 1.0f, guest writes
+         * pre_ap into sp+0x80 and decrements cur_ap, Call 2 (charge add) returns 0.25f at 120 FPS
+         * regardless of DrawThread flip_gen! */
+        for (int tick = 0; tick < 8; ++tick) {
+            const int32_t pre_ap  = 28000 - tick * 100;
+            const int32_t post_ap = pre_ap - 100;
+            const float s1 = ow.scale_for_ow_state(ctrl, param, sp, 6u, true, pre_ap,
+                                                   true, 0xDEADBEEFull, dt120, true);
+            assert(std::fabs(s1 - 1.0f) < 1e-6f);
+            const float s2 = ow.scale_for_ow_state(ctrl, param, sp, 6u, true, post_ap,
+                                                   true, static_cast<uint64_t>(static_cast<int64_t>(pre_ap)),
+                                                   dt120, true);
+            assert(std::fabs(s2 - 0.25f) < 1e-4f);
+        }
+
+        /* Aborted State 6 (will_charge == false or AP refilled after respawn) disarms cleanly. */
+        assert(std::fabs(ow.scale_for_ow_state(ctrl, param, sp, 6u, true, 50, true, 0ull, dt120, true) - 1.0f) < 1e-6f);
+        /* Suppose AP hit 0 and player respawned in AC Test with 40000 AP at exact same sp: */
+        assert(std::fabs(ow.scale_for_ow_state(ctrl, param, sp, 6u, true, 40000, true, 50ull, dt120, true) - 1.0f) < 1e-6f);
+
+        /* FpsNetRatePacer: 30 FPS & 60 FPS pass 100% untouched; 90/120/240 FPS cap steps to <= 58/sec
+         * so the guest 59-slot 1.0s BandwidthRing never overflows and Co-Op/PvP send <= 58 pkt/s! */
+        acv::FpsNetRatePacer pacer{};
+        const uint32_t rc = 0x45001000u;
+        for (int i = 0; i < 60; ++i) {
+            assert(pacer.should_step(rc, 1.0f / 30.0f, true));
+            assert(pacer.should_step(rc, 1.0f / 60.0f, true));
+        }
+        for (int fps : { 90, 120, 144, 240 }) {
+            pacer.reset();
+            const float dt = 1.0f / static_cast<float>(fps);
+            int steps = 0;
+            for (int f = 0; f < fps; ++f) {
+                if (pacer.should_step(rc, dt, true)) ++steps;
+            }
+            /* Strictly <= 59 usable 1.0s ring slots, and ~58 Hz nominal! */
+            assert(steps >= 57 && steps <= 59);
+        }
+    }
+
+    /* FrameSkipFlip half-rate 25 FPS trap suppression:
+     * ONLY active during >30 FPS gameplay compensation (native_mode == 2 && fps60_active).
+     * Vanilla 30 FPS (fps60_active == false) and native 60 FPS menus/Garage (native_mode == 1)
+     * preserve guest FrameSkipFlip return codes untouched. */
+    {
+        assert(acv::fps_should_suppress_frameskip(2, true));
+        assert(!acv::fps_should_suppress_frameskip(2, false));
+        assert(!acv::fps_should_suppress_frameskip(1, true));
+        assert(!acv::fps_should_suppress_frameskip(1, false));
+        assert(!acv::fps_should_suppress_frameskip(5, true));
+
+        assert(acv::fps_sanitize_skip_flip_return(2ull, 2, true)  == 0ull);
+        assert(acv::fps_sanitize_skip_flip_return(0ull, 2, true)  == 0ull);
+        assert(acv::fps_sanitize_skip_flip_return(2ull, 2, false) == 2ull);
+        assert(acv::fps_sanitize_skip_flip_return(2ull, 1, true)  == 2ull);
     }
 
     std::printf("ALL acv_fps TESTS PASSED\n");

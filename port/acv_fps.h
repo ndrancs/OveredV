@@ -15,6 +15,15 @@ int32_t fps_remap_flip_mode(int32_t requested_mode, bool fps60_active);
  * controller should not be overridden (e.g. menus already running at native 60 FPS). */
 uint32_t fps_effective_vblank_interval(int32_t native_mode, bool fps60_active);
 
+/* Suppresses Dantelion2 FrameSkipFlip::Flip's half-rate frame-skip latch
+ * (+0x2C frameskip_mode, +0x2D skipped_draw, return r3 == 2) when >30 FPS
+ * gameplay compensation (native_mode == 2 && fps60_active) is active.
+ * With interval rewritten 2 -> 1, FrameSkipFlip's hardcoded 59.94/interval
+ * threshold trips below ~57 FPS and halves 3D rendering to ~25 FPS even though
+ * variable-dt compensation already handles 30..120 FPS smoothly. */
+bool     fps_should_suppress_frameskip(int32_t native_mode, bool fps60_active);
+uint64_t fps_sanitize_skip_flip_return(uint64_t raw_r3, int32_t native_mode, bool fps60_active);
+
 /* Per-instance flip controller tracker (unit-tested standalone) so switching between
  * multiple controller instances never loses an overridden instance's native 30 FPS cadence. */
 struct FpsControllerTracker {
@@ -128,17 +137,20 @@ bool fps_kick_damage_obj_matches(uint32_t bullet_id, float life,
  * 0x00299108/0x002E3790) within an AcObject::Update call. Immune to async DrawThread
  * flip_gen increments and supports both KickMove->PostUpdate and PostUpdate->KickMove
  * call orders while rejecting other ACs and expiring on the next non-kick tick.
- * Retains pre-contact kick velocity for up to 6 ticks while KickMove stays active so
- * sustained Tank BodyCol contact frames (where Phase 1 zeroed inward velocity) keep
- * full 30 FPS reach. */
+ * Retains pre-contact kick velocity for up to 100 ms (dt-driven, invariant across
+ * 60/120/240 FPS) while KickMove stays active so sustained Tank BodyCol contact
+ * frames (where Phase 1 zeroed inward velocity) keep full 30 FPS reach. */
 struct FpsActiveKickTracker {
+    static constexpr float    kHoldDurationSec = 0.100f; /* 3 frames @ 30 Hz = 6 @ 60 Hz = 12 @ 120 Hz */
+    static constexpr uint64_t kMaxFlipGenLag   = 8ull;   /* survives 120 Hz DrawThread flip_gen increments */
+
     uint32_t kick_mc_va           = 0u;
     uint64_t kick_gen             = 0ull;
     float    kick_vx_60           = 0.0f;
     float    kick_vy_60           = 0.0f;
     float    kick_vz_60           = 0.0f;
     float    kick_dt              = 1.0f / 30.0f;
-    int      hold_ticks           = 0;
+    float    hold_rem_s           = 0.0f;
     uint8_t  post_since_kick      = 0u;
     bool     kick_armed           = false;
     bool     current_mc_is_kicker = false;
@@ -202,27 +214,55 @@ struct FpsDtEstimator {
 };
 
 /* Pure zero-desync Overed Weapon per-tick charge call tracker for
- * func_00B34A40 -> r4->vt[+0xC]() (0x001FDD08, vtbl 0x01B541C0).
- * Within a single tick (same flip_gen, ow_ctrl, param_obj, sp), the 1st call
- * feeds dt-scaled AP drain (scale = 1.0f), while the 2nd call feeds un-dt'd
- * charge buildup (scale = clamp(dt * 30.0f, 0.25f, 1.0f)). */
+ * OwCtrl state 6 (ACV func_00B34A40 -> 0x001FDD08, ACVD func_00B21658 -> 0x003363F4).
+ * State 6 is the ONLY 2-call OW state (1st call = dt-scaled AP drain -> 1.0f,
+ * 2nd call = un-dt'd charge buildup -> clamp(dt * 30.0f, 0.05f, 1.0f)).
+ * State 7 (func_00B34C60 / func_00B213C8) is 1-call AP drain only and is strictly
+ * disarmed by scale_for_ow_state() without touching async DrawThread flip_gen. */
 struct FpsOwChargeTracker {
-    static constexpr int kMaxCtrls = 16;
+    static constexpr int      kMaxCtrls        = 16;
+    static constexpr uint32_t kOwStateCharging = 6u;
     struct Entry {
         uint32_t ow_ctrl   = 0u;
         uint32_t param_obj = 0u;
         uint32_t sp        = 0u;
         uint64_t flip_gen  = 0u;
+        int32_t  pre_ap    = 0;
         bool     used      = false;
     };
     Entry entries[kMaxCtrls]{};
 
+    float scale_for_ow_state(uint32_t ow_ctrl, uint32_t param_obj, uint32_t sp,
+                             uint32_t ow_state, bool will_charge, int32_t cur_ap,
+                             bool have_stk_ap, uint64_t stk_ap_word,
+                             float dt, bool fps60_active);
     float scale_for_call(uint32_t ow_ctrl, uint32_t param_obj, uint32_t sp,
                          uint64_t flip_gen, float dt, bool fps60_active);
     void  reset();
 };
 
-/* Install PPU hooks on flip controllers + offline 60 FPS kick physics/hitbox
+/* Pure 58 Hz P2P outbound rate-controller & 59-slot 1-second BandwidthRing pacer
+ * for NetVsSceneAdminImpl::Update (ACV 0x00FA5B10, ACVD 0x00EA9018).
+ * Passes <= 62 FPS (native 30 FPS & 60 FPS) through 100% untouched. Above 62 FPS
+ * (e.g. 120 FPS), paces NetVsRateController's outbound send gate (both 1-team Co-Op
+ * and 2-team PvP) and 59-slot 1.0s circular bandwidth ring to <= 58 Hz while keeping
+ * incoming UDP RX packet draining and local simulation/rendering at full 120 Hz. */
+struct FpsNetRatePacer {
+    static constexpr int   kMaxInstances = 8;
+    static constexpr float kMaxP2pHz     = 58.0f;
+    static constexpr float kBypassMinDt  = 1.0f / 62.0f;
+    struct Entry {
+        uint32_t rc_va = 0u;
+        float    accum = 1.0f;
+        bool     used  = false;
+    };
+    Entry entries[kMaxInstances]{};
+
+    bool should_step(uint32_t rc_va, float dt, bool high_fps_active);
+    void reset();
+};
+
+/* Install PPU hooks on flip controllers + 60/120 FPS physics/hitbox/P2P parity
  * fixes via ppu_register_function(). Call from ps3_title_options_init(). */
 void fps_install_hooks();
 
@@ -230,9 +270,10 @@ void fps_install_hooks();
 void         fps_record_present_frame();
 FpsTelemetry fps_get_telemetry();
 
-/* Update 60 FPS / 120 FPS mode live (thread-safe; 120 FPS is offline-only). */
+/* Update 60 FPS / 120 FPS mode live (thread-safe;offline & online). */
 void fps_set_60fps(bool enabled);
 void fps_set_target_vblank_mhz(int mhz);
+int  fps_get_target_vblank_mhz();
 void fps_sync_gameplay_vblank(bool gameplay_active);
 void fps_set_online_locked(bool locked);
 bool fps_is_online_locked();

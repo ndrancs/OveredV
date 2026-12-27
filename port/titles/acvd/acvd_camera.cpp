@@ -523,7 +523,20 @@ void hook_draw_exec_f76c18(ppu_context* ctx)
                                 const uint32_t phase = key >> 26u;
                                 const uint32_t sub   = (key >> 24u) & 3u;
                                 if (phase < 64u && ((skip_mask >> phase) & 1ULL) && (sub == 1u || sub == 2u)) {
-                                    continue;
+                                    /* Symmetric guard with ACV: preserve camera render-graph
+                                     * state-machine tasks (cam_obj+0x478 -> 0x0065E688 / 0x0065DD38)
+                                     * enqueued with sub == 1 so PopColorTarget / viewport transitions
+                                     * can never be stripped from skipped phases. */
+                                    const uint32_t obj_ea  = vm_read32(tasks_ea + i * 12u);
+                                    const uint32_t vtbl_ea = valid_guest_ptr(obj_ea)  ? vm_read32(obj_ea) : 0u;
+                                    const uint32_t opd_ea  = valid_guest_ptr(vtbl_ea) ? vm_read32(vtbl_ea + 8u) : 0u;
+                                    const uint32_t fn_ea   = valid_guest_ptr(opd_ea)  ? vm_read32(opd_ea) : 0u;
+                                    const bool is_render_graph_ctrl =
+                                        (fn_ea == 0x0065E688u || fn_ea == 0x0065DD38u ||
+                                         (fn_ea >= 0x0065D000u && fn_ea < 0x00665000u));
+                                    if (!is_render_graph_ctrl) {
+                                        continue;
+                                    }
                                 }
                                 if (dst != i) {
                                     vm_write32(keys_ea + dst * 4u, key);

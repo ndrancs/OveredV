@@ -53,6 +53,20 @@ uint32_t fps_effective_vblank_interval(int32_t native_mode, bool fps60_active)
     return fps60_active ? 1u : 2u;
 }
 
+bool fps_should_suppress_frameskip(int32_t native_mode, bool fps60_active)
+{
+    return fps60_active && (native_mode == 2);
+}
+
+uint64_t fps_sanitize_skip_flip_return(uint64_t raw_r3, int32_t native_mode, bool fps60_active)
+{
+    if (fps_should_suppress_frameskip(native_mode, fps60_active) &&
+        (raw_r3 & 0xFFFFFFFFull) == 2ull) {
+        return 0ull;
+    }
+    return raw_r3;
+}
+
 FpsControllerTracker::Entry* FpsControllerTracker::find_or_alloc(uint32_t obj_va)
 {
     if (obj_va == 0u) return nullptr;
@@ -300,10 +314,13 @@ bool fps_kick_reach_compensation(float vx_60, float vy_60, float vz_60, float dt
     float dy = vy_60 * mult;
     float dz = vz_60 * mult;
     const float h_len = std::sqrt(dx * dx + dz * dz);
-    constexpr float kMaxHorizReach = 2.5f;
+    /* Scale horizontal reach cap proportionally to missing_dt (150 m/s = 540 km/h max,
+     * giving 2.50 m @ 60 FPS and 3.75 m @ 120 FPS -> exact 5.00 m total reach parity). */
+    constexpr float kMaxHorizSpeed = 150.0f;
     constexpr float kMaxVertReach  = 1.5f;
-    if (h_len > kMaxHorizReach && h_len > 1e-6f) {
-        const float s = kMaxHorizReach / h_len;
+    const float max_horiz_reach = kMaxHorizSpeed * missing_dt;
+    if (h_len > max_horiz_reach && h_len > 1e-6f) {
+        const float s = max_horiz_reach / h_len;
         dx *= s;
         dz *= s;
     }
@@ -346,8 +363,9 @@ void FpsActiveKickTracker::on_kick_move(uint32_t mc_va, uint64_t flip_gen, float
                                         float vx_60, float vy_60, float vz_60)
 {
     if (mc_va == 0u || !std::isfinite(dt) || dt <= 0.0f) return;
+    const float step_dt = std::clamp(dt, FpsDtEstimator::kMinDt, 1.0f / 20.0f);
     const bool continuing = (kick_mc_va == mc_va && kick_armed &&
-                             flip_gen >= kick_gen && (flip_gen - kick_gen) <= 3ull);
+                             flip_gen >= kick_gen && (flip_gen - kick_gen) <= (kMaxFlipGenLag + 1ull));
     kick_mc_va           = mc_va;
     kick_gen             = flip_gen;
     kick_dt              = dt;
@@ -356,13 +374,13 @@ void FpsActiveKickTracker::on_kick_move(uint32_t mc_va, uint64_t flip_gen, float
     post_since_kick      = 0u;
     const float live_h = std::sqrt(vx_60 * vx_60 + vz_60 * vz_60);
     const float prev_h = continuing ? std::sqrt(kick_vx_60 * kick_vx_60 + kick_vz_60 * kick_vz_60) : 0.0f;
-    if (!continuing || live_h >= prev_h * 0.5f || hold_ticks <= 0) {
+    if (!continuing || live_h >= prev_h * 0.5f || hold_rem_s <= 1e-5f) {
         kick_vx_60 = vx_60;
         kick_vy_60 = vy_60;
         kick_vz_60 = vz_60;
-        hold_ticks = 6;
+        hold_rem_s = kHoldDurationSec;
     } else {
-        --hold_ticks;
+        hold_rem_s = std::max(0.0f, hold_rem_s - step_dt);
     }
 }
 
@@ -377,10 +395,11 @@ void FpsActiveKickTracker::on_post_update(uint32_t mc_va, uint64_t flip_gen, flo
         current_mc_is_kicker = false;
         return;
     }
-    if (post_since_kick >= 1u || (flip_gen >= kick_gen && (flip_gen - kick_gen) > 2ull)) {
+    if (post_since_kick >= 1u || (flip_gen >= kick_gen && (flip_gen - kick_gen) > kMaxFlipGenLag)) {
         /* New simulation tick for this AC without a fresh KickMove: kick ended. */
         kick_armed           = false;
         current_mc_is_kicker = false;
+        hold_rem_s           = 0.0f;
         return;
     }
     post_since_kick      = 1u;
@@ -388,11 +407,11 @@ void FpsActiveKickTracker::on_post_update(uint32_t mc_va, uint64_t flip_gen, flo
     if (std::isfinite(dt) && dt > 0.0f) kick_dt = dt;
     const float live_h = std::sqrt(vx_60 * vx_60 + vz_60 * vz_60);
     const float prev_h = std::sqrt(kick_vx_60 * kick_vx_60 + kick_vz_60 * kick_vz_60);
-    if (live_h >= prev_h * 0.5f || hold_ticks <= 0) {
+    if (live_h >= prev_h * 0.5f || hold_rem_s <= 1e-5f) {
         kick_vx_60 = vx_60;
         kick_vy_60 = vy_60;
         kick_vz_60 = vz_60;
-        hold_ticks = 6;
+        hold_rem_s = kHoldDurationSec;
     }
 }
 
@@ -402,7 +421,7 @@ bool FpsActiveKickTracker::query_reach(uint64_t flip_gen,
     if (!kick_armed || !current_mc_is_kicker || kick_mc_va == 0u) {
         return false;
     }
-    if (flip_gen >= kick_gen && (flip_gen - kick_gen) > 2ull) {
+    if (flip_gen >= kick_gen && (flip_gen - kick_gen) > kMaxFlipGenLag) {
         return false;
     }
     return fps_kick_reach_compensation(kick_vx_60, kick_vy_60, kick_vz_60, kick_dt,
@@ -558,6 +577,48 @@ void FpsDtEstimator::reset()
     primed = false;
 }
 
+float FpsOwChargeTracker::scale_for_ow_state(uint32_t ow_ctrl, uint32_t param_obj, uint32_t sp,
+                                             uint32_t ow_state, bool will_charge, int32_t cur_ap,
+                                             bool have_stk_ap, uint64_t stk_ap_word,
+                                             float dt, bool fps60_active)
+{
+    if (!fps60_active || ow_ctrl == 0u || param_obj == 0u || !std::isfinite(dt) ||
+        dt <= 0.0f || dt >= kDt30Threshold) {
+        return 1.0f;
+    }
+    Entry* slot = nullptr;
+    Entry* free_slot = nullptr;
+    for (int i = 0; i < kMaxCtrls; ++i) {
+        if (entries[i].used && entries[i].ow_ctrl == ow_ctrl) {
+            slot = &entries[i];
+            break;
+        }
+        if (!entries[i].used && !free_slot) free_slot = &entries[i];
+    }
+    if (ow_state != kOwStateCharging || !will_charge) {
+        if (slot) *slot = Entry{};
+        return 1.0f;
+    }
+    if (slot && slot->param_obj == param_obj && slot->sp == sp &&
+        cur_ap <= slot->pre_ap &&
+        (!have_stk_ap || stk_ap_word == static_cast<uint64_t>(static_cast<int64_t>(slot->pre_ap)))) {
+        /* Deterministic 2nd call inside the exact same state-6 OwCtrl charge tick. */
+        *slot = Entry{};
+        return std::clamp(dt * 30.0f, 0.05f, 1.0f);
+    }
+    if (cur_ap <= 0) {
+        if (slot) *slot = Entry{};
+        return 1.0f;
+    }
+    if (!slot) slot = free_slot ? free_slot : &entries[0];
+    slot->ow_ctrl   = ow_ctrl;
+    slot->param_obj = param_obj;
+    slot->sp        = sp;
+    slot->pre_ap    = cur_ap;
+    slot->used      = true;
+    return 1.0f;
+}
+
 float FpsOwChargeTracker::scale_for_call(uint32_t ow_ctrl, uint32_t param_obj, uint32_t sp,
                                          uint64_t flip_gen, float dt, bool fps60_active)
 {
@@ -591,6 +652,43 @@ float FpsOwChargeTracker::scale_for_call(uint32_t ow_ctrl, uint32_t param_obj, u
 void FpsOwChargeTracker::reset()
 {
     for (int i = 0; i < kMaxCtrls; ++i) entries[i] = Entry{};
+}
+
+bool FpsNetRatePacer::should_step(uint32_t rc_va, float dt, bool high_fps_active)
+{
+    if (rc_va == 0u) return true;
+    Entry* slot = nullptr;
+    Entry* free_slot = nullptr;
+    for (int i = 0; i < kMaxInstances; ++i) {
+        if (entries[i].used && entries[i].rc_va == rc_va) {
+            slot = &entries[i];
+            break;
+        }
+        if (!entries[i].used && !free_slot) free_slot = &entries[i];
+    }
+    if (!high_fps_active || !std::isfinite(dt) || dt <= 0.0f || dt >= kBypassMinDt) {
+        if (slot) slot->accum = 1.0f;
+        return true;
+    }
+    if (!slot) {
+        slot = free_slot ? free_slot : &entries[0];
+        slot->rc_va = rc_va;
+        slot->accum = 0.0f;
+        slot->used  = true;
+        return true;
+    }
+    slot->accum += std::clamp(dt, FpsDtEstimator::kMinDt, kBypassMinDt) * kMaxP2pHz;
+    if (slot->accum + 1e-4f < 1.0f) {
+        return false;
+    }
+    slot->accum -= 1.0f;
+    if (slot->accum > 1.0f) slot->accum = 1.0f;
+    return true;
+}
+
+void FpsNetRatePacer::reset()
+{
+    for (int i = 0; i < kMaxInstances; ++i) entries[i] = Entry{};
 }
 
 #ifndef ACV_FPS_UNIT_TEST
@@ -644,6 +742,9 @@ constexpr uint32_t kAddrCamFollowUpdate1   = 0x00DC9EC8u;
 constexpr uint32_t kAddrCamFollowUpdate2   = 0x00DCA0ACu;
 constexpr uint32_t kAddrCamFollowUpdate3   = 0x00DCA2FCu;
 constexpr uint32_t kAddrCamCtrlUpdate      = 0x00A0BF80u;
+constexpr uint32_t kAddrNetVsSceneThunk    = 0x00FA5B0Cu;
+constexpr uint32_t kAddrNetVsSceneUpdate   = 0x00FA5B10u;
+constexpr uint32_t kOffAcvNetVsRateCtrlPtr = 0x00069BA4u;
 
 enum class LiteralPatchKind : uint8_t {
     FfxFmodTeardown,  /* 0x01BD83E4: 1/60.0f -> (1/60) * (dt * 30) = dt * 0.5f */
@@ -679,13 +780,20 @@ FpsLiteralPatchState g_literal_patches[] = {
     { 0x01BB3084u, 0x3E4CCCCDu, LiteralPatchKind::BodyBvhEps,      "body-bvh-0.20",     false, 0x3E4CCCCDu },
 };
 
-/* Shared camera follow smoothing literal (bracketed across combat camera follow virtuals):
- * 0.20f (0x3E4CCCCD) <-> 1.0f - pow(0.80f, dt * 30.0f). */
-constexpr uint32_t kAddrCamLerpConst  = 0x01BE71FCu;
-constexpr uint32_t kCamLerp30Bits     = 0x3E4CCCCDu;
+/* Shared camera follow smoothing literals (bracketed across combat camera follow virtuals):
+ *  - 0x01BE71FC (0.20f = 0x3E4CCCCD) <-> 1.0f - pow(0.80f, dt * 30.0f)
+ *  - 0x01BE7374 (0.90f = 0x3F666666) & 0x01BE7208 (0.10f = 0x3DCCCCCD) in func_00DC9AD0 */
+constexpr uint32_t kAddrCamLerpConst    = 0x01BE71FCu;
+constexpr uint32_t kCamLerp30Bits       = 0x3E4CCCCDu;
+constexpr uint32_t kAddrCamLerp90Const  = 0x01BE7374u;
+constexpr uint32_t kCamLerp90Bits30     = 0x3F666666u;
+constexpr uint32_t kAddrCamLerp10Const  = 0x01BE7208u;
+constexpr uint32_t kCamLerp10Bits30     = 0x3DCCCCCDu;
 std::mutex g_cam_lerp_mtx;
-int        g_cam_lerp_depth   = 0;
-bool       g_cam_lerp_patched = false;
+int        g_cam_lerp_depth     = 0;
+bool       g_cam_lerp_patched   = false;
+bool       g_cam_lerp90_patched = false;
+bool       g_cam_lerp10_patched = false;
 
 std::atomic<bool>     g_60fps_active{false};
 std::atomic<bool>     g_fps_online_locked{false};
@@ -698,8 +806,8 @@ std::atomic<uint64_t> g_flip_gen{1ull};
 
 std::mutex            g_damage_delay_mtx;
 FpsDamageDelayTracker g_damage_delay_tracker{};
-std::mutex            g_ow_charge_mtx;
-FpsOwChargeTracker    g_ow_charge_tracker{};
+std::mutex            g_net_pacer_mtx;
+FpsNetRatePacer       g_net_rate_pacer{};
 std::mutex            g_dt_est_mtx;
 FpsDtEstimator        g_dt_estimator{};
 
@@ -757,12 +865,17 @@ int fps_gameplay_target_vblank_mhz()
         if (const char* e = std::getenv("ACV_GAMEPLAY_VBLANK_MHZ")) {
             const int v = std::atoi(e);
             mhz = (v >= 59940 && v <= 240000) ? v : 0;
-        } else if (const char* e120 = std::getenv("ACV_120FPS")) {
-            mhz = (e120[0] && e120[0] != '0') ? 120000 : 0;
+        } else if (const char* e120 = std::getenv("ACV_120FPS"); e120 && e120[0] && e120[0] != '0') {
+            mhz = 120000;
+        } else if (const char* e90 = std::getenv("ACV_90FPS"); e90 && e90[0] && e90[0] != '0') {
+            mhz = 90000;
         } else {
             mhz = 0;
         }
         g_target_vblank_mhz.store(mhz, std::memory_order_release);
+    }
+    if (g_fps_online_locked.load(std::memory_order_acquire) && mhz > 90000) {
+        mhz = 90000;
     }
     return mhz;
 }
@@ -775,14 +888,13 @@ void sync_gameplay_vblank_impl(bool gameplay_active)
     static std::mutex s_vblank_mtx;
     static int s_applied_mhz = 0;
     std::lock_guard<std::mutex> lk(s_vblank_mtx);
-    const bool active_now = gameplay_active && !g_fps_online_locked.load(std::memory_order_acquire);
-    const int want = (active_now && target > 0) ? target : 0;
+    const int want = (gameplay_active && target > 0) ? target : 0;
     if (s_applied_mhz != want) {
         s_applied_mhz = want;
         ps3_vblank_set_mhz(want);
         if (fps_trace_enabled()) {
             std::fprintf(stderr, "[ACV-FPS] gameplay vblank -> %d mHz (active=%d)\n",
-                         want, active_now ? 1 : 0);
+                         want, gameplay_active ? 1 : 0);
         }
     }
 }
@@ -851,7 +963,7 @@ void sync_runtime_patches_for_fps(bool compensate_active, float live_dt)
     const bool crossed_30 = s_have_sync &&
                             ((eff_dt >= kDt30Threshold) != (s_last_dt >= kDt30Threshold));
     if (s_have_sync && s_last_comp == effective_comp && !crossed_30 &&
-        (!effective_comp || std::fabs(eff_dt - s_last_dt) < 0.0001f)) {
+        (!effective_comp || std::fabs(eff_dt - s_last_dt) < 0.00002f)) {
         return;
     }
     s_have_sync = true;
@@ -962,20 +1074,22 @@ void handle_set_flip_mode(ppu_context* ctx, FpsControllerTracker& tracker, const
 }
 
 void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t interval_off,
-                 const char* kind, void (*orig)(ppu_context*))
+                 const char* kind, void (*orig)(ppu_context*), bool is_skip_flip = false)
 {
     const uint32_t obj_va = static_cast<uint32_t>(ctx->gpr[3]);
     uint32_t cur_iv = 0u;
     int32_t  native_mode = 0;
+    bool     en60 = false;
     float    live_dt = 1.0f / 30.0f;
     {
         std::lock_guard<std::mutex> lk(g_dt_est_mtx);
         live_dt = g_dt_estimator.record(now_us());
     }
     g_live_frame_dt.store(live_dt, std::memory_order_release);
-    if (valid_guest_ptr(obj_va)) {
+    const bool valid_obj = valid_guest_ptr(obj_va);
+    if (valid_obj) {
         cur_iv = vm_read32(obj_va + interval_off);
-        const bool en60 = g_60fps_active.load(std::memory_order_acquire);
+        en60 = g_60fps_active.load(std::memory_order_acquire);
         g_flip_gen.fetch_add(1ull, std::memory_order_relaxed);
         uint32_t want_iv = 0u;
         {
@@ -994,6 +1108,10 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
                 std::fflush(stdout);
             }
         }
+        if (is_skip_flip && fps_should_suppress_frameskip(native_mode, en60)) {
+            vm_write8(obj_va + 0x2Cu, 0u);
+            vm_write8(obj_va + 0x2Du, 0u);
+        }
     }
     record_flip_sample(kind, native_mode, cur_iv);
     devtools_on_flip(g_fps_online_locked.load(std::memory_order_acquire),
@@ -1002,6 +1120,11 @@ void handle_flip(ppu_context* ctx, FpsControllerTracker& tracker, uint32_t inter
                      g_flip_gen.load(std::memory_order_relaxed));
     orig(ctx);
     fps_drain_trampoline(ctx);
+    if (is_skip_flip && valid_obj && fps_should_suppress_frameskip(native_mode, en60)) {
+        vm_write8(obj_va + 0x2Cu, 0u);
+        vm_write8(obj_va + 0x2Du, 0u);
+        ctx->gpr[3] = fps_sanitize_skip_flip_return(ctx->gpr[3], native_mode, en60);
+    }
 }
 
 void hook_default_set_flip_mode(ppu_context* ctx)
@@ -1011,7 +1134,7 @@ void hook_default_set_flip_mode(ppu_context* ctx)
 
 void hook_default_flip(ppu_context* ctx)
 {
-    handle_flip(ctx, g_default_tracker, 0x14u, "DefaultFlip", func_0117ABE0);
+    handle_flip(ctx, g_default_tracker, 0x14u, "DefaultFlip", func_0117ABE0, false);
 }
 
 void hook_skip_set_flip_mode(ppu_context* ctx)
@@ -1021,7 +1144,7 @@ void hook_skip_set_flip_mode(ppu_context* ctx)
 
 void hook_skip_flip(ppu_context* ctx)
 {
-    handle_flip(ctx, g_skip_tracker, 0x10u, "FrameSkipFlip", func_011ABD60);
+    handle_flip(ctx, g_skip_tracker, 0x10u, "FrameSkipFlip", func_011ABD60, true);
 }
 
 thread_local FpsActiveKickTracker t_active_kick;
@@ -1295,11 +1418,13 @@ void pace_i32_countdown_hook(ppu_context* ctx, uint32_t field_ea, float dt, void
 {
     if (!fps_is_compensating_30fps() || !vm_base || !valid_guest_ptr(field_ea)) {
         orig(ctx);
+        fps_drain_trampoline(ctx);
         return;
     }
     const int32_t pre = static_cast<int32_t>(vm_read32(field_ea));
     if (pre <= 0 || pre >= 0x7FFFFFFE) {
         orig(ctx);
+        fps_drain_trampoline(ctx);
         return;
     }
     bool suppress = false;
@@ -1325,23 +1450,29 @@ void pace_i32_countdown_hook(ppu_context* ctx, uint32_t field_ea, float dt, void
     }
 }
 
+thread_local FpsOwChargeTracker t_ow_charge_tracker;
+
 void hook_ow_param_rate_getter(ppu_context* ctx)
 {
     const uint32_t param_va = static_cast<uint32_t>(ctx->gpr[3]);
     const uint32_t ow_ctrl  = static_cast<uint32_t>(ctx->gpr[31]);
     const uint32_t sp       = static_cast<uint32_t>(ctx->gpr[1]);
     const float    dt       = static_cast<float>(ctx->fpr[31]);
-    const bool is_ow_param  = fps_is_compensating_30fps() && vm_base && valid_guest_ptr(param_va) &&
+    const bool is_ow_param  = fps_is_compensating_30fps() && vm_base &&
+                              valid_guest_ptr(param_va) && valid_guest_ptr(ow_ctrl) &&
                               vm_read32(param_va) == kVtOwParam;
     func_001FDD08(ctx);
     fps_drain_trampoline(ctx);
     if (!is_ow_param) return;
-    float scale = 1.0f;
-    {
-        std::lock_guard<std::mutex> lk(g_ow_charge_mtx);
-        scale = g_ow_charge_tracker.scale_for_call(
-            ow_ctrl, param_va, sp, g_flip_gen.load(std::memory_order_relaxed), dt, true);
-    }
+    const uint32_t ow_state = vm_read32(ow_ctrl + 0x48u);
+    const bool will_charge  = (vm_read32(ow_ctrl + 0x54u) != 0u) &&
+                              (vm_read32(ow_ctrl + 0x34u) == 0u) &&
+                              (vm_read_f32(ow_ctrl + 0x3Cu) == 0.0f);
+    const int32_t cur_ap    = static_cast<int32_t>(vm_read32(ow_ctrl + 0x40u));
+    const bool have_stk_ap  = valid_guest_or_stack_ptr(sp + 0x80u);
+    const uint64_t stk_ap   = have_stk_ap ? vm_read64(sp + 0x80u) : 0ull;
+    const float scale       = t_ow_charge_tracker.scale_for_ow_state(
+        ow_ctrl, param_va, sp, ow_state, will_charge, cur_ap, have_stk_ap, stk_ap, dt, true);
     if (scale < 0.999f) {
         ctx->fpr[1] = static_cast<double>(static_cast<float>(ctx->fpr[1]) * scale);
     }
@@ -1372,6 +1503,7 @@ void hook_enemy_weapon_trig(ppu_context* ctx)
         pace_i32_countdown_hook(ctx, this_va + 0x10u, dt, func_00BE3134);
     } else {
         func_00BE3134(ctx);
+        fps_drain_trampoline(ctx);
     }
 }
 
@@ -1429,13 +1561,17 @@ void hook_ac_action_helper(ppu_context* ctx)
         }
     }
     func_00B4E098(ctx);
+    fps_drain_trampoline(ctx);
 }
 
 void hook_enemy_behav_update(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float guest_dt = static_cast<float>(ctx->fpr[1]);
+    const float dt = (std::isfinite(guest_dt) && guest_dt > 0.0f && guest_dt <= 0.25f)
+                         ? guest_dt : get_live_frame_dt();
     pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0x49Cu) : 0u,
-                            get_live_frame_dt(), func_00BB943C);
+                            dt, func_00BB943C);
 }
 
 void hook_enemy_blade_update1(ppu_context* ctx)
@@ -1484,7 +1620,25 @@ void hook_enemy_blade_update2(ppu_context* ctx)
 {
     const uint32_t this_va = static_cast<uint32_t>(ctx->gpr[3]);
     const float dt = static_cast<float>(ctx->fpr[1]);
-    pace_i32_countdown_hook(ctx, valid_guest_ptr(this_va) ? (this_va + 0xCu) : 0u, dt, func_00C5CF18);
+    const bool valid_this = vm_base && valid_guest_ptr(this_va);
+    const int32_t pre_0c = valid_this ? static_cast<int32_t>(vm_read32(this_va + 0xCu))  : -1;
+    const int32_t pre_14 = valid_this ? static_cast<int32_t>(vm_read32(this_va + 0x14u)) : -1;
+    pace_i32_countdown_hook(ctx, valid_this ? (this_va + 0xCu) : 0u, dt, func_00C5CF18);
+    /* func_00C5CF18 arms (+0x14 = 1, +0xC = 1) and immediately decrements +0xC (1 -> 0) in the
+     * same tick so vanilla 30 FPS fires 1 frame (33.3 ms) later. Re-arm +0xC = 1 when >30 FPS
+     * sub-ticks would otherwise fire 8.33 ms later at 120 FPS. */
+    if (valid_this && fps_is_compensating_30fps() && pre_0c == 0 && pre_14 == 0 &&
+        vm_read32(this_va + 0x14u) == 1u && vm_read32(this_va + 0xCu) == 0u) {
+        const float eff_dt = (std::isfinite(dt) && dt > 0.0f) ? dt : get_live_frame_dt();
+        bool suppress = false;
+        {
+            std::lock_guard<std::mutex> lk(g_damage_delay_mtx);
+            suppress = g_damage_delay_tracker.should_suppress_decrement(this_va + 0xCu, 1, eff_dt, true);
+        }
+        if (suppress) {
+            vm_write32(this_va + 0xCu, 1u);
+        }
+    }
 }
 
 void bracket_cam_lerp_hook(ppu_context* ctx, void (*orig)(ppu_context*))
@@ -1492,13 +1646,26 @@ void bracket_cam_lerp_hook(ppu_context* ctx, void (*orig)(ppu_context*))
     bool entered = false;
     if (fps_is_compensating_30fps() && vm_base) {
         const float live_dt = get_live_frame_dt();
-        const uint32_t want_bits = f32_to_bits(fps_equivalent_lerp(0.20f, live_dt));
-        if (want_bits != kCamLerp30Bits) {
+        const uint32_t want20 = f32_to_bits(fps_equivalent_lerp(0.20f, live_dt));
+        const float decay90   = fps_equivalent_decay(0.90f, live_dt);
+        const uint32_t want90 = f32_to_bits(decay90);
+        const uint32_t want10 = f32_to_bits(1.0f - decay90);
+        if (want20 != kCamLerp30Bits || want90 != kCamLerp90Bits30) {
             std::lock_guard<std::mutex> lk(g_cam_lerp_mtx);
             if (g_cam_lerp_depth == 0) {
                 if (vm_read32(kAddrCamLerpConst) == kCamLerp30Bits) {
-                    vm_write32(kAddrCamLerpConst, want_bits);
+                    vm_write32(kAddrCamLerpConst, want20);
                     g_cam_lerp_patched = true;
+                }
+                if (vm_read32(kAddrCamLerp90Const) == kCamLerp90Bits30) {
+                    vm_write32(kAddrCamLerp90Const, want90);
+                    g_cam_lerp90_patched = true;
+                }
+                if (vm_read32(kAddrCamLerp10Const) == kCamLerp10Bits30) {
+                    vm_write32(kAddrCamLerp10Const, want10);
+                    g_cam_lerp10_patched = true;
+                }
+                if (g_cam_lerp_patched || g_cam_lerp90_patched || g_cam_lerp10_patched) {
                     g_cam_lerp_depth = 1;
                     entered = true;
                 }
@@ -1512,9 +1679,19 @@ void bracket_cam_lerp_hook(ppu_context* ctx, void (*orig)(ppu_context*))
     fps_drain_trampoline(ctx);
     if (entered) {
         std::lock_guard<std::mutex> lk(g_cam_lerp_mtx);
-        if (g_cam_lerp_depth > 0 && --g_cam_lerp_depth == 0 && g_cam_lerp_patched) {
-            vm_write32(kAddrCamLerpConst, kCamLerp30Bits);
-            g_cam_lerp_patched = false;
+        if (g_cam_lerp_depth > 0 && --g_cam_lerp_depth == 0) {
+            if (g_cam_lerp_patched) {
+                vm_write32(kAddrCamLerpConst, kCamLerp30Bits);
+                g_cam_lerp_patched = false;
+            }
+            if (g_cam_lerp90_patched) {
+                vm_write32(kAddrCamLerp90Const, kCamLerp90Bits30);
+                g_cam_lerp90_patched = false;
+            }
+            if (g_cam_lerp10_patched) {
+                vm_write32(kAddrCamLerp10Const, kCamLerp10Bits30);
+                g_cam_lerp10_patched = false;
+            }
         }
     }
 }
@@ -1551,6 +1728,53 @@ void guard_blade_hitshape_substep(ppu_context* ctx, void (*orig)(ppu_context*))
 
 void hook_blade_hitshape1(ppu_context* ctx) { guard_blade_hitshape_substep(ctx, func_00BB6120); }
 void hook_blade_hitshape2(ppu_context* ctx) { guard_blade_hitshape_substep(ctx, func_00BB6968); }
+
+void dispatch_net_vs_scene_update(ppu_context* ctx, void (*orig)(ppu_context*))
+{
+    const uint32_t scene_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const float guest_dt = static_cast<float>(ctx->fpr[1]);
+    const float dt = (std::isfinite(guest_dt) && guest_dt > 0.0f && guest_dt <= 0.25f)
+                         ? guest_dt : get_live_frame_dt();
+    uint32_t rc_va = 0u;
+    if (fps_is_compensating_30fps() && vm_base && valid_guest_ptr(scene_va) &&
+        valid_guest_ptr(scene_va + kOffAcvNetVsRateCtrlPtr)) {
+        const uint32_t cand = vm_read32(scene_va + kOffAcvNetVsRateCtrlPtr);
+        if (valid_guest_ptr(cand)) rc_va = cand;
+    }
+    bool suppress_p2p_step = false;
+    if (rc_va != 0u) {
+        std::lock_guard<std::mutex> lk(g_net_pacer_mtx);
+        suppress_p2p_step = !g_net_rate_pacer.should_step(rc_va, dt, true);
+    }
+    if (!suppress_p2p_step) {
+        orig(ctx);
+        fps_drain_trampoline(ctx);
+        return;
+    }
+    const uint32_t saved_rate_num = vm_read32(rc_va + 0x04u);
+    const uint32_t saved_accum    = vm_read32(rc_va + 0x0Cu);
+    const uint32_t saved_bytes    = vm_read32(rc_va + 0x208u);
+    const float    saved_timer    = vm_read_f32(rc_va + 0x210u);
+    vm_write32(rc_va + 0x208u, 0u);
+
+    orig(ctx);
+    fps_drain_trampoline(ctx);
+
+    if (vm_base && valid_guest_ptr(scene_va) &&
+        vm_read32(scene_va + kOffAcvNetVsRateCtrlPtr) == rc_va) {
+        const uint32_t during_bytes = vm_read32(rc_va + 0x208u);
+        vm_write32(rc_va + 0x04u,  saved_rate_num);
+        vm_write32(rc_va + 0x0Cu,  saved_accum);
+        vm_write32(rc_va + 0x10u,  0u);
+        vm_write32(rc_va + 0x208u, saved_bytes + during_bytes);
+        if (std::isfinite(saved_timer)) {
+            vm_write_f32(rc_va + 0x210u, std::max(1e-4f, saved_timer - dt));
+        }
+    }
+}
+
+void hook_net_vs_scene_thunk(ppu_context* ctx)  { dispatch_net_vs_scene_update(ctx, func_00FA5B0C); }
+void hook_net_vs_scene_update(ppu_context* ctx) { dispatch_net_vs_scene_update(ctx, func_00FA5B10); }
 
 void hook_kick_move_trace(ppu_context* ctx)
 {
@@ -1666,6 +1890,8 @@ void fps_install_hooks()
     ppu_register_function(kAddrMoveCtrlKickMove,   hook_kick_move_trace);
     ppu_register_function(kAddrKickActionUpdate,   hook_kick_action_update);
     ppu_register_function(kAddrBodyColEntry,       hook_body_col_trace);
+    ppu_register_function(kAddrNetVsSceneThunk,    hook_net_vs_scene_thunk);
+    ppu_register_function(kAddrNetVsSceneUpdate,   hook_net_vs_scene_update);
 }
 
 /* ACV_BENCH_PROF=<delay_s>,<seconds>,<file prefix>: one unattended profile session
@@ -1759,11 +1985,21 @@ FpsTelemetry fps_get_telemetry()
     return g_present_telemetry.snapshot();
 }
 
+static float target_snap_dt(bool enabled)
+{
+    if (!enabled) return 1.0f / 30.0f;
+    const int mhz = fps_gameplay_target_vblank_mhz();
+    if (mhz >= 90000) {
+        return 1000.0f / static_cast<float>(mhz);
+    }
+    return 1.0f / 60.0f;
+}
+
 void fps_set_60fps(bool enabled)
 {
     const bool prev = g_60fps_active.exchange(enabled, std::memory_order_acq_rel);
     if (prev != enabled) {
-        const float snap_dt = enabled ? (1.0f / 60.0f) : (1.0f / 30.0f);
+        const float snap_dt = target_snap_dt(enabled);
         {
             std::lock_guard<std::mutex> lk(g_dt_est_mtx);
             g_dt_estimator.snap(snap_dt);
@@ -1783,17 +2019,31 @@ void fps_set_60fps(bool enabled)
             g_damage_delay_tracker.reset();
         }
         {
-            std::lock_guard<std::mutex> lk(g_ow_charge_mtx);
-            g_ow_charge_tracker.reset();
+            std::lock_guard<std::mutex> lk(g_net_pacer_mtx);
+            g_net_rate_pacer.reset();
         }
     }
 }
 
 void fps_set_online_locked(bool locked)
 {
-    /* Tracks competitive online session state for DevTools gating without
-     * clamping 60+ FPS (dynamic-dt physics parity keeps online framerate fair). */
-    g_fps_online_locked.store(locked, std::memory_order_release);
+    /* Tracks online session state for DevTools gating and caps online VBlank at
+     * 90,000 mHz (90 FPS Online Max; 120 FPS Unstable is Offline Singleplayer only). */
+    const bool prev = g_fps_online_locked.exchange(locked, std::memory_order_acq_rel);
+    if (prev != locked) {
+        if (fps_is_60fps_active()) {
+            const float snap_dt = target_snap_dt(true);
+            {
+                std::lock_guard<std::mutex> lk(g_dt_est_mtx);
+                g_dt_estimator.snap(snap_dt);
+            }
+            g_live_frame_dt.store(snap_dt, std::memory_order_release);
+            if (auto cb = g_title_fps_sync_cb.load(std::memory_order_acquire)) {
+                cb(true);
+            }
+        }
+        sync_gameplay_vblank_impl(fps_is_compensating_30fps());
+    }
 }
 
 bool fps_is_online_locked()
@@ -1845,8 +2095,24 @@ void fps_sync_gameplay_vblank(bool gameplay_active)
 void fps_set_target_vblank_mhz(int mhz)
 {
     const int clamped = (mhz >= 59940 && mhz <= 240000) ? mhz : 0;
-    g_target_vblank_mhz.store(clamped, std::memory_order_release);
+    const int prev = g_target_vblank_mhz.exchange(clamped, std::memory_order_acq_rel);
+    if (prev != clamped && fps_is_60fps_active()) {
+        const float snap_dt = target_snap_dt(true);
+        {
+            std::lock_guard<std::mutex> lk(g_dt_est_mtx);
+            g_dt_estimator.snap(snap_dt);
+        }
+        g_live_frame_dt.store(snap_dt, std::memory_order_release);
+        if (auto cb = g_title_fps_sync_cb.load(std::memory_order_acquire)) {
+            cb(true);
+        }
+    }
     sync_gameplay_vblank_impl(fps_is_compensating_30fps());
+}
+
+int fps_get_target_vblank_mhz()
+{
+    return fps_gameplay_target_vblank_mhz();
 }
 
 #else /* ACV_FPS_UNIT_TEST */
@@ -1856,6 +2122,7 @@ void fps_record_present_frame() {}
 FpsTelemetry fps_get_telemetry() { return FpsTelemetry{}; }
 void fps_set_60fps(bool) {}
 void fps_set_target_vblank_mhz(int) {}
+int  fps_get_target_vblank_mhz() { return 0; }
 void fps_sync_gameplay_vblank(bool) {}
 void fps_set_online_locked(bool) {}
 bool fps_is_online_locked() { return false; }

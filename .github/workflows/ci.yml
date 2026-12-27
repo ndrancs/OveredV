@@ -113,6 +113,8 @@ jobs:
           /tmp/test_acv_tactical_map
           clang++ $FLAGS port/tests/test_acv_ac_loader.cpp port/acv_ac_loadout.cpp port/acv_flver_loader.cpp -o /tmp/test_acv_ac_loader
           /tmp/test_acv_ac_loader
+          clang++ $FLAGS -pthread -DACV_SHADER_PREWORK_UNIT_TEST port/tests/test_acv_shader_prework.cpp port/acv_shader_prework.cpp port/acv_ac_loadout.cpp port/acv_flver_loader.cpp -o /tmp/test_acv_shader_prework
+          /tmp/test_acv_shader_prework
           clang++ $FLAGS -DACV_SOCIAL_UNIT_TEST port/tests/test_acv_social.cpp port/acv_social.cpp port/acv_config.cpp -o /tmp/test_acv_social
           /tmp/test_acv_social
           clang++ $FLAGS -DACV_WORLD_UNIT_TEST port/tests/test_acv_world.cpp port/acv_world.cpp -o /tmp/test_acv_world
@@ -147,6 +149,8 @@ jobs:
           /tmp/test_spu_rejoin_depth_asan
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include port/tests/test_ps3_pcore.c -o /tmp/test_ps3_pcore
           /tmp/test_ps3_pcore
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/runtime/memory port/tests/test_vm_stack_alloc.c -o /tmp/test_vm_stack_alloc
+          /tmp/test_vm_stack_alloc
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O2 -Ips3recomp/include -Ips3recomp/runtime/spu -Ips3recomp/runtime/platform port/tests/test_mfc_put_copy.c -lpthread -o /tmp/test_mfc_put_copy
           /tmp/test_mfc_put_copy
           clang -std=gnu17 -w -Ips3recomp/include -Ips3recomp/runtime/spu -Ips3recomp/runtime/platform port/tests/test_spu_taskset_line_filter.c ps3recomp/runtime/spu/spu_drain.c ps3recomp/runtime/spu/spu_lockstep.c ps3recomp/runtime/spu/spu_coherency.c ps3recomp/runtime/spu/spu_channels.c ps3recomp/runtime/spu/spurs_policy.c ps3recomp/runtime/spu/spurs_job.c ps3recomp/runtime/spu/spu_tsp_weak.c ps3recomp/runtime/spu/spu_vm_pagemap.c ps3recomp/runtime/spu/spurs_policy_blob_weak.c ps3recomp/runtime/spu/spu_interp.c ps3recomp/runtime/spu/spu_async_pool.c ps3recomp/runtime/platform/plat_posix.c ps3recomp/runtime/platform/win32_compat.c -lpthread -lm -o /tmp/test_spu_taskset_line_filter
@@ -223,7 +227,7 @@ jobs:
             & $Exe @CmdArgs
             if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Exe $($CmdArgs -join ' ')" }
           }
-          $flags = @("/std:c++20", "/EHsc", "/W3", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN", "/D_CRT_SECURE_NO_WARNINGS", "/Iport")
+          $flags = @("/utf-8", "/std:c++20", "/EHsc", "/W3", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN", "/D_CRT_SECURE_NO_WARNINGS", "/Iport")
           Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_diagnostics.cpp", "port/acv_diagnostics.cpp", "/Fe:test_acv_diagnostics.exe"))
           Run-Checked .\test_acv_diagnostics.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_config.cpp", "port/acv_config.cpp", "/Fe:test_acv_config.exe"))
@@ -276,6 +280,8 @@ jobs:
           Run-Checked .\test_acv_tactical_map.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_ac_loader.cpp", "port/acv_ac_loadout.cpp", "port/acv_flver_loader.cpp", "/Fe:test_acv_ac_loader.exe"))
           Run-Checked .\test_acv_ac_loader.exe @()
+          Run-Checked cl ($flags + @("/DACV_SHADER_PREWORK_UNIT_TEST", "port/tests/test_acv_shader_prework.cpp", "port/acv_shader_prework.cpp", "port/acv_ac_loadout.cpp", "port/acv_flver_loader.cpp", "/Fe:test_acv_shader_prework.exe"))
+          Run-Checked .\test_acv_shader_prework.exe @()
           Run-Checked cl ($flags + @("/DACV_SOCIAL_UNIT_TEST", "port/tests/test_acv_social.cpp", "port/acv_social.cpp", "port/acv_config.cpp", "/Fe:test_acv_social.exe"))
           Run-Checked .\test_acv_social.exe @()
           Run-Checked cl ($flags + @("/DACV_WORLD_UNIT_TEST", "port/tests/test_acv_world.cpp", "port/acv_world.cpp", "/Fe:test_acv_world.exe"))
@@ -314,10 +320,15 @@ jobs:
           & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include port/tests/test_ps3_pcore.c /Fe:test_ps3_pcore.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_ps3_pcore failed" }
           .\test_ps3_pcore.exe
-          & $clangCl /std:c++20 /EHsc /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /DACV_JPGENC_UNIT_TEST /Iport /Ips3recomp/libs/codec port/tests/test_acv_jpgenc.cpp port/acv_jpgenc.cpp /Fe:test_acv_jpgenc.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_ps3_pcore failed" }
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/memory port/tests/test_vm_stack_alloc.c /Fe:test_vm_stack_alloc.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_vm_stack_alloc failed" }
+          .\test_vm_stack_alloc.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_vm_stack_alloc failed" }
+          & $clangCl /utf-8 /std:c++20 /EHsc /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /DACV_JPGENC_UNIT_TEST /Iport /Ips3recomp/libs/codec port/tests/test_acv_jpgenc.cpp port/acv_jpgenc.cpp /Fe:test_acv_jpgenc.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_jpgenc failed" }
           .\test_acv_jpgenc.exe
-          if ($LASTEXITCODE -ne 0) { throw "test_ps3_pcore failed" }
+          if ($LASTEXITCODE -ne 0) { throw "test_acv_jpgenc failed" }
           & $clangCl /W3 /WX /O2 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/spu /Ips3recomp/runtime/platform port/tests/test_mfc_put_copy.c /Fe:test_mfc_put_copy.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_mfc_put_copy failed" }
           .\test_mfc_put_copy.exe

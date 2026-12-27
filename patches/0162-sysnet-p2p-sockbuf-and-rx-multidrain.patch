@@ -1,0 +1,143 @@
+Subject: [PATCH] sys_net: size shared s_p2p_fd buffers to 1 MiB and multi-drain P2P RX bursts
+
+Hardens the shared P2P UDP transport (`s_p2p_fd`) for 10-player (4v4 + 2 Operators)
+high-FPS (60/120 FPS) multiplayer sessions across Windows and Linux:
+  1. Set `SO_RCVBUF` and `SO_SNDBUF` to 1 MiB directly on `s_p2p_fd` in
+     `p2p_open_port()` (previously applied only to loopback per-vport sockets,
+     leaving Winsock2's 64 KiB default exposed to 9-peer x 5-vport + loopback
+     hand-off bursts).
+  2. Drain up to 64 ready datagrams per `host_poll()` wakeup in `p2p_rx()` via
+     zero-timeout non-blocking `host_poll(&p, 1, 0)` checks instead of re-entering
+     a full poll syscall per packet.
+---
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+index 6035f078..9a230ef2 100644
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -561,58 +561,63 @@ static void p2p_rx(host_socket_t fd, int gen)
+         p.events = POLLIN;
+         p.revents = 0;
+         if (host_poll(&p, 1, 250) <= 0) continue;   /* (250 ms: how soon a closed port's thread notices) */
+-        if (s_p2p_gen != gen) break;
+-        struct sockaddr_in a;
+-        socklen_t alen = sizeof(a);
+-        int n = recvfrom(fd, (char*)buf + P2P_FWD, P2P_MAX_DGRAM, 0, (struct sockaddr*)&a, &alen);
+-        if (n == HOST_SOCKET_ERROR || n <= 0) continue;
+-        uint32_t un = (uint32_t)n;
+-        uint16_t port = ntohs(a.sin_port);
+-        if (np_psnr_p2p_filter(buf + P2P_FWD, &un, (uint8_t*)&a.sin_addr, &port)) continue;   /* psnr's own */
+-        uint8_t* pl = buf + P2P_FWD;
+-        uint16_t dst = 0, src = 0;
+-        if (np_psnr_is_rpcn()) {
+-            /* RPCS3 VPORT_P2P_HEADER_SIZE = 6: dst_vport:le16 | src_vport:le16 | flags:le16 (1=P2P) */
+-            if (un >= 6) {
+-                uint16_t rd = (uint16_t)pl[0] | ((uint16_t)pl[1] << 8);
+-                uint16_t rs = (uint16_t)pl[2] | ((uint16_t)pl[3] << 8);
+-                uint16_t rf = (uint16_t)pl[4] | ((uint16_t)pl[5] << 8);
+-                if (rd != 0 && rf == 1) {
+-                    dst = rd;
+-                    src = rs;
+-                    pl += 6;
+-                    un -= 6;
++        for (int drained = 0; drained < 64 && s_p2p_gen == gen; drained++) {
++            if (drained > 0) {
++                p.revents = 0;
++                if (host_poll(&p, 1, 0) <= 0) break;
++            }
++            struct sockaddr_in a;
++            socklen_t alen = sizeof(a);
++            int n = recvfrom(fd, (char*)buf + P2P_FWD, P2P_MAX_DGRAM, 0, (struct sockaddr*)&a, &alen);
++            if (n == HOST_SOCKET_ERROR || n <= 0) break;
++            uint32_t un = (uint32_t)n;
++            uint16_t port = ntohs(a.sin_port);
++            if (np_psnr_p2p_filter(buf + P2P_FWD, &un, (uint8_t*)&a.sin_addr, &port)) continue;   /* psnr's own */
++            uint8_t* pl = buf + P2P_FWD;
++            uint16_t dst = 0, src = 0;
++            if (np_psnr_is_rpcn()) {
++                /* RPCS3 VPORT_P2P_HEADER_SIZE = 6: dst_vport:le16 | src_vport:le16 | flags:le16 (1=P2P) */
++                if (un >= 6) {
++                    uint16_t rd = (uint16_t)pl[0] | ((uint16_t)pl[1] << 8);
++                    uint16_t rs = (uint16_t)pl[2] | ((uint16_t)pl[3] << 8);
++                    uint16_t rf = (uint16_t)pl[4] | ((uint16_t)pl[5] << 8);
++                    if (rd != 0 && rf == 1) {
++                        dst = rd;
++                        src = rs;
++                        pl += 6;
++                        un -= 6;
++                    }
+                 }
++            } else if (un >= P2P_HDR && !memcmp(pl, P2P_MAGIC, 4)) {
++                dst = (uint16_t)(pl[4] << 8 | pl[5]);
++                src = (uint16_t)(pl[6] << 8 | pl[7]);
++                pl += P2P_HDR;
++                un -= P2P_HDR;
+             }
+-        } else if (un >= P2P_HDR && !memcmp(pl, P2P_MAGIC, 4)) {
+-            dst = (uint16_t)(pl[4] << 8 | pl[5]);
+-            src = (uint16_t)(pl[6] << 8 | pl[7]);
+-            pl += P2P_HDR;
+-            un -= P2P_HDR;
+-        }
+-        uint8_t* f = pl - P2P_FWD;
+-        uint16_t port_be = htons(port);
+-        memcpy(f, &a.sin_addr, 4);
+-        memcpy(f + 4, &port_be, 2);
+-        f[6] = (uint8_t)(src >> 8);
+-        f[7] = (uint8_t)src;
+-        P2P_LOCK();
+-        int t = p2p_target(dst);
+-        net_socket_slot tsk;
+-        uint16_t lo = (t > 0 && snapshot_socket(t, &tsk)) ? tsk.lo_port : 0;
+-        P2P_UNLOCK();
+-        if (net_trace()) {
+-            char ip[16];
+-            printf("[sys_net] p2p in %s:%u vport %u -> %u: %u bytes to socket %d\n",
+-                   ip_str(&a.sin_addr, ip), port, src, dst, un, lo ? t : -1);
++            uint8_t* f = pl - P2P_FWD;
++            uint16_t port_be = htons(port);
++            memcpy(f, &a.sin_addr, 4);
++            memcpy(f + 4, &port_be, 2);
++            f[6] = (uint8_t)(src >> 8);
++            f[7] = (uint8_t)src;
++            P2P_LOCK();
++            int t = p2p_target(dst);
++            net_socket_slot tsk;
++            uint16_t lo = (t > 0 && snapshot_socket(t, &tsk)) ? tsk.lo_port : 0;
++            P2P_UNLOCK();
++            if (net_trace()) {
++                char ip[16];
++                printf("[sys_net] p2p in %s:%u vport %u -> %u: %u bytes to socket %d\n",
++                       ip_str(&a.sin_addr, ip), port, src, dst, un, lo ? t : -1);
++            }
++            if (!lo) continue;   /* no socket for it: dropped, as a console drops one for an unbound vport */
++            struct sockaddr_in to;
++            memset(&to, 0, sizeof(to));
++            to.sin_family = AF_INET;
++            to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++            to.sin_port = htons(lo);
++            sendto(fd, (const char*)f, (int)(un + P2P_FWD), 0, (struct sockaddr*)&to, sizeof(to));
+         }
+-        if (!lo) continue;   /* no socket for it: dropped, as a console drops one for an unbound vport */
+-        struct sockaddr_in to;
+-        memset(&to, 0, sizeof(to));
+-        to.sin_family = AF_INET;
+-        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-        to.sin_port = htons(lo);
+-        sendto(fd, (const char*)f, (int)(un + P2P_FWD), 0, (struct sockaddr*)&to, sizeof(to));
+     }
+     free(buf);
+ }
+@@ -645,6 +650,13 @@ static int32_t p2p_open_port(void)
+     if (s_p2p_fd != HOST_INVALID_SOCKET) return 0;
+     host_socket_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+     if (fd == HOST_INVALID_SOCKET) return host_fail();
++    {
++        /* Size the shared P2P UDP socket for 10-player (4v4 + 2 Operators) high-FPS
++         * sessions + loopback vport hand-offs (Windows defaults to 64 KiB). */
++        int p2p_buf = 1048576;
++        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char*)&p2p_buf, sizeof(p2p_buf));
++        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char*)&p2p_buf, sizeof(p2p_buf));
++    }
+ #ifdef _WIN32
+     /* Without this, the ICMP "port unreachable" a peer that left sends back
+      * fails the next recvfrom on the whole port (WSAECONNRESET). */
