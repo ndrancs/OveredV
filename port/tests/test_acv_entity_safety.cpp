@@ -235,6 +235,38 @@ void test_cmfc_singleton_guard()
     assert(acv::entity_is_dead_byte(static_cast<uint8_t>((3u << 3) | 0xC7u)));
 }
 
+void test_static_heap_slab_window(const acv::DamageObjLayout& layout)
+{
+    /* Main [0x1000, 0x3000), sys_memory bump [0x4000, 0x6000), uncommitted gap [0x6000, 0x9000),
+     * dedicated DLStaticHeap slab [0x9000, 0xB000). */
+    std::vector<uint8_t> ram(0xC000u, 0u);
+    const acv::GuestMemView mem{ ram.data(), 0x1000u, 0x3000u, 0x4000u, 0x6000u, 0x9000u, 0xB000u };
+
+    constexpr uint32_t kLiveEntityVt  = 0x00002000u;
+    constexpr uint32_t kDmgVa         = 0x00004000u;
+    constexpr uint32_t kSlabEntityVa  = 0x00009400u;
+    constexpr uint32_t kGapInvalidVa  = 0x00007400u;
+
+    wr_be32(ram.data(), kSlabEntityVa, kLiveEntityVt);
+    if (layout.refcount_is_u32) {
+        wr_be32(ram.data(), kSlabEntityVa + layout.entity_refcount_off, 2u);
+    } else {
+        wr_be16(ram.data(), kSlabEntityVa + layout.entity_refcount_off, 2u);
+    }
+
+    wr_be32(ram.data(), kDmgVa + layout.owner_ref_off, kSlabEntityVa);
+    wr_be32(ram.data(), kDmgVa + layout.owner_ptr_off, kSlabEntityVa);
+    wr_be32(ram.data(), kDmgVa + layout.hit_ref_off,   kGapInvalidVa);
+
+    uint32_t prev_owner = 0u;
+    const auto res = acv::sanitize_damage_obj_pre(mem, kDmgVa, layout, &prev_owner);
+    assert(!res.cleared_destroyed_owner_ref);
+    assert(res.cleared_destroyed_hit_ref);
+    assert(prev_owner == kSlabEntityVa);
+    assert(rd_be32(ram.data(), kDmgVa + layout.owner_ref_off) == kSlabEntityVa);
+    assert(rd_be32(ram.data(), kDmgVa + layout.hit_ref_off) == 0u);
+}
+
 } // namespace
 
 int main()
@@ -246,6 +278,8 @@ int main()
     test_orphan_dead_owner_release_and_post_lockstep(acv::kAcvDamageObjLayout);
     test_orphan_dead_owner_release_and_post_lockstep(acv::kAcvdDamageObjLayout);
     test_cmfc_singleton_guard();
+    test_static_heap_slab_window(acv::kAcvDamageObjLayout);
+    test_static_heap_slab_window(acv::kAcvdDamageObjLayout);
     std::printf("test_acv_entity_safety: ALL PASS\n");
     return 0;
 }

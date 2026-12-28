@@ -303,13 +303,16 @@ void hook_dl_heap_mgr_register_name(ppu_context* ctx)
             const uint32_t old_buf =
                 vm_read32(s_dl_static_cfg.adapter_ea + s_dl_static_cfg.adapter_buf_off);
 
-            vm_write32(scratch_ea, 0u);
-            ctx->gpr[1] = scratch_sp;
-            ctx->gpr[3] = want_bytes;
-            ctx->gpr[4] = 0x400u; /* SYS_MEMORY_PAGE_SIZE_1M */
-            ctx->gpr[5] = scratch_ea;
-            const int64_t rc = sys_memory_allocate(ctx);
-            const uint32_t new_buf = (rc == CELL_OK) ? vm_read32(scratch_ea) : 0u;
+            /* Commit dedicated guest slab [0x4CC00000, 0x4CC00000 + want_bytes)
+             * directly via vm_commit instead of sys_memory_allocate so
+             * g_sys_mem_bump_ptr (and deterministic SPURS_ROUND_NOTIFY_SKIP
+             * EventFlag addresses 0x40459180 / 0x48859180) never shifts (#34). */
+            uint32_t new_buf = 0u;
+            if (acv::kDlStaticHeapPoolBase + want_bytes <= acv::kDlStaticHeapPoolLimit &&
+                vm_commit(acv::kDlStaticHeapPoolBase, want_bytes) == CELL_OK) {
+                new_buf = acv::kDlStaticHeapPoolBase;
+                std::memset(vm_base + new_buf, 0, want_bytes);
+            }
 
             if (new_buf != 0u) {
                 /* 1. Remove retail 4 MB interval from DLAllocatorRegistry. */
@@ -380,6 +383,7 @@ void hook_dl_heap_mgr_register_name(ppu_context* ctx)
                 drain_trampoline_stubs(ctx);
 
                 if (active_buf == new_buf) {
+                    acv::entity_safety_set_static_heap_range(active_buf, active_buf + active_size);
                     std::fprintf(stderr,
                         "[DLStaticHeap] enlarged AppMemoryManager static heap from 4 MB to %u MB @ 0x%08X\n",
                         active_size / (1024u * 1024u), active_buf);
@@ -402,6 +406,7 @@ void hook_dl_heap_mgr_register_name(ppu_context* ctx)
 
 void install_dl_static_heap_hooks(overed::TitleId tid)
 {
+    acv::entity_safety_set_static_heap_range(0u, 0u);
     acv::DlStaticHeapLayout cfg{};
     if (tid == overed::TitleId::Acv) {
         cfg = acv::dl_static_heap_layout_acv();

@@ -13,10 +13,12 @@
  * DLHeapManager::vtable[+0x04] (RegisterHeapName) via ps3_indirect_call
  * immediately after InitDLStaticHeap returns and before g_DLStaticHeap is
  * handed to its first caller. Intercepting that virtual call lets the host
- * allocate a 32 MB sys_memory block (< 0x4F000000), unregister the initial
+ * commit a dedicated 32 MB guest slab at [0x4CC00000, 0x4EC00000) (strictly
+ * < 0x50000000 for LV2/SPU checks, below DLTemporaryHeap [0x4F000000, 0x50000000),
+ * and without advancing g_sys_mem_bump_ptr so deterministic SPURS_ROUND_NOTIFY_SKIP
+ * addresses 0x40459180 / 0x48859180 remain untouched), unregister the initial
  * 4 MB interval from DLAllocatorRegistry, re-initialize g_DLStaticHeap in
- * place over the 32 MB block, and register the new [base, base + 32 MB)
- * interval with zero game-module relift. */
+ * place over the 32 MB slab, and register [base, base + 32 MB). */
 #pragma once
 
 #include <stdint.h>
@@ -24,10 +26,13 @@
 
 namespace acv {
 
+constexpr uint32_t kDlStaticHeapPoolBase     = 0x4CC00000u;
+constexpr uint32_t kDlStaticHeapPoolLimit    = 0x4F000000u;
 constexpr uint32_t kDlStaticHeapRetailBytes  = 4u * 1024u * 1024u;
 constexpr uint32_t kDlStaticHeapDefaultMb    = 32u;
 constexpr uint32_t kDlStaticHeapMinMb        = 8u;
-constexpr uint32_t kDlStaticHeapMaxMb        = 36u;
+constexpr uint32_t kDlStaticHeapMaxMb        =
+    (kDlStaticHeapPoolLimit - kDlStaticHeapPoolBase) / (1024u * 1024u); /* 36 MB */
 
 struct DlStaticHeapLayout {
     uint32_t reg_hook_fn_ea;       /* DLHeapManager::vt[+0x04] target */

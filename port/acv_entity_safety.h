@@ -33,6 +33,8 @@ struct GuestMemView {
     uint32_t main_end;
     uint32_t heap_start;
     uint32_t heap_end;
+    uint32_t static_heap_start = 0u;
+    uint32_t static_heap_end   = 0u;
 };
 
 struct DamageObjSanitizeResult {
@@ -92,6 +94,7 @@ bool cmfc_singleton_dtor_target_valid(uint32_t this_va,
                                       uint32_t expected_bss_va);
 
 /* Runtime hook installers & DamageObj::Update wrappers. */
+void entity_safety_set_static_heap_range(uint32_t start_ea, uint32_t end_ea);
 void entity_safety_install_hooks();
 void entity_safety_acv_damage_pre(uint32_t obj_va, uint32_t* out_prev_owner_ref);
 void entity_safety_acv_damage_post(uint32_t obj_va, uint32_t prev_owner_ref);

@@ -65,7 +65,7 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, multi-title
 
 ---
 
-## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.9.8-beta` & Remaining Follow-Ups
+## Wave 5 — Shipped in `v0.4.1-beta` .. `v0.9.9-beta` & Remaining Follow-Ups
 
 1. **Data Safety, GPU Stability & Net Hotfixes (P0/P1) — SHIPPED (`v0.4.1-beta` .. `v0.6.6-beta`):**
    - Hardened Windows atomic `GPROG.DAT` writes (`MoveFileExW`), Force Upload pre-flight validation, unified `LaunchPlan` save routing, HTTPS enforcement, `RSX_AA`/tpg-bank/ultrawide polish, 4-quadrant FCS reticle fix, `VP_GPU_FETCH` bounds guards, Steam Deck 16:10 frustum fix, Decal depth/projection & `NV3089` emblem/AC Data/CORE bake fixes, damage screen distortion (`#9`), Launcher emblem layer order, `64×64` sub-rect emblem refresh, Matching2 bin-attr stride & World backup hardening, and torn 128B/256B MFC PUT DMA ordering.
@@ -75,7 +75,7 @@ This document tracks the planned **Vanilla+** features, 60 FPS work, multi-title
    - Shipped 7 waves of RSX, PPU lifter, SPU runtime, EdgeGeometry AVX2, VPJ/FIFO batching, 4-cascade scissored shadow clears, 30,720-entry SRV window cache (eliminating the 4,096-draw cliff & Overed Boost hitches), sparse VP CB upload, jump-park fast spin, combat shadow atlas scaling & Windows hybrid P-core soft preference (`#10`), and unlocked dynamic-`dt` 60 FPS physics both offline and online (keeping DevTools/FOV/Visual Clarity competitive locks intact).
 4. **Unified Multi-Title ACVD Integration & Phase M4 Verdict War World Mode — SHIPPED (`v0.7.0-beta` .. `v0.9.0-beta`, `patches/0127..0139`):**
    - Integrated **Armored Core: Verdict Day (`BLUS31194` v01.02 `ALPHA`)** into the unified Overed Hub with **Verdict War World Mode (`vd.overed.link:50011`)**, Online Free Battle / Co-op / Hardcore Leaderboards / RPCS3 Crossplay, Ultrawide + FOV + cull/flicker fixes, KB+M menus & dynamic glyphs, live 3D preview, read-only ACV → ACVD save import, Workshop bloom & imported emblem fixes, and full Pre-M4 multi-agent security, backup/uninstall, TLS, RSX, and concurrency hardening.
-5. **90 FPS Online, 120 FPS Offline, PSO/Shader Precompilation & RSX/Memory Hardening — SHIPPED (`v0.9.2-beta` .. `v0.9.8-beta`, `patches/0140..0167`, `spu_schema=6`):**
+5. **90 FPS Online, 120 FPS Offline, PSO/Shader Precompilation & RSX/Memory Hardening — SHIPPED (`v0.9.2-beta` .. `v0.9.9-beta`, `patches/0140..0168`, `spu_schema=6`):**
    - Per-title shader cache isolation, **90 FPS Online** (with OveredLink 90/120 Hz relay parity) & **120 FPS (Offline)**, Combat Pass Budget (`Off` / `Balanced` / `Max`), Startup & Background PSO/Shader Precompilation, point-sprite geometry-shader explosions & OW Giga Missile direct-hit fireball (`#25`), dynamic-res 1024×720 stretch fix (`#28`, `#32`), EdgeGeom FIFO ring serialization (`spu_schema=6`, `#21`, `#31`), ACVD OW `RSX_DEPTH_AS_COLOR` disambiguation (`#34`), and 32 MB `DLStaticHeap` + 16 MB `DLTemporaryHeap` slab pools (`#27`).
 6. **Remaining Follow-Ups:**
    - Per-title version labels inside the Overed Hub launcher, iterative hardware bugfix rounds, and future localization / multi-region ROM exploration (`#29`).

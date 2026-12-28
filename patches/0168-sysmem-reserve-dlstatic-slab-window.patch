@@ -1,0 +1,45 @@
+diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
+index f0c19cfe..8fedefc7 100644
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -17,18 +17,23 @@ sys_mmapper_shared_info  g_sys_mmapper_shared[SYS_MMAPPER_SHARED_MAX];
+  * Starts after a reasonable offset to avoid the low addresses used by ELF. */
+ uint32_t g_sys_mem_bump_ptr = 0;
+ 
+-/* Total user memory size matching [SYS_MEM_ALLOC_BASE, SYS_MEM_ALLOC_END) (240 MB) */
+-#define SYS_MEM_USER_TOTAL  (240 * 1024 * 1024)
++/* Total user memory size (retail PS3 213 MB budget, after kernel reservation).
++ * Title-managed slabs in [0x4CC00000, 0x50000000) are committed directly via
++ * vm_commit outside sys_memory_allocate so neither s_total_allocated nor
++ * g_sys_mem_bump_ptr shifts from retail layout. */
++#define SYS_MEM_USER_TOTAL  (213 * 1024 * 1024)
+ 
+ /* Guest window handed out by sys_memory_allocate / sys_mmapper.
+  * 0x40000000+ matches where the real lv2 places these allocations (verified
+  * against an RPCS3 boot log of Yakuza: Dead Souls); the window is outside
+  * the pre-committed main region, so pages are committed on demand.
+- * Top 16 MB [0x4F000000, 0x50000000) (well above the 213 MB SYS_MEM_USER_TOTAL
+- * ceiling, while still < 0x50000000 for LV2/SPU address checks) is reserved
+- * for title-managed per-thread scratch heap slabs. */
++ *   [0x40000000, 0x4CC00000) : 204 MB sys_memory_allocate / sys_mmapper bump pool
++ *                              (ACV & ACVD peak at <= 0x4A900000 = 169 MB)
++ *   [0x4CC00000, 0x4F000000) : 36 MB reserved for title-managed DLStaticHeap slab
++ *   [0x4F000000, 0x50000000) : 16 MB reserved for title-managed DLTemporaryHeap slabs
++ * All three windows remain strictly < 0x50000000 for LV2/SPU address checks. */
+ #define SYS_MEM_ALLOC_BASE  0x40000000u
+-#define SYS_MEM_ALLOC_END   0x4F000000u
++#define SYS_MEM_ALLOC_END   0x4CC00000u
+ 
+ static uint32_t s_total_allocated = 0;
+ 
+@@ -199,7 +204,9 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
+     uint32_t attr_out = LV2_ARG_PTR(ctx, 1);
+ 
+     /* Report the page size of the allocation containing addr. */
+-    uint32_t page_size = 0x10000;  /* default 64K */
++    uint32_t page_size = (addr >= 0x4CC00000u && addr < 0x4F000000u)
++                       ? 0x100000u /* 1M title-managed DLStaticHeap slab */
++                       : 0x10000u; /* default 64K */
+     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
+         if (g_sys_mem_allocs[i].active &&
+             addr >= g_sys_mem_allocs[i].addr &&

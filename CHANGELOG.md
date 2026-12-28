@@ -3,6 +3,17 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.9-beta] - 2026-12-28
+
+### Hotfix: Fix `v0.9.8-beta` Boot Hang Past `FROMLOGO` on ACV & ACVD (`#34`, `#27`)
+- **Dedicated `[0x4CC00000, 0x4EC00000)` Guest VM Window for 32 MB `DLStaticHeap` (`#34`, `#27`, `port/dl_static_heap.h`, `port/stubs.cpp`, `port/acv_entity_safety.*`, `patches/0168`):**
+  - Fixed a `v0.9.8-beta` startup regression where allocating the 32 MB `DLStaticHeap` via `sys_memory_allocate` shifted subsequent `sys_memory_allocate` addresses by `+0x02000000`, moving ACV's (`0x40459180`) and ACVD's (`0x48859180`) `.dcx` decompressor `cellSpursEventFlag` addresses out of `SPURS_ROUND_NOTIFY_SKIP` and causing `BootDataLoad` to hang after `FROMLOGO` before reaching the Main Menu.
+  - Committed the 32 MB `DLStaticHeap` slab directly via `vm_commit` in its own dedicated `< 0x50000000` high guest VM window (`[0x4CC00000, 0x4EC00000)`, right below `DLTemporaryHeap` `[0x4F000000, 0x50000000)`) so every `sys_memory_allocate` address and `SYS_MEM_USER_TOTAL` (`213 MB`) remain 100% identical to `v0.9.7-beta`, and registered the committed static-heap window with `GuestMemView` in `acv_entity_safety`.
+- **Includes all fixes from `v0.9.8-beta`** (`#34` ACVD Overed Weapon Workshop Purged Left Arm & activation DoF `RSX_DEPTH_AS_COLOR` disambiguation and `#27` 32 MB `DLStaticHeap`).
+- **No game module rebuild required** when updating from `v0.9.7-beta` or `v0.9.8-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.8-beta] - 2026-12-28
 
 ### ACVD Overed Weapon RSX Depth-as-Color Disambiguation (`#34`) & 32 MB `DLStaticHeap` Enlargement (`#27`)

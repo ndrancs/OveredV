@@ -13,7 +13,7 @@
 
 OveredV is a clean-room static recompilation of *Armored Core V* and *Armored Core: Verdict Day* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.9.8-beta`**
+**Current release:** **`v0.9.9-beta`**
 - **Armored Core V (`BETA`, US `BLUS30516` v01.03 only):** Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** (`v.overed.link`) are playable.
 - **Armored Core: Verdict Day (`ALPHA`, US `BLUS31194` v01.02 only):** **Verdict War World Mode (`vd.overed.link`)**, **Online Free Battle, Co-op, Hardcore Leaderboards & OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink), plus **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, 16:10/21:9/32:9 Ultrawide + FOV, KB+M mouse menus & dynamic glyphs, live 3D Hub preview, read-only ACV → ACVD save import, and native EdgeGeometry thread pool.
 

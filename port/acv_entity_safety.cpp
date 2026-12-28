@@ -28,6 +28,9 @@ namespace acv {
 
 namespace {
 
+std::atomic<uint32_t> s_static_heap_start_ea{0u};
+std::atomic<uint32_t> s_static_heap_end_ea{0u};
+
 inline uint16_t bswap16(uint16_t v)
 {
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -58,6 +61,10 @@ inline bool range_in_mem(const GuestMemView& mem, uint32_t ea, uint32_t size)
         return true;
     }
     if (mem.heap_end > mem.heap_start && ea >= mem.heap_start && end <= mem.heap_end) {
+        return true;
+    }
+    if (mem.static_heap_end > mem.static_heap_start &&
+        ea >= mem.static_heap_start && end <= mem.static_heap_end) {
         return true;
     }
     return false;
@@ -101,6 +108,17 @@ inline bool entity_vtable_is_dead_or_invalid(const GuestMemView& mem,
 }
 
 } // namespace
+
+void entity_safety_set_static_heap_range(uint32_t start_ea, uint32_t end_ea)
+{
+    if (end_ea > start_ea) {
+        s_static_heap_start_ea.store(start_ea, std::memory_order_relaxed);
+        s_static_heap_end_ea.store(end_ea, std::memory_order_release);
+    } else {
+        s_static_heap_end_ea.store(0u, std::memory_order_release);
+        s_static_heap_start_ea.store(0u, std::memory_order_relaxed);
+    }
+}
 
 int16_t entity_atomic_be16_fetch_add(uint8_t* ptr, int16_t delta)
 {
@@ -303,7 +321,11 @@ inline GuestMemView live_guest_mem()
     const uint32_t bump = __atomic_load_n(&g_sys_mem_bump_ptr, __ATOMIC_RELAXED);
 #endif
     const uint32_t heap_end = (bump >= 0x40000000u && bump <= 0x50000000u) ? bump : 0x40000000u;
-    return GuestMemView{ vm_base, 0x00010000u, 0x10000000u, 0x40000000u, heap_end };
+    const uint32_t sh_end   = s_static_heap_end_ea.load(std::memory_order_acquire);
+    const uint32_t sh_start = (sh_end != 0u)
+                            ? s_static_heap_start_ea.load(std::memory_order_relaxed)
+                            : 0u;
+    return GuestMemView{ vm_base, 0x00010000u, 0x10000000u, 0x40000000u, heap_end, sh_start, sh_end };
 }
 
 void hook_acv_entity_addref(ppu_context* ctx)

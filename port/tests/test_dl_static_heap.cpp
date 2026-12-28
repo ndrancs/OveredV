@@ -7,7 +7,11 @@ int main()
 {
     using namespace acv;
 
-    /* 1. Environment parsing & safety bounds (< 0x4F000000 budget). */
+    /* 1. Dedicated slab bounds & environment parsing ([0x4CC00000, 0x4F000000) < 0x50000000). */
+    assert(kDlStaticHeapPoolBase == 0x4CC00000u);
+    assert(kDlStaticHeapPoolLimit == 0x4F000000u);
+    assert(kDlStaticHeapMaxMb == 36u);
+    assert(kDlStaticHeapPoolBase + kDlStaticHeapMaxMb * 1024u * 1024u <= kDlStaticHeapPoolLimit);
     assert(parse_dl_static_heap_bytes(nullptr) == 32u * 1024u * 1024u);
     assert(parse_dl_static_heap_bytes("") == 32u * 1024u * 1024u);
     assert(parse_dl_static_heap_bytes("invalid") == 32u * 1024u * 1024u);
