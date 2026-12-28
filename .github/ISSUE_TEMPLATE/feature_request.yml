@@ -1,7 +1,7 @@
 name: Feature Request
 description: Suggest a feature or improvement for OveredV (ACV / ACVD), Overed Hub, or OveredLink / overed.link
 title: "[Feature]: "
-labels: ["enhancement"]
+type: "Feature"
 body:
   - type: markdown
     attributes:
