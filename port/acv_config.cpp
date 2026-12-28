@@ -2478,6 +2478,32 @@ ActivePathsInfo resolve_active_paths(const LauncherConfig& cfg)
     return out;
 }
 
+bool is_acvd_title_subdir(const fs::path& candidate)
+{
+    if (candidate.filename() != "acvd" || !candidate.has_parent_path()) return false;
+    const fs::path hub_root = candidate.parent_path();
+    if (hub_root.empty() || hub_root == candidate) return false;
+    std::error_code ec;
+    if (const char* dd = std::getenv("OVEREDV_DATA_DIR"); dd && dd[0]) {
+        fs::path dd_p = u8_to_path(dd).lexically_normal();
+        if (dd_p.filename().empty() && dd_p.has_parent_path()) dd_p = dd_p.parent_path();
+        if (dd_p == candidate || (fs::exists(dd_p, ec) && fs::exists(candidate, ec) && fs::equivalent(dd_p, candidate, ec))) {
+            return false;
+        }
+        if (dd_p == hub_root || (fs::exists(dd_p, ec) && fs::exists(hub_root, ec) && fs::equivalent(dd_p, hub_root, ec))) {
+            return true;
+        }
+    }
+    if (overed::active_title_from_env() == overed::TitleId::Acvd) return true;
+    return fs::exists(candidate / "overedvd_game.so", ec) ||
+           fs::exists(candidate / "overedvd_game.dll", ec) ||
+           fs::exists(candidate / "gamedata" / "acvd_paths.env", ec) ||
+           fs::exists(candidate / "build_manifest.json", ec) ||
+           fs::exists(hub_root / "gamedata", ec) ||
+           fs::exists(hub_root / "overedv_game.so", ec) ||
+           fs::exists(hub_root / "overedv_game.dll", ec);
+}
+
 void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
 {
     const char* canonical_base = std::getenv("ACV_DEFAULT_SAVEDATA_ROOT");
@@ -2492,15 +2518,31 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     }
     fs::path gd_root = save_p.has_parent_path() ? save_p.parent_path() : fs::path("./gamedata");
 
-    cfg.default_savedata_dir = path_to_u8(save_p);
-    cfg.gamedata_root = path_to_u8(gd_root);
-    cfg.profiles_root = path_to_u8(gd_root / "profiles");
-    cfg.acv_gamedata_root = cfg.gamedata_root;
-    cfg.acv_default_savedata_dir = cfg.default_savedata_dir;
-    cfg.acv_profiles_root = cfg.profiles_root;
-    cfg.save_title_is_acvd = false;
-    cfg.ini_path = path_to_u8(gd_root / "acv_launcher.ini");
-    cfg.rpcn_ini_path = path_to_u8(gd_root / "rpcn_account.ini");
+    if (!(canonical_base && canonical_base[0]) &&
+        gd_root.filename() == "gamedata" &&
+        gd_root.has_parent_path() &&
+        is_acvd_title_subdir(gd_root.parent_path())) {
+        const fs::path acv_gd = gd_root.parent_path().parent_path() / "gamedata";
+        cfg.default_savedata_dir = path_to_u8(save_p);
+        cfg.gamedata_root = path_to_u8(gd_root);
+        cfg.profiles_root = path_to_u8(gd_root / "profiles");
+        cfg.acv_gamedata_root = path_to_u8(acv_gd);
+        cfg.acv_default_savedata_dir = path_to_u8(acv_gd / "savedata");
+        cfg.acv_profiles_root = path_to_u8(acv_gd / "profiles");
+        cfg.save_title_is_acvd = true;
+        cfg.ini_path = path_to_u8(acv_gd / "acv_launcher.ini");
+        cfg.rpcn_ini_path = path_to_u8(acv_gd / "rpcn_account.ini");
+    } else {
+        cfg.default_savedata_dir = path_to_u8(save_p);
+        cfg.gamedata_root = path_to_u8(gd_root);
+        cfg.profiles_root = path_to_u8(gd_root / "profiles");
+        cfg.acv_gamedata_root = cfg.gamedata_root;
+        cfg.acv_default_savedata_dir = cfg.default_savedata_dir;
+        cfg.acv_profiles_root = cfg.profiles_root;
+        cfg.save_title_is_acvd = false;
+        cfg.ini_path = path_to_u8(gd_root / "acv_launcher.ini");
+        cfg.rpcn_ini_path = path_to_u8(gd_root / "rpcn_account.ini");
+    }
 
 #ifdef ACV_DIAGNOSTICS_RUNTIME
     // Start once per host process; profile refreshes/config reloads are not new sessions.
@@ -2760,7 +2802,14 @@ void config_set_save_title(LauncherConfig& cfg, bool is_acvd)
     cfg.save_title_is_acvd = is_acvd;
     if (is_acvd) {
         const fs::path acv_gd = u8_to_path(cfg.acv_gamedata_root.empty() ? cfg.gamedata_root : cfg.acv_gamedata_root);
-        const fs::path data_root = acv_gd.has_parent_path() ? acv_gd.parent_path() : u8_to_path(resolve_active_paths(cfg).data_dir);
+        fs::path data_root = acv_gd.has_parent_path() ? acv_gd.parent_path() : u8_to_path(resolve_active_paths(cfg).data_dir);
+        if (is_acvd_title_subdir(data_root)) {
+            data_root = data_root.parent_path();
+            const fs::path canonical_acv_gd = data_root / "gamedata";
+            cfg.acv_gamedata_root = path_to_u8(canonical_acv_gd);
+            cfg.acv_default_savedata_dir = path_to_u8(canonical_acv_gd / "savedata");
+            cfg.acv_profiles_root = path_to_u8(canonical_acv_gd / "profiles");
+        }
         const fs::path vd_gd = data_root / "acvd" / "gamedata";
         cfg.gamedata_root = path_to_u8(vd_gd);
         cfg.default_savedata_dir = path_to_u8(vd_gd / "savedata");

@@ -523,6 +523,125 @@ static void test_acvd_save_backup_and_portable_uninstall_safety(const fs::path& 
     std::printf("  [PASS] test_acvd_save_backup_and_portable_uninstall_safety\n");
 }
 
+static void test_hub_health_inspector_and_verify_repair(const fs::path& root)
+{
+    const fs::path dd = root / "health_hub";
+    const fs::path acv_disc = root / "health_acv_disc";
+    const fs::path vd_disc  = root / "health_vd_disc";
+    fs::create_directories(dd);
+    fs::create_directories(acv_disc / "PS3_GAME");
+    fs::create_directories(vd_disc / "PS3_GAME");
+
+    // 1. Clean fresh Hub folder: neither title installed, zero issues, nothing to repair
+    auto h_clean = acv::maint::inspect_hub_health(acv::maint::detail::path_to_u8(dd));
+    assert(!h_clean.any_installed);
+    assert(!h_clean.all_installed_healthy);
+    assert(!h_clean.any_repairable);
+    assert(h_clean.issues_count == 0);
+    assert(h_clean.titles[0].state == acv::maint::TitleHealthState::NotInstalled);
+    assert(h_clean.titles[1].state == acv::maint::TitleHealthState::NotInstalled);
+    auto rep_noop = acv::maint::verify_and_repair_hub(acv::maint::detail::path_to_u8(dd));
+    assert(rep_noop.ok && rep_noop.actions_taken == 0);
+
+    // 2. Populate healthy ACV (BLUS30516 v01.03) + stale-schema ACVD (spu_schema=5 + stale PSO cache)
+    const std::string blob(2048, 'M');
+#ifdef _WIN32
+    write_text(dd / "overedv_game.dll", blob);
+    write_text(dd / "acvd" / "overedvd_game.dll", blob);
+#else
+    write_text(dd / "overedv_game.so", blob);
+    write_text(dd / "acvd" / "overedvd_game.so", blob);
+#endif
+    write_text(dd / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 6}\n");
+    write_text(dd / "work" / ".lift_spu.stamp", "acv:schema=6:deadbeef\n");
+    write_text(dd / "work" / "game" / "EBOOT.elf", blob);
+    write_text(dd / "work" / "libsre" / "libsre_image.bin", blob);
+    write_text(dd / "work" / "libspurs_jq" / "libspurs_jq_image.bin", blob);
+    write_text(dd / "gamedata" / "acv_paths.env",
+               "export PS3_VFS_ROOT='" + acv::maint::detail::path_to_u8(acv_disc) + "'\n");
+    write_text(dd / "gamedata" / "dev_hdd0" / "game" / "BLUS30516" / "PARAM.SFO",
+               std::string("PSF\0____BLUS30516___01.03___", 28));
+    write_text(acv_disc / "PS3_GAME" / "PARAM.SFO", std::string("PSF\0____BLUS30516___", 20));
+    write_text(dd / "shader_cache" / "pso_good.bin", std::string(1024, 'P'));
+    write_text(dd / "shader_cache" / "pso_corrupt_empty.bin", ""); // 0-byte corrupt PSO!
+    write_text(dd / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", "KEEP_ACV_SAVE");
+
+    // ACVD with stale spu_schema=5, lift scratch, stale PSO cache, and a real save that MUST be preserved
+    write_text(dd / "acvd" / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 5}\n");
+    write_text(dd / "acvd" / "work" / ".lift_spu.stamp", "acvd:schema=5:oldhash\n");
+    write_text(dd / "acvd" / "work" / "spu-lifted" / "stale.c", "OLD_SPU_C");
+    write_text(dd / "acvd" / "work" / "game" / "EBOOT.elf", blob);
+    write_text(dd / "acvd" / "work" / "libsre" / "libsre_image.bin", blob);
+    write_text(dd / "acvd" / "work" / "libspurs_jq" / "libspurs_jq_image.bin", blob);
+    write_text(dd / "acvd" / "gamedata" / "acvd_paths.env",
+               "export PS3_VFS_ROOT='" + acv::maint::detail::path_to_u8(vd_disc) + "'\n");
+    write_text(dd / "acvd" / "gamedata" / "dev_hdd0" / "game" / "BLUS31194" / "PARAM.SFO",
+               std::string("PSF\0____BLUS31194___01.02___", 28));
+    write_text(vd_disc / "PS3_GAME" / "PARAM.SFO", std::string("PSF\0____BLUS31194___", 20));
+    write_text(dd / "acvd" / "shader_cache" / "stale_vd_pso.bin", std::string(512, 'S'));
+    write_text(dd / "acvd" / "gamedata" / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT", "KEEP_VD_SAVE");
+
+    auto h_bad = acv::maint::inspect_hub_health(acv::maint::detail::path_to_u8(dd));
+    assert(h_bad.any_installed);
+    assert(!h_bad.all_installed_healthy);
+    assert(h_bad.any_repairable);
+    assert(h_bad.issues_count == 2);
+    // ACV has healthy schema/firmware/disc/update, but 1 corrupt 0-byte PSO entry
+    assert(h_bad.titles[0].schema_ok && h_bad.titles[0].firmware_ok && h_bad.titles[0].disc_ok && h_bad.titles[0].update_ok);
+    assert(h_bad.titles[0].state == acv::maint::TitleHealthState::CacheAttention);
+    assert(h_bad.titles[0].shader_cache_corrupt_files == 1);
+    // ACVD has stale spu_schema=5
+    assert(h_bad.titles[1].state == acv::maint::TitleHealthState::StaleSchema);
+    assert(h_bad.titles[1].stale_schema);
+    assert(h_bad.titles[1].manifest_spu_schema == 5);
+    assert(h_bad.titles[1].shader_cache_stale);
+
+    // 3. Run 1-click Verify & Repair:
+    //    - ACV: purges ONLY the 0-byte corrupt PSO, keeping pso_good.bin, module & save -> becomes HEALTHY immediately!
+    //    - ACVD: resets stale schema stamps, scratch, module, manifest & stale PSO cache, keeping EBOOT.elf, PRX images & save!
+    auto rep1 = acv::maint::verify_and_repair_hub(acv::maint::detail::path_to_u8(dd));
+    assert(rep1.ok && rep1.actions_taken == 2);
+    assert(fs::is_regular_file(dd / "shader_cache" / "pso_good.bin"));
+    assert(!fs::exists(dd / "shader_cache" / "pso_corrupt_empty.bin"));
+    assert(rep1.after.titles[0].healthy && rep1.after.titles[0].state == acv::maint::TitleHealthState::Healthy);
+
+    assert(!fs::exists(dd / "acvd" / "build_manifest.json"));
+    assert(!fs::exists(dd / "acvd" / "work" / ".lift_spu.stamp"));
+    assert(!fs::exists(dd / "acvd" / "work" / "spu-lifted"));
+    assert(!fs::exists(dd / "acvd" / "shader_cache" / "stale_vd_pso.bin"));
+    assert(fs::is_regular_file(dd / "acvd" / "work" / "game" / "EBOOT.elf"));
+    assert(fs::is_regular_file(dd / "acvd" / "work" / "libsre" / "libsre_image.bin"));
+    assert(fs::is_regular_file(dd / "acvd" / "work" / "libspurs_jq" / "libspurs_jq_image.bin"));
+    assert(fs::is_regular_file(dd / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT"));
+    assert(fs::is_regular_file(dd / "acvd" / "gamedata" / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT"));
+
+    // 4. Simulate interrupted build on ACVD (partial .lift_ppu.stamp + work/obj without module/manifest), then repair & rebuild to healthy
+    write_text(dd / "acvd" / "work" / ".lift_ppu.stamp", "interrupted_ppu\n");
+    write_text(dd / "acvd" / "work" / "obj_split" / "part.o", "OBJ");
+    auto h_intr = acv::maint::inspect_hub_health(acv::maint::detail::path_to_u8(dd));
+    assert(h_intr.titles[1].state == acv::maint::TitleHealthState::InterruptedBuild);
+    assert(h_intr.titles[1].interrupted_build && h_intr.titles[1].repairable);
+
+    auto rep2 = acv::maint::verify_and_repair_hub(acv::maint::detail::path_to_u8(dd));
+    assert(rep2.ok && rep2.actions_taken == 1);
+    assert(!fs::exists(dd / "acvd" / "work" / ".lift_ppu.stamp"));
+    assert(!fs::exists(dd / "acvd" / "work" / "obj_split"));
+
+    // Complete ACVD build with schema=6 -> both ACV and ACVD report HEALTHY!
+#ifdef _WIN32
+    write_text(dd / "acvd" / "overedvd_game.dll", blob);
+#else
+    write_text(dd / "acvd" / "overedvd_game.so", blob);
+#endif
+    write_text(dd / "acvd" / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 6}\n");
+    write_text(dd / "acvd" / "work" / ".lift_spu.stamp", "acvd:schema=6:goodhash\n");
+    auto h_ok = acv::maint::inspect_hub_health(acv::maint::detail::path_to_u8(dd));
+    assert(h_ok.any_installed && h_ok.all_installed_healthy && !h_ok.any_repairable && h_ok.issues_count == 0);
+    assert(h_ok.titles[0].healthy && h_ok.titles[1].healthy);
+
+    std::printf("  [PASS] test_hub_health_inspector_and_verify_repair\n");
+}
+
 int main()
 {
     std::printf("Running ACV maintenance, uninstall & single-instance tests...\n");
@@ -538,6 +657,7 @@ int main()
     test_migrate_and_uninstall(root);
     test_png_writer_verify_shortcuts_rollback_and_ini_io(root);
     test_acvd_save_backup_and_portable_uninstall_safety(root);
+    test_hub_health_inspector_and_verify_repair(root);
 
     fs::remove_all(root, ec);
     std::printf("ALL ACV MAINTENANCE TESTS PASSED!\n");

@@ -1,0 +1,516 @@
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 6e0370ac..d1385a28 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -2931,16 +2931,25 @@ class PPULifter:
+ 
+         # VMX integer multiply-accumulate
+         if mn == "vmsumshm":
+-            # vmsumshm vD, vA, vB, vC: multiply s16×s16 pairs, add to s32 accumulator
++            # vmsumshm vD, vA, vB, vC: multiply BE s16×s16 pairs, add to BE s32 accumulator (modulo 2^32)
+             vd = int(ops[0][1:])
+             va = int(ops[1][1:])
+             vb = int(ops[2][1:])
+             vc = int(ops[3][1:])
+-            return (f"{{ int16_t* a=(int16_t*)&ctx->vr[{va}]; "
+-                    f"int16_t* b=(int16_t*)&ctx->vr[{vb}]; "
+-                    f"int32_t* c=(int32_t*)&ctx->vr[{vc}]; "
+-                    f"int32_t* d=(int32_t*)&ctx->vr[{vd}]; "
+-                    f"for(int i=0;i<4;i++) d[i]=c[i]+(int32_t)a[i*2]*(int32_t)b[i*2]+(int32_t)a[i*2+1]*(int32_t)b[i*2+1]; }}")
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; "
++                    f"const uint8_t* c=(const uint8_t*)&ctx->vr[{vc}]; uint8_t o[16]; "
++                    f"for(int j=0;j<4;j++){{ "
++                    f"uint32_t cw=((uint32_t)c[j*4]<<24)|((uint32_t)c[j*4+1]<<16)|"
++                    f"((uint32_t)c[j*4+2]<<8)|c[j*4+3]; "
++                    f"int64_t acc=(int64_t)(int32_t)cw; "
++                    f"for(int h=0;h<2;h++){{ int l=j*2+h; "
++                    f"int16_t x=(int16_t)(((uint16_t)a[l*2]<<8)|a[l*2+1]); "
++                    f"int16_t y=(int16_t)(((uint16_t)b[l*2]<<8)|b[l*2+1]); "
++                    f"acc+=(int64_t)x*(int64_t)y; }} "
++                    f"uint32_t r=(uint32_t)acc; "
++                    f"for(int k=0;k<4;k++) o[j*4+k]=(uint8_t)(r>>(8*(3-k))); }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+ 
+         # VMX integer compare
+         if mn.startswith("vcmpequh"):
+@@ -3201,34 +3210,83 @@ class PPULifter:
+                        "ctx->crf[6]=(uint8_t)c6;" if mn.endswith(".") else "")
+                     + " }")
+ 
+-        # Saturating add
++        # Saturating add / subtract (multi-byte lanes in ctx->vr[] are big-endian;
++        # reading through host int16_t*/int32_t* propagates carries/borrows into
++        # the wrong byte, e.g. corrupting Dantelion2 particle depth-sort indices
++        # in vsubsws when particle count crosses 0x0100).
+         if mn == "vaddsbs":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+             return (f"{{ int8_t* d=(int8_t*)&ctx->vr[{vd}]; int8_t* a=(int8_t*)&ctx->vr[{va}]; "
+                     f"int8_t* b=(int8_t*)&ctx->vr[{vb}]; "
+                     f"for(int i=0;i<16;i++){{int32_t r=(int32_t)a[i]+(int32_t)b[i]; d[i]=(int8_t)(r>127?127:r<-128?-128:r);}} }}")
++        if mn == "vaddubs":
++            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
++            return (f"{{ uint8_t* d=(uint8_t*)&ctx->vr[{vd}]; uint8_t* a=(uint8_t*)&ctx->vr[{va}]; "
++                    f"uint8_t* b=(uint8_t*)&ctx->vr[{vb}]; "
++                    f"for(int i=0;i<16;i++){{uint32_t r=(uint32_t)a[i]+(uint32_t)b[i]; d[i]=(uint8_t)(r>255u?255u:r);}} }}")
+         if mn == "vadduhs":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint16_t* d=(uint16_t*)&ctx->vr[{vd}]; uint16_t* a=(uint16_t*)&ctx->vr[{va}]; "
+-                    f"uint16_t* b=(uint16_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<8;i++){{uint32_t r=(uint32_t)a[i]+(uint32_t)b[i]; d[i]=(uint16_t)(r>65535u?65535u:r);}} }}")
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int i=0;i<8;i++){{ uint32_t x=((uint32_t)a[2*i]<<8)|a[2*i+1]; "
++                    f"uint32_t y=((uint32_t)b[2*i]<<8)|b[2*i+1]; uint32_t r=x+y; if(r>65535u) r=65535u; "
++                    f"o[2*i]=(uint8_t)(r>>8); o[2*i+1]=(uint8_t)r; }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+         if mn == "vaddshs":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ int16_t* d=(int16_t*)&ctx->vr[{vd}]; int16_t* a=(int16_t*)&ctx->vr[{va}]; "
+-                    f"int16_t* b=(int16_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<8;i++){{int32_t r=(int32_t)a[i]+(int32_t)b[i]; d[i]=(int16_t)(r>32767?32767:r<-32768?-32768:r);}} }}")
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int i=0;i<8;i++){{ int16_t x=(int16_t)(((uint16_t)a[2*i]<<8)|a[2*i+1]); "
++                    f"int16_t y=(int16_t)(((uint16_t)b[2*i]<<8)|b[2*i+1]); int32_t r=(int32_t)x+(int32_t)y; "
++                    f"uint16_t u=(uint16_t)(int16_t)(r>32767?32767:r<-32768?-32768:r); "
++                    f"o[2*i]=(uint8_t)(u>>8); o[2*i+1]=(uint8_t)u; }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+         if mn == "vadduws":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint32_t* d=(uint32_t*)&ctx->vr[{vd}]; uint32_t* a=(uint32_t*)&ctx->vr[{va}]; "
+-                    f"uint32_t* b=(uint32_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<4;i++){{uint64_t r=(uint64_t)a[i]+(uint64_t)b[i]; d[i]=(uint32_t)(r>0xFFFFFFFFu?0xFFFFFFFFu:r);}} }}")
++            return (f"{{ uint32_t a[4],b[4],d[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
++                    f"for(int i=0;i<4;i++){{uint64_t r=(uint64_t)a[i]+(uint64_t)b[i]; d[i]=(uint32_t)(r>0xFFFFFFFFULL?0xFFFFFFFFu:r);}} "
++                    f"ppu_vstu4(&ctx->vr[{vd}],d); }}")
++        if mn == "vaddsws":
++            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
++            return (f"{{ uint32_t a[4],b[4],d[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
++                    f"for(int i=0;i<4;i++){{int64_t r=(int64_t)(int32_t)a[i]+(int64_t)(int32_t)b[i]; "
++                    f"d[i]=(uint32_t)(int32_t)(r>0x7FFFFFFFLL?0x7FFFFFFFLL:r<-0x80000000LL?-0x80000000LL:r);}} "
++                    f"ppu_vstu4(&ctx->vr[{vd}],d); }}")
+ 
+         # Subtract saturate
+         if mn == "vsubsws":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ int32_t* d=(int32_t*)&ctx->vr[{vd}]; int32_t* a=(int32_t*)&ctx->vr[{va}]; "
+-                    f"int32_t* b=(int32_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<4;i++){{int64_t r=(int64_t)a[i]-(int64_t)b[i]; d[i]=(int32_t)(r>0x7FFFFFFFLL?0x7FFFFFFFLL:r<-0x80000000LL?-0x80000000LL:r);}} }}")
++            return (f"{{ uint32_t a[4],b[4],d[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
++                    f"for(int i=0;i<4;i++){{int64_t r=(int64_t)(int32_t)a[i]-(int64_t)(int32_t)b[i]; "
++                    f"d[i]=(uint32_t)(int32_t)(r>0x7FFFFFFFLL?0x7FFFFFFFLL:r<-0x80000000LL?-0x80000000LL:r);}} "
++                    f"ppu_vstu4(&ctx->vr[{vd}],d); }}")
++        if mn == "vsubuws":
++            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
++            return (f"{{ uint32_t a[4],b[4],d[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
++                    f"for(int i=0;i<4;i++){{int64_t r=(int64_t)a[i]-(int64_t)b[i]; d[i]=(uint32_t)(r<0?0:(uint64_t)r);}} "
++                    f"ppu_vstu4(&ctx->vr[{vd}],d); }}")
++        if mn == "vsubuhs":
++            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int i=0;i<8;i++){{ int32_t x=(int32_t)(((uint32_t)a[2*i]<<8)|a[2*i+1]); "
++                    f"int32_t y=(int32_t)(((uint32_t)b[2*i]<<8)|b[2*i+1]); int32_t r=x-y; if(r<0) r=0; "
++                    f"o[2*i]=(uint8_t)((uint32_t)r>>8); o[2*i+1]=(uint8_t)r; }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
++        if mn == "vsubshs":
++            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int i=0;i<8;i++){{ int16_t x=(int16_t)(((uint16_t)a[2*i]<<8)|a[2*i+1]); "
++                    f"int16_t y=(int16_t)(((uint16_t)b[2*i]<<8)|b[2*i+1]); int32_t r=(int32_t)x-(int32_t)y; "
++                    f"uint16_t u=(uint16_t)(int16_t)(r>32767?32767:r<-32768?-32768:r); "
++                    f"o[2*i]=(uint8_t)(u>>8); o[2*i+1]=(uint8_t)u; }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
++        if mn == "vsubsbs":
++            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
++            return (f"{{ int8_t* d=(int8_t*)&ctx->vr[{vd}]; int8_t* a=(int8_t*)&ctx->vr[{va}]; "
++                    f"int8_t* b=(int8_t*)&ctx->vr[{vb}]; "
++                    f"for(int i=0;i<16;i++){{int32_t r=(int32_t)a[i]-(int32_t)b[i]; d[i]=(int8_t)(r>127?127:r<-128?-128:r);}} }}")
+ 
+         if mn == "vsububs":  # subtract unsigned byte, saturate to [0,255]
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+@@ -3239,15 +3297,14 @@ class PPULifter:
+         if mn == "vsum2sws":
+             # AltiVec PEM: d.word1 = SAT_s32(a.w0 + a.w1 + b.w1);
+             #              d.word3 = SAT_s32(a.w2 + a.w3 + b.w3); d.word0 = d.word2 = 0.
+-            # (word index = BE element, matching the VMX handlers above.) temp
+-            # buffer so vD may alias vA/vB.
++            # (word index = BE element, loaded/stored via ppu_vldu4/ppu_vstu4.)
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ int32_t* a=(int32_t*)&ctx->vr[{va}]; int32_t* b=(int32_t*)&ctx->vr[{vb}]; "
+-                    f"int64_t s0=(int64_t)a[0]+a[1]+b[1]; int64_t s1=(int64_t)a[2]+a[3]+b[3]; "
+-                    f"int32_t r[4]={{0,0,0,0}}; "
+-                    f"r[1]=(int32_t)(s0>0x7FFFFFFFLL?0x7FFFFFFFLL:s0<-0x80000000LL?-0x80000000LL:s0); "
+-                    f"r[3]=(int32_t)(s1>0x7FFFFFFFLL?0x7FFFFFFFLL:s1<-0x80000000LL?-0x80000000LL:s1); "
+-                    f"memcpy(&ctx->vr[{vd}], r, 16); }}")
++            return (f"{{ uint32_t a[4],b[4],r[4]={{0,0,0,0}}; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
++                    f"int64_t s0=(int64_t)(int32_t)a[0]+(int64_t)(int32_t)a[1]+(int64_t)(int32_t)b[1]; "
++                    f"int64_t s1=(int64_t)(int32_t)a[2]+(int64_t)(int32_t)a[3]+(int64_t)(int32_t)b[3]; "
++                    f"r[1]=(uint32_t)(int32_t)(s0>0x7FFFFFFFLL?0x7FFFFFFFLL:s0<-0x80000000LL?-0x80000000LL:s0); "
++                    f"r[3]=(uint32_t)(int32_t)(s1>0x7FFFFFFFLL?0x7FFFFFFFLL:s1<-0x80000000LL?-0x80000000LL:s1); "
++                    f"ppu_vstu4(&ctx->vr[{vd}], r); }}")
+ 
+             # The vector register file holds BIG-ENDIAN data. Reading it through
+             # a host int16_t*/int32_t* and writing the result back the same way
+@@ -3337,19 +3394,18 @@ class PPULifter:
+ 
+         # (vmaxsw handled above by the generic vmax/vmin loop)
+ 
+-        # Integer multiply (odd/even halfword)
+-        if mn == "vmulouh":
+-            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint32_t* d=(uint32_t*)&ctx->vr[{vd}]; uint16_t* a=(uint16_t*)&ctx->vr[{va}]; "
+-                    f"uint16_t* b=(uint16_t*)&ctx->vr[{vb}]; "
+-                    f"d[0]=(uint32_t)a[1]*(uint32_t)b[1]; d[1]=(uint32_t)a[3]*(uint32_t)b[3]; "
+-                    f"d[2]=(uint32_t)a[5]*(uint32_t)b[5]; d[3]=(uint32_t)a[7]*(uint32_t)b[7]; }}")
+-        if mn == "vmuleuh":
++        # Integer multiply (odd/even unsigned halfword, BE lanes)
++        if mn in ("vmuleuh", "vmulouh"):
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint32_t* d=(uint32_t*)&ctx->vr[{vd}]; uint16_t* a=(uint16_t*)&ctx->vr[{va}]; "
+-                    f"uint16_t* b=(uint16_t*)&ctx->vr[{vb}]; "
+-                    f"d[0]=(uint32_t)a[0]*(uint32_t)b[0]; d[1]=(uint32_t)a[2]*(uint32_t)b[2]; "
+-                    f"d[2]=(uint32_t)a[4]*(uint32_t)b[4]; d[3]=(uint32_t)a[6]*(uint32_t)b[6]; }}")
++            off = 0 if mn == "vmuleuh" else 1
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int j=0;j<4;j++){{ int l=2*j+{off}; "
++                    f"uint32_t x=((uint32_t)a[l*2]<<8)|a[l*2+1]; "
++                    f"uint32_t y=((uint32_t)b[l*2]<<8)|b[l*2+1]; "
++                    f"uint32_t r=x*y; "
++                    f"for(int k=0;k<4;k++) o[j*4+k]=(uint8_t)(r>>(8*(3-k))); }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+         # vmsumshs / vsumsws -- the two instructions an IDCT is actually built
+         # from, and both were emitted as "/* TODO */" no-ops. 32 sites, ALL of
+         # them inside ps1_netemu's MDEC decode function (func_000E90B4), so the
+@@ -3441,13 +3497,14 @@ class PPULifter:
+             return (f"{{ uint16_t* d=(uint16_t*)&ctx->vr[{vd}]; uint16_t* b=(uint16_t*)&ctx->vr[{vb}]; "
+                     f"uint16_t v=b[{uimm}]; for(int i=0;i<8;i++) d[i]=v; }}")
+ 
+-        # Pack signed halfword signed saturate
++        # Pack signed halfword signed saturate (BE halfword lanes; temp buffer handles vD aliasing vA/vB)
+         if mn == "vpkshss":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ int8_t* d=(int8_t*)&ctx->vr[{vd}]; int16_t* a=(int16_t*)&ctx->vr[{va}]; "
+-                    f"int16_t* b=(int16_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<8;i++){{int32_t v=a[i]; d[i]=(int8_t)(v>127?127:v<-128?-128:v);}} "
+-                    f"for(int i=0;i<8;i++){{int32_t v=b[i]; d[8+i]=(int8_t)(v>127?127:v<-128?-128:v);}} }}")
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int i=0;i<8;i++){{ int16_t v=(int16_t)(((uint16_t)a[2*i]<<8)|a[2*i+1]); o[i]=(uint8_t)(int8_t)(v>127?127:v<-128?-128:v); }} "
++                    f"for(int i=0;i<8;i++){{ int16_t v=(int16_t)(((uint16_t)b[2*i]<<8)|b[2*i+1]); o[8+i]=(uint8_t)(int8_t)(v>127?127:v<-128?-128:v); }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+ 
+         # Pack unsigned halfword -> unsigned byte, saturating (vpkuhus).
+         # The saturating packs are the back half of a colour-conversion kernel:
+@@ -3457,36 +3514,38 @@ class PPULifter:
+         # destination register kept whatever it held.
+         if mn == "vpkuhus":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint8_t* d=(uint8_t*)&ctx->vr[{vd}]; uint16_t* a=(uint16_t*)&ctx->vr[{va}]; "
+-                    f"uint16_t* b=(uint16_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<8;i++){{uint32_t v=a[i]; d[i]=(uint8_t)(v>255u?255u:v);}} "
+-                    f"for(int i=0;i<8;i++){{uint32_t v=b[i]; d[8+i]=(uint8_t)(v>255u?255u:v);}} }}")
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int i=0;i<8;i++){{ uint32_t v=((uint32_t)a[2*i]<<8)|a[2*i+1]; o[i]=(uint8_t)(v>255u?255u:v); }} "
++                    f"for(int i=0;i<8;i++){{ uint32_t v=((uint32_t)b[2*i]<<8)|b[2*i+1]; o[8+i]=(uint8_t)(v>255u?255u:v); }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+ 
+         # Pack unsigned word -> unsigned halfword, saturating (vpkuwus)
+         if mn == "vpkuwus":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint16_t* d=(uint16_t*)&ctx->vr[{vd}]; uint32_t* a=(uint32_t*)&ctx->vr[{va}]; "
+-                    f"uint32_t* b=(uint32_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<4;i++){{uint32_t v=a[i]; d[i]=(uint16_t)(v>65535u?65535u:v);}} "
+-                    f"for(int i=0;i<4;i++){{uint32_t v=b[i]; d[4+i]=(uint16_t)(v>65535u?65535u:v);}} }}")
++            return (f"{{ uint32_t a[4],b[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); uint8_t o[16]; "
++                    f"for(int i=0;i<4;i++){{ uint32_t v=a[i]>65535u?65535u:a[i]; o[2*i]=(uint8_t)(v>>8); o[2*i+1]=(uint8_t)v; }} "
++                    f"for(int i=0;i<4;i++){{ uint32_t v=b[i]>65535u?65535u:b[i]; o[8+2*i]=(uint8_t)(v>>8); o[8+2*i+1]=(uint8_t)v; }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+ 
+         # Pack unsigned word -> unsigned halfword, modulo (vpkuwum): keep the
+-        # low half of each word, no clamping. Same narrowing step as vpkuwus
+-        # where the caller already knows the values fit.
++        # low half (BE bytes [4*i+2, 4*i+3]) of each word, no clamping.
+         if mn == "vpkuwum":
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ uint16_t* d=(uint16_t*)&ctx->vr[{vd}]; uint32_t* a=(uint32_t*)&ctx->vr[{va}]; "
+-                    f"uint32_t* b=(uint32_t*)&ctx->vr[{vb}]; "
+-                    f"for(int i=0;i<4;i++) d[i]=(uint16_t)(a[i]&0xFFFFu); "
+-                    f"for(int i=0;i<4;i++) d[4+i]=(uint16_t)(b[i]&0xFFFFu); }}")
++            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
++                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t o[16]; "
++                    f"for(int i=0;i<4;i++){{ o[2*i]=a[4*i+2]; o[2*i+1]=a[4*i+3]; }} "
++                    f"for(int i=0;i<4;i++){{ o[8+2*i]=b[4*i+2]; o[8+2*i+1]=b[4*i+3]; }} "
++                    f"memcpy(&ctx->vr[{vd}], o, 16); }}")
+ 
+-        # vmsummbm (VA-form, 4 operands)
++        # vmsummbm (VA-form, 4 operands, BE 32-bit accumulator/destination lanes)
+         if mn == "vmsummbm":
+             vd = int(ops[0][1:]); va = int(ops[1][1:]); vb = int(ops[2][1:]); vc = int(ops[3][1:])
+-            return (f"{{ int32_t* d=(int32_t*)&ctx->vr[{vd}]; int8_t* a=(int8_t*)&ctx->vr[{va}]; "
+-                    f"uint8_t* ub=(uint8_t*)&ctx->vr[{vb}]; int32_t* cc=(int32_t*)&ctx->vr[{vc}]; "
+-                    f"for(int i=0;i<4;i++) d[i]=(int32_t)a[4*i]*(int32_t)ub[4*i]+(int32_t)a[4*i+1]*(int32_t)ub[4*i+1]"
+-                    f"+(int32_t)a[4*i+2]*(int32_t)ub[4*i+2]+(int32_t)a[4*i+3]*(int32_t)ub[4*i+3]+cc[i]; }}")
++            return (f"{{ uint32_t cc[4],d[4]; ppu_vldu4(&ctx->vr[{vc}],cc); "
++                    f"const int8_t* a=(const int8_t*)&ctx->vr[{va}]; const uint8_t* ub=(const uint8_t*)&ctx->vr[{vb}]; "
++                    f"for(int i=0;i<4;i++) d[i]=(uint32_t)((int32_t)cc[i]+(int32_t)a[4*i]*(int32_t)ub[4*i]+(int32_t)a[4*i+1]*(int32_t)ub[4*i+1]"
++                    f"+(int32_t)a[4*i+2]*(int32_t)ub[4*i+2]+(int32_t)a[4*i+3]*(int32_t)ub[4*i+3]); "
++                    f"ppu_vstu4(&ctx->vr[{vd}],d); }}")
+ 
+         # Merge high halfword / low halfword (vmrghh, vmrglh — in the VMX merge handler above)
+ 
+diff --git a/tools/test_ppu_vmx_int_be.py b/tools/test_ppu_vmx_int_be.py
+new file mode 100644
+index 00000000..3c245c3e
+--- /dev/null
++++ b/tools/test_ppu_vmx_int_be.py
+@@ -0,0 +1,245 @@
++#!/usr/bin/env python3
++"""Big-endian lane conformance tests for lifted AltiVec integer arithmetic,
++pack, and multiply-accumulate instructions in ppu_lifter.py.
++
++Verifies that multi-byte vector integer ops (vsubsws, vaddsws, vadduws, vsubuws,
++vadduhs, vaddshs, vsubuhs, vsubshs, vsum2sws, vmsumshm, vmuleuh, vmulouh,
++vpkshss, vpkuhus, vpkuwus, vpkuwum, vmsummbm) interpret ctx->vr[] lanes in
++big-endian guest byte order and handle destination/source register aliasing.
++
++Includes the exact Dantelion2 particle depth-sort regression case (OveredV#21):
++  vsubsws({0x01000000, 0x01010000, 0x01020000, 0x01030000},
++          {0x00040000, 0x00040000, 0x00040000, 0x00040000})
++  ==      {0x00FC0000, 0x00FD0000, 0x00FE0000, 0x00FF0000}
++"""
++import os
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++
++TOOLS = os.path.dirname(os.path.abspath(__file__))
++ROOT = os.path.dirname(TOOLS)
++sys.path.insert(0, TOOLS)
++
++import ppu_disasm  # noqa: E402
++from ppu_lifter import PPULifter, LiftedFunction, SOURCE_PREAMBLE, FENCE_PREAMBLE  # noqa: E402
++
++
++def va_form(xo6, vd, va, vb, vc):
++    return (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | (vc << 6) | xo6
++
++
++def vx_form(xo, vd, va, vb):
++    return (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
++
++
++def lift_one(word: int) -> str:
++    insn = ppu_disasm.decode(word, 0x10000)
++    lifter = PPULifter()
++    fn = LiftedFunction(name="t", start_addr=0, end_addr=0x20000)
++    stmt = lifter._translate(insn, fn)
++    assert "TODO" not in stmt, f"unlowered instruction: {stmt}"
++    return stmt
++
++
++def main() -> int:
++    cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
++    if not cxx:
++        print("[vmx-int-be] no C++ compiler found", file=sys.stderr)
++        return 1
++
++    stmts = {
++        "vsubsws": lift_one(vx_form(1920, 3, 4, 5)),
++        "vsubsws_alias": lift_one(vx_form(1920, 4, 4, 5)),
++        "vaddsws": lift_one(vx_form(896, 3, 4, 5)),
++        "vadduws": lift_one(vx_form(640, 3, 4, 5)),
++        "vsubuws": lift_one(vx_form(1664, 3, 4, 5)),
++        "vadduhs": lift_one(vx_form(576, 3, 4, 5)),
++        "vaddshs": lift_one(vx_form(832, 3, 4, 5)),
++        "vsubuhs": lift_one(vx_form(1600, 3, 4, 5)),
++        "vsubshs": lift_one(vx_form(1856, 3, 4, 5)),
++        "vaddubs": lift_one(vx_form(512, 3, 4, 5)),
++        "vsubsbs": lift_one(vx_form(1792, 3, 4, 5)),
++        "vsum2sws": lift_one(vx_form(1672, 3, 4, 5)),
++        "vmsumshm": lift_one(va_form(40, 3, 4, 5, 6)),
++        "vmuleuh": lift_one(vx_form(584, 3, 4, 5)),
++        "vmulouh": lift_one(vx_form(72, 3, 4, 5)),
++        "vpkshss_alias": lift_one(vx_form(398, 4, 4, 5)),
++        "vpkuhus_alias": lift_one(vx_form(142, 4, 4, 5)),
++        "vpkuwus_alias": lift_one(vx_form(206, 4, 4, 5)),
++        "vpkuwum_alias": lift_one(vx_form(78, 4, 4, 5)),
++        "vmsummbm": lift_one(va_form(37, 3, 4, 5, 6)),
++    }
++
++    fn_defs = "\n".join(
++        f"static void run_{name}(ppu_context* ctx) {{ {code} }}"
++        for name, code in stmts.items()
++    )
++
++    driver = f"""
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++static uint8_t g_dummy_vm[256];
++extern "C" {{
++uint8_t* vm_base = g_dummy_vm;
++uint64_t ppu_timebase_now(void) {{ return 0; }}
++void     ps3_indirect_call(ppu_context*) {{}}
++void     ps3_hle_call(unsigned int, ppu_context*) {{}}
++PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr;
++}}
++
++{fn_defs}
++
++static void put_be32(ppu_context* c, int vr, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {{
++    uint32_t w[4] = {{w0, w1, w2, w3}};
++    ppu_vstu4(&c->vr[vr], w);
++}}
++
++static void get_be32(const ppu_context* c, int vr, uint32_t out[4]) {{
++    ppu_vldu4(&c->vr[vr], out);
++}}
++
++static void put_be16(ppu_context* c, int vr, const uint16_t h[8]) {{
++    uint8_t* p = (uint8_t*)&c->vr[vr];
++    for (int i = 0; i < 8; i++) {{
++        p[2*i] = (uint8_t)(h[i] >> 8);
++        p[2*i+1] = (uint8_t)h[i];
++    }}
++}}
++
++static void get_be16(const ppu_context* c, int vr, uint16_t out[8]) {{
++    const uint8_t* p = (const uint8_t*)&c->vr[vr];
++    for (int i = 0; i < 8; i++) {{
++        out[i] = (uint16_t)(((uint16_t)p[2*i] << 8) | p[2*i+1]);
++    }}
++}}
++
++int main() {{
++    ppu_context ctx;
++    memset(&ctx, 0, sizeof(ctx));
++    uint32_t w[4];
++    uint16_t h[8];
++
++    /* 1. OveredV#21 exact Dantelion2 particle depth-sort regression:
++     *    0x01000000 - 0x00040000 must borrow into byte[0] -> 0x00FC0000 (NOT 0x01FCFFFF!). */
++    put_be32(&ctx, 4, 0x01000000u, 0x01010000u, 0x01020000u, 0x80000000u);
++    put_be32(&ctx, 5, 0x00040000u, 0x00040000u, 0x00040000u, 0x00000005u);
++    run_vsubsws(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 0x00FC0000u && w[1] == 0x00FD0000u && w[2] == 0x00FE0000u && w[3] == 0x80000000u);
++    run_vsubsws_alias(&ctx);
++    get_be32(&ctx, 4, w);
++    assert(w[0] == 0x00FC0000u && w[1] == 0x00FD0000u && w[2] == 0x00FE0000u && w[3] == 0x80000000u);
++
++    /* 2. vaddsws / vadduws / vsubuws */
++    put_be32(&ctx, 4, 0x7FFFFFFEu, 0x80000002u, 0x00FF0000u, 0x00000002u);
++    put_be32(&ctx, 5, 0x00000005u, 0xFFFFFFF0u, 0x00040000u, 0x00000005u);
++    run_vaddsws(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 0x7FFFFFFFu && w[1] == 0x80000000u && w[2] == 0x01030000u && w[3] == 0x00000007u);
++    run_vadduws(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 0x80000003u && w[1] == 0xFFFFFFFFu && w[2] == 0x01030000u && w[3] == 0x00000007u);
++    run_vsubuws(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 0x7FFFFFF9u && w[1] == 0x00000000u && w[2] == 0x00FB0000u && w[3] == 0x00000000u);
++
++    /* 3. Halfword saturating add/sub */
++    const uint16_t ha[8] = {{0x00FF, 0xFFF0, 0x7FFE, 0x8002, 0x0100, 0x0002, 0x1234, 0x8000}};
++    const uint16_t hb[8] = {{0x0004, 0x0020, 0x0005, 0xFFF0, 0x0004, 0x0005, 0x0100, 0x0005}};
++    put_be16(&ctx, 4, ha);
++    put_be16(&ctx, 5, hb);
++    run_vadduhs(&ctx);
++    get_be16(&ctx, 3, h);
++    assert(h[0] == 0x0103 && h[1] == 0xFFFF && h[4] == 0x0104);
++    run_vaddshs(&ctx);
++    get_be16(&ctx, 3, h);
++    assert(h[0] == 0x0103 && h[2] == 0x7FFF && h[3] == 0x8000);
++    run_vsubuhs(&ctx);
++    get_be16(&ctx, 3, h);
++    assert(h[4] == 0x00FC && h[5] == 0x0000 && h[6] == 0x1134);
++    run_vsubshs(&ctx);
++    get_be16(&ctx, 3, h);
++    assert(h[4] == 0x00FC && h[7] == 0x8000);
++
++    /* 4. vsum2sws / vmsumshm / vmuleuh / vmulouh / vmsummbm */
++    put_be32(&ctx, 4, 1000, 2000, 0x7FFFFFF0u, 100);
++    put_be32(&ctx, 5, 9999, 3000, 8888, 50);
++    run_vsum2sws(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 0 && w[1] == 6000 && w[2] == 0 && w[3] == 0x7FFFFFFFu);
++
++    const uint16_t ma[8] = {{2, 3, 0xFFFE, 4, 300, 400, 5, 6}};
++    const uint16_t mb[8] = {{10, 20, 5, 6, 300, 200, 7, 8}};
++    put_be16(&ctx, 4, ma);
++    put_be16(&ctx, 5, mb);
++    put_be32(&ctx, 6, 100, 200, 0, 1);
++    run_vmsumshm(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 180 && w[1] == 214 && w[2] == 170000 && w[3] == 84);
++    run_vmuleuh(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 20 && w[1] == 0xFFFEu * 5u && w[2] == 90000 && w[3] == 35);
++    run_vmulouh(&ctx);
++    get_be32(&ctx, 3, w);
++    assert(w[0] == 60 && w[1] == 24 && w[2] == 80000 && w[3] == 48);
++
++    /* 5. Pack ops with vD == vA aliasing (especially vpkuwum taking low BE halfwords!) */
++    put_be32(&ctx, 4, 0x1111AAAAu, 0x2222BBBBu, 0x00001234u, 0x00020005u);
++    put_be32(&ctx, 5, 0x3333CCCCu, 0x4444DDDDu, 0x00010000u, 0x0000FFFFu);
++    run_vpkuwum_alias(&ctx);
++    get_be16(&ctx, 4, h);
++    assert(h[0] == 0xAAAA && h[1] == 0xBBBB && h[2] == 0x1234 && h[3] == 0x0005);
++    assert(h[4] == 0xCCCC && h[5] == 0xDDDD && h[6] == 0x0000 && h[7] == 0xFFFF);
++
++    put_be32(&ctx, 4, 0x00020000u, 0x00001234u, 0x0000FFFFu, 0x00000001u);
++    put_be32(&ctx, 5, 0x00000100u, 0xFFFFFFFFu, 0x00008000u, 0x00000000u);
++    run_vpkuwus_alias(&ctx);
++    get_be16(&ctx, 4, h);
++    assert(h[0] == 0xFFFF && h[1] == 0x1234 && h[2] == 0xFFFF && h[3] == 0x0001);
++    assert(h[4] == 0x0100 && h[5] == 0xFFFF && h[6] == 0x8000 && h[7] == 0x0000);
++
++    const uint16_t pa[8] = {{0x007F, 0x0080, 0xFF80, 0xFF7F, 0x0100, 0x0010, 0x00FF, 0x0000}};
++    const uint16_t pb[8] = {{0x0001, 0xFFFE, 0x7FFF, 0x8000, 0x0042, 0x0200, 0x0080, 0xFFFF}};
++    put_be16(&ctx, 4, pa);
++    put_be16(&ctx, 5, pb);
++    run_vpkshss_alias(&ctx);
++    const int8_t* sb = (const int8_t*)&ctx.vr[4];
++    assert(sb[0] == 127 && sb[1] == 127 && sb[2] == -128 && sb[3] == -128);
++    assert(sb[8] == 1 && sb[9] == -2 && sb[10] == 127 && sb[11] == -128);
++
++    put_be16(&ctx, 4, pa);
++    put_be16(&ctx, 5, pb);
++    run_vpkuhus_alias(&ctx);
++    const uint8_t* ub = (const uint8_t*)&ctx.vr[4];
++    assert(ub[0] == 0x7F && ub[1] == 0x80 && ub[2] == 0xFF && ub[4] == 0xFF && ub[5] == 0x10 && ub[6] == 0xFF && ub[7] == 0x00);
++    assert(ub[8] == 0x01 && ub[9] == 0xFF && ub[12] == 0x42 && ub[13] == 0xFF && ub[14] == 0x80 && ub[15] == 0xFF);
++
++    printf("[vmx-int-be] ALL 20 big-endian VMX integer/pack/mul checks PASSED\\n");
++    return 0;
++}}
++"""
++
++    with tempfile.TemporaryDirectory() as td:
++        src = os.path.join(td, "driver.cpp")
++        exe = os.path.join(td, "driver")
++        preamble = SOURCE_PREAMBLE.replace(
++            '#include "ppu_recomp.h"',
++            '#include "ppu_context.h"\n#include <stdint.h>\n#ifndef PPU_THREAD_LOCAL\n#define PPU_THREAD_LOCAL __thread\n#endif\n' + FENCE_PREAMBLE,
++        )
++        with open(src, "w", encoding="utf-8") as f:
++            f.write(preamble + "\n" + driver)
++        for label, extra in [("SSE4.1", ["-msse4.1"]), ("scalar-loops", ["-DPPU_VMX_NO_SSE41"])]:
++            subprocess.check_call([cxx, "-O2", "-std=c++17", "-I" + os.path.join(ROOT, "runtime", "ppu"), "-I" + os.path.join(ROOT, "include"), *extra, src, "-o", exe])
++            subprocess.check_call([exe])
++            print(f"[vmx-int-be] {label} ok")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

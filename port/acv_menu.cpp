@@ -326,6 +326,8 @@ struct MenuState {
     bool        maint_uninstalled = false;
     bool        maint_verify_ran = false;
     acv::maint::VerifyInstallResult maint_verify_res;
+    bool        maint_health_valid = false;
+    acv::maint::HubHealthReport maint_health;
 
     /* 10-second Display Change Auto-Revert Modal state */
     bool     disp_revert_active = false;
@@ -2299,6 +2301,7 @@ bool action_allowed_for_modal(ModalKind mk, int action)
                action == ACT_MAINT_RESET_DATA_DIR || action == ACT_EXPORT_SUPPORT_ZIP ||
                action == ACT_MAINT_TOGGLE_UNINSTALL_SAVES || action == ACT_MAINT_TOGGLE_UNINSTALL_BACKUP ||
                action == ACT_MAINT_UNINSTALL_RUN || action == ACT_MAINT_VERIFY_INSTALL ||
+               action == ACT_MAINT_VERIFY_REPAIR ||
                action == ACT_MAINT_INSTALL_SHORTCUTS || action == ACT_MAINT_REMOVE_SHORTCUTS ||
                action == ACT_MAINT_EXPORT_SETTINGS || action == ACT_MAINT_IMPORT_SETTINGS ||
                action == ACT_MAINT_RESET_ALL_SETTINGS || action == ACT_MAINT_ROLLBACK_UPDATE ||
@@ -3799,32 +3802,64 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         }
         break;
     }
-    case ACT_OPEN_MAINTENANCE_MODAL:
+    case ACT_OPEN_MAINTENANCE_MODAL: {
         capture_modal_return_locked();
         g_menu.modal = ModalKind::Maintenance;
         g_menu.modal_err.clear();
         g_menu.maint_status.clear();
         g_menu.maint_status_err = false;
-        g_menu.maint_verify_ran = false;
+        g_menu.maint_verify_ran = true;
+        g_menu.maint_health_valid = false;
         g_menu.confirm_clean_rebuild_until_ms = 0;
         g_menu.confirm_uninstall_until_ms = 0;
         g_menu.confirm_reset_all_until_ms = 0;
         g_menu.confirm_rollback_until_ms = 0;
         g_menu.cached_paths_valid = false;
-        g_menu.nav.focus_target(ACT_MAINT_VERIFY_INSTALL, 0, acv::kNavZoneContent);
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        acv::maint::HubHealthReport hrep;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            hrep = acv::maint::inspect_hub_health(paths.data_dir);
+        }
+        g_menu.maint_health = std::move(hrep);
+        g_menu.maint_health_valid = true;
+        g_menu.nav.focus_target(ACT_MAINT_VERIFY_REPAIR, 0, acv::kNavZoneContent);
         break;
+    }
     case ACT_MAINT_VERIFY_INSTALL: {
         const auto paths = acv::resolve_active_paths(g_menu.cfg);
         acv::maint::VerifyInstallResult vres;
+        acv::maint::HubHealthReport hrep;
         {
             ScopedMutexUnlock unlock(g_menu.mtx);
-            vres = acv::maint::verify_installation(paths.data_dir);
+            vres = acv::maint::verify_installation(paths.data_dir, 4, 6, g_menu.selected_title);
+            hrep = acv::maint::inspect_hub_health(paths.data_dir);
         }
         g_menu.maint_verify_ran = true;
         g_menu.maint_verify_res = vres;
-        g_menu.maint_status = vres.summary;
-        g_menu.maint_status_err = !vres.all_ok;
-        set_status_locked(vres.summary, !vres.all_ok);
+        g_menu.maint_health = hrep;
+        g_menu.maint_health_valid = true;
+        const bool bad = hrep.issues_count > 0;
+        g_menu.maint_status = hrep.summary;
+        g_menu.maint_status_err = bad;
+        set_status_locked(hrep.summary, bad);
+        break;
+    }
+    case ACT_MAINT_VERIFY_REPAIR: {
+        const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        acv::maint::HubRepairResult rres;
+        {
+            ScopedMutexUnlock unlock(g_menu.mtx);
+            rres = acv::maint::verify_and_repair_hub(paths.data_dir);
+        }
+        g_menu.maint_verify_ran = true;
+        g_menu.maint_health = rres.after;
+        g_menu.maint_health_valid = true;
+        g_menu.game_files_ready = probe_game_files_locked(g_menu.selected_title).ready;
+        const bool bad = !rres.ok || (rres.actions_taken == 0 && rres.after.issues_count > 0);
+        g_menu.maint_status = rres.message;
+        g_menu.maint_status_err = bad;
+        set_status_locked(rres.message, bad);
         break;
     }
     case ACT_MAINT_INSTALL_SHORTCUTS: {
@@ -4003,6 +4038,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             {
                 std::lock_guard<std::mutex> lk(g_menu.mtx);
                 g_menu.shader_rebuild_busy = false;
+                g_menu.maint_health_valid = false;
                 g_menu.maint_status = mres.message;
                 g_menu.maint_status_err = !mres.ok;
                 set_status_locked(mres.message, !mres.ok);
@@ -4022,6 +4058,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             ScopedMutexUnlock unlock(g_menu.mtx);
             mres = acv::maint::reclaim_build_scratch(paths.data_dir);
         }
+        g_menu.maint_health_valid = false;
         g_menu.maint_status = mres.message;
         g_menu.maint_status_err = !mres.ok;
         set_status_locked(mres.message, !mres.ok);
@@ -4043,6 +4080,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             ScopedMutexUnlock unlock(g_menu.mtx);
             mres = acv::maint::force_clean_rebuild(paths.data_dir);
         }
+        g_menu.maint_health_valid = false;
         g_menu.maint_status = mres.message;
         g_menu.maint_status_err = !mres.ok;
         set_status_locked(mres.message, !mres.ok);
@@ -9168,21 +9206,27 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         /* Tab 3: Emblem-illustrated Save Profiles Manager */
         draw_preboot_save_manager_body_locked(d, px, pw, top_y, grp_h);
     } else {
-        /* Tab 4: System, Setup/Install Wizard, File Locations & Custom / LAN Server */
+        /* Tab 4: System, Health Inspector, Setup/Install Wizard, File Locations & Custom / LAN Server */
         if (!g_menu.cached_paths_valid) {
             g_menu.cached_paths = acv::resolve_active_paths(c);
             g_menu.cached_paths_valid = true;
+            g_menu.maint_health_valid = false;
         }
         const auto& paths = g_menu.cached_paths;
+        if (!g_menu.maint_health_valid) {
+            g_menu.maint_health = acv::maint::inspect_hub_health(paths.data_dir);
+            g_menu.maint_health_valid = true;
+        }
+        const auto& hrep = g_menu.maint_health;
         const float col_w = 544.0f;
         const float lx = px + 16.0f;
         const float rx = lx + col_w + 16.0f;
 
         d.acv_bracket_group(lx, top_y, col_w, grp_h);
         d.acv_section_header(lx + 10, top_y + 6, col_w - 20, 22, "SYSTEM, ENGINE & INSTALL SETUP", kColTitleOrange, 0.82f);
-        const float r0 = top_y + 32.0f;
-        const float rs = 31.5f;
-        const float rh = 27.0f;
+        const float r0 = top_y + 30.0f;
+        const float rs = 26.2f;
+        const float rh = 23.0f;
         const std::string port_lbl = paths.portable_mode + (paths.portable_txt_present ? " (ON)" : "");
         const std::string geom_lbl = acv::geometry_threads_label(c.geometry_threads) +
                                      (c.user_jq_native_override ? " (ENV)" : "");
@@ -9197,23 +9241,52 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         d.acv_setting_row(lx + 12, r0 + rs * 6, col_w - 24, rh, "Discord Rich Presence", c.discord_rpc ? "ON" : "OFF", ACT_TOGGLE_DISCORD_RPC);
         d.acv_setting_row(lx + 12, r0 + rs * 7, col_w - 24, rh, "Check for Updates", c.check_updates ? "ON" : "OFF", ACT_TOGGLE_CHECK_UPDATES);
 
-        d.acv_button(lx + 12, top_y + grp_h - 154.0f, (col_w - 32.0f) * 0.56f, 34.0f,
-                     "MAINTENANCE & UNINSTALL...",
-                     ACT_OPEN_MAINTENANCE_MODAL, 0, 1, 0.80f, 18);
-        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.56f, top_y + grp_h - 154.0f, (col_w - 32.0f) * 0.44f, 34.0f,
+        /* Inline Dual-Title Build, Schema & Shader-Cache Health Inspector (#46) */
+        const float hy = top_y + 242.0f, hh = 86.0f;
+        const uint32_t h_accent = !hrep.any_installed ? kColCyanSoft : (hrep.all_installed_healthy ? kOlOk : kOlErr);
+        d.rect(lx + 12, hy, col_w - 24, hh, 0x09131CEEu);
+        d.border(lx + 12, hy, col_w - 24, hh, 1.0f, 0x35546AFFu);
+        d.rect(lx + 13, hy + 1, 3.0f, hh - 2.0f, h_accent);
+        const char* h_hdr = !hrep.any_installed
+            ? "BUILD, SCHEMA & CACHE HEALTH  [CLEAN HUB]"
+            : (hrep.all_installed_healthy ? "BUILD, SCHEMA & CACHE HEALTH  [ALL HEALTHY]"
+                                          : "BUILD, SCHEMA & CACHE HEALTH  [ATTENTION]");
+        d.text(lx + 22, hy + 6, 0.70f, h_accent, h_hdr, col_w - 196.0f);
+        d.acv_button(lx + col_w - 170.0f, hy + 4.0f, 152.0f, 22.0f,
+                     "VERIFY & REPAIR", ACT_MAINT_VERIFY_REPAIR, 0, hrep.any_repairable ? 1 : 0, 0.68f, 17);
+        for (int ti = 0; ti < overed::kTitleCount; ++ti) {
+            const auto& tr = hrep.titles[ti];
+            const float ty = hy + 30.0f + static_cast<float>(ti) * 26.0f;
+            const uint32_t tcol = !tr.installed_or_partial ? kOlMuted : (tr.healthy ? kOlOk : kOlErr);
+            std::string row_l1 = tr.short_name + " [" + tr.status_badge + "]  ";
+            if (!tr.installed_or_partial) {
+                row_l1 += tr.title_id + " not set up yet (click Setup Wizard to install)";
+            } else {
+                row_l1 += tr.schema_detail + " | " + (tr.firmware_ok ? "PRX OK" : "PRX!") +
+                          " | " + (tr.disc_ok && tr.update_ok ? ("v" + tr.expected_update + " OK") : "Disc/Upd!") +
+                          " | PSO: " + std::to_string(tr.shader_cache_files) +
+                          (tr.shader_cache_corrupt_files > 0 ? " (CORRUPT!)" : (tr.shader_cache_stale ? " (STALE)" : ""));
+            }
+            d.text(lx + 22, ty, 0.68f, tcol, row_l1.c_str(), col_w - 40.0f);
+        }
+
+        d.acv_button(lx + 12, top_y + grp_h - 134.0f, (col_w - 32.0f) * 0.56f, 30.0f,
+                     "HEALTH & MAINTENANCE...",
+                     ACT_OPEN_MAINTENANCE_MODAL, 0, 1, 0.78f, 18);
+        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.56f, top_y + grp_h - 134.0f, (col_w - 32.0f) * 0.44f, 30.0f,
                      "EXPORT SUPPORT .ZIP",
-                     ACT_EXPORT_SUPPORT_ZIP, 0, 0, 0.78f, 18);
-        d.acv_button(lx + 12, top_y + grp_h - 114.0f, col_w - 24, 36.0f,
+                     ACT_EXPORT_SUPPORT_ZIP, 0, 0, 0.76f, 18);
+        d.acv_button(lx + 12, top_y + grp_h - 98.0f, col_w - 24, 30.0f,
                      "RE-RUN SETUP / INSTALL WIZARD (ISO, UPDATE, RPCS3, FIRMWARE)",
-                     ACT_RUN_SETUP_WIZARD, 0, 1, 0.80f, 19);
-        d.acv_button(lx + 12, top_y + grp_h - 70.0f, (col_w - 32.0f) * 0.5f, 30.0f,
-                     "OPEN DATA FOLDER", ACT_OPEN_FOLDER, 0, 0, 0.80f, 20);
-        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.5f, top_y + grp_h - 70.0f, (col_w - 32.0f) * 0.5f, 30.0f,
-                     "OPEN SAVES FOLDER", ACT_OPEN_FOLDER, 1, 0, 0.80f, 20);
-        d.acv_button(lx + 12, top_y + grp_h - 36.0f, (col_w - 32.0f) * 0.5f, 28.0f,
-                     "OPEN LOGS FOLDER", ACT_OPEN_FOLDER, 2, 0, 0.80f, 21);
-        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.5f, top_y + grp_h - 36.0f, (col_w - 32.0f) * 0.5f, 28.0f,
-                     "OPEN SHADER CACHE", ACT_OPEN_FOLDER, 3, 0, 0.80f, 21);
+                     ACT_RUN_SETUP_WIZARD, 0, 1, 0.78f, 19);
+        d.acv_button(lx + 12, top_y + grp_h - 62.0f, (col_w - 32.0f) * 0.5f, 26.0f,
+                     "OPEN DATA FOLDER", ACT_OPEN_FOLDER, 0, 0, 0.76f, 20);
+        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.5f, top_y + grp_h - 62.0f, (col_w - 32.0f) * 0.5f, 26.0f,
+                     "OPEN SAVES FOLDER", ACT_OPEN_FOLDER, 1, 0, 0.76f, 20);
+        d.acv_button(lx + 12, top_y + grp_h - 32.0f, (col_w - 32.0f) * 0.5f, 26.0f,
+                     "OPEN LOGS FOLDER", ACT_OPEN_FOLDER, 2, 0, 0.76f, 21);
+        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.5f, top_y + grp_h - 32.0f, (col_w - 32.0f) * 0.5f, 26.0f,
+                     "OPEN SHADER CACHE", ACT_OPEN_FOLDER, 3, 0, 0.76f, 21);
 
         /* Right column: Independent Callsign, P2P Port & Custom / LAN Server Settings */
         d.acv_bracket_group(rx, top_y, col_w, grp_h);
@@ -11291,8 +11364,14 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         if (!g_menu.cached_paths_valid) {
             g_menu.cached_paths = acv::resolve_active_paths(g_menu.cfg);
             g_menu.cached_paths_valid = true;
+            g_menu.maint_health_valid = false;
         }
         const auto& paths = g_menu.cached_paths;
+        if (!g_menu.maint_health_valid) {
+            g_menu.maint_health = acv::maint::inspect_hub_health(paths.data_dir);
+            g_menu.maint_health_valid = true;
+        }
+        const auto& hrep = g_menu.maint_health;
         const auto dspace = acv::maint::query_disk_space(paths.data_dir);
         const auto sc_stat = acv::maint::query_desktop_shortcut_status();
         const auto rb_info = acv::maint::query_rollback_available(paths.data_dir, current_app_binary_path_u8());
@@ -11338,7 +11417,8 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         } else {
             d.acv_button(bx, cy + 34.0f, bw, 32.0f, "MOVE / CHANGE INSTALL FOLDER...", ACT_MAINT_MOVE_DATA_DIR, 0, 0, 0.78f, 10);
         }
-        d.acv_button(bx, cy + 72.0f, bw, 32.0f, "VERIFY INSTALLATION INTEGRITY", ACT_MAINT_VERIFY_INSTALL, 0, 1, 0.78f, 11);
+        d.acv_button(bx, cy + 72.0f, half_w, 32.0f, "INSPECT HEALTH", ACT_MAINT_VERIFY_INSTALL, 0, 0, 0.74f, 11);
+        d.acv_button(bx + half_w + 8.0f, cy + 72.0f, half_w, 32.0f, "VERIFY & REPAIR", ACT_MAINT_VERIFY_REPAIR, 0, 1, 0.76f, 11);
 
         d.acv_button(bx, cy + 110.0f, half_w, 32.0f, "CLEAR SHADER CACHE", ACT_MAINT_CLEAR_SHADER_CACHE, 0, 0, 0.74f, 12);
         d.acv_button(bx + half_w + 8.0f, cy + 110.0f, half_w, 32.0f, "RECLAIM SCRATCH", ACT_MAINT_RECLAIM_SCRATCH, 0, 0, 0.74f, 12);
@@ -11372,32 +11452,33 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.text(bx + 4.0f, cy + 356.0f, 0.72f, kOlMuted,
                "Safe Mode: launch with --safe-mode (or via OS shortcut action).", bw - 8.0f);
 
-        /* Right column: Verify Report + Safe Built-in Uninstaller */
+        /* Right column: Dual-Title Build, Schema & Cache Health Inspector + Safe Uninstaller */
         d.acv_bracket_group(rx, cy, col_w, ch);
         const float ux = rx + 12.0f, uw = col_w - 24.0f;
-        if (g_menu.maint_verify_ran) {
-            d.acv_section_header(rx + 10.0f, cy + 6.0f, col_w - 20.0f, 22.0f,
-                                 g_menu.maint_verify_res.all_ok ? "VERIFY INSTALL: ALL CHECKS PASSED" : "VERIFY INSTALL: ISSUES FOUND",
-                                 g_menu.maint_verify_res.all_ok ? kOlOk : kOlErr, 0.78f);
-            float vy = cy + 34.0f;
-            for (size_t vi = 0; vi < g_menu.maint_verify_res.items.size() && vi < 7u; ++vi) {
-                const auto& it = g_menu.maint_verify_res.items[vi];
-                const std::string line = std::string(it.ok ? "[OK] " : "[!!] ") + it.name + " - " + it.detail;
-                d.text(ux + 2.0f, vy, 0.72f, it.ok ? kOlOk : kOlErr, line.c_str(), uw - 4.0f);
-                vy += 18.0f;
+        const uint32_t hh_col = !hrep.any_installed ? kColCyanSoft : (hrep.all_installed_healthy ? kOlOk : kOlErr);
+        const char* hh_lbl = !hrep.any_installed
+            ? "HEALTH INSPECTOR: CLEAN HUB FOLDER"
+            : (hrep.all_installed_healthy ? "HEALTH INSPECTOR: ALL TITLES HEALTHY"
+                                          : "HEALTH INSPECTOR: ISSUES DETECTED");
+        d.acv_section_header(rx + 10.0f, cy + 6.0f, col_w - 20.0f, 22.0f, hh_lbl, hh_col, 0.76f);
+        for (int ti = 0; ti < overed::kTitleCount; ++ti) {
+            const auto& tr = hrep.titles[ti];
+            const float ty = cy + 32.0f + static_cast<float>(ti) * 68.0f;
+            const uint32_t tcol = !tr.installed_or_partial ? kOlMuted : (tr.healthy ? kOlOk : kOlErr);
+            d.rect(ux, ty, uw, 63.0f, 0x09131CDCu);
+            d.border(ux, ty, uw, 63.0f, 1.0f, 0x2C475BFFu);
+            d.rect(ux + 1.0f, ty + 1.0f, 3.0f, 61.0f, tcol);
+            const std::string hline = tr.short_name + " (" + tr.title_id + " v" + tr.expected_update + ")  [" + tr.status_badge + "]";
+            d.text(ux + 10.0f, ty + 4.0f, 0.70f, tcol, hline.c_str(), uw - 16.0f);
+            if (!tr.installed_or_partial) {
+                d.text(ux + 10.0f, ty + 23.0f, 0.68f, kOlMuted, "Not installed yet -- open Setup Wizard to build.", uw - 16.0f);
+                d.text(ux + 10.0f, ty + 41.0f, 0.66f, kOlDim, "PSO / Shader Cache: empty", uw - 16.0f);
+            } else {
+                const std::string l1 = "Module/Schema: " + tr.schema_detail + " | " + tr.firmware_detail;
+                const std::string l2 = tr.disc_update_detail + " | PSO: " + tr.shader_cache_detail;
+                d.text(ux + 10.0f, ty + 23.0f, 0.66f, tr.schema_ok && tr.firmware_ok ? kColText : kOlErr, l1.c_str(), uw - 16.0f);
+                d.text(ux + 10.0f, ty + 41.0f, 0.66f, (tr.disc_ok && tr.update_ok && tr.shader_cache_ok) ? kOlMuted : kOlErr, l2.c_str(), uw - 16.0f);
             }
-        } else {
-            d.acv_section_header(rx + 10.0f, cy + 6.0f, col_w - 20.0f, 22.0f, "UNINSTALL & RECOVERY GUIDE", kColTitleOrange, 0.78f);
-            d.text(ux + 2.0f, cy + 38.0f, 0.76f, kColText,
-                   "Click VERIFY INSTALLATION to check your compiled game", uw - 4.0f);
-            d.text(ux + 2.0f, cy + 56.0f, 0.76f, kColText,
-                   "module, ABI/SPU manifest, EBOOT, SPU images, and disc.", uw - 4.0f);
-            d.text(ux + 2.0f, cy + 84.0f, 0.74f, kOlMuted,
-                   "CLI flags: --safe-mode, --portable, --uninstall, --rollback.", uw - 4.0f);
-            d.text(ux + 2.0f, cy + 104.0f, 0.74f, kOlMuted,
-                   "Uninstall removes only OveredV managed files; unrelated", uw - 4.0f);
-            d.text(ux + 2.0f, cy + 122.0f, 0.74f, kOlMuted,
-                   "files in custom or portable folders are never touched.", uw - 4.0f);
         }
 
         const float uy = cy + 174.0f;
@@ -13745,6 +13826,15 @@ extern "C" void acv_launcher_options_init(void)
     if (const char* itab = std::getenv("ACV_MENU_INITIAL_TAB"); itab && itab[0]) {
         if (std::strcmp(itab, "setup") == 0) {
             g_menu.preboot_screen = PrebootScreen::InlineSetup;
+        } else if (std::strcmp(itab, "system") == 0) {
+            g_menu.blade = 3;
+            g_menu.settings_tab = 4;
+            g_menu.preboot_screen = PrebootScreen::Options;
+        } else if (std::strcmp(itab, "maintenance") == 0) {
+            g_menu.blade = 3;
+            g_menu.settings_tab = 4;
+            g_menu.preboot_screen = PrebootScreen::Options;
+            g_menu.modal = ModalKind::Maintenance;
         } else {
             const int old = std::clamp(std::atoi(itab), 0, 4);
             if (old == 1) {
@@ -14019,7 +14109,7 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
                                         g_menu.cfg.rpcn_verified ? 0 : first_indep,
                                         acv::kNavZoneContent);
             }
-        } else {
+        } else if (const char* itab = std::getenv("ACV_MENU_INITIAL_TAB"); !(itab && itab[0])) {
             g_menu.preboot_screen = PrebootScreen::GameHub;
             g_menu.nav.focus_target(ACT_HUB_SELECT_GAME, 0, acv::kNavZoneContent);
         }

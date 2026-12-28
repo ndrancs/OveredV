@@ -2,6 +2,7 @@
 #ifdef PS3_GAME_SPLIT
 #include "ps3emu/ppu_lift.h"
 #include "acv_game_calls.h"
+#include "acv_particle_sort_fix.h"
 #include "overed_title.h"
 #include "titles/acvd/acvd_game_host.h"
 
@@ -57,6 +58,8 @@ int resolve_acv_lifted(const void* func_table, uint64_t count)
             "[overedv-host] game module is missing %d required BLUS30516 v01.03 function(s).\n"
             "[overedv-host] Ensure you used US Armored Core V (BLUS30516) with Update 01.03 and re-run OveredV with --setup.\n",
             missing);
+    } else {
+        acv::particle_sort_fix::install_acv(func_table, count);
     }
     return missing;
 }

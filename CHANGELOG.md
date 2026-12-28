@@ -3,6 +3,21 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.11-beta] - 2026-12-29
+
+### AltiVec `vsubsws` Particle Depth-Sort Fix (`#21`), In-Hub Build/Schema/Cache Health Inspector (`#46`) & `ps3recomp` Stability Backports
+- **AltiVec Big-Endian `vsubsws` Particle Depth-Sort Fix (`#21`, `patches/0171`, `ps3recomp/tools/ppu_lifter.py`, `port/acv_particle_sort_fix.h`):**
+  - Fixed a big-endian vector lane defect in `ppu_lifter.py`'s `vsubsws` lowering (alongside sibling multi-byte VMX saturating, pack, and multiply-accumulate integer ops) where host little-endian `int32_t` subtraction on big-endian `ctx->vr[]` bytes corrupted Dantelion2's particle depth-sort indices (`func_0179BB40` in *Verdict Day*, `func_0167D560` in *Armored Core V*) whenever an emitter exceeded `252` active particles (`0..255` became `256..511`, indexing `1280..2559` past the inline particle vertex buffer and producing screen-filling sky triangles during close-range combat in ACVD Mission `07-8`).
+  - Includes a host-side runtime detour (`port/acv_particle_sort_fix.h`) that repairs existing `overedvd_game.{dll,so}` and `overedv_game.{dll,so}` binaries automatically at module load time without requiring a game-module rebuild.
+- **In-Hub Build, Schema & Shader-Cache Health Inspector (`#46`, `port/acv_maintenance.h`, `port/acv_menu.cpp`, `port/acv_menu_tooltips.h`):**
+  - Added a live dual-title (`ACV` / `ACVD`) diagnostic card under **`Options -> System & Setup`** and inside **`Health & Maintenance`** displaying module ABI, `spu_schema`, lift stamps, firmware PRX images, disc/update assets, and 0-byte/stale PSO shader-cache health, paired with a non-destructive 1-click **`VERIFY & REPAIR`** action (preserving all save profiles).
+- **CLI ACVD Save-Path Normalization & Upstream `ps3recomp` Stability Cherry-Picks (`port/acv_config.cpp`, `run.sh`, `scripts/build_appimage.sh`, `patches/0170`):**
+  - Prevented CLI `OVERED_TITLE=acvd` launches from double-nesting `<hub_root>/acvd/acvd/gamedata` when `ACV_DEFAULT_SAVEDATA_ROOT` is unset.
+  - Backported 5 standalone upstream `ps3recomp` fixes (`patches/0170`): 3-buffer D3D12 swapchain (`RSX_SWAP_IMAGES=3`) for VSync headroom, Linux untimed `sys_event_queue_receive` waiter counting, `lwmutex` acquire/release slot barriers, `cellAtrac` 32-byte zero read-ahead padding & 64-bit RIFF chunk bounds, and `[BLUS...]` / `[PS3]` bracket-folder `glob.escape` support.
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.10-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.10-beta] - 2026-12-29
 
 ### ACVD Full-Pool 256-Slot `OffRT` / `RSX_DEPTH_AS_COLOR` Tracker Fix (`#34`)

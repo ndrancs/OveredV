@@ -148,6 +148,7 @@ export PS3_VFS_ROOT
 if [ -z "${PS3_SAVEDATA_ROOT:-}" ] && [ -z "${OVEREDV_DATA_DIR:-}" ]; then
     export OVEREDV_DATA_DIR="$DIR"
 fi
+export ACV_DEFAULT_SAVEDATA_ROOT="${ACV_DEFAULT_SAVEDATA_ROOT:-$DIR/gamedata/savedata}"
 if [ "$TITLE_MODE" = "acvd" ]; then
     export OVERED_TITLE="acvd"
     export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DIR/acvd/gamedata/dev_hdd0}"

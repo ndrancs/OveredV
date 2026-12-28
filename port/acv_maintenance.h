@@ -2067,6 +2067,533 @@ inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
 }
 
 /* -------------------------------------------------------------------------
+ * In-Hub Dual-Title Build, Schema & Shader-Cache Health Inspector (#46)
+ *   - Inspects per-title (ACV / ACVD) module ABI, spu_schema, lift stamps,
+ *     firmware PRX images, disc/update verification, and PSO/shader-cache.
+ *   - Provides 1-click safe Verify & Repair for corrupt/stale shader caches
+ *     and interrupted or stale-schema game builds without touching saves.
+ * ------------------------------------------------------------------------- */
+enum class TitleHealthState : int {
+    NotInstalled = 0,
+    Healthy = 1,
+    StaleSchema = 2,
+    InterruptedBuild = 3,
+    CacheAttention = 4,
+    IncompleteAssets = 5,
+};
+
+struct TitleHealthReport {
+    overed::TitleId title = overed::TitleId::Acv;
+    std::string short_name;
+    std::string title_id;
+    std::string expected_update;
+    TitleHealthState state = TitleHealthState::NotInstalled;
+    std::string status_badge = "NOT INSTALLED";
+
+    bool installed_or_partial = false;
+    bool healthy = false;
+    bool repairable = false;
+
+    bool module_ok = false;
+    uint64_t module_bytes = 0;
+    std::string module_detail;
+
+    bool manifest_present = false;
+    int manifest_abi = -1;
+    int manifest_spu_schema = -1;
+    int stamp_spu_schema = -1;
+    bool interrupted_build = false;
+    bool stale_schema = false;
+    bool schema_ok = false;
+    std::string schema_detail;
+
+    bool libsre_ok = false;
+    bool libspurs_jq_ok = false;
+    bool firmware_ok = false;
+    std::string firmware_detail;
+
+    bool disc_ok = false;
+    bool eboot_ok = false;
+    bool update_ok = false;
+    std::string detected_update_ver;
+    std::string disc_update_detail;
+
+    bool shader_cache_ok = true;
+    bool shader_cache_stale = false;
+    uint64_t shader_cache_files = 0;
+    uint64_t shader_cache_bytes = 0;
+    uint64_t shader_cache_corrupt_files = 0;
+    std::string shader_cache_detail;
+};
+
+struct HubHealthReport {
+    int expected_abi = 4;
+    int expected_spu_schema = 6;
+    bool shared_firmware_tools_present = false;
+    bool any_installed = false;
+    bool all_installed_healthy = false;
+    bool any_repairable = false;
+    int issues_count = 0;
+    TitleHealthReport titles[overed::kTitleCount];
+    std::string summary;
+};
+
+struct HubRepairResult {
+    bool ok = false;
+    int actions_taken = 0;
+    uint64_t files_removed = 0;
+    uint64_t bytes_freed = 0;
+    std::vector<std::string> notes;
+    std::string message;
+    HubHealthReport after;
+};
+
+namespace detail {
+
+inline bool parse_json_int_compact(const std::string& compact, const std::string& key, int* out_val)
+{
+    const std::string pat = "\"" + key + "\":";
+    size_t pos = 0;
+    while ((pos = compact.find(pat, pos)) != std::string::npos) {
+        size_t cur = pos + pat.size();
+        bool neg = false;
+        if (cur < compact.size() && compact[cur] == '-') {
+            neg = true;
+            ++cur;
+        }
+        const size_t digits_start = cur;
+        long long acc = 0;
+        while (cur < compact.size() && compact[cur] >= '0' && compact[cur] <= '9') {
+            acc = acc * 10 + (compact[cur] - '0');
+            if (acc > 1000000LL) break;
+            ++cur;
+        }
+        if (cur > digits_start && (cur == compact.size() || compact[cur] == ',' || compact[cur] == '}')) {
+            if (out_val) *out_val = static_cast<int>(neg ? -acc : acc);
+            return true;
+        }
+        pos = cur;
+    }
+    return false;
+}
+
+inline int parse_lift_spu_stamp_schema(const std::filesystem::path& stamp_path)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(stamp_path, ec) || ec) return -1;
+    std::ifstream in(stamp_path, std::ios::binary);
+    if (!in) return -1;
+    std::string line;
+    std::getline(in, line);
+    const std::string key = "schema=";
+    const size_t pos = line.find(key);
+    if (pos == std::string::npos) return -1;
+    size_t cur = pos + key.size();
+    int acc = 0;
+    bool any = false;
+    while (cur < line.size() && line[cur] >= '0' && line[cur] <= '9') {
+        any = true;
+        acc = acc * 10 + (line[cur] - '0');
+        ++cur;
+    }
+    return any ? acc : -1;
+}
+
+inline std::string read_vfs_root_from_paths_env(const std::filesystem::path& envp)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(envp, ec) || ec) return {};
+    std::ifstream in(envp, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim_ws(line);
+        if (line.rfind("export ", 0) == 0) line = trim_ws(line.substr(7));
+        if (line.rfind("PS3_VFS_ROOT=", 0) == 0) {
+            std::string vfs_root = trim_ws(line.substr(13));
+            if (vfs_root.size() >= 2 && vfs_root.front() == '\'' && vfs_root.back() == '\'') {
+                const std::string inner = vfs_root.substr(1, vfs_root.size() - 2);
+                std::string unq;
+                for (size_t i = 0; i < inner.size(); ) {
+                    if (inner.compare(i, 4, "'\"'\"'") == 0) {
+                        unq.push_back('\'');
+                        i += 4;
+                    } else {
+                        unq.push_back(inner[i++]);
+                    }
+                }
+                vfs_root = std::move(unq);
+            } else if (vfs_root.size() >= 2 && vfs_root.front() == '"' && vfs_root.back() == '"') {
+                vfs_root = vfs_root.substr(1, vfs_root.size() - 2);
+            }
+            return vfs_root;
+        }
+    }
+    return {};
+}
+
+inline bool sfo_contains_ascii_token(const std::filesystem::path& sfo_path, const std::string& tok)
+{
+    if (tok.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(sfo_path, ec) || ec) return false;
+    const uint64_t sz = std::filesystem::file_size(sfo_path, ec);
+    if (ec || sz < 16u || sz > (1u << 20)) return false;
+    std::ifstream in(sfo_path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return bytes.find(tok) != std::string::npos;
+}
+
+} // namespace detail
+
+inline TitleHealthReport inspect_title_health(const std::string& data_dir_u8,
+                                              overed::TitleId title,
+                                              int expected_abi = 4,
+                                              int expected_spu_schema = 6)
+{
+    namespace fs = std::filesystem;
+    TitleHealthReport rep;
+    const auto& tdesc = overed::title_descriptor(title);
+    rep.title = title;
+    rep.short_name = tdesc.short_name;
+    rep.title_id = tdesc.title_id;
+    rep.expected_update = tdesc.update_version;
+
+    const fs::path base_dd = detail::u8_to_path(data_dir_u8);
+    const fs::path dd = overed::title_root_dir(base_dd, title);
+    std::error_code ec;
+
+    const std::string mod_fn = overed::title_module_filename(title);
+    const fs::path mod_p = dd / mod_fn;
+    const bool mod_exists = fs::is_regular_file(mod_p, ec) && !ec;
+    if (mod_exists) {
+        rep.module_bytes = fs::file_size(mod_p, ec);
+        if (ec) rep.module_bytes = 0;
+    }
+    rep.module_ok = mod_exists && rep.module_bytes >= 1024u;
+    rep.module_detail = rep.module_ok
+        ? (mod_fn + " (" + format_bytes_human(rep.module_bytes) + ")")
+        : (mod_exists ? (mod_fn + " (CORRUPT/EMPTY)") : "MISSING");
+
+    // Build manifest + lift stamps + partial build detection
+    const fs::path mf = dd / "build_manifest.json";
+    rep.manifest_present = fs::is_regular_file(mf, ec) && !ec && fs::file_size(mf, ec) > 0;
+    if (rep.manifest_present) {
+        std::ifstream in(mf, std::ios::binary);
+        std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string compact;
+        compact.reserve(body.size());
+        for (char c : body) {
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') compact.push_back(c);
+        }
+        (void)detail::parse_json_int_compact(compact, "abi", &rep.manifest_abi);
+        (void)detail::parse_json_int_compact(compact, "spu_schema", &rep.manifest_spu_schema);
+    }
+
+    const fs::path work = dd / "work";
+    rep.stamp_spu_schema = detail::parse_lift_spu_stamp_schema(work / ".lift_spu.stamp");
+    const bool has_any_stamp =
+        (fs::exists(work / ".lift_ppu.stamp", ec) && !ec) ||
+        (fs::exists(work / ".lift_prx.stamp", ec) && !ec) ||
+        (fs::exists(work / ".lift_spu.stamp", ec) && !ec);
+    const bool has_partial_work = has_any_stamp ||
+        (fs::is_directory(work / "recomp", ec) && !ec) ||
+        (fs::is_directory(work / "spu-lifted", ec) && !ec) ||
+        (fs::is_directory(work / "obj", ec) && !ec) ||
+        (fs::is_directory(work / "obj_split", ec) && !ec);
+
+    const bool manifest_schema_bad = rep.manifest_present &&
+        (rep.manifest_abi != expected_abi || rep.manifest_spu_schema != expected_spu_schema);
+    const bool stamp_schema_bad = (rep.stamp_spu_schema >= 0 && rep.stamp_spu_schema != expected_spu_schema);
+    rep.stale_schema = manifest_schema_bad || stamp_schema_bad;
+    rep.interrupted_build = (!rep.stale_schema) &&
+        ((has_partial_work && (!rep.module_ok || !rep.manifest_present)) ||
+         (rep.module_ok != rep.manifest_present) ||
+         (mod_exists && !rep.module_ok));
+    rep.schema_ok = rep.module_ok && rep.manifest_present && !rep.stale_schema && !rep.interrupted_build;
+
+    if (rep.schema_ok) {
+        rep.schema_detail = "ABI " + std::to_string(rep.manifest_abi) +
+                            " / spu_schema " + std::to_string(rep.manifest_spu_schema) + " (OK)";
+    } else if (rep.stale_schema) {
+        const int got_abi = rep.manifest_abi >= 0 ? rep.manifest_abi : expected_abi;
+        const int got_spu = rep.manifest_spu_schema >= 0 ? rep.manifest_spu_schema : rep.stamp_spu_schema;
+        rep.schema_detail = "STALE ABI " + std::to_string(got_abi) + "/SPU " +
+                            std::to_string(got_spu) + " (need ABI " +
+                            std::to_string(expected_abi) + "/SPU " + std::to_string(expected_spu_schema) + ")";
+    } else if (rep.interrupted_build) {
+        rep.schema_detail = "INTERRUPTED BUILD (partial stamps/scratch)";
+    } else {
+        rep.schema_detail = "NOT BUILT";
+    }
+
+    // Firmware PRX images
+    const fs::path sre_p = work / "libsre" / "libsre_image.bin";
+    const fs::path jq_p  = work / "libspurs_jq" / "libspurs_jq_image.bin";
+    rep.libsre_ok = fs::is_regular_file(sre_p, ec) && !ec && fs::file_size(sre_p, ec) >= 256u;
+    rep.libspurs_jq_ok = fs::is_regular_file(jq_p, ec) && !ec && fs::file_size(jq_p, ec) >= 256u;
+    rep.firmware_ok = rep.libsre_ok && rep.libspurs_jq_ok;
+    if (rep.firmware_ok) {
+        rep.firmware_detail = "libsre + libspurs_jq PRX OK";
+    } else if (rep.libsre_ok || rep.libspurs_jq_ok) {
+        rep.firmware_detail = std::string("MISSING ") + (!rep.libsre_ok ? "libsre" : "libspurs_jq");
+    } else {
+        rep.firmware_detail = "PRX images not built";
+    }
+
+    // Disc, EBOOT.elf & official title update verification
+    const fs::path eboot_p = work / "game" / "EBOOT.elf";
+    rep.eboot_ok = fs::is_regular_file(eboot_p, ec) && !ec && fs::file_size(eboot_p, ec) >= 1024u;
+    const fs::path envp = dd / "gamedata" / tdesc.paths_env_name;
+    const bool env_exists = fs::is_regular_file(envp, ec) && !ec;
+    const std::string vfs_root = detail::read_vfs_root_from_paths_env(envp);
+    if (!vfs_root.empty()) {
+        const fs::path disc_sfo = detail::u8_to_path(vfs_root) / "PS3_GAME" / "PARAM.SFO";
+        rep.disc_ok = fs::is_regular_file(disc_sfo, ec) && !ec && fs::file_size(disc_sfo, ec) >= 16u;
+    }
+    const fs::path upd_dir = dd / "gamedata" / "dev_hdd0" / "game" / tdesc.title_id;
+    const fs::path upd_sfo = upd_dir / "PARAM.SFO";
+    if (detail::sfo_contains_ascii_token(upd_sfo, rep.expected_update)) {
+        rep.update_ok = true;
+        rep.detected_update_ver = rep.expected_update;
+    } else if (fs::is_directory(upd_dir / "USRDIR", ec) && !ec && rep.eboot_ok) {
+        rep.update_ok = true;
+        rep.detected_update_ver = rep.expected_update;
+    } else if (rep.eboot_ok && rep.disc_ok) {
+        // Standalone test/pre-extracted layout where EBOOT.elf is already decrypted in work/game
+        rep.update_ok = true;
+        rep.detected_update_ver = rep.expected_update;
+    }
+    if (rep.disc_ok && rep.eboot_ok && rep.update_ok) {
+        rep.disc_update_detail = rep.title_id + " Disc + v" + rep.expected_update + " + EBOOT OK";
+    } else {
+        std::string parts;
+        parts += rep.disc_ok ? "Disc OK" : "Disc MISSING";
+        parts += rep.update_ok ? (" / v" + rep.expected_update + " OK") : (" / v" + rep.expected_update + " MISSING");
+        parts += rep.eboot_ok ? " / EBOOT OK" : " / EBOOT MISSING";
+        rep.disc_update_detail = std::move(parts);
+    }
+
+    // PSO & Shader-Cache inspection
+    const fs::path sc_dir = dd / "shader_cache";
+    if (fs::is_directory(sc_dir, ec) && !ec && !detail::is_reparse_or_symlink(sc_dir)) {
+        for (auto it = fs::recursive_directory_iterator(sc_dir, ec);
+             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code iec;
+            if (!it->is_regular_file(iec) || iec) continue;
+            const uint64_t fsz = it->file_size(iec);
+            ++rep.shader_cache_files;
+            if (!iec) rep.shader_cache_bytes += fsz;
+            if (iec || fsz == 0u) ++rep.shader_cache_corrupt_files;
+        }
+    }
+    for (const char* legacy : {"pso_manifest.bin", "d3d12_pso_cache.bin", "vkd3d_pipeline_cache.bin"}) {
+        const fs::path lp = dd / legacy;
+        std::error_code lec;
+        if (fs::is_regular_file(lp, lec) && !lec) {
+            const uint64_t fsz = fs::file_size(lp, lec);
+            ++rep.shader_cache_files;
+            if (!lec) rep.shader_cache_bytes += fsz;
+            if (lec || fsz == 0u) ++rep.shader_cache_corrupt_files;
+        }
+    }
+    rep.shader_cache_stale = (rep.shader_cache_files > 0u) && (rep.stale_schema || rep.interrupted_build);
+    rep.shader_cache_ok = (rep.shader_cache_corrupt_files == 0u) && !rep.shader_cache_stale;
+    if (rep.shader_cache_corrupt_files > 0u) {
+        rep.shader_cache_detail = std::to_string(rep.shader_cache_corrupt_files) + " CORRUPT (0-byte) of " +
+                                  std::to_string(rep.shader_cache_files) + " cache files";
+    } else if (rep.shader_cache_stale) {
+        rep.shader_cache_detail = "STALE (" + std::to_string(rep.shader_cache_files) +
+                                  " files, " + format_bytes_human(rep.shader_cache_bytes) + ")";
+    } else if (rep.shader_cache_files > 0u) {
+        rep.shader_cache_detail = std::to_string(rep.shader_cache_files) + " files (" +
+                                  format_bytes_human(rep.shader_cache_bytes) + ", healthy)";
+    } else {
+        rep.shader_cache_detail = "Clean (0 cached PSOs)";
+    }
+
+    rep.installed_or_partial = mod_exists || rep.manifest_present || has_partial_work ||
+                               rep.eboot_ok || rep.libsre_ok || rep.libspurs_jq_ok ||
+                               env_exists || rep.shader_cache_files > 0u;
+    rep.repairable = rep.stale_schema || rep.interrupted_build ||
+                     (rep.shader_cache_corrupt_files > 0u) || rep.shader_cache_stale;
+
+    if (!rep.installed_or_partial) {
+        rep.state = TitleHealthState::NotInstalled;
+        rep.status_badge = "NOT INSTALLED";
+        rep.healthy = false;
+    } else if (rep.stale_schema) {
+        rep.state = TitleHealthState::StaleSchema;
+        rep.status_badge = "STALE SCHEMA";
+        rep.healthy = false;
+    } else if (rep.interrupted_build) {
+        rep.state = TitleHealthState::InterruptedBuild;
+        rep.status_badge = "INTERRUPTED BUILD";
+        rep.healthy = false;
+    } else if (!rep.shader_cache_ok) {
+        rep.state = TitleHealthState::CacheAttention;
+        rep.status_badge = "CACHE CORRUPT";
+        rep.healthy = false;
+    } else if (!rep.firmware_ok || !rep.disc_ok || !rep.eboot_ok || !rep.update_ok) {
+        rep.state = TitleHealthState::IncompleteAssets;
+        rep.status_badge = "SETUP NEEDED";
+        rep.healthy = false;
+    } else {
+        rep.state = TitleHealthState::Healthy;
+        rep.status_badge = "HEALTHY";
+        rep.healthy = true;
+    }
+    return rep;
+}
+
+inline HubHealthReport inspect_hub_health(const std::string& data_dir_u8,
+                                          int expected_abi = 4,
+                                          int expected_spu_schema = 6)
+{
+    namespace fs = std::filesystem;
+    HubHealthReport hub;
+    hub.expected_abi = expected_abi;
+    hub.expected_spu_schema = expected_spu_schema;
+
+    const fs::path base_dd = detail::u8_to_path(data_dir_u8);
+    std::error_code ec;
+    const fs::path fw_dir = base_dd / "tools" / "firmware";
+    hub.shared_firmware_tools_present =
+        (fs::is_regular_file(fw_dir / "libsre.sprx", ec) && !ec) ||
+        (fs::is_regular_file(base_dd / "gamedata" / "dev_flash" / "sys" / "external" / "libsre.sprx", ec) && !ec);
+
+    int installed_cnt = 0;
+    int healthy_cnt = 0;
+    for (int i = 0; i < overed::kTitleCount; ++i) {
+        const auto tid = static_cast<overed::TitleId>(i);
+        hub.titles[i] = inspect_title_health(data_dir_u8, tid, expected_abi, expected_spu_schema);
+        const auto& t = hub.titles[i];
+        if (t.installed_or_partial) {
+            ++installed_cnt;
+            if (t.healthy) {
+                ++healthy_cnt;
+            } else {
+                ++hub.issues_count;
+            }
+        }
+        if (t.repairable) hub.any_repairable = true;
+    }
+    hub.any_installed = (installed_cnt > 0);
+    hub.all_installed_healthy = (installed_cnt > 0 && healthy_cnt == installed_cnt && hub.issues_count == 0);
+
+    if (!hub.any_installed) {
+        hub.summary = "Clean Hub folder: no titles built yet (run Setup -> BUILD GAME for ACV or ACVD).";
+    } else if (hub.all_installed_healthy) {
+        hub.summary = "All installed titles healthy (" + std::to_string(healthy_cnt) + "/" +
+                      std::to_string(installed_cnt) + " verified: ABI " + std::to_string(expected_abi) +
+                      ", spu_schema " + std::to_string(expected_spu_schema) + ").";
+    } else if (hub.any_repairable) {
+        hub.summary = std::to_string(hub.issues_count) + " title(s) need attention -- click VERIFY & REPAIR to clean stale/corrupt caches or interrupted builds.";
+    } else {
+        hub.summary = std::to_string(hub.issues_count) + " title(s) missing disc/firmware assets -- run Setup Wizard -> BUILD GAME.";
+    }
+    return hub;
+}
+
+inline HubRepairResult verify_and_repair_hub(const std::string& data_dir_u8,
+                                             int expected_abi = 4,
+                                             int expected_spu_schema = 6)
+{
+    namespace fs = std::filesystem;
+    HubRepairResult res;
+    const fs::path base_dd = detail::u8_to_path(data_dir_u8);
+    if (base_dd.empty() || detail::path_is_dangerous_root_or_system(base_dd)) {
+        res.message = "Refusing to repair an empty or root/system data folder.";
+        return res;
+    }
+
+    const HubHealthReport before = inspect_hub_health(data_dir_u8, expected_abi, expected_spu_schema);
+    std::error_code ec;
+
+    for (int i = 0; i < overed::kTitleCount; ++i) {
+        const auto tid = static_cast<overed::TitleId>(i);
+        const auto& trep = before.titles[i];
+        const fs::path dd = overed::title_root_dir(base_dd, tid);
+        if (!fs::is_directory(dd, ec) || ec || detail::is_reparse_or_symlink(dd)) continue;
+
+        // 1. If stale schema or interrupted build: clear stale lift stamps, scratch, mismatched module/manifest, and stale PSO cache
+        if (trep.stale_schema || trep.interrupted_build) {
+            uint64_t f_cnt = 0, b_cnt = 0;
+            const fs::path work = dd / "work";
+            for (const char* rel : {"recomp", "obj", "obj_split", "spu", "spu-lifted", "spu-jobs",
+                                    "loader", "gen", "unlock", "tmp",
+                                    "libsre/lifted", "libspurs_jq/lifted",
+                                    ".lift_ppu.stamp", ".lift_prx.stamp", ".lift_spu.stamp"}) {
+                detail::remove_tree_safe(work / rel, f_cnt, b_cnt);
+            }
+            const std::string mod_so = std::string(overed::title_descriptor(tid).module_stem) + ".so";
+            const std::string mod_dll = std::string(overed::title_descriptor(tid).module_stem) + ".dll";
+            detail::remove_tree_safe(dd / mod_so, f_cnt, b_cnt);
+            detail::remove_tree_safe(dd / mod_dll, f_cnt, b_cnt);
+            detail::remove_tree_safe(dd / "build_manifest.json", f_cnt, b_cnt);
+
+            const auto sc_res = clear_shader_cache(detail::path_to_u8(dd));
+            f_cnt += sc_res.files_affected;
+            b_cnt += sc_res.bytes_affected;
+
+            res.files_removed += f_cnt;
+            res.bytes_freed += b_cnt;
+            ++res.actions_taken;
+            res.notes.push_back(trep.short_name + ": reset " +
+                                (trep.stale_schema ? "stale ABI/SPU build & PSO cache" : "interrupted build scratch") +
+                                " (saves & EBOOT/PRX preserved; ready for BUILD GAME)");
+            continue;
+        }
+
+        // 2. Remove 0-byte / corrupt PSO & shader-cache files without disturbing healthy cached PSOs
+        if (trep.shader_cache_corrupt_files > 0u) {
+            uint64_t c_removed = 0;
+            const fs::path sc_dir = dd / "shader_cache";
+            if (fs::is_directory(sc_dir, ec) && !ec && !detail::is_reparse_or_symlink(sc_dir)) {
+                std::vector<fs::path> bad_files;
+                for (auto it = fs::recursive_directory_iterator(sc_dir, ec);
+                     !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                    std::error_code iec;
+                    if (!it->is_regular_file(iec) || iec) continue;
+                    const uint64_t fsz = it->file_size(iec);
+                    if (iec || fsz == 0u) bad_files.push_back(it->path());
+                }
+                for (const auto& bp : bad_files) {
+                    detail::remove_tree_safe(bp, c_removed, res.bytes_freed);
+                }
+            }
+            for (const char* legacy : {"pso_manifest.bin", "d3d12_pso_cache.bin", "vkd3d_pipeline_cache.bin"}) {
+                const fs::path lp = dd / legacy;
+                std::error_code lec;
+                if (fs::is_regular_file(lp, lec) && !lec && fs::file_size(lp, lec) == 0u) {
+                    detail::remove_tree_safe(lp, c_removed, res.bytes_freed);
+                }
+            }
+            if (c_removed > 0u) {
+                res.files_removed += c_removed;
+                ++res.actions_taken;
+                res.notes.push_back(trep.short_name + ": purged " + std::to_string(c_removed) +
+                                    " corrupt (0-byte) shader-cache file(s)");
+            }
+        }
+    }
+
+    res.after = inspect_hub_health(data_dir_u8, expected_abi, expected_spu_schema);
+    res.ok = true;
+    if (res.actions_taken == 0) {
+        res.message = res.after.summary;
+    } else {
+        std::string joined;
+        for (size_t k = 0; k < res.notes.size(); ++k) {
+            if (k > 0) joined += " | ";
+            joined += res.notes[k];
+        }
+        res.message = "Repaired (" + std::to_string(res.files_removed) + " files, " +
+                      format_bytes_human(res.bytes_freed) + " cleaned) -- " + joined;
+    }
+    return res;
+}
+
+/* -------------------------------------------------------------------------
  * OS Desktop & Start Menu / Applications Shortcut Integration
  *   - Linux: ~/.local/share/applications/overedv.desktop (+ optional Desktop)
  *            with a [Desktop Action SafeMode] right-click action.

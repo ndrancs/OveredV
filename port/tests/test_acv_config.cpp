@@ -2731,6 +2731,61 @@ static void test_fps_90_120_and_perf_mode_labels(const fs::path& tmp)
     std::printf("  [PASS] test_fps_90_120_and_perf_mode_labels\n");
 }
 
+static void test_acvd_savedata_root_no_double_nesting(const fs::path& tmp)
+{
+    clear_net_env();
+    unsetenv("OVERED_TITLE");
+    unsetenv("OVEREDV_DATA_DIR");
+
+    /* Case 1: CLI / run.sh launch where PS3_SAVEDATA_ROOT points directly to
+     * <hub_root>/acvd/gamedata/savedata and ACV_DEFAULT_SAVEDATA_ROOT is unset.
+     * config_init() followed by config_set_save_title(cfg, true) MUST anchor to
+     * <hub_root>/acvd/gamedata/savedata (and <hub_root>/gamedata/acv_launcher.ini),
+     * NEVER <hub_root>/acvd/acvd/gamedata! */
+    const fs::path hub = tmp / "hub_no_double_nest";
+    const fs::path acv_gd = hub / "gamedata";
+    const fs::path acvd_gd = hub / "acvd" / "gamedata";
+    fs::create_directories(acv_gd / "savedata");
+    fs::create_directories(acvd_gd / "savedata" / "BLUS31194GAME20C8");
+    {
+        std::ofstream f(acvd_gd / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT", std::ios::binary);
+        f << "ACVD_CANONICAL_SAVE";
+    }
+
+    setenv("OVERED_TITLE", "acvd", 1);
+    setenv("OVEREDV_DATA_DIR", hub.string().c_str(), 1);
+    acv::LauncherConfig cfg{};
+    acv::config_init(cfg, (acvd_gd / "savedata").string().c_str());
+    acv::config_set_save_title(cfg, true);
+
+    assert(fs::path(cfg.gamedata_root).lexically_normal() == acvd_gd.lexically_normal());
+    assert(fs::path(cfg.default_savedata_dir).lexically_normal() == (acvd_gd / "savedata").lexically_normal());
+    assert(fs::path(cfg.acv_gamedata_root).lexically_normal() == acv_gd.lexically_normal());
+    assert(fs::path(cfg.ini_path).lexically_normal() == (acv_gd / "acv_launcher.ini").lexically_normal());
+    assert(!fs::exists(hub / "acvd" / "acvd"));
+
+    /* Switching back to ACV inside the Hub resolves cleanly to <hub_root>/gamedata */
+    acv::config_set_save_title(cfg, false);
+    assert(fs::path(cfg.gamedata_root).lexically_normal() == acv_gd.lexically_normal());
+    assert(fs::path(cfg.default_savedata_dir).lexically_normal() == (acv_gd / "savedata").lexically_normal());
+
+    /* Case 2: User's top-level Hub root itself happens to be named ".../acvd"
+     * (OVEREDV_DATA_DIR == <parent>/acvd). Must NOT strip the Hub root! */
+    const fs::path hub_named_acvd = tmp / "user_parent" / "acvd";
+    fs::create_directories(hub_named_acvd / "gamedata" / "savedata");
+    setenv("OVERED_TITLE", "acv", 1);
+    setenv("OVEREDV_DATA_DIR", hub_named_acvd.string().c_str(), 1);
+    acv::LauncherConfig cfg2{};
+    acv::config_init(cfg2, (hub_named_acvd / "gamedata" / "savedata").string().c_str());
+    assert(fs::path(cfg2.acv_gamedata_root).lexically_normal() == (hub_named_acvd / "gamedata").lexically_normal());
+    acv::config_set_save_title(cfg2, true);
+    assert(fs::path(cfg2.gamedata_root).lexically_normal() == (hub_named_acvd / "acvd" / "gamedata").lexically_normal());
+
+    unsetenv("OVERED_TITLE");
+    unsetenv("OVEREDV_DATA_DIR");
+    std::printf("  [PASS] test_acvd_savedata_root_no_double_nesting\n");
+}
+
 int main()
 {
     fs::path tmp = fs::temp_directory_path() / ("acv_cfg_test_" + std::to_string(test_pid()));
@@ -2758,6 +2813,7 @@ int main()
     test_acvd_title_save_scope_and_carryover(tmp);
     test_wave3_multi_title_world_seams(tmp);
     test_fps_90_120_and_perf_mode_labels(tmp);
+    test_acvd_savedata_root_no_double_nesting(tmp);
     fs::remove_all(tmp);
     std::printf("ALL ACV CONFIG TESTS PASSED!\n");
     return 0;

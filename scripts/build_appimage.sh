@@ -967,6 +967,7 @@ if [ "$SETUP_DEFERRED" != "1" ]; then
     if [ -n "${PS3_VFS_ROOT:-}" ]; then export PS3_VFS_ROOT; fi
     export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$DATA_DIR/dev_hdd0}"
     export PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$DATA_DIR/dev_hdd1}"
+    export ACV_DEFAULT_SAVEDATA_ROOT="${ACV_DEFAULT_SAVEDATA_ROOT:-$DATA_BASE/gamedata/savedata}"
     export PS3_SAVEDATA_ROOT="${PS3_SAVEDATA_ROOT:-$DATA_DIR/savedata}"
     if [ "$IS_ACVD_REQ" = "1" ]; then
         export PS3_NP_COMM_ID="${PS3_NP_COMM_ID:-NPWR04749_00}"

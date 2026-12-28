@@ -248,6 +248,7 @@ enum MenuActionId : int {
     ACT_DISPLAY_REVERT_KEEP,
     ACT_DISPLAY_REVERT_NOW,
     ACT_SKIP_SHADER_PREWORK,
+    ACT_MAINT_VERIFY_REPAIR,
 };
 
 struct MenuTooltip {
@@ -838,9 +839,13 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
                  "Checks OveredLink API HTTPS/TLS latency, RPCN TCP :31313, and UDP :36100.",
                  "Use to verify firewall, router, or VPN reachability before launching.", false, false };
     case ACT_MAINT_VERIFY_INSTALL:
-        return { "ACTION", "VERIFY INSTALLATION",
-                 "Checks compiled game module, ABI/SPU manifest, EBOOT, SPU images & disc root.",
-                 "Reports missing or outdated files without modifying your saves.", false, false };
+        return { "ACTION", "INSPECT BUILD & CACHE HEALTH",
+                 "Checks ACV & ACVD module ABI, spu_schema, PRX images, disc/update & PSO cache.",
+                 "Reports stale schemas, interrupted builds, or corrupt cache files safely.", false, false };
+    case ACT_MAINT_VERIFY_REPAIR:
+        return { "ACTION", "VERIFY & REPAIR",
+                 "Purges corrupt/stale PSO shader caches and cleans interrupted or stale builds.",
+                 "Preserves all save profiles, World backups, EBOOTs, and firmware PRX images.", false, false };
     case ACT_MAINT_INSTALL_SHORTCUTS:
         return { "ACTION", "CREATE OS SHORTCUTS",
                  "Creates Applications / Start Menu shortcuts (includes a Safe Mode entry).",

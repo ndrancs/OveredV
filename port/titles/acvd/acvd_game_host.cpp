@@ -11,6 +11,7 @@
 #include "acv_entity_safety.h"
 #include "acv_glyphs.h"
 #include "acv_mo_sync.h"
+#include "acv_particle_sort_fix.h"
 #include "acv_visual_clarity.h"
 #include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
@@ -66,6 +67,8 @@ int resolve_acvd_lifted(const void* func_table, uint64_t count)
             "[overedv-acvd] game module is missing %d required BLUS31194 v01.02 function(s).\n"
             "[overedv-acvd] Ensure you used US Armored Core: Verdict Day (BLUS31194) with Update 01.02 and re-run ACVD Setup.\n",
             missing);
+    } else {
+        acv::particle_sort_fix::install_acvd(func_table, count);
     }
     return missing;
 }
