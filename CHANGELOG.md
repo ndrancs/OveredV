@@ -3,6 +3,19 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.10-beta] - 2026-12-29
+
+### ACVD Full-Pool 256-Slot `OffRT` / `RSX_DEPTH_AS_COLOR` Tracker Fix (`#34`)
+- **256-Slot Intra-Frame `rsx_lw_tracker` Parity with `MAX_OFF_RTS` (`#34`, `patches/0169`, `ps3emu/rsx_offrt_select.h`, `rsx_d3d12_backend.c`):**
+  - Fixed a capacity mismatch where `RSX_LW_MAX_OFF_RTS` was capped at `64` while the D3D12 offscreen render-target pool (`MAX_OFF_RTS`) holds `256` slots, silently dropping intra-frame color write sequence tracking (`r_seq = 0`) for any `OffRT` allocated in slots `64..255` while `ZetaRT` (`16` slots) still recorded `z_seq > 0`.
+  - Eliminates both `RSX_DEPTH_AS_COLOR` (`#FFFF00` yellow / 24-bit depth contour stripe) artifacts in *Armored Core: Verdict Day*:
+    - **Workshop & View Mode glowing yellow left-arm / OW shoulder unit:** `TexCreateThread`'s `1024x1024` color copy pass at `0x02750000` (`slot >= 64`) now records `r_seq > z_seq` over `0x02750000`'s UV-projection `ZetaRT` before baking the final part decal sheet (`0x0C62FC00`).
+    - **Sortie & AC Test Arena yellow sky and red/yellow/green mountain contour bands:** Quarter-res atmospheric/sky Gaussian blur passes reusing `0x03210000` (`320x180`, `slot >= 64`) after volumetric depth passes now record `r_seq > z_seq` and bind the blurred color `OffRT` instead of unpacking `D24S8` far-plane depth (`Z = 1.0 -> #FFFF00`) across the sky and distant terrain.
+  - Added compile-time `MAX_OFF_RTS <= RSX_LW_MAX_OFF_RTS` / `MAX_ZETA <= RSX_LW_MAX_ZETA` static guards, oldest-entry eviction on full tracker tables, and `lw_zs != zs` `z_seq` isolation so dimension-incompatible depth atlases sharing a VRAM offset cannot lend intra-frame sequence priority to another `ZetaRT`.
+- **No game module rebuild required** when updating from `v0.9.7-beta`, `v0.9.8-beta`, or `v0.9.9-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.9-beta] - 2026-12-28
 
 ### Hotfix: Fix `v0.9.8-beta` Boot Hang Past `FROMLOGO` on ACV & ACVD (`#34`, `#27`)

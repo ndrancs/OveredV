@@ -1,0 +1,93 @@
+diff --git a/include/ps3emu/rsx_offrt_select.h b/include/ps3emu/rsx_offrt_select.h
+index a96b92ad..bc3de75c 100644
+--- a/include/ps3emu/rsx_offrt_select.h
++++ b/include/ps3emu/rsx_offrt_select.h
+@@ -26,7 +26,13 @@
+ extern "C" {
+ #endif
+ 
+-#define RSX_LW_MAX_OFF_RTS 64
++/* Must stay >= MAX_OFF_RTS (256 in rsx_d3d12_backend.c) and >= MAX_ZETA (16):
++ * ACVD allocates >64 live OffRT slots before entering Workshop / Sortie (e.g.
++ * slot 70 @ 0x02750000 1024x1024 during TexCreateThread decal baking, and
++ * slot 132 @ 0x03210000 320x180 during Sortie atmospheric blur). Dropping
++ * slot >= 64 left r_seq == 0 < z_seq and caused RSX_DEPTH_AS_COLOR to bind
++ * D24S8 depth buffers instead of freshly written color OffRTs (Issue #34). */
++#define RSX_LW_MAX_OFF_RTS 256
+ #define RSX_LW_MAX_ZETA    16
+ 
+ typedef struct rsx_lw_tracker {
+@@ -151,12 +157,18 @@ static inline void rsx_lw_record_rt(rsx_lw_tracker* t, uint32_t off, int slot)
+     if (slot < 0 || slot >= RSX_LW_MAX_OFF_RTS || !off) return;
+     int k = 0;
+     for (; k < t->rt_n && t->rt_off[k] != off; k++) {}
+-    if (k < RSX_LW_MAX_OFF_RTS) {
+-        t->rt_off[k]  = off;
+-        t->rt_slot[k] = slot;
+-        t->rt_seq[k]  = ++t->tick;
+-        if (k == t->rt_n) t->rt_n++;
++    if (k == RSX_LW_MAX_OFF_RTS) {
++        int oldest = 0;
++        for (int i = 1; i < t->rt_n; i++) {
++            if (t->rt_seq[i] < t->rt_seq[oldest]) oldest = i;
++        }
++        k = oldest;
++    } else if (k == t->rt_n) {
++        t->rt_n++;
+     }
++    t->rt_off[k]  = off;
++    t->rt_slot[k] = slot;
++    t->rt_seq[k]  = ++t->tick;
+ }
+ 
+ static inline void rsx_lw_record_zeta(rsx_lw_tracker* t, uint32_t off, int slot)
+@@ -164,12 +176,18 @@ static inline void rsx_lw_record_zeta(rsx_lw_tracker* t, uint32_t off, int slot)
+     if (slot < 0 || slot >= RSX_LW_MAX_ZETA || !off) return;
+     int k = 0;
+     for (; k < t->z_n && t->z_off[k] != off; k++) {}
+-    if (k < RSX_LW_MAX_ZETA) {
+-        t->z_off[k]  = off;
+-        t->z_slot[k] = slot;
+-        t->z_seq[k]  = ++t->tick;
+-        if (k == t->z_n) t->z_n++;
++    if (k == RSX_LW_MAX_ZETA) {
++        int oldest = 0;
++        for (int i = 1; i < t->z_n; i++) {
++            if (t->z_seq[i] < t->z_seq[oldest]) oldest = i;
++        }
++        k = oldest;
++    } else if (k == t->z_n) {
++        t->z_n++;
+     }
++    t->z_off[k]  = off;
++    t->z_slot[k] = slot;
++    t->z_seq[k]  = ++t->tick;
+ }
+ 
+ static inline int rsx_lw_find_rt(const rsx_lw_tracker* t, uint32_t off, uint32_t* out_seq)
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index d02ffd04..85bd40b8 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -12431,6 +12431,12 @@ static ID3D12DescriptorHeap* s_zeta_dsv_heap;
+  * presented batch completes (s_rf_present != 0), with immediate slot
+  * invalidation whenever an OffRT or ZetaRT slot is dropped, evicted, or
+  * recreated (Issues #28 / #32). */
++#if MAX_OFF_RTS > RSX_LW_MAX_OFF_RTS
++#error "RSX_LW_MAX_OFF_RTS must be >= MAX_OFF_RTS"
++#endif
++#if MAX_ZETA > RSX_LW_MAX_ZETA
++#error "RSX_LW_MAX_ZETA must be >= MAX_ZETA"
++#endif
+ static rsx_lw_tracker s_lw;
+ 
+ static void lw_reset_all(void)            { rsx_lw_reset_all(&s_lw); }
+@@ -18453,6 +18459,8 @@ rtt_dump_done:;
+                         s_zeta[lw_zs].h == dr->tex[_u].h &&
+                         (s_zeta[lw_zs].w >= dr->tex[_u].w || s_zeta[lw_zs].w * 2u >= dr->tex[_u].w)) {
+                         zs = lw_zs;
++                    } else if (lw_zs != zs) {
++                        z_seq = 0;
+                     }
+                     const int ort = off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].off,
+                                                         dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].fmt);

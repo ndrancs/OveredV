@@ -230,6 +230,39 @@ static void test_issue34_acvd_d2c_and_lw_disambiguation(void)
     rsx_offrt_sel_init(&osel, 512u, 288u);
     rsx_offrt_sel_consider(&osel, 4, 64u, 288u, /*fmt_ok=*/1, /*used=*/1, /*gen=*/999ull);
     assert(rsx_offrt_sel_pick(&osel) == -1);
+
+    /* 6. High OffRT slot indices (slots 64..255, matching MAX_OFF_RTS == 256):
+     *    - Workshop TexCreateThread Left Arm decal bake: Zeta slot 1 @ 0x02750000
+     *      (1024x1024), followed in the same batch by color OffRT slot 70 @ 0x02750000
+     *      (1024x1024) before fp=0x325E501 samples 0x02750000 into 0x0C62FC00.
+     *    - Mining Facility Sortie sky/mountain blur: Zeta slot 6 @ 0x03210000
+     *      (320x180), followed by color OffRT slot 132 @ 0x03210000 (320x180)
+     *      before fp=0x325F101 samples 0x03210000 into 0x03350000.
+     *    - Upper bound slot 255 must also record and resolve cleanly. */
+    assert(RSX_LW_MAX_OFF_RTS >= 256);
+    rsx_lw_reset_all(&lw);
+    rsx_lw_record_zeta(&lw, 0x02750000u, 1);
+    rsx_lw_record_rt(&lw, rsx_lw_rt_key(0x02750000u, 0), 70);
+    uint32_t z_seq_275 = 0, r_seq_275 = 0;
+    assert(rsx_lw_find_zeta(&lw, 0x02750000u, &z_seq_275) == 1);
+    assert(rsx_lw_find_rt(&lw, rsx_lw_rt_key(0x02750000u, 0), &r_seq_275) == 70);
+    assert(r_seq_275 > z_seq_275 && z_seq_275 > 0u);
+    assert(rsx_d2c_should_keep_zeta(/*has_ort=*/1, 1024u, 1024u, 1024u, 1024u, 1024u, 1024u,
+                                    z_seq_275, r_seq_275, 500ull, 400ull) == 0);
+
+    rsx_lw_record_zeta(&lw, 0x03210000u, 6);
+    rsx_lw_record_rt(&lw, rsx_lw_rt_key(0x03210000u, 0), 132);
+    uint32_t z_seq_321 = 0, r_seq_321 = 0;
+    assert(rsx_lw_find_zeta(&lw, 0x03210000u, &z_seq_321) == 6);
+    assert(rsx_lw_find_rt(&lw, rsx_lw_rt_key(0x03210000u, 0), &r_seq_321) == 132);
+    assert(r_seq_321 > z_seq_321 && z_seq_321 > 0u);
+    assert(rsx_d2c_should_keep_zeta(/*has_ort=*/1, 320u, 180u, 320u, 180u, 320u, 180u,
+                                    z_seq_321, r_seq_321, 900ull, 800ull) == 0);
+
+    rsx_lw_record_rt(&lw, rsx_lw_rt_key(0x03350000u, 0), 255);
+    uint32_t r_seq_255 = 0;
+    assert(rsx_lw_find_rt(&lw, rsx_lw_rt_key(0x03350000u, 0), &r_seq_255) == 255);
+    assert(r_seq_255 > r_seq_321);
 }
 
 int main(void)
