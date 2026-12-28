@@ -3,6 +3,19 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.8-beta] - 2026-12-28
+
+### ACVD Overed Weapon RSX Depth-as-Color Disambiguation (`#34`) & 32 MB `DLStaticHeap` Enlargement (`#27`)
+- **ACVD Overed Weapon Workshop Purged Left Arm & Activation Sky/DoF Artifact Fix (`#34`, `patches/0167`):**
+  - Disambiguated `RSX_DEPTH_AS_COLOR` (`zeta_find_for_tex_d2c`) and `rsx_lw_tracker` (`LOCAL` vs `HOST_BUFFER` key space, temporal sequence/generation ordering, and minimum relative sub-width bounds in `rsx_offrt_select.h`) so `256x256` / `512x512` CPU-composited Overed Weapon Purged Left Arm textures and `640x360` OW activation DoF / radial-blur passes no longer bind stale `ZetaRT` depth surfaces as `R8G8` yellow/red-yellow color textures.
+  - Added guest-VRAM overwrite tracking (`ZetaRT.guest_overwritten` + `zeta_seed_gsum`) on `OffRT` rewrite/writeback so recycled tile addresses never keep serving stale depth-as-color state.
+- **ACV & ACVD 32 MB `DLStaticHeap` Enlargement & 240 MB User Memory Ceiling (`#27`, `port/dl_static_heap.h`, `port/stubs.cpp`, `patches/0167`):**
+  - Enlarged `AppMemoryManager`'s fixed `g_DLStaticHeap` (`DLBiHeapStrategy<DLSimpleAllocator>`) from retail PS3's `4 MB` (`0x400000`) to `32 MB` (`0x02000000`) at init via `DLHeapManager` registration hook (`ACV` & `ACVD`), preventing mid-mission `DL_PANIC` (`<NULL>(274): Transaction failed`) crashes when cumulative navigation (`NVHnavUtil`) and cutscene/RB-tree allocations exceed 4 MB over multi-mission sessions.
+  - Raised `SYS_MEM_USER_TOTAL` from `216 MB` to `240 MB` so retail `sys_memory_get_user_memory_size` reservations are completely unaffected by the dedicated 32 MB slab, and converted deliberate FromSoftware `0x00DEADBA` panic traps into a clean `_Exit(1)` termination after flushing panic logs.
+- **No game module rebuild required** when updating from `v0.9.7-beta` (`spu_schema=6`, `abi=4` unchanged; users updating from `v0.9.6-beta` or older will still be prompted once for `spu_schema=6`).
+
+---
+
 ## [v0.9.7-beta] - 2026-12-28
 
 ### Dynamic-Resolution Screen Stretch Fix (`#28`, `#32`), OW Giga Missile Direct-Hit Fireball (`#25`) & EdgeGeom SPU Schema 6 (`#21`, `#31`)

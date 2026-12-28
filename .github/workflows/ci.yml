@@ -123,6 +123,8 @@ jobs:
           /tmp/test_acv_setup_engine
           clang++ $FLAGS port/tests/test_acv_maintenance.cpp -o /tmp/test_acv_maintenance
           /tmp/test_acv_maintenance
+          clang++ $FLAGS port/tests/test_dl_static_heap.cpp -o /tmp/test_dl_static_heap
+          /tmp/test_dl_static_heap
           clang++ $FLAGS port/tests/test_overed_title.cpp -o /tmp/test_overed_title
           /tmp/test_overed_title
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
@@ -293,6 +295,8 @@ jobs:
           Run-Checked .\test_acv_setup_engine.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_maintenance.cpp", "user32.lib", "/Fe:test_acv_maintenance.exe"))
           Run-Checked .\test_acv_maintenance.exe @()
+          Run-Checked cl ($flags + @("/WX", "port/tests/test_dl_static_heap.cpp", "/Fe:test_dl_static_heap.exe"))
+          Run-Checked .\test_dl_static_heap.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_overed_title.cpp", "/Fe:test_overed_title.exe"))
           Run-Checked .\test_overed_title.exe @()
 

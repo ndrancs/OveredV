@@ -147,11 +147,97 @@ static void test_lw_slot_invalidation_and_zeta_recency(void)
     assert(rsx_zeta_sel_pick(&zsel) == 6);
 }
 
+/* GitHub Issue #34 (ACVD Overed Weapon Purged Left Arm & OW Activation DoF):
+ *   1. CELL_GCM_LOCATION_MAIN A8R8G8B8 textures (EA 0x40400000..0x46E00000,
+ *      e.g. TexCreateThread baked ow9500/ow9550 Purged Left Arm diffuse) and
+ *      multi-mip textures (mips > 1) must NEVER be eligible for RSX_DEPTH_AS_COLOR
+ *      aliasing against LOCAL VRAM s_zeta[] surfaces.
+ *   2. Dimension-mismatched s_zeta[] surfaces (e.g. 1024x1024 decal depth at
+ *      0x02750000 or 1280x1280 shadow atlas at 0x01170000) must return -1 from
+ *      rsx_zeta_sel_pick for 512x256 / 1024x512 / 1280x720 textures.
+ *   3. When a color OffRT (e.g. pitch-widened 512x180 or 512x288 blurred DoF
+ *      color tex3 of ToneMap_ReinhardToneMapDofPS) is written AFTER s_zeta[]
+ *      (320x180 @ 0x03210000 or 512x288 @ 0x03A50000) in the same frame
+ *      (r_seq > z_seq) or across frames (r_gen > z_gen), rsx_d2c_should_keep_zeta
+ *      must return 0 even when z_exact && !r_exact.
+ *   4. HOST_BUFFER writes in rsx_lw_tracker must not collide with LOCAL VRAM
+ *      offsets, and narrow OffRTs (rt_w * 2 < req_w) must not match req_w x req_h. */
+static void test_issue34_acvd_d2c_and_lw_disambiguation(void)
+{
+    /* 1. Eligibility gates: LOCAL 1-mip 0x85/0x9E allowed; MAIN, multi-mip, cube, DXT rejected */
+    assert(rsx_d2c_tex_eligible(0xC0DD0000u, 0xA5u, 1u, 0) == 1);
+    assert(rsx_d2c_tex_eligible(0xC2750000u, 0xBEu, 1u, 0) == 1);
+    assert(rsx_d2c_tex_eligible(0x42B50000u, 0xA5u, 1u, 0) == 0); /* MAIN RAM TexCreateThread */
+    assert(rsx_d2c_tex_eligible(0xC2750000u, 0xA5u, 4u, 0) == 0); /* multi-mip painted part */
+    assert(rsx_d2c_tex_eligible(0xC2750000u, 0xA5u, 1u, 1) == 0); /* cubemap */
+    assert(rsx_d2c_tex_eligible(0xC2750000u, 0x86u, 1u, 0) == 0); /* DXT1 */
+
+    /* 2. Strict Zeta dimension selection rejects 1024x1024 / 1280x1280 / 32x32 mismatches */
+    rsx_zeta_sel zsel;
+    rsx_zeta_sel_init(&zsel, 512u, 256u);
+    rsx_zeta_sel_consider(&zsel, 1, 1024u, 1024u, /*used=*/1, /*gen=*/50ull);
+    rsx_zeta_sel_consider(&zsel, 3, 1280u, 1280u, /*used=*/1, /*gen=*/60ull);
+    rsx_zeta_sel_consider(&zsel, 5,   32u,   32u, /*used=*/1, /*gen=*/70ull);
+    assert(rsx_zeta_sel_pick(&zsel) == -1);
+
+    /* 3. OW DoF tex3: pitch-widened 512x180 OffRT written AFTER 320x180 ZetaRT (r_seq > z_seq)
+     * must reject ZetaRT even though z_exact (320x180) && !r_exact (512x180)! */
+    assert(rsx_d2c_should_keep_zeta(/*has_ort=*/1,
+                                    /*req=*/320u, 180u,
+                                    /*z=*/320u, 180u,
+                                    /*r=*/512u, 180u,
+                                    /*z_seq=*/4u, /*r_seq=*/9u,
+                                    /*z_gen=*/100ull, /*r_gen=*/120ull) == 0);
+
+    /* Cross-frame (z_seq == 0, r_seq == 0) with newer OffRT write_gen (r_gen > z_gen)
+     * must also reject ZetaRT even when z_exact && !r_exact. */
+    assert(rsx_d2c_should_keep_zeta(/*has_ort=*/1,
+                                    /*req=*/320u, 180u,
+                                    /*z=*/320u, 180u,
+                                    /*r=*/512u, 180u,
+                                    /*z_seq=*/0u, /*r_seq=*/0u,
+                                    /*z_gen=*/100ull, /*r_gen=*/120ull) == 0);
+
+    /* Genuine depth-as-color pass (e.g. ToneMap_ReinhardToneMapDofPS tex4 @ 0x00DD0000
+     * or Flver_ACPartsDecal tex6 @ 0x02750000 where z_seq > r_seq) MUST keep ZetaRT! */
+    assert(rsx_d2c_should_keep_zeta(/*has_ort=*/0,
+                                    /*req=*/1280u, 720u,
+                                    /*z=*/1280u, 720u,
+                                    /*r=*/0u, 0u,
+                                    /*z_seq=*/5u, /*r_seq=*/0u,
+                                    /*z_gen=*/200ull, /*r_gen=*/0ull) == 1);
+    assert(rsx_d2c_should_keep_zeta(/*has_ort=*/1,
+                                    /*req=*/1024u, 1024u,
+                                    /*z=*/1024u, 1024u,
+                                    /*r=*/1024u, 1024u,
+                                    /*z_seq=*/12u, /*r_seq=*/3u,
+                                    /*z_gen=*/300ull, /*r_gen=*/150ull) == 1);
+
+    /* 4. LOCAL vs HOST_BUFFER key separation in rsx_lw_tracker */
+    rsx_lw_tracker lw;
+    rsx_lw_reset_all(&lw);
+    rsx_lw_record_rt(&lw, rsx_lw_rt_key(0x03A50000u, /*is_host=*/0), 11);
+    rsx_lw_record_rt(&lw, rsx_lw_rt_key(0x03A50000u, /*is_host=*/1), 27);
+    uint32_t local_seq = 0, host_seq = 0;
+    assert(rsx_lw_find_rt(&lw, rsx_lw_rt_key(0x03A50000u, 0), &local_seq) == 11);
+    assert(rsx_lw_find_rt(&lw, rsx_lw_rt_key(0x03A50000u, 1), &host_seq)  == 27);
+    assert(host_seq > local_seq && local_seq > 0u);
+
+    /* 5. Narrow same-height OffRT (64x288, rt_w * 2 < 512) must NOT match 512x288 */
+    assert(rsx_offrt_dim_compat(64u, 288u, 512u, 288u) == 0);
+    assert(rsx_offrt_dim_compat(256u, 288u, 512u, 288u) == 1);
+    rsx_offrt_sel osel;
+    rsx_offrt_sel_init(&osel, 512u, 288u);
+    rsx_offrt_sel_consider(&osel, 4, 64u, 288u, /*fmt_ok=*/1, /*used=*/1, /*gen=*/999ull);
+    assert(rsx_offrt_sel_pick(&osel) == -1);
+}
+
 int main(void)
 {
     test_issue28_32_midframe_split_no_hud_feedback();
     test_small_subrect_does_not_override_exact();
     test_lw_slot_invalidation_and_zeta_recency();
-    printf("ALL RSX OFFRT MIDFRAME (#28 / #32) TESTS PASSED\n");
+    test_issue34_acvd_d2c_and_lw_disambiguation();
+    printf("ALL RSX OFFRT MIDFRAME & D2C (#28 / #32 / #34) TESTS PASSED\n");
     return 0;
 }

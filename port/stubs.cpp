@@ -34,6 +34,7 @@
 #include "acv_visual_clarity.h"
 #include "acv_welcome.h"
 #include "acv_world.h"
+#include "dl_static_heap.h"
 #include "overed_title.h"
 #include "titles/acvd/acvd_devtools.h"
 #include "titles/acvd/acvd_game_host.h"
@@ -45,6 +46,7 @@ extern uint8_t* vm_base;
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 #endif
 int32_t vm_commit(uint32_t addr, uint32_t size);
+int64_t sys_memory_allocate(ppu_context* ctx);
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void (*ppu_lookup_function(uint64_t addr))(ppu_context*);
 extern void (*g_ppu_thread_exit_cleanup_hook)(ppu_context* ctx);
@@ -256,6 +258,176 @@ void install_dl_temp_heap_hooks(overed::TitleId tid)
     g_ppu_thread_exit_cleanup_hook = dl_temp_thread_exit_cleanup;
 }
 
+/* ---------------------------------------------------------------------------
+ * Zero-relift enlargement of AppMemoryManager's 4 MB g_DLStaticHeap to 32 MB
+ * across ACV (BLUS30516 v01.03) and ACVD (BLUS31194 v01.02) (Issue #27).
+ * -----------------------------------------------------------------------*/
+acv::DlStaticHeapLayout s_dl_static_cfg{};
+bool                    s_dl_static_resized = false;
+void (*s_orig_dl_heap_mgr_reg)(ppu_context*)  = nullptr;
+void (*s_fn_dl_unreg_adapter)(ppu_context*)   = nullptr;
+void (*s_fn_dl_heap_ctor)(ppu_context*)       = nullptr;
+void (*s_fn_dl_heap_init)(ppu_context*)       = nullptr;
+void (*s_fn_dl_reg_range)(ppu_context*)       = nullptr;
+
+void hook_dl_heap_mgr_register_name(ppu_context* ctx)
+{
+    if (ctx && vm_base &&
+        !s_dl_static_resized &&
+        s_dl_static_cfg.reg_hook_fn_ea != 0u &&
+        acv::should_resize_dl_static_heap(
+            s_dl_static_cfg,
+            s_dl_static_resized,
+            static_cast<uint32_t>(ctx->gpr[4]),
+            static_cast<uint32_t>(ctx->gpr[5]),
+            vm_read32(s_dl_static_cfg.ptr_global_ea))) {
+        s_dl_static_resized = true;
+        const uint32_t want_bytes =
+            acv::parse_dl_static_heap_bytes(std::getenv("OVEREDV_STATIC_HEAP_MB"));
+        if (want_bytes > s_dl_static_cfg.old_size_bytes &&
+            s_fn_dl_unreg_adapter && s_fn_dl_heap_ctor &&
+            s_fn_dl_heap_init && s_fn_dl_reg_range) {
+            uint64_t saved_gpr[32];
+            uint8_t  saved_crf[8];
+            std::memcpy(saved_gpr, ctx->gpr, sizeof(saved_gpr));
+            std::memcpy(saved_crf, ctx->crf, sizeof(saved_crf));
+            const uint64_t saved_lr  = ctx->lr;
+            const uint64_t saved_ctr = ctx->ctr;
+            const uint32_t saved_xer = ctx->xer;
+
+            const uint32_t saved_sp   = static_cast<uint32_t>(saved_gpr[1]);
+            const uint32_t scratch_sp = (saved_sp - 0x80u) & ~0xFu;
+            const uint32_t scratch_ea = scratch_sp + 0x50u;
+            vm_write64(scratch_sp, saved_sp);
+
+            const uint32_t old_buf =
+                vm_read32(s_dl_static_cfg.adapter_ea + s_dl_static_cfg.adapter_buf_off);
+
+            vm_write32(scratch_ea, 0u);
+            ctx->gpr[1] = scratch_sp;
+            ctx->gpr[3] = want_bytes;
+            ctx->gpr[4] = 0x400u; /* SYS_MEMORY_PAGE_SIZE_1M */
+            ctx->gpr[5] = scratch_ea;
+            const int64_t rc = sys_memory_allocate(ctx);
+            const uint32_t new_buf = (rc == CELL_OK) ? vm_read32(scratch_ea) : 0u;
+
+            if (new_buf != 0u) {
+                /* 1. Remove retail 4 MB interval from DLAllocatorRegistry. */
+                ctx->gpr[1] = scratch_sp;
+                ctx->gpr[2] = s_dl_static_cfg.helper_toc;
+                ctx->gpr[3] = s_dl_static_cfg.adapter_ea;
+                ctx->lr     = 0u;
+                s_fn_dl_unreg_adapter(ctx);
+                drain_trampoline_stubs(ctx);
+
+                /* 2. Reset DLSegregatedHeap header (preserves mutex & adapter). */
+                ctx->gpr[1] = scratch_sp;
+                ctx->gpr[2] = s_dl_static_cfg.helper_toc;
+                ctx->gpr[3] = s_dl_static_cfg.heap_ea;
+                ctx->lr     = 0u;
+                s_fn_dl_heap_ctor(ctx);
+                drain_trampoline_stubs(ctx);
+
+                /* 3. Re-initialize DLSegregatedHeap over the 32 MB sys_memory block. */
+                ctx->gpr[1] = scratch_sp;
+                ctx->gpr[2] = s_dl_static_cfg.helper_toc;
+                ctx->gpr[3] = s_dl_static_cfg.heap_ea;
+                ctx->gpr[4] = new_buf;
+                ctx->gpr[5] = want_bytes;
+                ctx->gpr[6] = 0u;
+                ctx->lr     = 0u;
+                s_fn_dl_heap_init(ctx);
+                drain_trampoline_stubs(ctx);
+
+                uint32_t active_buf  = new_buf;
+                uint32_t active_size = want_bytes;
+                if ((ctx->gpr[3] & 0xFFu) == 0u && old_buf != 0u) {
+                    /* Defensive rollback to retail 4 MB buffer if Init ever rejected new_buf. */
+                    ctx->gpr[1] = scratch_sp;
+                    ctx->gpr[2] = s_dl_static_cfg.helper_toc;
+                    ctx->gpr[3] = s_dl_static_cfg.heap_ea;
+                    ctx->lr     = 0u;
+                    s_fn_dl_heap_ctor(ctx);
+                    drain_trampoline_stubs(ctx);
+
+                    ctx->gpr[1] = scratch_sp;
+                    ctx->gpr[2] = s_dl_static_cfg.helper_toc;
+                    ctx->gpr[3] = s_dl_static_cfg.heap_ea;
+                    ctx->gpr[4] = old_buf;
+                    ctx->gpr[5] = s_dl_static_cfg.old_size_bytes;
+                    ctx->gpr[6] = 0u;
+                    ctx->lr     = 0u;
+                    s_fn_dl_heap_init(ctx);
+                    drain_trampoline_stubs(ctx);
+                    active_buf  = old_buf;
+                    active_size = s_dl_static_cfg.old_size_bytes;
+                }
+
+                vm_write32(s_dl_static_cfg.adapter_ea + s_dl_static_cfg.adapter_buf_off,
+                           active_buf);
+
+                /* 4. Register [active_buf, active_buf + active_size) in DLAllocatorRegistry. */
+                std::memset(vm_base + scratch_ea, 0, 16u);
+                ctx->gpr[1] = scratch_sp;
+                ctx->gpr[2] = s_dl_static_cfg.helper_toc;
+                ctx->gpr[3] = s_dl_static_cfg.adapter_ea;
+                ctx->gpr[4] = active_buf;
+                ctx->gpr[5] = active_size;
+                ctx->gpr[6] = 0u;
+                ctx->gpr[7] = scratch_ea;
+                ctx->lr     = 0u;
+                s_fn_dl_reg_range(ctx);
+                drain_trampoline_stubs(ctx);
+
+                if (active_buf == new_buf) {
+                    std::fprintf(stderr,
+                        "[DLStaticHeap] enlarged AppMemoryManager static heap from 4 MB to %u MB @ 0x%08X\n",
+                        active_size / (1024u * 1024u), active_buf);
+                }
+            }
+
+            std::memcpy(ctx->gpr, saved_gpr, sizeof(saved_gpr));
+            std::memcpy(ctx->crf, saved_crf, sizeof(saved_crf));
+            ctx->lr  = saved_lr;
+            ctx->ctr = saved_ctr;
+            ctx->xer = saved_xer;
+        }
+    }
+
+    if (s_orig_dl_heap_mgr_reg) {
+        s_orig_dl_heap_mgr_reg(ctx);
+        drain_trampoline_stubs(ctx);
+    }
+}
+
+void install_dl_static_heap_hooks(overed::TitleId tid)
+{
+    acv::DlStaticHeapLayout cfg{};
+    if (tid == overed::TitleId::Acv) {
+        cfg = acv::dl_static_heap_layout_acv();
+    } else if (tid == overed::TitleId::Acvd) {
+        cfg = acv::dl_static_heap_layout_acvd();
+    } else {
+        return;
+    }
+
+    auto* orig_reg  = ppu_lookup_function(cfg.reg_hook_fn_ea);
+    auto* fn_unreg  = ppu_lookup_function(cfg.unreg_adapter_fn_ea);
+    auto* fn_ctor   = ppu_lookup_function(cfg.heap_ctor_fn_ea);
+    auto* fn_init   = ppu_lookup_function(cfg.heap_init_fn_ea);
+    auto* fn_regrng = ppu_lookup_function(cfg.reg_range_fn_ea);
+    if (!orig_reg || !fn_unreg || !fn_ctor || !fn_init || !fn_regrng) return;
+
+    s_dl_static_cfg        = cfg;
+    s_dl_static_resized    = false;
+    s_orig_dl_heap_mgr_reg = orig_reg;
+    s_fn_dl_unreg_adapter  = fn_unreg;
+    s_fn_dl_heap_ctor      = fn_ctor;
+    s_fn_dl_heap_init      = fn_init;
+    s_fn_dl_reg_range      = fn_regrng;
+    ppu_register_function(cfg.reg_hook_fn_ea, hook_dl_heap_mgr_register_name);
+}
+
 } // namespace
 
 /* ---------------------------------------------------------------------------
@@ -303,6 +475,7 @@ void ps3_title_options_init(void)
     acvd::register_title_hooks();
     const overed::TitleId tid = overed::active_title_from_env();
     install_dl_temp_heap_hooks(tid);
+    install_dl_static_heap_hooks(tid);
     if (tid == overed::TitleId::Acv) {
         acv::camera_install_hooks();
         acv::decal_fix_install_hooks();

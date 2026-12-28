@@ -1,0 +1,433 @@
+diff --git a/include/ps3emu/rsx_offrt_select.h b/include/ps3emu/rsx_offrt_select.h
+index 9038c1bc..a96b92ad 100644
+--- a/include/ps3emu/rsx_offrt_select.h
++++ b/include/ps3emu/rsx_offrt_select.h
+@@ -87,6 +87,65 @@ static inline void rsx_lw_invalidate_zeta_slot(rsx_lw_tracker* t, int slot)
+     }
+ }
+ 
++static inline uint32_t rsx_lw_rt_key(uint32_t off, int is_host_buffer)
++{
++    if (!off) return 0u;
++    return is_host_buffer ? (off | 0x80000000u) : (off & 0x7FFFFFFFu);
++}
++
++static inline int rsx_offrt_dim_compat(uint32_t rt_w,
++                                       uint32_t rt_h,
++                                       uint32_t req_w,
++                                       uint32_t req_h)
++{
++    return (rt_h == req_h && (rt_w >= req_w || rt_w * 2u >= req_w)) ||
++           (rt_w >= req_w && rt_h >= req_h);
++}
++
++static inline int rsx_d2c_tex_eligible(uint32_t tex_ea,
++                                       uint32_t tex_fmt,
++                                       uint32_t tex_mips,
++                                       int is_cube)
++{
++    if (is_cube || tex_mips > 1u) return 0;
++    if (tex_ea != 0u && !(tex_ea >= 0xC0000000u && tex_ea < 0xD0000000u)) return 0;
++    const uint32_t bf = tex_fmt & 0x9Fu;
++    return (bf == 0x85u || bf == 0x9Eu) ? 1 : 0;
++}
++
++static inline int rsx_d2c_should_keep_zeta(int has_ort,
++                                           uint32_t req_w,
++                                           uint32_t req_h,
++                                           uint32_t z_w,
++                                           uint32_t z_h,
++                                           uint32_t r_w,
++                                           uint32_t r_h,
++                                           uint32_t z_seq,
++                                           uint32_t r_seq,
++                                           uint64_t z_gen,
++                                           uint64_t r_gen)
++{
++    if (!has_ort) return 1;
++    const int z_exact = (z_w == req_w && z_h == req_h);
++    const int r_exact = (r_w == req_w && r_h == req_h);
++    const int z_sub_ok = (z_h == req_h && (z_w >= req_w || z_w * 2u >= req_w));
++    if (r_seq > z_seq) {
++        return 0;
++    }
++    if (z_seq > r_seq) {
++        if (r_exact && !z_exact && !z_sub_ok) return 0;
++        return 1;
++    }
++    if (r_gen > z_gen) {
++        return 0;
++    }
++    if (z_gen > r_gen) {
++        if (r_exact && !z_exact && !z_sub_ok) return 0;
++        return 1;
++    }
++    return (z_exact && !r_exact) ? 1 : 0;
++}
++
+ static inline void rsx_lw_record_rt(rsx_lw_tracker* t, uint32_t off, int slot)
+ {
+     if (slot < 0 || slot >= RSX_LW_MAX_OFF_RTS || !off) return;
+@@ -174,7 +233,8 @@ static inline void rsx_offrt_sel_consider(rsx_offrt_sel* s,
+                                           uint64_t write_gen)
+ {
+     const uint32_t w = s->req_w, h = s->req_h;
+-    if (rt_h == h || (rt_w >= w && rt_h >= h)) {
++    const int dim_compat = rsx_offrt_dim_compat(rt_w, rt_h, w, h);
++    if (dim_compat) {
+         if (used) {
+             if (s->best_any_used < 0 || write_gen >= s->gen_any_used) {
+                 s->best_any_used = slot;
+@@ -213,7 +273,7 @@ static inline void rsx_offrt_sel_consider(rsx_offrt_sel* s,
+                 }
+             }
+         }
+-    } else if (fmt_ok && (rt_h == h || (rt_w >= w && rt_h >= h))) {
++    } else if (fmt_ok && dim_compat) {
+         if (used) {
+             if (s->best_sub_used < 0 || write_gen >= s->gen_sub_used) {
+                 s->best_sub_used = slot;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index a7fa991e..d02ffd04 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -12416,6 +12416,9 @@ typedef struct {
+     D3D12_RESOURCE_STATES st;   /* DEPTH_WRITE as a DSV, PIXEL_SHADER_RESOURCE sampled */
+     u64 c2d_synced_gen;  /* last OffRT color_write_gen synced into this depth buffer (or depth clear/write seq) */
+     u64 c2d_checked_gen; /* last global s_c2d_rgba8_write_gen where c2d_find_src_rt returned -1 */
++    u32 gaddr, glen, gsum;
++    uint8_t gsum_ok;
++    uint8_t guest_overwritten; /* 1 = guest CPU/DMA or newer OffRT overwrote [gaddr, +glen) since last depth write */
+ } ZetaRT;
+ #define MAX_ZETA 16
+ static ZetaRT s_zeta[MAX_ZETA];
+@@ -12481,6 +12484,22 @@ static int zeta_find_exact(u32 off, u32 w, u32 h)
+     return -1;
+ }
+ 
++static void zeta_seed_gsum(ZetaRT* z)
++{
++    extern uint8_t* vm_base;
++    extern u32 cellGcmResolveLocated(int local, u32 offset);
++    if (!z || !z->res || !vm_base || !z->off || !z->w || !z->h) return;
++    const u32 gdst = cellGcmResolveLocated(1, z->off);
++    const u64 len64 = (u64)z->w * (u64)z->h * 4ull;
++    if (gdst < 0xC0000000u || !len64 ||
++        (u64)(gdst - 0xC0000000u) + len64 > 0x10000000ull)
++        return;
++    z->gaddr   = gdst;
++    z->glen    = (u32)len64;
++    z->gsum    = rt_csum(vm_base + gdst, (u32)len64);
++    z->gsum_ok = 1u;
++}
++
+ static int zeta_find_for_tex(u32 off, u32 w, u32 h)
+ {
+     if (!off || !(s_zeta_bloom & off_rt_bloom_bit(off))) return -1;
+@@ -12495,6 +12514,22 @@ static int zeta_find_for_tex(u32 off, u32 w, u32 h)
+     return pick >= 0 ? pick : zeta_find(off);
+ }
+ 
++/* Strict variant for RSX_DEPTH_AS_COLOR (A8R8G8B8 / D8R8G8B8 aliasing):
++ * never falls back to dimension-blind zeta_find(off), and skips depth surfaces
++ * whose LOCAL VRAM range was subsequently overwritten by the title (#34). */
++static int zeta_find_for_tex_d2c(u32 off, u32 w, u32 h)
++{
++    if (!off || !(s_zeta_bloom & off_rt_bloom_bit(off))) return -1;
++    rsx_zeta_sel sel;
++    rsx_zeta_sel_init(&sel, w, h);
++    for (int i = 0; i < MAX_ZETA; i++) {
++        if (!s_zeta[i].res || s_zeta[i].off != off || s_zeta[i].guest_overwritten) continue;
++        rsx_zeta_sel_consider(&sel, i, s_zeta[i].w, s_zeta[i].h,
++                              s_zeta[i].used, s_zeta[i].c2d_synced_gen);
++    }
++    return rsx_zeta_sel_pick(&sel);
++}
++
+ static void zeta_transition(int slot, D3D12_RESOURCE_STATES to)
+ {
+     ZetaRT* z = &s_zeta[slot];
+@@ -12639,8 +12674,11 @@ static int zeta_get(u32 off, u32 w, u32 h, int depth_only)
+     z->off = off; z->w = w; z->h = h; z->used = 1;
+     z->hw = (u32)td.Width; z->hh = td.Height;
+     z->st = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+-    z->c2d_synced_gen = 0;
++    z->c2d_synced_gen = ++s_c2d_seq;
+     z->c2d_checked_gen = 0;
++    z->gsum_ok = 0;
++    z->guest_overwritten = 0;
++    zeta_seed_gsum(z);
+     s_zeta_bloom |= off_rt_bloom_bit(off);
+     D3D12_DEPTH_STENCIL_VIEW_DESC dd = {0};
+     dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+@@ -14001,6 +14039,28 @@ static void rt_writeback_store(void)
+                 c->fsum = tex_csum_full(vm_base + c->off, nb);
+         }
+     }
++    for (int zi = 0; zi < MAX_ZETA; zi++) {
++        ZetaRT* z = &s_zeta[zi];
++        if (!z->res || !z->gsum_ok || !z->glen || z->guest_overwritten) continue;
++        const u64 z0 = z->gaddr, z1 = z0 + z->glen;
++        int keep_fresh = 0;
++        for (int j = 0; j < MAX_OFF_RTS; j++) {
++            OffRT* s = &s_d3d.off_rt[j];
++            if (!s->gsum_new || !s->glen) continue;
++            if (s->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) continue;
++            const u64 s0 = s->gaddr, s1 = s0 + s->glen;
++            if (!(z0 < s1 && s0 < z1)) continue;
++            if (s->off == z->off && s->color_write_gen > z->c2d_synced_gen) {
++                z->guest_overwritten = 1u;
++                lw_invalidate_zeta_slot(zi);
++                keep_fresh = 0;
++                break;
++            }
++            keep_fresh = 1;
++        }
++        if (keep_fresh && !z->guest_overwritten)
++            z->gsum = rt_csum(vm_base + z->gaddr, z->glen);
++    }
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->gsum_new) continue;
+@@ -14084,6 +14144,28 @@ static void off_rt_drop_rewritten(void)
+                 if (ca < we && wa < ce) { c->cpu_dirty = 1; break; }
+             }
+         }
++        for (int i = 0; i < MAX_ZETA; i++) {
++            ZetaRT* z = &s_zeta[i];
++            if (!z->res || z->guest_overwritten) continue;
++            int hit = cw_ovf;
++            if (!hit) {
++                const u32 za = z->gsum_ok ? z->gaddr : cellGcmResolveLocated(1, z->off);
++                const u64 zl = z->gsum_ok ? (u64)z->glen : (u64)z->w * (u64)z->h * 4ull;
++                if (za != 0xFFFFFFFFu && zl > 0) {
++                    const u64 ze = (u64)za + zl;
++                    for (int k = 0; k < cw_n; k++) {
++                        const u64 wa = (u64)cw[k].addr;
++                        const u64 we = wa + (u64)cw[k].len;
++                        if (za < we && wa < ze) { hit = 1; break; }
++                    }
++                }
++            }
++            if (hit) {
++                z->guest_overwritten = 1u;
++                z->gsum_ok = 0u;
++                lw_invalidate_zeta_slot(i);
++            }
++        }
+     }
+     if (!en || !vm_base) {
+         if (dropped) { off_rt_bloom_rebuild(); off_rt_publish(); }
+@@ -14125,6 +14207,19 @@ static void off_rt_drop_rewritten(void)
+         lw_invalidate_rt_slot(i);
+         dropped = 1;
+     }
++    for (int i = 0; i < MAX_ZETA; i++) {
++        ZetaRT* z = &s_zeta[i];
++        if (!z->res || z->guest_overwritten) continue;
++        if (!z->gsum_ok) {
++            zeta_seed_gsum(z);
++            continue;
++        }
++        if (rt_csum(vm_base + z->gaddr, z->glen) != z->gsum) {
++            z->guest_overwritten = 1u;
++            z->gsum = rt_csum(vm_base + z->gaddr, z->glen);
++            lw_invalidate_zeta_slot(i);
++        }
++    }
+     if (dropped) { off_rt_bloom_rebuild(); off_rt_publish(); }
+ }
+ 
+@@ -16510,6 +16605,7 @@ static int c2d_sync_if_needed(int wz)
+     s_c2d_used_fence[src] = UINT64_MAX;
+     z->c2d_synced_gen = r->color_write_gen;
+     z->c2d_checked_gen = s_c2d_rgba8_write_gen;
++    z->guest_overwritten = 0u;
+     { static int n = 0;
+       if (n < 8 || getenv("RSX_C2D_DBG")) {
+           if (n < 8) n++;
+@@ -17009,7 +17105,8 @@ static int off_rt_pub_tex_blocks_fastpath(u32 off, u32 tex_ea, u32 w, u32 h,
+             rt_csum(vm_base + p->gaddr, p->glen) != p->gsum) {
+             continue;
+         }
+-        if (p->h == h || (p->w >= w && p->h >= h)) {
++        const int dim_compat = rsx_offrt_dim_compat(p->w, p->h, w, h);
++        if (dim_compat) {
+             if (best_any < 0 || p->color_write_gen >= gen_any) {
+                 best_any = i; gen_any = p->color_write_gen;
+             }
+@@ -17025,7 +17122,7 @@ static int off_rt_pub_tex_blocks_fastpath(u32 off, u32 tex_ea, u32 w, u32 h,
+                     best_dim = i; gen_dim = p->color_write_gen;
+                 }
+             }
+-        } else if (fmt_ok && (p->h == h || (p->w >= w && p->h >= h))) {
++        } else if (fmt_ok && dim_compat) {
+             if (best_sub < 0 || p->color_write_gen >= gen_sub) {
+                 best_sub = i; gen_sub = p->color_write_gen;
+             }
+@@ -18129,7 +18226,8 @@ rtt_dump_done:;
+     for (int _k = 0; _k < s_lw.rt_n; ) {
+         const int _s = s_lw.rt_slot[_k];
+         if (_s < 0 || _s >= MAX_OFF_RTS || !s_d3d.off_rt[_s].res ||
+-            s_d3d.off_rt[_s].off != s_lw.rt_off[_k]) {
++            rsx_lw_rt_key(s_d3d.off_rt[_s].off,
++                          s_d3d.off_rt[_s].gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) != s_lw.rt_off[_k]) {
+             rsx_lw_invalidate_rt_slot(&s_lw, _s);
+         } else {
+             _k++;
+@@ -18138,6 +18236,7 @@ rtt_dump_done:;
+     for (int _k = 0; _k < s_lw.z_n; ) {
+         const int _z = s_lw.z_slot[_k];
+         if (_z < 0 || _z >= MAX_ZETA || !s_zeta[_z].res ||
++            s_zeta[_z].guest_overwritten ||
+             s_zeta[_z].off != s_lw.z_off[_k]) {
+             rsx_lw_invalidate_zeta_slot(&s_lw, _z);
+         } else {
+@@ -18147,12 +18246,18 @@ rtt_dump_done:;
+ #define LW_RECORD_SLOT(slot_idx) do {                                   \
+     int _ls = (slot_idx);                                               \
+     if (_ls >= 0 && _ls < MAX_OFF_RTS && s_d3d.off_rt[_ls].res)         \
+-        rsx_lw_record_rt(&s_lw, s_d3d.off_rt[_ls].off, _ls);            \
++        rsx_lw_record_rt(&s_lw,                                         \
++                         rsx_lw_rt_key(s_d3d.off_rt[_ls].off,           \
++                                       s_d3d.off_rt[_ls].gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER), \
++                         _ls);                                          \
+ } while (0)
+ #define LW_RECORD_ZETA(z_idx) do {                                      \
+     int _lz = (z_idx);                                                  \
+-    if (_lz >= 0 && _lz < MAX_ZETA && s_zeta[_lz].res)                  \
++    if (_lz >= 0 && _lz < MAX_ZETA && s_zeta[_lz].res) {                \
++        s_zeta[_lz].guest_overwritten = 0u;                             \
++        if (!s_zeta[_lz].gsum_ok) zeta_seed_gsum(&s_zeta[_lz]);         \
+         rsx_lw_record_zeta(&s_lw, s_zeta[_lz].off, _lz);                \
++    }                                                                   \
+ } while (0)
+     static int s_srv_win_cache_en = -1;
+     PS3_KNOB(s_srv_win_cache_en, ps3_env_int("RSX_SRV_WIN_CACHE", 1));
+@@ -18337,30 +18442,29 @@ rtt_dump_done:;
+                 continue;
+             }
+             const int _cube = dr->tex[_u].set && dr->tex[_u].cube && (_cmask & (1u << _u));
+-            if (!_cube && dr->tex[_u].set && ((dr->tex[_u].fmt & 0x9F) == 0x85 ||
+-                                              (dr->tex[_u].fmt & 0x9F) == 0x9E)) {
+-                int zs = s_dp_d2c ? zeta_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h) : -1;
++            if (dr->tex[_u].set &&
++                rsx_d2c_tex_eligible(dr->tex[_u].off, dr->tex[_u].fmt, dr->tex[_u].mips, _cube)) {
++                int zs = s_dp_d2c ? zeta_find_for_tex_d2c(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h) : -1;
+                 if (zs >= 0) {
+                     u32 z_seq = 0, r_seq = 0;
+                     const int lw_zs = rsx_lw_find_zeta(&s_lw, dr->tex[_u].raw, &z_seq);
+-                    (void)rsx_lw_find_rt(&s_lw, dr->tex[_u].raw, &r_seq);
+-                    if (lw_zs >= 0 && s_zeta[lw_zs].res &&
++                    (void)rsx_lw_find_rt(&s_lw, rsx_lw_rt_key(dr->tex[_u].raw, 0), &r_seq);
++                    if (lw_zs >= 0 && s_zeta[lw_zs].res && !s_zeta[lw_zs].guest_overwritten &&
+                         s_zeta[lw_zs].h == dr->tex[_u].h &&
+-                        (s_zeta[lw_zs].w == dr->tex[_u].w || s_zeta[lw_zs].w * 2u >= dr->tex[_u].w)) {
++                        (s_zeta[lw_zs].w >= dr->tex[_u].w || s_zeta[lw_zs].w * 2u >= dr->tex[_u].w)) {
+                         zs = lw_zs;
+                     }
+                     const int ort = off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].off,
+                                                         dr->tex[_u].w, dr->tex[_u].h, dr->tex[_u].fmt);
+-                    if (ort >= 0) {
+-                        const int z_exact = (s_zeta[zs].w == dr->tex[_u].w &&
+-                                             s_zeta[zs].h == dr->tex[_u].h);
+-                        const int r_exact = (s_d3d.off_rt[ort].w == dr->tex[_u].w &&
+-                                             s_d3d.off_rt[ort].h == dr->tex[_u].h);
+-                        if (r_exact && !z_exact) {
+-                            zs = -1;
+-                        } else if (!(z_exact && !r_exact) && !(z_seq > r_seq)) {
+-                            zs = -1;
+-                        }
++                    if (ort >= 0 &&
++                        !rsx_d2c_should_keep_zeta(1,
++                                                  dr->tex[_u].w, dr->tex[_u].h,
++                                                  s_zeta[zs].w, s_zeta[zs].h,
++                                                  s_d3d.off_rt[ort].w, s_d3d.off_rt[ort].h,
++                                                  z_seq, r_seq,
++                                                  s_zeta[zs].c2d_synced_gen,
++                                                  s_d3d.off_rt[ort].color_write_gen)) {
++                        zs = -1;
+                     }
+                 }
+                 if (zs >= 0) {
+@@ -18466,15 +18570,17 @@ rtt_dump_done:;
+                     const int _tex_local = (dr->tex[_u].off >= 0xC0000000u && dr->tex[_u].off < 0xD0000000u);
+                     if (s_lw.rt_n > 0) {
+                         DXGI_FORMAT _want = rsx_tex_to_rt_dxgi(dr->tex[_u].fmt);
+-                        const int _s = rsx_lw_find_rt(&s_lw, dr->tex[_u].raw, NULL);
++                        const u32 _lw_key = rsx_lw_rt_key(dr->tex[_u].raw, _tex_has_ea && !_tex_local);
++                        const int _s = rsx_lw_find_rt(&s_lw, _lw_key, NULL);
+                         if (_s >= 0) {
+                             OffRT* _r = (_s < MAX_OFF_RTS) ? &s_d3d.off_rt[_s] : NULL;
+                             const int _rt_local = _r && (_r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+                             if (_r && _r->res &&
++                                (_r->used || off_rt_guest_intact(_r)) &&
+                                 !(_r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER && _r->is_nv3089_tex) &&
+                                 (!_tex_has_ea || !_r->gdma || _rt_local == _tex_local) &&
+                                 (_r->gdxgi == (u32)_want || _r->dxgi == (u32)_want) &&
+-                                _r->h == dr->tex[_u].h) {
++                                rsx_offrt_dim_compat(_r->w, _r->h, dr->tex[_u].w, dr->tex[_u].h)) {
+                                 rt = _s;
+                             }
+                         }
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index f97bc718..b5286833 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -1509,10 +1509,11 @@ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
+                    g_vm_inl_wr_lim = 0; spu_coh_stk_eval(0);   /* the sweep must see every store */
+                    g_null_sweep_tid = g_active_ctx
+                                     ? (unsigned)g_active_ctx->thread_id : 0u; } }
++    const int is_dl_panic = (a == 0u && width == 4 && v == 0x00DEADBAu);
+     { static long n = 0;
+       enum { NW_MAX = 8 };
+       long i = n++;
+-      if (i < NW_MAX)
++      if (i < NW_MAX || is_dl_panic)
+           fprintf(stderr, "[null-write] guest wrote%d 0x%X to 0x%08X (NULL+0x%X)"
+                           " by guest-fn=0x%08X -- DROPPED\n",
+                   width * 8, v, a, a, ppu_prof_resolve_host(ra));
+@@ -1526,9 +1527,26 @@ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
+        * a boot is usually a harmless CRT one, and a single global "first" spends
+        * the dump on it and shows nothing for the runaway memset that follows. */
+       { static uint32_t last_fn = 0; uint32_t fn = ppu_prof_resolve_host(ra);
+-        if (i < NW_MAX && fn != last_fn && g_active_ctx) {
++        if ((is_dl_panic || (i < NW_MAX && fn != last_fn)) && g_active_ctx) {
+             last_fn = fn; ppu_dump_guest_stack(g_active_ctx, "nw"); } }
+-      if (i <= NW_MAX) fflush(stderr); }
++      if (i <= NW_MAX || is_dl_panic) { fflush(stdout); fflush(stderr); } }
++    if (is_dl_panic) {
++        /* Dantelion2 DL_PANIC terminates on real PS3 hardware by writing
++         * 0x00DEADBA to 0x00000000 inside a __attribute__((noreturn)) panic
++         * routine. Dropping that fault and returning lets execution fall off
++         * noreturn call sites (which lack a trailing blr/epilogue) straight
++         * into adjacent .text functions, shifting r1(sp) and producing
++         * cascading bogus panics and SPU DMA corruption (Issue #27). */
++        const char* ign = getenv("PS3_IGNORE_DEADBA");
++        if (!(ign && *ign == '1')) {
++            fprintf(stderr,
++                    "[DL_PANIC] Fatal guest panic (0x00DEADBA -> NULL); "
++                    "terminating cleanly to prevent noreturn fallthrough.\n");
++            fflush(stdout);
++            fflush(stderr);
++            _Exit(1);
++        }
++    }
+     return 1;
+ }
+ 
+diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
+index e5d3a3df..f0c19cfe 100644
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -17,8 +17,8 @@ sys_mmapper_shared_info  g_sys_mmapper_shared[SYS_MMAPPER_SHARED_MAX];
+  * Starts after a reasonable offset to avoid the low addresses used by ELF. */
+ uint32_t g_sys_mem_bump_ptr = 0;
+ 
+-/* Total user memory size (default 213 MB, after kernel reservation) */
+-#define SYS_MEM_USER_TOTAL  (213 * 1024 * 1024)
++/* Total user memory size matching [SYS_MEM_ALLOC_BASE, SYS_MEM_ALLOC_END) (240 MB) */
++#define SYS_MEM_USER_TOTAL  (240 * 1024 * 1024)
+ 
+ /* Guest window handed out by sys_memory_allocate / sys_mmapper.
+  * 0x40000000+ matches where the real lv2 places these allocations (verified
