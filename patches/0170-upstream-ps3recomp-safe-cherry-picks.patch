@@ -1,0 +1,588 @@
+diff --git a/libs/codec/cellAtrac.c b/libs/codec/cellAtrac.c
+index 2fc398ec..c9ef6ae0 100644
+--- a/libs/codec/cellAtrac.c
++++ b/libs/codec/cellAtrac.c
+@@ -41,6 +41,10 @@
+ #define AT3P_SAMPLES   2048
+ #define AT3P_DELAY     0x170
+ #define ATRAC_MAX_SLOTS 16
++/* Zero bytes kept after a track: the decoder's bit reader reads a few bytes past the frame it decodes (it expects
++ * FFmpeg's input padding, AV_INPUT_BUFFER_PADDING_SIZE in at3_standalone/compat.h), and the last frame ends the
++ * track. Without them a track whose block ends at a no-access page crashes when it reaches its end. */
++#define ATRAC_READ_PAD 32
+ 
+ typedef struct {
+     u32 channels, block_align;
+@@ -111,6 +115,9 @@ int atrac_parse_riff(const u8* f, u32 bytes, AtracTrackInfo* t)
+             t->data_off = o + 8;
+             t->data_bytes = cs;
+         }
++        /* (A chunk that runs past the file ends the walk: in 32 bits a size near 4 GB
++         * would wrap `o` back onto this chunk or before it, and the walk would never end.) */
++        if (!t->data_off && (uint64_t)o + 8 + cs > bytes) break;
+         o += 8 + cs;
+     }
+     if (!t->data_off || !t->block_align || t->channels < 1 || t->channels > 2)
+@@ -225,11 +232,14 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
+         fprintf(stderr, "[cellAtrac] SetData: not an ATRAC3plus file (0x%08X)\n", (u32)rc);
+         return rc;
+     }
++    if ((uint64_t)t.data_off + t.data_bytes > 0x7FFFFFFFu)
++        return (s32)CELL_ATRAC_ERROR_ILLEGAL_DATA;
+     const u32 total = t.data_off + t.data_bytes;
+-    u8* img = (u8*)malloc(total);
++    u8* img = (u8*)malloc((size_t)total + ATRAC_READ_PAD);
+     if (!img) return (s32)CELL_ATRAC_ERROR_API_FAIL;
+     const u32 have = uiReadByte < total ? uiReadByte : total;
+     memcpy(img, file, have);
++    memset(img + total, 0, ATRAC_READ_PAD);
+     slot_free(s);
+     s->handle_ea = pHandle;
+     s->img = img;
+diff --git a/libs/codec/tests/test_cellAtrac.c b/libs/codec/tests/test_cellAtrac.c
+index 51968260..4d6fb7fa 100644
+--- a/libs/codec/tests/test_cellAtrac.c
++++ b/libs/codec/tests/test_cellAtrac.c
+@@ -67,8 +67,28 @@ static float* decode_all(u32 ch, s32 loops, u32* samples)
+     return pcm;
+ }
+ 
++/* A header whose chunk sizes come near 4 GB (a broken or hostile file) is refused, and quickly: in 32 bits
++ * the walk's `o += 8 + size` wrapped back onto the same chunk and never ended. */
++static void bad_chunk_sizes(void)
++{
++    static const char* kinds[] = { "junk", "smpl", "fact" };
++    static const u32 sizes[] = { 0xFFFFFFF8u, 0xFFFFFFF0u, 0xFFFFFFFFu };
++    for (int k = 0; k < 3; k++)
++        for (int s = 0; s < 3; s++) {
++            u8 f[64] = { 0 };
++            memcpy(f, "RIFF", 4); memcpy(f + 8, "WAVE", 4);
++            memcpy(f + 12, kinds[k], 4);
++            f[16] = (u8)sizes[s]; f[17] = (u8)(sizes[s] >> 8); f[18] = (u8)(sizes[s] >> 16); f[19] = (u8)(sizes[s] >> 24);
++            f[20] = 1;
++            AtracTrackInfo t;
++            assert(atrac_parse_riff(f, sizeof f, &t) != 0);
++        }
++    printf("bad chunk sizes: refused\n");
++}
++
+ int main(int argc, char** argv)
+ {
++    bad_chunk_sizes();
+     if (argc < 2) { fprintf(stderr, "usage: %s track.at3 [out.wav]\n", argv[0]); return 2; }
+     vm_base = calloc(1, MEM);
+     FILE* f = fopen(argv[1], "rb");
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 85bd40b8..432f3816 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -188,7 +188,8 @@ static inline int rsx_ctz32(u32 m)
+  * Constants
+  * -----------------------------------------------------------------------*/
+ 
+-#define FRAME_COUNT         2   /* double buffering */
++#define FRAME_COUNT         2   /* double-buffered frame slots (render_targets, allocators, CBs) */
++#define SWAP_MAX_IMAGES     3   /* RSX_SWAP_IMAGES (default 3, min 2): 3 swapchain images prevent VSync 60->40 drops */
+ #define VP_PARITY_MAX       3   /* async submit keeps 3 frames live: GPU(N-1), Submit(N), FIFO(N+1) */
+ #define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
+                                  * ~7.5k verts/frame; leave generous headroom) */
+@@ -617,8 +618,12 @@ typedef struct {
+      * present the frame is scaled into the swap chain's buffer (blit_to_window)
+      * and an overlay draws over that at the window's own resolution. */
+     ID3D12Resource*            render_targets[FRAME_COUNT];
+-    ID3D12Resource*            swap_buffers[FRAME_COUNT];   /* the window's, win_w x win_h */
++    ID3D12Resource*            swap_buffers[SWAP_MAX_IMAGES];   /* the window's, win_w x win_h */
+     ID3D12DescriptorHeap*      swap_rtv_heap;
++    u32                        swap_count;                      /* 2 or 3 (RSX_SWAP_IMAGES, default 3) */
++    u32                        swap_index;                      /* GetCurrentBackBufferIndex() in [0, swap_count) */
++    u32                        swap_presents;                   /* Present() counter for frame_index rotation */
++    u32                        slot_presents;                   /* last swap_presents seen by move_to_next_frame */
+     u32                        win_w, win_h;
+     ID3D12RootSignature*       blit_rs;
+     ID3D12PipelineState*       blit_pso;
+@@ -2418,9 +2423,10 @@ static int hdr_want(void)
+ /* The swap chain's buffers and their RTVs (init and after ResizeBuffers). */
+ static int swap_buffers_get(void)
+ {
++    const u32 n = s_d3d.swap_count ? s_d3d.swap_count : FRAME_COUNT;
+     D3D12_CPU_DESCRIPTOR_HANDLE h;
+     s_d3d.swap_rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.swap_rtv_heap, &h);
+-    for (u32 i = 0; i < FRAME_COUNT; i++) {
++    for (u32 i = 0; i < n; i++) {
+         HRESULT hr = s_d3d.swap_chain->lpVtbl->GetBuffer(
+             s_d3d.swap_chain, i, &IID_ID3D12Resource, (void**)&s_d3d.swap_buffers[i]);
+         if (FAILED(hr)) return -1;
+@@ -3038,11 +3044,13 @@ static int blit_prepare_outfilter(void)
+     return of_mode;
+ }
+ 
+-/* Records the scale of the game's frame fi into the window's buffer fi: the
+- * largest rectangle with the frame's aspect ratio (RSX_ASPECT's, when set),
+- * centred, black around it. Both resources are in PRESENT before and after. */
++/* Records the scale of the game's frame fi into the window's active swapchain
++ * buffer (s_d3d.swap_index): the largest rectangle with the frame's aspect ratio
++ * (RSX_ASPECT's, when set), centred, black around it. Both resources are in
++ * PRESENT before and after. */
+ static void blit_to_window(u32 fi, int of_mode)
+ {
++    const u32 si = s_d3d.swap_index;
+     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+     D3D12_RESOURCE_BARRIER b[2] = {0};
+     b[0].Type = b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -3050,14 +3058,14 @@ static void blit_to_window(u32 fi, int of_mode)
+     b[0].Transition.pResource   = s_d3d.render_targets[fi];
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+     b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-    b[1].Transition.pResource   = s_d3d.swap_buffers[fi];
++    b[1].Transition.pResource   = s_d3d.swap_buffers[si];
+     b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+     b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     cl->lpVtbl->ResourceBarrier(cl, 2, b);
+ 
+     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+     s_d3d.swap_rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.swap_rtv_heap, &rtv);
+-    rtv.ptr += (u64)fi * s_d3d.rtv_descriptor_size;
++    rtv.ptr += (u64)si * s_d3d.rtv_descriptor_size;
+     cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+ 
+     const float ww = (float)s_d3d.win_w, wh = (float)s_d3d.win_h;
+@@ -3370,6 +3378,7 @@ static void swap_present(int game_frame)
+     /* (In exclusive fullscreen an interval of 0 tears by itself, and the flag is not allowed.) */
+     const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, interval,
+                                                          tear && !s_fse_on ? DXGI_PRESENT_ALLOW_TEARING : 0);
++    s_d3d.swap_presents++;
+     if (FAILED(hr)) check_device("present");
+     LARGE_INTEGER q;
+     QueryPerformanceCounter(&q);
+@@ -3459,14 +3468,15 @@ static void swap_resize(void)
+     s_fsr1.failed = 0;
+     s_of.failed = 0;
+     if (s_overlay_on && s_overlay.release) s_overlay.release(s_overlay.user);
+-    for (u32 i = 0; i < FRAME_COUNT; i++)
++    const u32 swap_n = s_d3d.swap_count ? s_d3d.swap_count : FRAME_COUNT;
++    for (u32 i = 0; i < SWAP_MAX_IMAGES; i++)
+         if (s_d3d.swap_buffers[i]) {
+             s_d3d.swap_buffers[i]->lpVtbl->Release(s_d3d.swap_buffers[i]);
+             s_d3d.swap_buffers[i] = NULL;
+         }
+     const UINT flags = s_d3d.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+     HRESULT hr = s_d3d.swap_chain->lpVtbl->ResizeBuffers(
+-        s_d3d.swap_chain, FRAME_COUNT, w, h,
++        s_d3d.swap_chain, swap_n, w, h,
+         hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM, flags);
+     if (SUCCEEDED(hr) && hdr != s_hdr.active) {
+         /* A display that refuses scRGB keeps RGBA8. */
+@@ -3474,7 +3484,7 @@ static void swap_resize(void)
+             if (hdr) {
+                 printf("[D3D12] HDR: the swap chain's scRGB colour space was refused; staying SDR\n");
+                 s_hdr.failed = 1;
+-                hr = s_d3d.swap_chain->lpVtbl->ResizeBuffers(s_d3d.swap_chain, FRAME_COUNT, w, h,
++                hr = s_d3d.swap_chain->lpVtbl->ResizeBuffers(s_d3d.swap_chain, swap_n, w, h,
+                                                              DXGI_FORMAT_R8G8B8A8_UNORM, flags);
+             }
+         } else {
+@@ -3495,7 +3505,8 @@ static void swap_resize(void)
+     if (swap_buffers_get() != 0) printf("[D3D12] swap chain buffers lost after a resize\n");
+     /* The back buffer index starts over; the GPU is idle, so every frame's
+      * fence value moves to the highest one and the fence never steps back. */
+-    s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
++    s_d3d.swap_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
++    if (swap_n <= FRAME_COUNT) s_d3d.frame_index = s_d3d.swap_index;
+     u64 fv = s_d3d.fence_seq;
+     for (u32 i = 0; i < FRAME_COUNT; i++) if (s_d3d.fence_values[i] > fv) fv = s_d3d.fence_values[i];
+     s_d3d.fence_seq = fv;
+@@ -3838,7 +3849,11 @@ static int init_d3d12(u32 width, u32 height)
+     sc_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+     sc_desc.SampleDesc.Count = 1;
+     sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+-    sc_desc.BufferCount = FRAME_COUNT;
++    /* RSX_SWAP_IMAGES (default 3, or 2): 3 swapchain images let the GPU draw the
++     * next frame while the previous one waits for VBlank with VSync on, preventing
++     * 60 -> 40 fps drops on 120 Hz displays (#430). Frame slots stay FRAME_COUNT (2). */
++    s_d3d.swap_count = (ps3_env_int("RSX_SWAP_IMAGES", SWAP_MAX_IMAGES) <= 2) ? FRAME_COUNT : SWAP_MAX_IMAGES;
++    sc_desc.BufferCount = s_d3d.swap_count;
+     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+     /* A windowed flip-model swap chain presenting with sync interval 0 is
+      * still paced by the compositor at the display's refresh unless it may
+@@ -3863,6 +3878,13 @@ static int init_d3d12(u32 width, u32 height)
+     hr = factory->lpVtbl->CreateSwapChainForHwnd(
+         factory, (IUnknown*)s_d3d.cmd_queue,
+         s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
++    if (FAILED(hr) && s_d3d.swap_count > FRAME_COUNT) {
++        s_d3d.swap_count = FRAME_COUNT;
++        sc_desc.BufferCount = FRAME_COUNT;
++        hr = factory->lpVtbl->CreateSwapChainForHwnd(
++            factory, (IUnknown*)s_d3d.cmd_queue,
++            s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
++    }
+     if (FAILED(hr)) {
+         printf("[D3D12] ERROR: CreateSwapChainForHwnd failed (0x%08lX)\n", hr);
+         factory->lpVtbl->Release(factory);
+@@ -3882,7 +3904,8 @@ static int init_d3d12(u32 width, u32 height)
+         return -1;
+     }
+ 
+-    s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
++    s_d3d.swap_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
++    s_d3d.frame_index = (s_d3d.swap_count <= FRAME_COUNT) ? s_d3d.swap_index : 0u;
+ 
+     /* Create RTV descriptor heap */
+     D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc = {0};
+@@ -3900,7 +3923,7 @@ static int init_d3d12(u32 width, u32 height)
+     /* The window's buffers, with RTVs of their own. */
+     {
+         D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+-        hd.NumDescriptors = FRAME_COUNT;
++        hd.NumDescriptors = s_d3d.swap_count;
+         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+         hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(
+             s_d3d.device, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.swap_rtv_heap);
+@@ -4465,8 +4488,8 @@ static int init_d3d12(u32 width, u32 height)
+         }
+     }
+ 
+-    printf("[D3D12] Initialization complete (%ux%u, %u buffers, pipeline=%s)\n",
+-           width, height, FRAME_COUNT,
++    printf("[D3D12] Initialization complete (%ux%u, %u swap/%u frame buffers, pipeline=%s)\n",
++           width, height, s_d3d.swap_count ? s_d3d.swap_count : FRAME_COUNT, FRAME_COUNT,
+            s_d3d.pipeline_ready ? "ready" : "NOT ready");
+     return 0;
+ }
+@@ -4780,11 +4803,17 @@ static void move_to_next_frame(int did_present)
+             s_c2d_used_fence[_ci] = current_fence;
+     }
+ 
+-    s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
++    s_d3d.swap_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
++    if (s_d3d.swap_count <= FRAME_COUNT) {
++        s_d3d.frame_index = s_d3d.swap_index;
++    } else if (did_present && s_d3d.swap_presents != s_d3d.slot_presents) {
++        s_d3d.slot_presents = s_d3d.swap_presents;
++        s_d3d.frame_index = (old_fi + 1u) % FRAME_COUNT;
++    }
+ 
+     lose_device_test();
+-    /* Wait for the next back buffer's previous frame whenever Present() actually
+-     * rotated to a different swapchain slot (explicit did_present, not stale
++    /* Wait for the next frame slot's previous GPU work whenever Present()
++     * actually rotated to the other frame slot (explicit did_present, not stale
+      * s_rf_present — overlay_tick presents even when the last RSX batch did not). */
+     if (!did_present || s_d3d.frame_index == old_fi) return;
+     wait_frame_fence(s_d3d.frame_index);
+@@ -5098,7 +5127,9 @@ static void shot_readback_if_pending(u32 fi, int after_overlay)
+ 
+     int delivered = 0;
+     ID3D12Resource* rb = NULL;
+-    ID3D12Resource* res = (fi < FRAME_COUNT) ? s_d3d.swap_buffers[fi] : NULL;
++    const u32 swap_n = s_d3d.swap_count ? s_d3d.swap_count : FRAME_COUNT;
++    ID3D12Resource* res = (fi < FRAME_COUNT && s_d3d.swap_index < swap_n)
++                        ? s_d3d.swap_buffers[s_d3d.swap_index] : NULL;
+     const u32 w = s_d3d.win_w, h = s_d3d.win_h;
+     if (!res || !w || !h || !s_d3d.device || !s_d3d.cmd_queue) goto done;
+ 
+@@ -20515,7 +20546,7 @@ skip_dump_consider: ;
+       if (e && *e && strcmp(e, last) && s_rf_present && s_hdr.active) {
+           snprintf(last, sizeof last, "%s", e);
+           s_cap_raw = 1;
+-          cap_readback_write(s_d3d.swap_buffers[fi], s_d3d.win_w, s_d3d.win_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
++          cap_readback_write(s_d3d.swap_buffers[s_d3d.swap_index], s_d3d.win_w, s_d3d.win_h, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                              D3D12_RESOURCE_STATE_PRESENT, fi, e);
+           s_cap_raw = 0;
+       } }
+@@ -20527,7 +20558,7 @@ skip_dump_consider: ;
+       if (s_rf_present) shot_readback_if_pending(s_d3d.frame_index, 0);
+       if (s_rf_present && s_overlay_on && s_overlay.frame) {
+           if (s_overlay_wake) InterlockedExchange(&s_overlay_wake, 0);   /* (this call is the wake) */
+-          s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[s_d3d.frame_index], s_d3d.frame_index,
++          s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[s_d3d.swap_index], s_d3d.swap_index,
+                           s_d3d.win_w, s_d3d.win_h);
+       }
+       if (s_rf_present) shot_readback_if_pending(s_d3d.frame_index, 1);
+@@ -25831,6 +25862,8 @@ void rsx_d3d12_backend_shutdown(void)
+     for (u32 i = 0; i < FRAME_COUNT; i++) {
+         if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);
+         if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);
++    }
++    for (u32 i = 0; i < SWAP_MAX_IMAGES; i++) {
+         if (s_d3d.swap_buffers[i]) s_d3d.swap_buffers[i]->lpVtbl->Release(s_d3d.swap_buffers[i]);
+     }
+     if (s_d3d.rtv_heap) s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap);
+@@ -26077,7 +26110,8 @@ static int present_queued(void)
+         FAILED(s_d3d.swap_chain->lpVtbl->GetFrameStatistics(s_d3d.swap_chain, &fs)) || !fs.PresentCount)
+         return -1;
+     const UINT ahead = last - fs.PresentCount;
+-    if (ahead > FRAME_COUNT + 1) return -1;   /* (statistics that do not follow this swap chain) */
++    const u32 swap_n = s_d3d.swap_count ? s_d3d.swap_count : FRAME_COUNT;
++    if (ahead > swap_n + 1) return -1;   /* (statistics that do not follow this swap chain) */
+     return ahead != 0;
+ }
+ 
+@@ -26187,7 +26221,7 @@ void rsx_d3d12_overlay_tick(void)
+     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, lists);
+     ReleaseSRWLockExclusive(&s_cmdq_lk);
+     shot_readback_if_pending(fi, 0);
+-    s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[fi], fi, s_d3d.win_w, s_d3d.win_h);
++    s_overlay.frame(s_overlay.user, s_d3d.swap_buffers[s_d3d.swap_index], s_d3d.swap_index, s_d3d.win_w, s_d3d.win_h);
+     shot_readback_if_pending(fi, 1);
+     swap_present(0);
+     s_repaints++;
+@@ -26413,8 +26447,16 @@ void rsx_d3d12_sdl_sync_pad_now(void)
+     for (int i = 0; i < 250 && s_sdl_pad_sync_gen == before && s_sdl_window; i++) Sleep(1);
+ #endif
+ }
+-void*    rsx_d3d12_back_buffer(unsigned i) { return i < FRAME_COUNT ? s_d3d.swap_buffers[i] : NULL; }
+-unsigned rsx_d3d12_back_buffer_count(void)  { return s_d3d.initialized ? FRAME_COUNT : 0; }
++void*    rsx_d3d12_back_buffer(unsigned i)
++{
++    const u32 n = s_d3d.swap_count ? s_d3d.swap_count : FRAME_COUNT;
++    return i < n ? s_d3d.swap_buffers[i] : NULL;
++}
++unsigned rsx_d3d12_back_buffer_count(void)
++{
++    const u32 n = s_d3d.swap_count ? s_d3d.swap_count : FRAME_COUNT;
++    return s_d3d.initialized ? n : 0;
++}
+ unsigned rsx_d3d12_back_buffer_format(void)
+ {
+     return (unsigned)(s_hdr.active ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 426631e3..55482b67 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -260,12 +260,28 @@ static long long lwm_now_us(void){
+      * counter times 1e6 overflows after a few hours of uptime. */
+     return (long long)((c.QuadPart/freq.QuadPart)*1000000ll + (c.QuadPart%freq.QuadPart)*1000000ll/freq.QuadPart);
+ }
++static inline long lwm_addr_load_acq(const volatile long* p)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    return InterlockedCompareExchange((volatile LONG*)p, 0, 0);
++#else
++    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
++#endif
++}
++static inline void lwm_addr_store_rel(volatile long* p, long v)
++{
++#if defined(_MSC_VER) && !defined(__clang__)
++    InterlockedExchange((volatile LONG*)p, (LONG)v);
++#else
++    __atomic_store_n(p, v, __ATOMIC_RELEASE);
++#endif
++}
+ /* Find an EXISTING slot (no create) for hold-tracking. */
+ static struct LwmSlot* lwm_find(uint32_t addr){
+     if(!addr) return nullptr;
+     uint32_t h=(addr*2654435761u)&(LWM_HASH-1);
+     for(uint32_t i=0;i<LWM_HASH;i++){ uint32_t idx=(h+i)&(LWM_HASH-1);
+-        long cur=g_lwm[idx].addr;
++        long cur=lwm_addr_load_acq(&g_lwm[idx].addr);   /* pairs with lwm_slot_slow's publish */
+         if((uint32_t)cur==addr) return &g_lwm[idx];
+         if(cur==0) return nullptr; }
+     return nullptr;
+@@ -276,14 +292,16 @@ static LwmSlot* lwm_slot_slow(uint32_t addr)
+     uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
+     for (uint32_t i = 0; i < LWM_HASH; i++) {
+         uint32_t idx = (h + i) & (LWM_HASH - 1);
+-        long cur = g_lwm[idx].addr;
++        /* Acquire: a slot seen with its address is seen with its count set. */
++        long cur = lwm_addr_load_acq(&g_lwm[idx].addr);
+         if ((uint32_t)cur == addr) return &g_lwm[idx];
+         if (cur == 0) {
+             while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
+             LwmSlot* r = nullptr;
+             if (g_lwm[idx].addr == 0) {
+                 g_lwm[idx].cnt = 1;             /* free */
+-                g_lwm[idx].addr = (long)addr;   /* publish AFTER init (x86 TSO: readers see init) */
++                /* Published after the count with a release store: lock-free readers load it with acquire. */
++                lwm_addr_store_rel(&g_lwm[idx].addr, (long)addr);
+                 r = &g_lwm[idx];
+             } else if ((uint32_t)g_lwm[idx].addr == addr) {
+                 r = &g_lwm[idx];
+diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
+index d0426a9a..dc7333a5 100644
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -557,9 +557,14 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
+     pthread_mutex_lock(&q->lock);
+ 
+     if (timeout_us == 0) {
++        /* Counted as on Windows: sys_event_queue_waiters reads it, and SPURS
++         * posts its task completions only to queues with a waiter
++         * (spurs_notify_task_completion). Uncounted, Linux never got them. */
++        q->waiters++;
+         while (q->count == 0 && q->active && !q->cancelled) {
+             pthread_cond_wait(&q->not_empty, &q->lock);
+         }
++        if (q->waiters > 0) q->waiters--;
+     } else {
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
+diff --git a/runtime/syscalls/tests/test_event_queue_life.c b/runtime/syscalls/tests/test_event_queue_life.c
+index c5d2c247..722b1ba8 100644
+--- a/runtime/syscalls/tests/test_event_queue_life.c
++++ b/runtime/syscalls/tests/test_event_queue_life.c
+@@ -10,6 +10,11 @@
+  * already deleted: an access violation writing near 0x24, or a hang.
+  *
+  * Then: a live queue takes pushes up to its size, a destroyed one none.
++ *
++ * Last: a thread blocked in the guest's receive with no timeout counts as the
++ * queue's waiter until an event wakes it. SPURS posts its task completions
++ * only to queues with a waiter (spurs_notify_task_completion); on Linux the
++ * receive never counted itself, so those completions never came there.
+  */
+ #include "../sys_event.h"
+ 
+@@ -31,6 +36,7 @@ const uint64_t function_table_count = 0;
+   #define TH_RET return 0
+ #else
+   #include <pthread.h>
++  #include <time.h>
+   typedef pthread_t th_t;
+   static th_t th_start(void* (*fn)(void*), void* arg) { th_t t; pthread_create(&t, NULL, fn, arg); return t; }
+   static void th_join(th_t t) { pthread_join(t, NULL); }
+@@ -58,6 +64,30 @@ TH_FN(pusher)
+ 
+ static ppu_context s_ctx;
+ 
++int sys_event_queue_waiters(uint32_t qid);
++
++static ppu_context s_recv_ctx;
++static volatile int64_t s_recv_rc = 1;
++
++/* sys_event_queue_receive(qid, no event buffer, no timeout), as the guest calls it. */
++TH_FN(receiver)
++{
++    memset(&s_recv_ctx, 0, sizeof s_recv_ctx);
++    s_recv_ctx.gpr[3] = (uint64_t)(uintptr_t)arg; s_recv_ctx.gpr[4] = 0; s_recv_ctx.gpr[5] = 0;
++    __atomic_store_n(&s_recv_rc, sys_event_queue_receive(&s_recv_ctx), __ATOMIC_RELEASE);
++    TH_RET;
++}
++
++static void nap_ms(int ms)
++{
++#ifdef _WIN32
++    Sleep((DWORD)ms);
++#else
++    struct timespec ts = { 0, (long)ms * 1000000L };
++    nanosleep(&ts, NULL);
++#endif
++}
++
+ /* sys_event_queue_create as the guest calls it (no id written back: the
+  * queue is found by its key), or sys_event_queue_create_direct. */
+ static uint32_t make_queue(int direct, int32_t size)
+@@ -115,6 +145,29 @@ int main(void)
+     CHECK(sys_event_queue_push_by_id(qid, KEY, 4, 0, 0) == -1, "a destroyed queue took a push");
+     CHECK(sys_event_find_queue_by_key(KEY) == 0, "a destroyed queue is still found by its key");
+ 
++    /* A receiver blocked with no timeout is the queue's waiter until an event
++     * wakes it, then no longer. */
++    {
++        const uint32_t wq = make_queue(0, 4);
++        CHECK(wq != 0, "no queue");
++        CHECK(sys_event_queue_waiters(wq) == 0, "a new queue has %d waiter(s)", sys_event_queue_waiters(wq));
++        th_t r = th_start(receiver, (void*)(uintptr_t)wq);
++        int seen = 0;
++        for (int i = 0; i < 2000 && !seen; i++) {   /* up to 2 s for the receiver to block */
++            seen = sys_event_queue_waiters(wq) == 1;
++            if (!seen) nap_ms(1);
++        }
++        CHECK(seen, "a receiver blocked with no timeout is not counted as a waiter");
++        CHECK(sys_event_queue_push_by_id(wq, 0x5350550000ull, 7, 0, 0) == 0, "push to the waited queue refused");
++        th_join(r);
++        CHECK(__atomic_load_n(&s_recv_rc, __ATOMIC_ACQUIRE) == CELL_OK, "the receive returned %lld",
++              (long long)s_recv_rc);
++        CHECK(s_recv_ctx.gpr[4] == 0x5350550000ull && s_recv_ctx.gpr[5] == 7, "the receiver got a different event");
++        CHECK(sys_event_queue_waiters(wq) == 0, "%d waiter(s) left after the wake", sys_event_queue_waiters(wq));
++        CHECK(drop_queue(wq) == CELL_OK, "destroy failed");
++        printf("[evq] a blocked receiver counted as the queue's waiter: %s\n", seen ? "yes" : "no");
++    }
++
+     printf(fails ? "[evq] FAIL: %d check(s)\n" : "[evq] PASS\n", fails);
+     return fails ? 1 : 0;
+ }
+diff --git a/tools/gen_hle_nids.py b/tools/gen_hle_nids.py
+index 9612c0ee..2f81c26f 100644
+--- a/tools/gen_hle_nids.py
++++ b/tools/gen_hle_nids.py
+@@ -20,6 +20,9 @@ import re
+ import sys
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++# ROOT as a glob pattern. A folder name with brackets, e.g. "Armored Core V [BLUS30516]",
++# reads as a character class, and every pattern under it matched nothing.
++LIBS = os.path.join(glob.escape(ROOT), "libs")
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from nid_database import compute_nid
+ 
+@@ -72,7 +75,7 @@ def discover_all():
+     cmake_excluded = {"sceNpCommerce"}
+     names = set()
+     for d in dirs:
+-        for p in glob.glob(os.path.join(ROOT, "libs", d, "*.c")):
++        for p in glob.glob(os.path.join(LIBS, d, "*.c")):
+             n = os.path.splitext(os.path.basename(p))[0]
+             if n in cmake_excluded:
+                 continue
+@@ -104,7 +107,7 @@ def main():
+ 
+     regs, seen, nlibs, missing = [], set(), 0, []
+     for lib in args.libs:
+-        cs = glob.glob(os.path.join(ROOT, "libs", "**", lib + ".c"), recursive=True)
++        cs = glob.glob(os.path.join(LIBS, "**", glob.escape(lib) + ".c"), recursive=True)
+         if not cs:
+             missing.append(lib); continue
+         nlibs += 1
+@@ -127,7 +130,7 @@ def main():
+     # registered. Fail loudly instead, and suggest the file that probably meant.
+     if missing:
+         have = sorted(os.path.splitext(os.path.basename(p))[0]
+-                      for p in glob.glob(os.path.join(ROOT, "libs", "**", "*.c"),
++                      for p in glob.glob(os.path.join(LIBS, "**", "*.c"),
+                                          recursive=True))
+         print("error: these module names match no libs/**/<name>.c, so every NID "
+               "they export would go unregistered and silently fake CELL_OK:",
+diff --git a/tools/msvc_env.py b/tools/msvc_env.py
+index a7d2022d..03bd6d4c 100644
+--- a/tools/msvc_env.py
++++ b/tools/msvc_env.py
+@@ -34,7 +34,7 @@ def find_vcvars():
+     hits = []
+     for root in roots:
+         hits += glob.glob(os.path.join(
+-            root, "Microsoft Visual Studio", "*", "*",
++            glob.escape(root), "Microsoft Visual Studio", "*", "*",
+             "VC", "Auxiliary", "Build", "vcvars64.bat"))
+     # Newest version, then edition, by plain reverse sort: "2022" > "2019", and
+     # within a year "Enterprise" > "Community". Any of them can compile this.
+diff --git a/tools/nid_database.py b/tools/nid_database.py
+index bb59a252..6f3f4874 100644
+--- a/tools/nid_database.py
++++ b/tools/nid_database.py
+@@ -533,7 +533,7 @@ class NIDDatabase:
+             re.M)
+         count = 0
+         for sub in ("libs", "runtime"):
+-            for path in glob.glob(os.path.join(repo_root, sub, "**", "*.c"), recursive=True):
++            for path in glob.glob(os.path.join(glob.escape(repo_root), sub, "**", "*.c"), recursive=True):
+                 try:
+                     txt = open(path, encoding="latin1").read()
+                 except OSError:
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index a7968164..6e0370ac 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -5389,9 +5389,10 @@ def main() -> None:
+     # last one) so a build doesn't pick up both. This runs after the writes,
+     # not before them, so that the files this lift kept are not deleted.
+     keep = {os.path.normcase(os.path.abspath(p)) for p in paths}
++    out_pat = os.path.join(_glob.escape(args.output), _glob.escape(base))   # (a folder named "x [PS3]")
+     for stale in ([os.path.join(args.output, args.source_name)] +
+-                  _glob.glob(os.path.join(args.output, f"{base}_*.c")) +
+-                  _glob.glob(os.path.join(args.output, f"{base}_*.cpp"))):
++                  _glob.glob(out_pat + "_*.c") +
++                  _glob.glob(out_pat + "_*.cpp")):
+         if os.path.exists(stale) and os.path.normcase(os.path.abspath(stale)) not in keep:
+             os.remove(stale)
+             print(f"Removed stale {os.path.basename(stale)}")
