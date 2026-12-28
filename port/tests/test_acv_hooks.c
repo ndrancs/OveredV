@@ -72,6 +72,23 @@ int acv_jqn_wait_space(unsigned usec) { (void)usec; return 0; }
 int acv_jqn_wait_drained(unsigned usec) { (void)usec; return 0; }
 static int s_rsx_parked = 0;
 int acv_jqn_rsx_parked(void* ctx) { (void)ctx; return s_rsx_parked; }
+static unsigned s_ext_push_calls = 0;
+static int      s_ext_push_last_idle = -1;
+static unsigned s_ext_job_end_calls = 0;
+static uint32_t s_ext_job_end_last_hole = 0u;
+void acv_jqn_ext_push(const uint8_t* desc, uint32_t size, int port_idle)
+{
+    (void)desc;
+    (void)size;
+    s_ext_push_calls++;
+    s_ext_push_last_idle = port_idle;
+}
+void acv_jqn_ext_job_end(void* ctx, uint32_t hole_ea)
+{
+    (void)ctx;
+    s_ext_job_end_calls++;
+    s_ext_job_end_last_hole = hole_ea;
+}
 void spu_coh_notify_write(uint32_t ea) { (void)ea; }
 void spu_coh_notify_write_except(uint32_t ea, const void* self) { (void)ea; (void)self; }
 
@@ -118,6 +135,7 @@ extern int acv_hook_edge_skin_a(spu_context* ctx);
 extern int acv_hook_edge_cull_a(spu_context* ctx);
 extern int acv_hook_edge_decomp_v_a(spu_context* ctx);
 extern int acv_hook_edge_offset_idx_a(spu_context* ctx);
+extern int acv_hook_edge_job_end_a(spu_context* ctx);
 extern int acv_hook_get_wait(spu_context* ctx);
 extern int acv_hook_jq_trysync(spu_context* ctx);
 extern int acv_hook_jq_push(spu_context* ctx);
@@ -779,8 +797,36 @@ static void test_spu_get_and_jq_backoff(void)
     assert(ctx->gpr[3]._u32[0] == 0x80410A01u);
 
     /* When head != tail -> space available -> falls back to lifted (returns 0) */
+    ctx->gpr[3]._u32[0] = 0u; ctx->gpr[3]._u32[1] = jq_ea;
     put_be32(s_fake_vm + jq_ea + 0x14u, (4u << 16) | 0u);
     assert(acv_hook_jq_push(ctx) == 0);
+
+    /* 256B EdgeGeom descriptor entering SPURS records hole_ea via acv_jqn_ext_push,
+     * and acv_hook_edge_job_end_a extracts hole_ea from r4 + 0x74 (Issue #21). */
+    s_ext_push_calls = 0;
+    s_ext_push_last_idle = -1;
+    put_be32(s_fake_vm + jq_ea + 0x00u, 4u);                /* sem = 4 */
+    put_be32(s_fake_vm + jq_ea + 0x10u, 4u);                /* w4  = 4 -> idle */
+    put_be32(s_fake_vm + jq_ea + 0x14u, (4u << 16) | 0u);   /* head=4, lock=0 */
+    put_be32(s_fake_vm + jq_ea + 0x18u, 1u);                /* open */
+    put_be32(s_fake_vm + jq_ea + 0x1Cu, (5u << 16) | 256u); /* tail=5, max_sz=256 */
+    memset(ctx->ls + 0x10000u, 0, 256u);
+    put_be32(ctx->ls + 0x10000u + 0x04u, 0x01A25580u);
+    put_be16(ctx->ls + 0x10000u + 0x08u, (uint16_t)(0xAC20u >> 4));
+    put_be32(ctx->ls + 0x10000u + 0x74u, 0x20123450u);
+    ctx->gpr[3]._u32[0] = 0u; ctx->gpr[3]._u32[1] = jq_ea;
+    ctx->gpr[4] = spu_make_preferred_u32(0x10000u);
+    ctx->gpr[5] = spu_make_preferred_u32(256u);
+    assert(acv_hook_jq_push(ctx) == 0);
+    assert(s_ext_push_calls == 1u);
+    assert(s_ext_push_last_idle == 1);
+
+    s_ext_job_end_calls = 0;
+    s_ext_job_end_last_hole = 0u;
+    ctx->gpr[4] = spu_make_preferred_u32(0x10000u);
+    assert(acv_hook_edge_job_end_a(ctx) == 0);
+    assert(s_ext_job_end_calls == 1u);
+    assert(s_ext_job_end_last_hole == 0x20123450u);
 
     free(ctx);
     printf("  [PASS] test_spu_get_and_jq_backoff\n");

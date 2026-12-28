@@ -668,6 +668,34 @@ int main()
         assert(acv::fps_sanitize_skip_flip_return(2ull, 1, true)  == 2ull);
     }
 
+    /* Issue #25: OW Giga Missile (59010 -> BulletHitSFX 61010, DLC 59013 -> 61013)
+     * proximity-fuse direct AC impact Bit-0 (BulletHitSFX) restoration. */
+    {
+        constexpr uint64_t kProxTerminateNoHitSfx =
+            acv::kDmgFlagChildArise | acv::kDmgFlagTerminate | 0x0015000000000000ULL;
+        constexpr uint64_t kDirectRaycastAlreadySet =
+            acv::kDmgFlagBulletHitSfx | acv::kDmgFlagChildArise | acv::kDmgFlagTerminate;
+        constexpr uint64_t kInFlightNoTerminate = 0x0015000000000000ULL;
+        constexpr uint64_t kTerminateOnlyNoArise = acv::kDmgFlagTerminate;
+
+        /* OW Giga Missile (61010) and DLC OW Giga Missile (61013) on proximity terminate
+         * with missing Bit 0 MUST restore Bit 0 so f0001808.ffx spawns: */
+        assert(acv::fps_should_restore_prox_hit_sfx(kProxTerminateNoHitSfx, 61010u));
+        assert(acv::fps_should_restore_prox_hit_sfx(kProxTerminateNoHitSfx, 61013u));
+
+        /* Already-set Bit 0 (direct raycast hit), in-flight ticks, or non-arise terminate
+         * must NOT re-trigger: */
+        assert(!acv::fps_should_restore_prox_hit_sfx(kDirectRaycastAlreadySet, 61010u));
+        assert(!acv::fps_should_restore_prox_hit_sfx(kInFlightNoTerminate,     61010u));
+        assert(!acv::fps_should_restore_prox_hit_sfx(kTerminateOnlyNoArise,    61010u));
+
+        /* Other proximity missiles (VTF 71310, Large 70410, Plasma 71910, Flash 70110) already
+         * carry airburst SFX in bulletarise.bin and MUST NOT double-spawn surface sparks: */
+        for (uint32_t other_sfx : { 0u, 70110u, 70410u, 71010u, 71310u, 71410u, 71910u }) {
+            assert(!acv::fps_should_restore_prox_hit_sfx(kProxTerminateNoHitSfx, other_sfx));
+        }
+    }
+
     std::printf("ALL acv_fps TESTS PASSED\n");
     return 0;
 }

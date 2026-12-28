@@ -270,6 +270,7 @@ int acv_jqn_outstanding(void);
  * Steam Deck that spin was half a core. */
 int acv_jqn_wait_space(unsigned usec);
 int acv_jqn_wait_drained(unsigned usec);
+void acv_jqn_ext_push(const uint8_t* desc, uint32_t size, int port_idle);
 static int acv_jq_native_on(void)
 {
     static int on = -1;
@@ -345,25 +346,41 @@ static inline int acv_jq_push_would_eagain(const uint8_t* p, uint32_t size)
     return head == tail;                     /* full   -> 0x80410A01 EAGAIN */
 }
 
-static inline int acv_jq_port_accepts_native(const uint8_t* p, uint32_t size)
+static inline int acv_jq_port_spurs_idle(const uint8_t* p)
+{
+    const uint32_t w0 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x00u), __ATOMIC_ACQUIRE));
+    const uint32_t w4 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x10u), __ATOMIC_ACQUIRE));
+    const uint8_t  b6 = __atomic_load_n(p + 0x16u, __ATOMIC_ACQUIRE);
+    if (b6 != 0u || (w0 & 0x80000000u) != 0u || w4 > 0x0FFFFFFFu) return 0;
+    const int32_t sem = ((int32_t)(w0 << 3)) >> 3;
+    return sem >= (int32_t)w4;
+}
+
+static inline int acv_jq_port_structural_ok(const uint8_t* p, uint32_t size, uint8_t* lock_out)
 {
     const uint32_t w4 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x10u), __ATOMIC_ACQUIRE));
     const uint32_t w5 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x14u), __ATOMIC_ACQUIRE));
     const uint32_t w6 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x18u), __ATOMIC_ACQUIRE));
     const uint32_t w7 = __builtin_bswap32(__atomic_load_n((const uint32_t*)(p + 0x1Cu), __ATOMIC_ACQUIRE));
-    const uint8_t  lock = (uint8_t)((w5 >> 8) & 0xFFu);
     const uint16_t max_sz = (uint16_t)(w7 & 0xFFFFu);
+    if (lock_out) *lock_out = (uint8_t)((w5 >> 8) & 0xFFu);
     if (w6 == 0u) return 0;                  /* closed -> 0x80410A09 */
     if (size > (uint32_t)max_sz) return 0;   /* inval  -> 0x80410A02 */
-    if (lock != 0u) return 0;                /* busy   -> 0x80410A0A */
     if (w4 > 0x0FFFFFFEu) return 0;          /* busy   -> 0x80410A0A */
     return 1;
 }
 
+static inline int acv_is_edgegeom_desc(const uint8_t* d)
+{
+    const uint32_t hi = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
+    const uint32_t lo = (((uint32_t)d[4] << 24) | ((uint32_t)d[5] << 16) | ((uint32_t)d[6] << 8) | d[7]) & ~1u;
+    const uint32_t sz = (uint32_t)(((uint16_t)d[8] << 8) | d[9]) << 4;
+    return hi == 0u && lo == 0x01A25580u && sz == 0xAC20u;
+}
+
 int acv_hook_jq_push(spu_context* ctx)
 {
-    if (!acv_jq_backoff_on() || !vm_base) return 0;
-    if (g_spu_ch_diag_gen != ps3_env_gen || g_spu_ch_diag || g_yz_lockstep_on) return 0;
+    if (!vm_base) return 0;
     const u128* r = ctx->gpr;
     const uint32_t eah = r[3]._u32[0], eal = r[3]._u32[1];
     const uint32_t job_ls = r[4]._u32[0], size = r[5]._u32[0];
@@ -372,25 +389,49 @@ int acv_hook_jq_push(spu_context* ctx)
     if (job_ls == 0u || (job_ls & 15u) != 0u) return 0;
     if ((size != 64u && (size & 127u) != 0u) || size > 1023u) return 0;
     if (tag > 15u || dma_tag > 31u) return 0;
-    if (acv_jq_native_on() && size == 256u && job_ls <= SPU_LS_SIZE - 256u &&
-        eal <= 0xDFFFFF00u) {
-        int port_ok = acv_jq_port_accepts_native(vm_base + eal, size);
-        if (!port_ok) {
-            for (int k = 0; k < 64 && !port_ok; k++) {
+    const int is_256 = (size == 256u && job_ls <= SPU_LS_SIZE - 256u && eal <= 0xDFFFFF00u);
+    const int is_edge = is_256 && acv_is_edgegeom_desc(ctx->ls + job_ls);
+    if (!acv_jq_backoff_on() || g_spu_ch_diag_gen != ps3_env_gen || g_spu_ch_diag || g_yz_lockstep_on) {
+        if (is_edge) acv_jqn_ext_push(ctx->ls + job_ls, size, acv_jq_port_spurs_idle(vm_base + eal));
+        return 0;
+    }
+    if (acv_jq_native_on() && is_256) {
+        const uint8_t* port_p = vm_base + eal;
+        uint8_t lock = 0u;
+        int struct_ok = acv_jq_port_structural_ok(port_p, size, &lock);
+        if (struct_ok && lock != 0u) {
+            for (int k = 0; k < 256 && struct_ok && lock != 0u; k++) {
                 ACV_PAUSE();
-                port_ok = acv_jq_port_accepts_native(vm_base + eal, size);
+                struct_ok = acv_jq_port_structural_ok(port_p, size, &lock);
+            }
+            if (struct_ok && lock != 0u && is_edge) {
+                /* Never split an EdgeGeom batch across SPURS and native on a
+                 * transient Port2 lock: return EAGAIN so 0xB6A0 flushes, syncs,
+                 * and retries cleanly in FIFO push order (Issue #21). */
+                ctx->gpr[3] = spu_splat_u32(0x80410A01u);
+                return 1;
             }
         }
-        if (port_ok) {
-            /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
-            int r = acv_jqn_submit(ctx->ls + job_ls, size);
-            if (r == 2) {
-                for (int k = 0; k < 64; k++) ACV_PAUSE();
-                r = acv_jqn_submit(ctx->ls + job_ls, size);
-                if (r == 2 && acv_jqn_wait_space(500u)) r = acv_jqn_submit(ctx->ls + job_ls, size);
+        if (struct_ok && lock == 0u) {
+            if (!acv_jq_port_spurs_idle(port_p)) {
+                for (int k = 0; k < 64 && !acv_jq_port_spurs_idle(port_p); k++) ACV_PAUSE();
+                if (!acv_jq_port_spurs_idle(port_p)) {
+                    /* An earlier fallback job is still running on SPURS Port2:
+                     * return EAGAIN so 0xB6A0 drains Port2TrySync before any
+                     * faster native job can overtake it on the EdgeGeom ring. */
+                    ctx->gpr[3] = spu_splat_u32(0x80410A01u);
+                    return 1;
+                }
             }
-            if (r) {
-                ctx->gpr[3] = spu_splat_u32(r == 1 ? 0u : 0x80410A01u);
+            /* 1 = taken, 2 = the native queue is at its depth: wait a little, as below, then EAGAIN. */
+            int rc = acv_jqn_submit(ctx->ls + job_ls, size);
+            if (rc == 2) {
+                for (int k = 0; k < 64; k++) ACV_PAUSE();
+                rc = acv_jqn_submit(ctx->ls + job_ls, size);
+                if (rc == 2 && acv_jqn_wait_space(500u)) rc = acv_jqn_submit(ctx->ls + job_ls, size);
+            }
+            if (rc) {
+                ctx->gpr[3] = spu_splat_u32(rc == 1 ? 0u : 0x80410A01u);
                 return 1;
             }
         }
@@ -399,17 +440,28 @@ int acv_hook_jq_push(spu_context* ctx)
          * them on the shared EdgeGeom ring allocator or deadlock s_alloc_lock. */
         while (acv_jqn_outstanding() > 0) acv_jqn_wait_drained(500u);
     }
-    if (!spu_coh_is_reserved(eal)) return 0;
+    if (!spu_coh_is_reserved(eal)) {
+        if (is_edge) acv_jqn_ext_push(ctx->ls + job_ls, size, acv_jq_port_spurs_idle(vm_base + eal));
+        return 0;
+    }
 
     const uint8_t* p = vm_base + eal;
-    if (!acv_jq_push_would_eagain(p, size)) return 0;
+    if (!acv_jq_push_would_eagain(p, size)) {
+        if (is_edge) acv_jqn_ext_push(ctx->ls + job_ls, size, acv_jq_port_spurs_idle(p));
+        return 0;
+    }
 
     unsigned spin = 16u;
     for (int i = 0; i < 64; i++) {
         for (unsigned k = 0; k < spin; k++) ACV_PAUSE();
-        if (!acv_jq_push_would_eagain(p, size)) return 0; /* space opened! run lifted 0x12F90 */
-        if (g_spu_goto_slow || g_yz_lockstep_on || (ctx->event_status & ctx->event_mask))
+        if (!acv_jq_push_would_eagain(p, size)) {
+            if (is_edge) acv_jqn_ext_push(ctx->ls + job_ls, size, acv_jq_port_spurs_idle(p));
+            return 0; /* space opened! run lifted 0x12F90 */
+        }
+        if (g_spu_goto_slow || g_yz_lockstep_on || (ctx->event_status & ctx->event_mask)) {
+            if (is_edge) acv_jqn_ext_push(ctx->ls + job_ls, size, acv_jq_port_spurs_idle(p));
             return 0;
+        }
         if (spin < 256u) spin <<= 1;
         else if ((i & 7) == 7) ACV_YIELD();
     }

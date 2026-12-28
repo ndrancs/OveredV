@@ -30,6 +30,7 @@ int main()
     assert(std::strcmp(acv.default_server_host, "v.overed.link") == 0);
     assert(acv.default_world_port == 50017);
     assert(std::strcmp(acv.data_subdir, "") == 0);
+    assert(acv.expected_abi == 4 && acv.expected_spu_schema == 6);
     assert(acv.online_enabled && acv.world_enabled && acv.builder_ready);
 
     const auto& acvd = overed::title_descriptor(overed::TitleId::Acvd);
@@ -44,6 +45,7 @@ int main()
     assert(std::strcmp(acvd.data_subdir, "acvd") == 0);
     assert(std::strcmp(acvd.save_game_dir, "BLUS31194GAME20C8") == 0);
     assert(acvd.gprog_min_bytes == 0x16B38u);
+    assert(acvd.expected_abi == 4 && acvd.expected_spu_schema == 6);
     assert(acvd.online_enabled && acvd.world_enabled && acvd.builder_ready);
 
     /* Key parser */

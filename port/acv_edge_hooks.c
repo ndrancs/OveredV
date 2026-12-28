@@ -3553,10 +3553,23 @@ static int edge_ring_wait_impl(spu_context* ctx)
  * the lifted code is exact as it stands. Neither hook handles the call. */
 int  acv_jqn_alloc_gate(spu_context* ctx);   /* host, acv_jq_native.c */
 void acv_jqn_alloc_done(spu_context* ctx);
+void acv_jqn_ext_job_end(spu_context* ctx, uint32_t hole_ea);
 int acv_hook_edge_alloc_gate_a(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
 int acv_hook_edge_alloc_gate_b(spu_context* ctx) { acv_jqn_alloc_gate(ctx); return 0; }
 int acv_hook_edge_alloc_done_a(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
 int acv_hook_edge_alloc_done_b(spu_context* ctx) { acv_jqn_alloc_done(ctx); return 0; }
+
+static int edge_job_end_impl(spu_context* ctx)
+{
+    const uint32_t desc_ls = ctx->gpr[4]._u32[0];
+    uint32_t hole_ea = 0u;
+    if ((desc_ls & 15u) == 0u && desc_ls <= SPU_LS_SIZE - 256u)
+        hole_ea = eg_be32(ctx->ls + desc_ls + 0x74u);
+    acv_jqn_ext_job_end(ctx, hole_ea);
+    return 0;
+}
+int acv_hook_edge_job_end_a(spu_context* ctx) { return edge_job_end_impl(ctx); }
+int acv_hook_edge_job_end_b(spu_context* ctx) { return edge_job_end_impl(ctx); }
 
 int acv_hook_edge_ring_wait_a(spu_context* ctx) { return edge_ring_wait_impl(ctx); }
 int acv_hook_edge_ring_wait_b(spu_context* ctx) { return edge_ring_wait_impl(ctx); }

@@ -1907,7 +1907,7 @@ struct VerifyInstallResult {
 
 inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
                                                int expected_abi = 4,
-                                               int expected_spu_schema = 5,
+                                               int expected_spu_schema = 6,
                                                overed::TitleId title = overed::TitleId::Acv)
 {
     namespace fs = std::filesystem;
@@ -1951,7 +1951,7 @@ inline VerifyInstallResult verify_installation(const std::string& data_dir_u8,
         } else {
             std::ifstream in(mf, std::ios::binary);
             std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            // Strip spaces/newlines to match "abi":4 / "spu_schema":5 robustly
+            // Strip spaces/newlines to match "abi":4 / "spu_schema":6 robustly
             std::string compact;
             compact.reserve(body.size());
             for (char c : body) {

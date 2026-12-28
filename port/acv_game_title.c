@@ -62,6 +62,8 @@ extern void acv_jqn_alloc_gate(void);
 extern void acv_jqn_alloc_done(void);
 extern void acv_jqn_wait_space(void);
 extern void acv_jqn_wait_drained(void);
+extern void acv_jqn_ext_push(void);
+extern void acv_jqn_ext_job_end(void);
 
 void* ps3_game_title_fn(const char* name)
 {

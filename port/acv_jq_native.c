@@ -292,6 +292,18 @@ static JqnWorkerSlot   s_w[JQN_MAX_THREADS];
 static JQN_TLS spu_context* t_jqn_ctx = NULL;
 static JQN_TLS int          t_jqn_idx = -1;
 static JQN_TLS int          t_ext_holding = 0;
+static JQN_TLS uint32_t     t_ext_hole = 0;
+static JQN_TLS unsigned     t_ext_seq = 0;
+static JQN_TLS int          t_ext_has_seq = 0;
+/* SPURS jq_pm external EdgeGeom push-order ring (Issue #21):
+ * Enforces strict FIFO push-order ring allocation (0x9B28) and parked-RSX
+ * demand-sync across SPURS workers whenever EdgeGeom jobs run on jq_pm
+ * (e.g. ACV_JQ_NATIVE=0 / Geometry Threads = Off / 4-thread Auto / fallback). */
+static JQN_ALIGN64 jqn_mutex_t s_ext_mu = JQN_MUTEX_INIT;
+static uint32_t                s_ext_holes[JQN_RING];
+static uint8_t                 s_ext_done[JQN_RING];
+static JQN_ALIGN64 unsigned    s_ext_head;
+static JQN_ALIGN64 unsigned    s_ext_alloc_next;
 /* Ring transactions in push order: s_alloc_next is the seq whose turn it is, s_adone marks
  * jobs that have made theirs (or ended without one), s_alloc_lock is held for the length
  * of one transaction (and to move s_alloc_next), s_w[idx].holding says the thread has it. */
@@ -331,7 +343,7 @@ static int             s_awaiters[JQN_ALLOC_BUCKETS];
 static void jqn_init_conds(void)
 {
 #ifndef _WIN32
-    if (s_conds_inited) return;
+    if (__atomic_load_n(&s_conds_inited, __ATOMIC_ACQUIRE)) return;
     int mono_ok = 0;
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) == 0) {
@@ -358,7 +370,17 @@ static void jqn_init_conds(void)
         for (unsigned i = 0; i < JQN_ALLOC_BUCKETS; i++)
             pthread_cond_init(&s_acv[i], NULL);
     }
-    s_conds_inited = 1;
+    __atomic_store_n(&s_conds_inited, 1, __ATOMIC_RELEASE);
+#endif
+}
+static inline void jqn_ensure_conds(void)
+{
+#ifndef _WIN32
+    if (__builtin_expect(__atomic_load_n(&s_conds_inited, __ATOMIC_ACQUIRE) != 0, 1))
+        return;
+    jqn_mutex_lock(&s_mu);
+    jqn_init_conds();
+    jqn_mutex_unlock(&s_mu);
 #endif
 }
 /* Wait policy for feeder and alloc-gate waits:
@@ -821,6 +843,140 @@ int acv_jqn_wait_drained(unsigned usec)
     return ok;
 }
 
+/* Record an EdgeGeom 256-byte descriptor about to enter SPURS Port2 (Issue #21).
+ * Idempotent if the same hole_ea is retried after an EAGAIN/BUSY push, and
+ * clears any orphaned pre-push ticket when port_idle indicates zero in-flight
+ * SPURS jobs on the producer's Port2. */
+void acv_jqn_ext_push(const uint8_t* desc, uint32_t size, int port_idle)
+{
+    if (!desc || size != JQN_DESC_SIZE) return;
+    const uint32_t bin_ea = jqn_be32(desc + 0x04) & ~1u;
+    const uint32_t bin_sz = (uint32_t)jqn_be16(desc + 0x08) << 4;
+    const int is_edge =
+        (jqn_be32(desc + 0x00) == 0u) &&
+        ((bin_ea == JQN_BIN_EA && bin_sz == JQN_BIN_SIZE) ||
+         (bin_ea == JQN_ACVD_BIN_EA && bin_sz == JQN_ACVD_BIN_SIZE));
+    if (!is_edge) return;
+    const uint32_t hole_ea = jqn_be32(desc + 0x74);
+    if (hole_ea < 0x10000u) return;
+
+    jqn_ensure_conds();
+    jqn_mutex_lock(&s_ext_mu);
+    unsigned next = __atomic_load_n(&s_ext_alloc_next, __ATOMIC_RELAXED);
+    const unsigned head = s_ext_head;
+    if (port_idle && head != next) {
+        for (unsigned s = next; s != head; s++) {
+            const unsigned idx = s & (JQN_RING - 1u);
+            s_ext_done[idx]  = 0u;
+            s_ext_holes[idx] = 0u;
+        }
+        next = head;
+        __atomic_store_n(&s_ext_alloc_next, next, __ATOMIC_SEQ_CST);
+    } else if (head != next) {
+        for (unsigned s = next; s != head; s++) {
+            const unsigned idx = s & (JQN_RING - 1u);
+            if (!s_ext_done[idx] && s_ext_holes[idx] == hole_ea) {
+                jqn_mutex_unlock(&s_ext_mu);
+                return;
+            }
+        }
+    }
+    if (head - next >= JQN_RING) {
+        const unsigned old = next & (JQN_RING - 1u);
+        s_ext_done[old]  = 0u;
+        s_ext_holes[old] = 0u;
+        next++;
+        __atomic_store_n(&s_ext_alloc_next, next, __ATOMIC_SEQ_CST);
+    }
+    const unsigned slot = head & (JQN_RING - 1u);
+    s_ext_holes[slot] = hole_ea;
+    s_ext_done[slot]  = 0u;
+    __atomic_store_n(&s_ext_head, head + 1u, __ATOMIC_RELEASE);
+    jqn_mutex_unlock(&s_ext_mu);
+}
+
+static void jqn_ext_wake_next(unsigned next)
+{
+    const unsigned b = next & (JQN_ALLOC_BUCKETS - 1u);
+    jqn_wake(&s_amu[b], &s_acv[b], &s_awaiters[b]);
+    if (jqn_wait_mode() >= 2) {
+        const unsigned b1 = (next + 1u) & (JQN_ALLOC_BUCKETS - 1u);
+        jqn_wake(&s_amu[b1], &s_acv[b1], &s_awaiters[b1]);
+    }
+}
+
+static void jqn_ext_release_seq(unsigned seq)
+{
+    unsigned next = 0u;
+    int advanced = 0;
+    jqn_mutex_lock(&s_ext_mu);
+    next = __atomic_load_n(&s_ext_alloc_next, __ATOMIC_RELAXED);
+    const unsigned head = s_ext_head;
+    if ((int)(seq - next) >= 0 && (int)(head - seq) > 0) {
+        s_ext_done[seq & (JQN_RING - 1u)] = 1u;
+        while (next != head && s_ext_done[next & (JQN_RING - 1u)]) {
+            const unsigned idx = next & (JQN_RING - 1u);
+            s_ext_done[idx]  = 0u;
+            s_ext_holes[idx] = 0u;
+            next++;
+        }
+        if (next != __atomic_load_n(&s_ext_alloc_next, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&s_ext_alloc_next, next, __ATOMIC_SEQ_CST);
+            advanced = 1;
+        }
+    }
+    jqn_mutex_unlock(&s_ext_mu);
+    if (advanced) jqn_ext_wake_next(next);
+}
+
+/* Called at jq_edgegeom epilogue (0x0128 -> 0x7D28 / 0x344A8 / 0x34428) so SPURS
+ * jobs that culled 100% of triangles (skipping 0x9B28) still retire their FIFO
+ * ticket and wake the next job in push order. */
+void acv_jqn_ext_job_end(spu_context* ctx, uint32_t hole_ea)
+{
+    const int t = t_jqn_idx;
+    if (t >= 0 && t_jqn_ctx == ctx) return;
+    if (__builtin_expect(t_ext_holding != 0, 0)) {
+        const int had_seq = t_ext_has_seq;
+        const unsigned seq = t_ext_seq;
+        t_ext_holding = 0;
+        t_ext_hole    = 0u;
+        t_ext_has_seq = 0;
+        __atomic_store_n(&s_alloc_lock, 0, __ATOMIC_RELEASE);
+        if (had_seq) jqn_ext_release_seq(seq);
+        return;
+    }
+    if (hole_ea < 0x10000u) return;
+    if (__atomic_load_n(&s_ext_head, __ATOMIC_ACQUIRE) ==
+        __atomic_load_n(&s_ext_alloc_next, __ATOMIC_ACQUIRE))
+        return;
+
+    unsigned next = 0u;
+    int advanced = 0;
+    jqn_mutex_lock(&s_ext_mu);
+    next = __atomic_load_n(&s_ext_alloc_next, __ATOMIC_RELAXED);
+    const unsigned head = s_ext_head;
+    for (unsigned s = next; s != head; s++) {
+        const unsigned idx = s & (JQN_RING - 1u);
+        if (!s_ext_done[idx] && s_ext_holes[idx] == hole_ea) {
+            s_ext_done[idx] = 1u;
+            while (next != head && s_ext_done[next & (JQN_RING - 1u)]) {
+                const unsigned nidx = next & (JQN_RING - 1u);
+                s_ext_done[nidx]  = 0u;
+                s_ext_holes[nidx] = 0u;
+                next++;
+            }
+            if (next != __atomic_load_n(&s_ext_alloc_next, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&s_ext_alloc_next, next, __ATOMIC_SEQ_CST);
+                advanced = 1;
+            }
+            break;
+        }
+    }
+    jqn_mutex_unlock(&s_ext_mu);
+    if (advanced) jqn_ext_wake_next(next);
+}
+
 /* A job enters its ring transaction (acv_edge_hooks.c says why): wait for its turn in push
  * order, then for the transaction lock. A second transaction by the same job only takes the
  * lock. ACV_JQ_NATIVE_ALLOC_ORDER=0 turns it off (stray polygons and freezes: comparison
@@ -837,16 +993,107 @@ int acv_jqn_alloc_gate(spu_context* ctx)
     const int t = t_jqn_idx;
     if (__builtin_expect(!enabled, 0)) return 0;
     if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) {
-        /* Non-runner SPURS worker entering the EdgeGeom ring transaction while
-         * the native runner is active: serialize on s_alloc_lock so its
-         * GETLLAR -> allocate -> PUTLLUC cannot race native runner workers and
-         * rewind ringRecord->current when the 512 KB output ring wraps.
-         * (acv_hook_jq_push drains all earlier native jobs before falling back
-         * to SPURS, so holding s_alloc_lock here cannot block an earlier job.) */
-        if (!t_ext_holding) {
-            jqn_alloc_lock();
-            t_ext_holding = 1;
+        /* SPURS jq_pm worker entering 0x9B28: wait for its recorded FIFO push
+         * ticket (matched by hole_ea in r85) before taking s_alloc_lock so 4
+         * SPURS workers cannot allocate across the 512 KB output ring wrap out
+         * of push order and rewind RSX label 0x860 (Issue #21). */
+        if (t_ext_holding) return 0;
+        const uint32_t hole_ea = ctx ? ctx->gpr[85]._u32[0] : 0u;
+        unsigned seq = 0u;
+        int has_seq = 0;
+        if (hole_ea >= 0x10000u &&
+            __atomic_load_n(&s_ext_head, __ATOMIC_ACQUIRE) !=
+            __atomic_load_n(&s_ext_alloc_next, __ATOMIC_ACQUIRE)) {
+            jqn_mutex_lock(&s_ext_mu);
+            const unsigned next = __atomic_load_n(&s_ext_alloc_next, __ATOMIC_RELAXED);
+            const unsigned head = s_ext_head;
+            for (unsigned s = next; s != head; s++) {
+                const unsigned idx = s & (JQN_RING - 1u);
+                if (!s_ext_done[idx] && s_ext_holes[idx] == hole_ea) {
+                    seq = s;
+                    has_seq = 1;
+                    break;
+                }
+            }
+            jqn_mutex_unlock(&s_ext_mu);
         }
+        if (has_seq) {
+            jqn_ensure_conds();
+            const int wm = jqn_wait_mode();
+            const unsigned b = seq & (JQN_ALLOC_BUCKETS - 1u);
+            unsigned spins = 0u;
+            unsigned last_next = __atomic_load_n(&s_ext_alloc_next, __ATOMIC_ACQUIRE);
+            uint64_t stall_t0 = 0ULL;
+            for (;;) {
+                const unsigned cur_next = __atomic_load_n(&s_ext_alloc_next, __ATOMIC_ACQUIRE);
+                const int gap = (int)(seq - cur_next);
+                if (gap <= 0) break;
+                if (cur_next != last_next || __atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE) != 0) {
+                    last_next = cur_next;
+                    stall_t0 = 0ULL;
+                }
+                if (wm == 0) {
+                    if (++spins < 2000u) { JQN_PAUSE(); continue; }
+                    jqn_yield();
+                } else {
+                    const unsigned spin_lim = (gap == 1) ? ((wm >= 2) ? 256u : 128u) : 64u;
+                    if (++spins < spin_lim) { JQN_PAUSE(); continue; }
+                    jqn_deadline_t dl; jqn_deadline(&dl, 1000u);
+                    jqn_mutex_lock(&s_amu[b]);
+                    __atomic_add_fetch(&s_awaiters[b], 1, __ATOMIC_SEQ_CST);
+                    if ((int)(seq - __atomic_load_n(&s_ext_alloc_next, __ATOMIC_SEQ_CST)) > 0)
+                        jqn_cond_timedwait(&s_acv[b], &s_amu[b], &dl);
+                    __atomic_sub_fetch(&s_awaiters[b], 1, __ATOMIC_SEQ_CST);
+                    jqn_mutex_unlock(&s_amu[b]);
+                }
+                spins = 0u;
+                if (__atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE) == 0 &&
+                    __atomic_load_n(&s_ext_alloc_next, __ATOMIC_ACQUIRE) == last_next) {
+                    const uint64_t now_us = jqn_mono_us();
+                    if (!stall_t0) {
+                        stall_t0 = now_us;
+                    } else if (now_us - stall_t0 >= 50000ULL) {
+                        int skipped = 0;
+                        unsigned wake_seq = seq;
+                        jqn_mutex_lock(&s_ext_mu);
+                        unsigned n0 = __atomic_load_n(&s_ext_alloc_next, __ATOMIC_RELAXED);
+                        if (n0 == last_next && (int)(seq - n0) > 0 &&
+                            __atomic_load_n(&s_alloc_lock, __ATOMIC_ACQUIRE) == 0) {
+                            while ((int)(seq - n0) > 0 && n0 != s_ext_head) {
+                                const unsigned nidx = n0 & (JQN_RING - 1u);
+                                s_ext_done[nidx]  = 0u;
+                                s_ext_holes[nidx] = 0u;
+                                n0++;
+                            }
+                            while (n0 != s_ext_head && s_ext_done[n0 & (JQN_RING - 1u)]) {
+                                const unsigned nidx = n0 & (JQN_RING - 1u);
+                                s_ext_done[nidx]  = 0u;
+                                s_ext_holes[nidx] = 0u;
+                                n0++;
+                            }
+                            __atomic_store_n(&s_ext_alloc_next, n0, __ATOMIC_SEQ_CST);
+                            wake_seq = n0;
+                            skipped = 1;
+                        }
+                        jqn_mutex_unlock(&s_ext_mu);
+                        if (skipped) {
+                            static int s_warned;
+                            if (!__atomic_exchange_n(&s_warned, 1, __ATOMIC_RELAXED))
+                                fprintf(stderr, "[acv-jqn] warning: skipped orphaned SPURS ticket %u -> %u\n",
+                                        last_next, wake_seq);
+                            jqn_ext_wake_next(wake_seq);
+                            break;
+                        }
+                        stall_t0 = 0ULL;
+                    }
+                }
+            }
+        }
+        jqn_alloc_lock();
+        t_ext_holding = 1;
+        t_ext_hole    = hole_ea;
+        t_ext_seq     = seq;
+        t_ext_has_seq = has_seq;
         return 0;
     }
     if (__builtin_expect(s_w[t].holding != 0, 0)) return 1;
@@ -893,8 +1140,13 @@ void acv_jqn_alloc_done(spu_context* ctx)
     const int t = t_jqn_idx;
     if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) {
         if (t_ext_holding) {
+            const int had_seq = t_ext_has_seq;
+            const unsigned seq = t_ext_seq;
             t_ext_holding = 0;
+            t_ext_hole    = 0u;
+            t_ext_has_seq = 0;
             __atomic_store_n(&s_alloc_lock, 0, __ATOMIC_RELEASE);
+            if (had_seq) jqn_ext_release_seq(seq);
         }
         return;
     }
@@ -904,15 +1156,20 @@ void acv_jqn_alloc_done(spu_context* ctx)
 /* Whether the RSX is parked on the hole of the job this context is running: it has then
  * drawn the output of every job pushed before this one. Asked by the job's ring wait
  * (acv_edge_hooks.c), which runs inside the job's transaction. The hole's address is in
- * the descriptor at 0x74. 0 for any context that is not one of this runner's. */
+ * the descriptor at 0x74 (or r85 inside 0x9B28 for FIFO-ordered SPURS jq_pm workers). */
 int acv_jqn_rsx_parked(spu_context* ctx)
 {
     extern uint32_t g_gcm_park_ea;       /* cellGcmSys.c: where the FIFO walker waits for a patch */
     extern uint32_t g_gcm_park_sync_req; /* cellGcmSys.c: demand-sync request from full-ring worker */
     extern uint32_t g_gcm_park_synced;   /* cellGcmSys.c: park EA after FIFO ran GCM_RSX_SYNC() */
     const int t = t_jqn_idx;
-    if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) return 0;
-    const uint32_t hole = s_w[t].cur_hole;
+    uint32_t hole = 0u;
+    if (__builtin_expect(t < 0 || t_jqn_ctx != ctx, 0)) {
+        if (!t_ext_holding) return 0;
+        hole = t_ext_hole;
+    } else {
+        hole = s_w[t].cur_hole;
+    }
     if (hole < 0x10000u || __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) != hole)
         return 0;
     if (__atomic_load_n(&g_gcm_park_synced, __ATOMIC_ACQUIRE) == hole)

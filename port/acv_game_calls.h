@@ -158,7 +158,8 @@
     X(acv_host_malloc) \
     X(acv_jqn_submit) \
     X(acv_jqn_outstanding) \
-    X(acv_jqn_rsx_parked) X(acv_jqn_alloc_gate) X(acv_jqn_alloc_done) X(acv_jqn_wait_space) X(acv_jqn_wait_drained)
+    X(acv_jqn_rsx_parked) X(acv_jqn_alloc_gate) X(acv_jqn_alloc_done) X(acv_jqn_wait_space) X(acv_jqn_wait_drained) \
+    X(acv_jqn_ext_push) X(acv_jqn_ext_job_end)
 
 #if defined(__cplusplus) && !defined(PS3_GAME_MODULE)
 #ifndef PS3_GAME_SPLIT

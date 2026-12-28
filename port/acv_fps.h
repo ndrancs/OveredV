@@ -24,6 +24,31 @@ uint32_t fps_effective_vblank_interval(int32_t native_mode, bool fps60_active);
 bool     fps_should_suppress_frameskip(int32_t native_mode, bool fps60_active);
 uint64_t fps_sanitize_skip_flip_return(uint64_t raw_r3, int32_t native_mode, bool fps60_active);
 
+/* OW Giga Missile (59010 / DLC 59013 -> BulletHitSFX 61010 / 61013 -> f0001808.ffx)
+ * proximity-fuse direct-AC-hit explosion fix (Issue #25).
+ * Across all of ACV & ACVD bulletmissile.bin + bulletarise.bin, OW Giga Missile is the
+ * ONLY proximity-fuse weapon whose ChildArise row (101010/101013 -> Explosion 70010/70013)
+ * has SFX = 0, placing its entire 35m volumetric fireball/mushroom cloud in BulletHitSFX
+ * (61010/61013 -> 1808). When ProximityFuseSensor::OnTrigger (ACVD 0x00BBC52C) fires on an
+ * enemy AC (especially at 60-120 Hz HavokFixedStep where the 5.0m sphere triggers before
+ * the 0.0f-radius line raycast), it passes the missile's own QuatPos (-mat_z = +norm(vel))
+ * to DamageObj::OnHitRecord (0x00C92898), failing dot(-mat_z, vel) <= 0 and leaving Bit 0
+ * (0x8000000000000000ULL, BulletHitSFX) clear when OnHitTerminate sets Bits 1 & 2
+ * (0x6000000000000000ULL, ChildArise + Terminate). Restoring Bit 0 spawns f0001808.ffx in
+ * world space at dmg->hit_qp (with default sid = 21) without affecting any other missile. */
+inline constexpr uint64_t kDmgFlagBulletHitSfx = 0x8000000000000000ULL;
+inline constexpr uint64_t kDmgFlagChildArise   = 0x4000000000000000ULL;
+inline constexpr uint64_t kDmgFlagTerminate    = 0x2000000000000000ULL;
+inline constexpr uint64_t kDmgFlagTop3Mask     = 0xE000000000000000ULL;
+
+inline bool fps_should_restore_prox_hit_sfx(uint64_t dmg_flags, uint32_t bullet_hit_sfx_id)
+{
+    if ((dmg_flags & kDmgFlagTop3Mask) != (kDmgFlagChildArise | kDmgFlagTerminate)) {
+        return false;
+    }
+    return bullet_hit_sfx_id == 61010u || bullet_hit_sfx_id == 61013u;
+}
+
 /* Per-instance flip controller tracker (unit-tested standalone) so switching between
  * multiple controller instances never loses an overridden instance's native 30 FPS cadence. */
 struct FpsControllerTracker {

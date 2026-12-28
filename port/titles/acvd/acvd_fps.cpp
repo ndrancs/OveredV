@@ -829,6 +829,16 @@ void hook_damage_obj_update(ppu_context* ctx)
     uint32_t prev_owner_ref = 0u;
     if (vm_base && valid_guest_ptr(obj_va)) {
         acv::entity_safety_acvd_damage_pre(obj_va, &prev_owner_ref);
+        const uint64_t dmg_flags = vm_read64(obj_va + 0x2A8u);
+        const uint32_t hit_sfx   = vm_read32(obj_va + 0x274u);
+        if (acv::fps_should_restore_prox_hit_sfx(dmg_flags, hit_sfx)) {
+            vm_write64(obj_va + 0x2A8u, dmg_flags | acv::kDmgFlagBulletHitSfx);
+            if (fps_trace_enabled()) {
+                std::fprintf(stderr,
+                    "[acvd-fps-gigamissile] restored BulletHitSFX=%u on prox-terminate dmg=0x%08X\n",
+                    hit_sfx, obj_va);
+            }
+        }
     }
     if (!is_compensating_30fps() || !vm_base || !valid_guest_ptr(obj_va)) {
         ACVD_LIFTED_FN(00C948C8)(ctx);

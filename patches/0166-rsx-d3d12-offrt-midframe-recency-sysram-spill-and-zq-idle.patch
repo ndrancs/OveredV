@@ -1,0 +1,809 @@
+diff --git a/include/ps3emu/rsx_offrt_select.h b/include/ps3emu/rsx_offrt_select.h
+new file mode 100644
+index 00000000..9038c1bc
+--- /dev/null
++++ b/include/ps3emu/rsx_offrt_select.h
+@@ -0,0 +1,316 @@
++/*
++ * ps3recomp - Cross-sub-batch OffRT / ZetaRT submission-order tracking and
++ *             recency-aware dynamic-resolution RT alias selection
++ *             (GitHub Issues #28 & #32).
++ *
++ * When dynamic resolution scales 3D passes to e.g. 1024x720 inside a 1280x720
++ * linear pitch=5120 VRAM surface (0x00A30000 / 0x01170000) while 2D HUD /
++ * composite passes sample and target 1280x720 at those same VRAM offsets:
++ *   1. Non-present mid-frame flushes (!s_rf_present, such as ZPASS occlusion
++ *      query waits or label-sync bakes) must preserve intra-frame submission-
++ *      order tracking (`rsx_lw_tracker`) until the presented batch completes,
++ *      invalidating individual slots immediately on drop/eviction/recreation.
++ *   2. When `off_rt_find_for_tex` / `zeta_find_for_tex` resolves a texture
++ *      binding at offset `off` with requested `(req_w, req_h)`, an active
++ *      (`used != 0`) sub-width full-height RT (`w * 2 >= req_w && h == req_h`)
++ *      must beat an inactive (`used == 0`) stale 1280x720 RT from a prior
++ *      frame, and between two same-activity aliases (`exact` vs `sub`), the
++ *      more recently written surface (`write_gen`) wins.
++ */
++#ifndef PS3EMU_RSX_OFFRT_SELECT_H
++#define PS3EMU_RSX_OFFRT_SELECT_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_LW_MAX_OFF_RTS 64
++#define RSX_LW_MAX_ZETA    16
++
++typedef struct rsx_lw_tracker {
++    uint32_t rt_off[RSX_LW_MAX_OFF_RTS];
++    int      rt_slot[RSX_LW_MAX_OFF_RTS];
++    uint32_t rt_seq[RSX_LW_MAX_OFF_RTS];
++    int      rt_n;
++
++    uint32_t z_off[RSX_LW_MAX_ZETA];
++    int      z_slot[RSX_LW_MAX_ZETA];
++    uint32_t z_seq[RSX_LW_MAX_ZETA];
++    int      z_n;
++
++    uint32_t tick;
++} rsx_lw_tracker;
++
++static inline void rsx_lw_reset_all(rsx_lw_tracker* t)
++{
++    t->rt_n = 0;
++    t->z_n  = 0;
++    t->tick = 0;
++}
++
++static inline void rsx_lw_on_batch_end(rsx_lw_tracker* t, int is_present)
++{
++    if (is_present) rsx_lw_reset_all(t);
++}
++
++static inline void rsx_lw_invalidate_rt_slot(rsx_lw_tracker* t, int slot)
++{
++    for (int k = 0; k < t->rt_n; ) {
++        if (t->rt_slot[k] == slot) {
++            t->rt_n--;
++            if (k < t->rt_n) {
++                t->rt_off[k]  = t->rt_off[t->rt_n];
++                t->rt_slot[k] = t->rt_slot[t->rt_n];
++                t->rt_seq[k]  = t->rt_seq[t->rt_n];
++            }
++        } else {
++            k++;
++        }
++    }
++}
++
++static inline void rsx_lw_invalidate_zeta_slot(rsx_lw_tracker* t, int slot)
++{
++    for (int k = 0; k < t->z_n; ) {
++        if (t->z_slot[k] == slot) {
++            t->z_n--;
++            if (k < t->z_n) {
++                t->z_off[k]  = t->z_off[t->z_n];
++                t->z_slot[k] = t->z_slot[t->z_n];
++                t->z_seq[k]  = t->z_seq[t->z_n];
++            }
++        } else {
++            k++;
++        }
++    }
++}
++
++static inline void rsx_lw_record_rt(rsx_lw_tracker* t, uint32_t off, int slot)
++{
++    if (slot < 0 || slot >= RSX_LW_MAX_OFF_RTS || !off) return;
++    int k = 0;
++    for (; k < t->rt_n && t->rt_off[k] != off; k++) {}
++    if (k < RSX_LW_MAX_OFF_RTS) {
++        t->rt_off[k]  = off;
++        t->rt_slot[k] = slot;
++        t->rt_seq[k]  = ++t->tick;
++        if (k == t->rt_n) t->rt_n++;
++    }
++}
++
++static inline void rsx_lw_record_zeta(rsx_lw_tracker* t, uint32_t off, int slot)
++{
++    if (slot < 0 || slot >= RSX_LW_MAX_ZETA || !off) return;
++    int k = 0;
++    for (; k < t->z_n && t->z_off[k] != off; k++) {}
++    if (k < RSX_LW_MAX_ZETA) {
++        t->z_off[k]  = off;
++        t->z_slot[k] = slot;
++        t->z_seq[k]  = ++t->tick;
++        if (k == t->z_n) t->z_n++;
++    }
++}
++
++static inline int rsx_lw_find_rt(const rsx_lw_tracker* t, uint32_t off, uint32_t* out_seq)
++{
++    for (int k = 0; k < t->rt_n; k++) {
++        if (t->rt_off[k] == off) {
++            if (out_seq) *out_seq = t->rt_seq[k];
++            return t->rt_slot[k];
++        }
++    }
++    if (out_seq) *out_seq = 0;
++    return -1;
++}
++
++static inline int rsx_lw_find_zeta(const rsx_lw_tracker* t, uint32_t off, uint32_t* out_seq)
++{
++    for (int k = 0; k < t->z_n; k++) {
++        if (t->z_off[k] == off) {
++            if (out_seq) *out_seq = t->z_seq[k];
++            return t->z_slot[k];
++        }
++    }
++    if (out_seq) *out_seq = 0;
++    return -1;
++}
++
++typedef struct rsx_offrt_sel {
++    uint32_t req_w, req_h;
++    int      best_exact_used, best_exact_any;
++    int      best_sub_used,   best_sub_any;
++    int      best_dim_used,   best_dim_any;
++    int      best_any_used,   best_any_unused;
++    uint32_t sub_used_w,      sub_any_w;
++    uint64_t gen_exact_used,  gen_exact_any;
++    uint64_t gen_sub_used,    gen_sub_any;
++    uint64_t gen_dim_used,    gen_dim_any;
++    uint64_t gen_any_used,    gen_any_unused;
++} rsx_offrt_sel;
++
++static inline void rsx_offrt_sel_init(rsx_offrt_sel* s, uint32_t req_w, uint32_t req_h)
++{
++    s->req_w           = req_w;
++    s->req_h           = req_h;
++    s->best_exact_used = -1; s->best_exact_any  = -1;
++    s->best_sub_used   = -1; s->best_sub_any    = -1;
++    s->best_dim_used   = -1; s->best_dim_any    = -1;
++    s->best_any_used   = -1; s->best_any_unused = -1;
++    s->sub_used_w      = 0;  s->sub_any_w       = 0;
++    s->gen_exact_used  = 0;  s->gen_exact_any   = 0;
++    s->gen_sub_used    = 0;  s->gen_sub_any     = 0;
++    s->gen_dim_used    = 0;  s->gen_dim_any     = 0;
++    s->gen_any_used    = 0;  s->gen_any_unused  = 0;
++}
++
++static inline void rsx_offrt_sel_consider(rsx_offrt_sel* s,
++                                          int slot,
++                                          uint32_t rt_w,
++                                          uint32_t rt_h,
++                                          int fmt_ok,
++                                          int used,
++                                          uint64_t write_gen)
++{
++    const uint32_t w = s->req_w, h = s->req_h;
++    if (rt_h == h || (rt_w >= w && rt_h >= h)) {
++        if (used) {
++            if (s->best_any_used < 0 || write_gen >= s->gen_any_used) {
++                s->best_any_used = slot;
++                s->gen_any_used  = write_gen;
++            }
++        } else {
++            if (s->best_any_unused < 0 || write_gen >= s->gen_any_unused) {
++                s->best_any_unused = slot;
++                s->gen_any_unused  = write_gen;
++            }
++        }
++    }
++    if (rt_w == w && rt_h == h) {
++        if (fmt_ok) {
++            if (used) {
++                if (s->best_exact_used < 0 || write_gen >= s->gen_exact_used) {
++                    s->best_exact_used = slot;
++                    s->gen_exact_used  = write_gen;
++                }
++            } else {
++                if (s->best_exact_any < 0 || write_gen >= s->gen_exact_any) {
++                    s->best_exact_any = slot;
++                    s->gen_exact_any  = write_gen;
++                }
++            }
++        } else {
++            if (used) {
++                if (s->best_dim_used < 0 || write_gen >= s->gen_dim_used) {
++                    s->best_dim_used = slot;
++                    s->gen_dim_used  = write_gen;
++                }
++            } else {
++                if (s->best_dim_any < 0 || write_gen >= s->gen_dim_any) {
++                    s->best_dim_any = slot;
++                    s->gen_dim_any  = write_gen;
++                }
++            }
++        }
++    } else if (fmt_ok && (rt_h == h || (rt_w >= w && rt_h >= h))) {
++        if (used) {
++            if (s->best_sub_used < 0 || write_gen >= s->gen_sub_used) {
++                s->best_sub_used = slot;
++                s->sub_used_w    = rt_w;
++                s->gen_sub_used  = write_gen;
++            }
++        } else {
++            if (s->best_sub_any < 0 || write_gen >= s->gen_sub_any) {
++                s->best_sub_any = slot;
++                s->sub_any_w    = rt_w;
++                s->gen_sub_any  = write_gen;
++            }
++        }
++    }
++}
++
++static inline int rsx_offrt_sel_pick(const rsx_offrt_sel* s)
++{
++    if (s->best_exact_used >= 0 && s->best_sub_used >= 0 &&
++        s->sub_used_w * 2u >= s->req_w && s->gen_sub_used > s->gen_exact_used)
++        return s->best_sub_used;
++    if (s->best_exact_used >= 0) return s->best_exact_used;
++    if (s->best_sub_used >= 0)   return s->best_sub_used;
++    if (s->best_exact_any >= 0 && s->best_sub_any >= 0 &&
++        s->sub_any_w * 2u >= s->req_w && s->gen_sub_any > s->gen_exact_any)
++        return s->best_sub_any;
++    if (s->best_exact_any >= 0)  return s->best_exact_any;
++    if (s->best_sub_any >= 0)    return s->best_sub_any;
++    if (s->best_dim_used >= 0)   return s->best_dim_used;
++    if (s->best_dim_any >= 0)    return s->best_dim_any;
++    if (s->best_any_used >= 0)   return s->best_any_used;
++    return s->best_any_unused;
++}
++
++typedef struct rsx_zeta_sel {
++    uint32_t req_w, req_h;
++    int      best_exact_used, best_any;
++    int      best_sub_used,   best_sub_any;
++    uint64_t gen_exact_used,  gen_any;
++    uint64_t gen_sub_used,    gen_sub_any;
++} rsx_zeta_sel;
++
++static inline void rsx_zeta_sel_init(rsx_zeta_sel* s, uint32_t req_w, uint32_t req_h)
++{
++    s->req_w           = req_w;
++    s->req_h           = req_h;
++    s->best_exact_used = -1; s->best_any     = -1;
++    s->best_sub_used   = -1; s->best_sub_any = -1;
++    s->gen_exact_used  = 0;  s->gen_any      = 0;
++    s->gen_sub_used    = 0;  s->gen_sub_any  = 0;
++}
++
++static inline void rsx_zeta_sel_consider(rsx_zeta_sel* s,
++                                         int slot,
++                                         uint32_t z_w,
++                                         uint32_t z_h,
++                                         int used,
++                                         uint64_t synced_gen)
++{
++    const uint32_t w = s->req_w, h = s->req_h;
++    if (z_w == w && z_h == h) {
++        if (used) {
++            if (s->best_exact_used < 0 || synced_gen >= s->gen_exact_used) {
++                s->best_exact_used = slot;
++                s->gen_exact_used  = synced_gen;
++            }
++        } else if (s->best_any < 0 || synced_gen >= s->gen_any) {
++            s->best_any = slot;
++            s->gen_any  = synced_gen;
++        }
++    } else if (z_h == h && (z_w >= w || z_w * 2u >= w)) {
++        if (used) {
++            if (s->best_sub_used < 0 || synced_gen >= s->gen_sub_used) {
++                s->best_sub_used = slot;
++                s->gen_sub_used  = synced_gen;
++            }
++        } else if (s->best_sub_any < 0 || synced_gen >= s->gen_sub_any) {
++            s->best_sub_any = slot;
++            s->gen_sub_any  = synced_gen;
++        }
++    }
++}
++
++static inline int rsx_zeta_sel_pick(const rsx_zeta_sel* s)
++{
++    if (s->best_exact_used >= 0 && s->best_sub_used >= 0 && s->gen_sub_used > s->gen_exact_used)
++        return s->best_sub_used;
++    if (s->best_exact_used >= 0) return s->best_exact_used;
++    if (s->best_sub_used >= 0)   return s->best_sub_used;
++    if (s->best_any >= 0 && s->best_sub_any >= 0 && s->gen_sub_any > s->gen_any)
++        return s->best_sub_any;
++    if (s->best_any >= 0)        return s->best_any;
++    return s->best_sub_any;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3EMU_RSX_OFFRT_SELECT_H */
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 57cbf142..a7fa991e 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -34,6 +34,7 @@ static int dbg_texfmt(void)     { static int v = -1; PS3_KNOB(v, getenv("TEXFMTD
+ static int knob_present(void)   { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_PRESENT", 1)); return v; }
+ #include "rsx_d3d12_backend.h"
+ #include "ps3emu/rsx_psprite.h"
++#include "ps3emu/rsx_offrt_select.h"
+ #include "rsx_primitives.h"
+ #include "rsx_vertex_fetch.h"
+ #include "rsx_texture_layout.h"
+@@ -414,12 +415,46 @@ typedef struct {
+  * resource's address can come back for a new one: the stamp tells them apart
+  * without spuriously invalidating caches on every new allocation. */
+ static u32 s_res_gen = 1;
++static HRESULT d3d_create_committed_sysram(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp,
++                                           D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC* rd,
++                                           D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
++                                           REFIID riid, void** out)
++{
++    if (!hp || !rd || rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return E_OUTOFMEMORY;
++    if (hp->Type != D3D12_HEAP_TYPE_UPLOAD && hp->Type != D3D12_HEAP_TYPE_READBACK) return E_OUTOFMEMORY;
++    D3D12_HEAP_PROPERTIES chp = *hp;
++    chp.Type = D3D12_HEAP_TYPE_CUSTOM;
++    chp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
++    chp.CPUPageProperty = (hp->Type == D3D12_HEAP_TYPE_READBACK)
++                        ? D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
++                        : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
++    return dev->lpVtbl->CreateCommittedResource(dev, &chp, hf, rd, st, cv, riid, out);
++}
++
+ static HRESULT d3d_create_committed(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp,
+                                     D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC* rd,
+                                     D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
+                                     REFIID riid, void** out)
+ {
+-    return dev->lpVtbl->CreateCommittedResource(dev, hp, hf, rd, st, cv, riid, out);
++    static int s_force_sysram = -1;
++    PS3_KNOB(s_force_sysram, ps3_env_int("RSX_FORCE_SYSRAM_HEAP", 0));
++    if (s_force_sysram && hp && hp->Type != D3D12_HEAP_TYPE_CUSTOM) {
++        HRESULT shr = d3d_create_committed_sysram(dev, hp, hf, rd, st, cv, riid, out);
++        if (SUCCEEDED(shr)) return shr;
++    }
++    HRESULT hr = dev->lpVtbl->CreateCommittedResource(dev, hp, hf, rd, st, cv, riid, out);
++    if (hr == E_OUTOFMEMORY && hp && hp->Type != D3D12_HEAP_TYPE_CUSTOM) {
++        HRESULT shr = d3d_create_committed_sysram(dev, hp, hf, rd, st, cv, riid, out);
++        if (SUCCEEDED(shr)) {
++            static int s_oom_spills = 0;
++            if (s_oom_spills < 8 && ++s_oom_spills)
++                fprintf(stderr, "[D3D12] VRAM full (E_OUTOFMEMORY): spilled resource (%llux%u fmt=%u) to L0 system memory\n",
++                        (unsigned long long)(rd ? rd->Width : 0), (unsigned)(rd ? rd->Height : 0),
++                        (unsigned)(rd ? rd->Format : 0));
++            return shr;
++        }
++    }
++    return hr;
+ }
+ 
+ /* Counts render_frame calls. What one call's pre-pass leaves for its later
+@@ -3189,7 +3224,7 @@ static void hold_copy(u32 fi)
+         rd.MipLevels        = 1;
+         rd.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+         rd.SampleDesc.Count = 1;
+-        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
++        if (FAILED(d3d_create_committed(
+                 s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, NULL,
+                 &IID_ID3D12Resource, (void**)&s_hold))) {
+             s_hold = NULL;
+@@ -3504,7 +3539,7 @@ static int display_targets_make(void)
+         rd.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+         rd.SampleDesc.Count = 1;
+         rd.Flags            = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+-        HRESULT hr = s_d3d.device->lpVtbl->CreateCommittedResource(
++        HRESULT hr = d3d_create_committed(
+             s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PRESENT, NULL,
+             &IID_ID3D12Resource, (void**)&s_d3d.render_targets[i]);
+         if (FAILED(hr)) return -1;
+@@ -12349,14 +12384,8 @@ static int off_rt_find_for_tex(u32 off, u32 tex_ea, u32 w, u32 h, u32 tex_fmt)
+     DXGI_FORMAT want = rsx_tex_to_rt_dxgi(tex_fmt);
+     const int check_loc = (tex_ea != 0);
+     const int tex_is_local = (tex_ea >= 0xC0000000u && tex_ea < 0xD0000000u);
+-    int best_exact_used = -1, best_exact_any = -1;
+-    int best_sub_used = -1, best_sub_any = -1;
+-    int best_dim_used = -1, best_dim_any = -1;
+-    int best_any_used = -1, best_any_unused = -1;
+-    u64 gen_exact_used = 0, gen_exact_any = 0;
+-    u64 gen_sub_used = 0, gen_sub_any = 0;
+-    u64 gen_dim_used = 0, gen_dim_any = 0;
+-    u64 gen_any_used = 0, gen_any_unused = 0;
++    rsx_offrt_sel sel;
++    rsx_offrt_sel_init(&sel, w, h);
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || r->off != off) continue;
+@@ -12366,62 +12395,10 @@ static int off_rt_find_for_tex(u32 off, u32 tex_ea, u32 w, u32 h, u32 tex_fmt)
+             if (rt_is_local != tex_is_local) continue;
+         }
+         if (!r->used && !off_rt_guest_intact(r)) continue;
+-        if (r->h == h || (r->w >= w && r->h >= h)) {
+-            if (r->used) {
+-                if (best_any_used < 0 || r->color_write_gen >= gen_any_used) {
+-                    best_any_used = i; gen_any_used = r->color_write_gen;
+-                }
+-            } else {
+-                if (best_any_unused < 0 || r->color_write_gen >= gen_any_unused) {
+-                    best_any_unused = i; gen_any_unused = r->color_write_gen;
+-                }
+-            }
+-        }
+-        int fmt_ok = (r->gdxgi == (u32)want || r->dxgi == (u32)want);
+-        if (r->w == w && r->h == h) {
+-            if (fmt_ok) {
+-                if (r->used) {
+-                    if (best_exact_used < 0 || r->color_write_gen >= gen_exact_used) {
+-                        best_exact_used = i; gen_exact_used = r->color_write_gen;
+-                    }
+-                } else {
+-                    if (best_exact_any < 0 || r->color_write_gen >= gen_exact_any) {
+-                        best_exact_any = i; gen_exact_any = r->color_write_gen;
+-                    }
+-                }
+-            } else {
+-                if (r->used) {
+-                    if (best_dim_used < 0 || r->color_write_gen >= gen_dim_used) {
+-                        best_dim_used = i; gen_dim_used = r->color_write_gen;
+-                    }
+-                } else {
+-                    if (best_dim_any < 0 || r->color_write_gen >= gen_dim_any) {
+-                        best_dim_any = i; gen_dim_any = r->color_write_gen;
+-                    }
+-                }
+-            }
+-        } else if (fmt_ok && (r->h == h || (r->w >= w && r->h >= h))) {
+-            /* Sub-width linear surface sharing pitch (e.g. 1024x720 rendered
+-             * into a pitch=5120 1280x720 buffer) or sub-rect; rsx_texscale adjusts UV. */
+-            if (r->used) {
+-                if (best_sub_used < 0 || r->color_write_gen >= gen_sub_used) {
+-                    best_sub_used = i; gen_sub_used = r->color_write_gen;
+-                }
+-            } else {
+-                if (best_sub_any < 0 || r->color_write_gen >= gen_sub_any) {
+-                    best_sub_any = i; gen_sub_any = r->color_write_gen;
+-                }
+-            }
+-        }
++        const int fmt_ok = (r->gdxgi == (u32)want || r->dxgi == (u32)want);
++        rsx_offrt_sel_consider(&sel, i, r->w, r->h, fmt_ok, r->used, r->color_write_gen);
+     }
+-    if (best_exact_used >= 0) return best_exact_used;
+-    if (best_exact_any >= 0)  return best_exact_any;
+-    if (best_sub_used >= 0)   return best_sub_used;
+-    if (best_sub_any >= 0)    return best_sub_any;
+-    if (best_dim_used >= 0)   return best_dim_used;
+-    if (best_dim_any >= 0)    return best_dim_any;
+-    if (best_any_used >= 0)   return best_any_used;
+-    return best_any_unused;
++    return rsx_offrt_sel_pick(&sel);
+ }
+ 
+ /* Depth surfaces, one per guest zeta offset. RSX keeps depth in memory like
+@@ -12445,6 +12422,18 @@ static ZetaRT s_zeta[MAX_ZETA];
+ static u64    s_zeta_bloom = 0;
+ static ID3D12DescriptorHeap* s_zeta_dsv_heap;
+ 
++/* Persistent intra-frame submission-order OffRT / ZetaRT write tracker
++ * (`ps3emu/rsx_offrt_select.h`). Kept across non-present mid-frame sub-batches
++ * (!s_rf_present, e.g. ZPASS or label-sync flushes) and reset only when a
++ * presented batch completes (s_rf_present != 0), with immediate slot
++ * invalidation whenever an OffRT or ZetaRT slot is dropped, evicted, or
++ * recreated (Issues #28 / #32). */
++static rsx_lw_tracker s_lw;
++
++static void lw_reset_all(void)            { rsx_lw_reset_all(&s_lw); }
++static void lw_invalidate_rt_slot(int s)  { rsx_lw_invalidate_rt_slot(&s_lw, s); }
++static void lw_invalidate_zeta_slot(int s){ rsx_lw_invalidate_zeta_slot(&s_lw, s); }
++
+ static void zeta_bloom_rebuild(void)
+ {
+     u64 b = 0;
+@@ -12495,21 +12484,15 @@ static int zeta_find_exact(u32 off, u32 w, u32 h)
+ static int zeta_find_for_tex(u32 off, u32 w, u32 h)
+ {
+     if (!off || !(s_zeta_bloom & off_rt_bloom_bit(off))) return -1;
+-    int best_any = -1, best_sub_used = -1, best_sub_any = -1;
++    rsx_zeta_sel sel;
++    rsx_zeta_sel_init(&sel, w, h);
+     for (int i = 0; i < MAX_ZETA; i++) {
+         if (!s_zeta[i].res || s_zeta[i].off != off) continue;
+-        if (s_zeta[i].w == w && s_zeta[i].h == h) {
+-            if (s_zeta[i].used) return i;
+-            if (best_any < 0) best_any = i;
+-        } else if (s_zeta[i].w >= w && s_zeta[i].h == h) {
+-            if (s_zeta[i].used && best_sub_used < 0) best_sub_used = i;
+-            if (best_sub_any < 0) best_sub_any = i;
+-        }
++        rsx_zeta_sel_consider(&sel, i, s_zeta[i].w, s_zeta[i].h,
++                              s_zeta[i].used, s_zeta[i].c2d_synced_gen);
+     }
+-    if (best_any >= 0)      return best_any;
+-    if (best_sub_used >= 0) return best_sub_used;
+-    if (best_sub_any >= 0)  return best_sub_any;
+-    return zeta_find(off);
++    const int pick = rsx_zeta_sel_pick(&sel);
++    return pick >= 0 ? pick : zeta_find(off);
+ }
+ 
+ static void zeta_transition(int slot, D3D12_RESOURCE_STATES to)
+@@ -12577,6 +12560,7 @@ static void rsx_shadow_scale_apply(void)
+         off_rt_defer_release(s_zeta[i].res); s_zeta[i].res = NULL; s_zeta[i].used = 0;
+         s_zeta[i].c2d_synced_gen = 0;
+         s_zeta[i].c2d_checked_gen = 0;
++        lw_invalidate_zeta_slot(i);
+     }
+     zeta_bloom_rebuild();
+ }
+@@ -12608,6 +12592,7 @@ static int zeta_get(u32 off, u32 w, u32 h, int depth_only)
+             off_rt_defer_release(s_zeta[slot].res); s_zeta[slot].res = NULL;
+             s_zeta[slot].c2d_synced_gen = 0;
+             s_zeta[slot].c2d_checked_gen = 0;
++            lw_invalidate_zeta_slot(slot);
+             zeta_bloom_rebuild();
+         } else if (slot >= 0) {
+             s_zeta[slot].used = 1;
+@@ -12625,9 +12610,11 @@ static int zeta_get(u32 off, u32 w, u32 h, int depth_only)
+                 if (!s_zeta[i].used) { slot = i; break; }
+             if (slot < 0) return -1;
+             off_rt_defer_release(s_zeta[slot].res); s_zeta[slot].res = NULL;
++            lw_invalidate_zeta_slot(slot);
+             zeta_bloom_rebuild();
+         }
+     }
++    lw_invalidate_zeta_slot(slot);
+     ZetaRT* z = &s_zeta[slot];
+     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+     D3D12_RESOURCE_DESC td = {0};
+@@ -12719,8 +12706,10 @@ static int off_rt_get_dma(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 gdma)
+             }
+             s_d3d.off_rt[slot].res = NULL;
+             off_rt_defer_release_ex(s_d3d.off_rt[slot].up,  0); s_d3d.off_rt[slot].up = NULL;
++            lw_invalidate_rt_slot(slot);
+         }
+     }
++    lw_invalidate_rt_slot(slot);
+     OffRT* r = &s_d3d.off_rt[slot];
+     const int no_scale = (want_fmt == DXGI_FORMAT_R32_FLOAT) ||
+                          (gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+@@ -14078,6 +14067,7 @@ static void off_rt_drop_rewritten(void)
+             r->sampled_scene_frame = 0;
+             r->sampled_present_seq = 0;
+             r->is_cube_face = 0;
++            lw_invalidate_rt_slot(i);
+             dropped = 1;
+         }
+         for (int i = 0; i < VP_TEX_SLOTS; i++) {
+@@ -14132,6 +14122,7 @@ static void off_rt_drop_rewritten(void)
+         r->sampled_scene_frame = 0;
+         r->sampled_present_seq = 0;
+         r->is_cube_face = 0;
++        lw_invalidate_rt_slot(i);
+         dropped = 1;
+     }
+     if (dropped) { off_rt_bloom_rebuild(); off_rt_publish(); }
+@@ -15717,6 +15708,7 @@ static void rsx_scale_apply(void)
+         off_rt_defer_release(s_zeta[i].res); s_zeta[i].res = NULL; s_zeta[i].used = 0;
+         s_zeta[i].c2d_synced_gen = 0;
+         s_zeta[i].c2d_checked_gen = 0;
++        lw_invalidate_zeta_slot(i);
+     }
+     s_zeta_bloom = 0;
+     for (int i = 0; i < SUBVP_SLOTS; i++) { off_rt_defer_release(s_subvp[i].res); s_subvp[i].res = NULL; }
+@@ -15734,6 +15726,7 @@ static void rsx_scale_apply(void)
+     }
+     blit_srvs_write();
+     s_off_rt_bloom = 0;
++    lw_reset_all();
+     s_display_cont = 0;
+     s_display_cont_rt = NULL;
+     s_hold_valid = 0;
+@@ -18125,46 +18118,41 @@ rtt_dump_done:;
+     s_psj_defer = psj_threads() > 0;
+     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
+     /* Track the most recently written OffRT slot per guest VRAM offset in
+-     * submission order across this frame. When a title renders a narrower
+-     * linear pass into an offset (e.g. ACV 1024x720 at 0xA30000) and then
+-     * samples that offset as 1280x720 with uv.x in [0, 0.8] before a later
+-     * 1280x720 pass reuses the same offset, submission-order tracking binds
+-     * this frame's freshly written 1024x720 RT (scaled via rsx_texscale)
+-     * instead of the previous frame's stale 1280x720 RT. */
+-    u32 _lw_off[MAX_OFF_RTS];
+-    int _lw_slot[MAX_OFF_RTS];
+-    u32 _lw_seq[MAX_OFF_RTS];
+-    int _lw_n = 0;
+-    u32 _lzw_off[MAX_ZETA];
+-    int _lzw_slot[MAX_ZETA];
+-    u32 _lzw_seq[MAX_ZETA];
+-    int _lzw_n = 0;
+-    u32 _lw_tick = 0;
++     * submission order across this frame (persisting across !s_rf_present
++     * mid-frame sub-batches and resetting after a presented batch). When a
++     * title renders a narrower linear pass into an offset (e.g. ACV 1024x720
++     * at 0xA30000 / 0x1170000) and then samples that offset as 1280x720 with
++     * uv.x in [0, 0.8] before a later 1280x720 pass reuses the same offset,
++     * submission-order tracking binds this frame's freshly written 1024x720 RT
++     * (scaled via rsx_texscale) instead of the previous frame's stale 1280x720
++     * RT even when ZPASS/label sync splits the frame mid-stream (#28 / #32). */
++    for (int _k = 0; _k < s_lw.rt_n; ) {
++        const int _s = s_lw.rt_slot[_k];
++        if (_s < 0 || _s >= MAX_OFF_RTS || !s_d3d.off_rt[_s].res ||
++            s_d3d.off_rt[_s].off != s_lw.rt_off[_k]) {
++            rsx_lw_invalidate_rt_slot(&s_lw, _s);
++        } else {
++            _k++;
++        }
++    }
++    for (int _k = 0; _k < s_lw.z_n; ) {
++        const int _z = s_lw.z_slot[_k];
++        if (_z < 0 || _z >= MAX_ZETA || !s_zeta[_z].res ||
++            s_zeta[_z].off != s_lw.z_off[_k]) {
++            rsx_lw_invalidate_zeta_slot(&s_lw, _z);
++        } else {
++            _k++;
++        }
++    }
+ #define LW_RECORD_SLOT(slot_idx) do {                                   \
+     int _ls = (slot_idx);                                               \
+-    if (_ls >= 0 && _ls < MAX_OFF_RTS && s_d3d.off_rt[_ls].res) {       \
+-        u32 _lo = s_d3d.off_rt[_ls].off;                                \
+-        int _k = 0;                                                     \
+-        for (; _k < _lw_n && _lw_off[_k] != _lo; _k++) {}               \
+-        if (_k < MAX_OFF_RTS) {                                         \
+-            _lw_off[_k] = _lo; _lw_slot[_k] = _ls;                      \
+-            _lw_seq[_k] = ++_lw_tick;                                   \
+-            if (_k == _lw_n) _lw_n++;                                   \
+-        }                                                               \
+-    }                                                                   \
++    if (_ls >= 0 && _ls < MAX_OFF_RTS && s_d3d.off_rt[_ls].res)         \
++        rsx_lw_record_rt(&s_lw, s_d3d.off_rt[_ls].off, _ls);            \
+ } while (0)
+ #define LW_RECORD_ZETA(z_idx) do {                                      \
+     int _lz = (z_idx);                                                  \
+-    if (_lz >= 0 && _lz < MAX_ZETA && s_zeta[_lz].res) {                \
+-        u32 _lo = s_zeta[_lz].off;                                      \
+-        int _k = 0;                                                     \
+-        for (; _k < _lzw_n && _lzw_off[_k] != _lo; _k++) {}             \
+-        if (_k < MAX_ZETA) {                                            \
+-            _lzw_off[_k] = _lo; _lzw_slot[_k] = _lz;                    \
+-            _lzw_seq[_k] = ++_lw_tick;                                  \
+-            if (_k == _lzw_n) _lzw_n++;                                 \
+-        }                                                               \
+-    }                                                                   \
++    if (_lz >= 0 && _lz < MAX_ZETA && s_zeta[_lz].res)                  \
++        rsx_lw_record_zeta(&s_lw, s_zeta[_lz].off, _lz);                \
+ } while (0)
+     static int s_srv_win_cache_en = -1;
+     PS3_KNOB(s_srv_win_cache_en, ps3_env_int("RSX_SRV_WIN_CACHE", 1));
+@@ -18354,22 +18342,11 @@ rtt_dump_done:;
+                 int zs = s_dp_d2c ? zeta_find_for_tex(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h) : -1;
+                 if (zs >= 0) {
+                     u32 z_seq = 0, r_seq = 0;
+-                    int lw_zs = -1;
+-                    for (int _k = 0; _k < _lzw_n; _k++) {
+-                        if (_lzw_off[_k] == dr->tex[_u].raw) {
+-                            z_seq = _lzw_seq[_k];
+-                            lw_zs = _lzw_slot[_k];
+-                            break;
+-                        }
+-                    }
+-                    for (int _k = 0; _k < _lw_n; _k++) {
+-                        if (_lw_off[_k] == dr->tex[_u].raw) {
+-                            r_seq = _lw_seq[_k];
+-                            break;
+-                        }
+-                    }
++                    const int lw_zs = rsx_lw_find_zeta(&s_lw, dr->tex[_u].raw, &z_seq);
++                    (void)rsx_lw_find_rt(&s_lw, dr->tex[_u].raw, &r_seq);
+                     if (lw_zs >= 0 && s_zeta[lw_zs].res &&
+-                        s_zeta[lw_zs].w == dr->tex[_u].w && s_zeta[lw_zs].h == dr->tex[_u].h) {
++                        s_zeta[lw_zs].h == dr->tex[_u].h &&
++                        (s_zeta[lw_zs].w == dr->tex[_u].w || s_zeta[lw_zs].w * 2u >= dr->tex[_u].w)) {
+                         zs = lw_zs;
+                     }
+                     const int ort = off_rt_find_for_tex(dr->tex[_u].raw, dr->tex[_u].off,
+@@ -18393,7 +18370,8 @@ rtt_dump_done:;
+                     if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
+                         dr->tex[_u].w && dr->tex[_u].h &&
+                         (s_zeta[zs].w != dr->tex[_u].w || s_zeta[zs].h != dr->tex[_u].h) &&
+-                        dr->tex[_u].w <= s_zeta[zs].w && dr->tex[_u].h <= s_zeta[zs].h) {
++                        (s_zeta[zs].h == dr->tex[_u].h ||
++                         (dr->tex[_u].w <= s_zeta[zs].w && dr->tex[_u].h <= s_zeta[zs].h))) {
+                         float* _ts = vp_fpcb_writable_slot(dr, &s_rf_fpcb_cow);
+                         if (_ts) {
+                             if (dr->tex[_u].fmt & 0x40) {
+@@ -18418,7 +18396,8 @@ rtt_dump_done:;
+                     if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
+                         dr->tex[_u].w && dr->tex[_u].h &&
+                         (s_zeta[zs].w != dr->tex[_u].w || s_zeta[zs].h != dr->tex[_u].h) &&
+-                        dr->tex[_u].w <= s_zeta[zs].w && dr->tex[_u].h <= s_zeta[zs].h) {
++                        (s_zeta[zs].h == dr->tex[_u].h ||
++                         (dr->tex[_u].w <= s_zeta[zs].w && dr->tex[_u].h <= s_zeta[zs].h))) {
+                         float* _ts = vp_fpcb_writable_slot(dr, &s_rf_fpcb_cow);
+                         if (_ts) {
+                             if (dr->tex[_u].fmt & 0x40) {
+@@ -18485,21 +18464,18 @@ rtt_dump_done:;
+                     dr->tex[_u].raw && (s_off_rt_bloom & off_rt_bloom_bit(dr->tex[_u].raw))) {
+                     const int _tex_has_ea = (dr->tex[_u].off != 0);
+                     const int _tex_local = (dr->tex[_u].off >= 0xC0000000u && dr->tex[_u].off < 0xD0000000u);
+-                    if (_lw_n > 0) {
++                    if (s_lw.rt_n > 0) {
+                         DXGI_FORMAT _want = rsx_tex_to_rt_dxgi(dr->tex[_u].fmt);
+-                        for (int _k = 0; _k < _lw_n; _k++) {
+-                            if (_lw_off[_k] == dr->tex[_u].raw) {
+-                                int _s = _lw_slot[_k];
+-                                OffRT* _r = (_s >= 0 && _s < MAX_OFF_RTS) ? &s_d3d.off_rt[_s] : NULL;
+-                                const int _rt_local = _r && (_r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+-                                if (_r && _r->res &&
+-                                    !(_r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER && _r->is_nv3089_tex) &&
+-                                    (!_tex_has_ea || !_r->gdma || _rt_local == _tex_local) &&
+-                                    (_r->gdxgi == (u32)_want || _r->dxgi == (u32)_want) &&
+-                                    _r->h == dr->tex[_u].h) {
+-                                    rt = _s;
+-                                }
+-                                break;
++                        const int _s = rsx_lw_find_rt(&s_lw, dr->tex[_u].raw, NULL);
++                        if (_s >= 0) {
++                            OffRT* _r = (_s < MAX_OFF_RTS) ? &s_d3d.off_rt[_s] : NULL;
++                            const int _rt_local = _r && (_r->gdma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++                            if (_r && _r->res &&
++                                !(_r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER && _r->is_nv3089_tex) &&
++                                (!_tex_has_ea || !_r->gdma || _rt_local == _tex_local) &&
++                                (_r->gdxgi == (u32)_want || _r->dxgi == (u32)_want) &&
++                                _r->h == dr->tex[_u].h) {
++                                rt = _s;
+                             }
+                         }
+                     }
+@@ -20466,7 +20442,10 @@ skip_dump_consider: ;
+     if (zq_is_pending()) zq_drain_pending(0);
+ 
+     s_d3d.frame_count++;
+-    if (s_rf_present) s_d3d.present_seq++;
++    if (s_rf_present) {
++        s_d3d.present_seq++;
++    }
++    rsx_lw_on_batch_end(&s_lw, s_rf_present);
+ 
+     /* RPCS3-style titlebar stats, refreshed once a second: presented FPS,
+      * draw count of the last frame, and the backbuffer size. */
+@@ -22288,9 +22267,20 @@ static void d3d12_zq_poll(int fifo_mode)
+         s_present_this_frame = prev_present;
+         if (zq_is_pending()) zq_drain_pending(0);
+     } else if (fifo_mode == 1 && s_zq_lbl_cur_n > 0) {
++        static int zq_idle_ms = -1;
++        PS3_KNOB(zq_idle_ms, ps3_env_int("RSX_ZQ_IDLE_MS", 100));
+         const ULONGLONG now = GetTickCount64();
+-        if (!s_zq_idle_since) s_zq_idle_since = now;
+-        else if (now - s_zq_idle_since >= 15) {
++        if (zq_idle_ms <= 0) {
++            s_zq_idle_since = 0;
++            int prev_present = s_present_this_frame;
++            s_present_this_frame = 0;
++            render_frame();
++            s_present_this_frame = prev_present;
++            rsx_submit_wait();
++            zq_drain_pending(1);
++        } else if (!s_zq_idle_since) {
++            s_zq_idle_since = now;
++        } else if (now - s_zq_idle_since >= (ULONGLONG)zq_idle_ms) {
+             s_zq_idle_since = 0;
+             int prev_present = s_present_this_frame;
+             s_present_this_frame = 0;
+@@ -25555,6 +25545,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+     }
+     { extern void (*g_rcap_mark_hook)(int end); g_rcap_mark_hook = cap_mark; }
+     memset(&s_d3d, 0, sizeof(s_d3d));
++    lw_reset_all();
+     memset(s_fifo_rt_snap_n, 0, sizeof s_fifo_rt_snap_n);
+     s_batch_has_host_rt = 0;
+     s_vp_slots = rsx_async_render_on() ? 3u : 2u;
+@@ -25657,6 +25648,7 @@ void rsx_d3d12_backend_shutdown(void)
+     int zq_safe_release = (zq_drain_pending(1) >= 0);
+     s_rf_cmd_open = 0;
+     wait_for_gpu();
++    lw_reset_all();
+     off_rt_pool_flush();
+     grave_stamp_pending(s_d3d.fence_seq);
+     off_rt_release_deferred();

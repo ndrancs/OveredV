@@ -135,7 +135,7 @@ static void test_shader_cache_and_build_scratch(const fs::path& root)
     assert(fs::exists(dd / "overedv_game.so"));
 
     // Force clean rebuild clears module & manifest while keeping saves
-    write_text(dd / "build_manifest.json", "{\"spu_schema\":5}");
+    write_text(dd / "build_manifest.json", "{\"spu_schema\":6}");
     write_text(dd / "gamedata" / "savedata" / "GPROG.DAT", "SAVE_KEEP");
     auto clean = acv::maint::force_clean_rebuild(acv::maint::detail::path_to_u8(dd));
     assert(clean.ok);
@@ -196,7 +196,7 @@ static void test_migrate_and_uninstall(const fs::path& root)
     const fs::path src = root / "install_old";
     const fs::path dst = root / "install_new";
     write_text(src / "overedv_game.so", "GAME_MOD");
-    write_text(src / "build_manifest.json", "{\"spu_schema\":5}");
+    write_text(src / "build_manifest.json", "{\"spu_schema\":6}");
     write_text(src / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", "PILOT_SAVE_DATA");
     write_text(src / "gamedata" / "acv_paths.env",
                "ACV_EBOOT='" + acv::maint::detail::path_to_u8(fs::weakly_canonical(src)) + "/work/game/EBOOT.elf'\n");
@@ -302,7 +302,7 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
 #else
     write_text(vdir / "overedv_game.so", blob);
 #endif
-    write_text(vdir / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 5}\n");
+    write_text(vdir / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 6}\n");
     write_text(vdir / "work" / "game" / "EBOOT.elf", blob);
     write_text(vdir / "work" / "libsre" / "libsre_image.bin", blob);
     write_text(vdir / "work" / "libspurs_jq" / "libspurs_jq_image.bin", blob);
@@ -313,9 +313,14 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
     assert(v1.all_ok && v1.passed == 7 && v1.total == 7);
 
     // Exact integer check: "abi": 40 must NOT match expected abi=4!
-    write_text(vdir / "build_manifest.json", "{\"abi\": 40, \"spu_schema\": 5}\n");
+    write_text(vdir / "build_manifest.json", "{\"abi\": 40, \"spu_schema\": 6}\n");
     auto v_bad_abi = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
     assert(!v_bad_abi.all_ok && v_bad_abi.passed == 6 && v_bad_abi.total == 7);
+
+    // Stale spu_schema=5 (Issue #21 / #30 poisoned lift cache recovery) must fail verification!
+    write_text(vdir / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 5}\n");
+    auto v_old_spu = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
+    assert(!v_old_spu.all_ok && v_old_spu.passed == 6 && v_old_spu.total == 7);
 
     write_text(vdir / "build_manifest.json", "{\"abi\": 3, \"spu_schema\": 4}\n");
     auto v2 = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir));
@@ -334,14 +339,14 @@ static void test_png_writer_verify_shortcuts_rollback_and_ini_io(const fs::path&
 #else
     write_text(vd_sub / "overedvd_game.so", blob);
 #endif
-    write_text(vd_sub / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 5}\n");
+    write_text(vd_sub / "build_manifest.json", "{\"abi\": 4, \"spu_schema\": 6}\n");
     write_text(vd_sub / "work" / "game" / "EBOOT.elf", blob);
     write_text(vd_sub / "work" / "libsre" / "libsre_image.bin", blob);
     write_text(vd_sub / "work" / "libspurs_jq" / "libspurs_jq_image.bin", blob);
     write_text(vd_sub / "gamedata" / "acvd_paths.env",
                "export PS3_VFS_ROOT='" + acv::maint::detail::path_to_u8(vd_disc) + "'\n");
     write_text(vd_disc / "PS3_GAME" / "PARAM.SFO", "PSF0vd");
-    auto v_vd = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir), 4, 5, overed::TitleId::Acvd);
+    auto v_vd = acv::maint::verify_installation(acv::maint::detail::path_to_u8(vdir), 4, 6, overed::TitleId::Acvd);
     assert(v_vd.all_ok && v_vd.passed == 7 && v_vd.total == 7);
 
     // 3. OS Shortcuts install / query / remove (sandboxed via OVEREDV_SHORTCUT_DIR_TEST)
@@ -479,7 +484,7 @@ static void test_acvd_save_backup_and_portable_uninstall_safety(const fs::path& 
     const fs::path vd_only = root / "vd_only_install";
     const fs::path vd_zip  = root / "vd_only_backup.zip";
     fs::create_directories(vd_only / "acvd" / "gamedata" / "savedata" / "BLUS31194GAMEDAT");
-    write_text(vd_only / "acvd" / "build_manifest.json", "{\"abi\":4,\"spu_schema\":5}\n");
+    write_text(vd_only / "acvd" / "build_manifest.json", "{\"abi\":4,\"spu_schema\":6}\n");
     write_text(vd_only / "acvd" / "gamedata" / "savedata" / "BLUS31194GAMEDAT" / "GPROG.DAT", "ACVD_SAVE_PAYLOAD_1234");
 
     acv::maint::UninstallOptions uopts;

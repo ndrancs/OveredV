@@ -3,6 +3,22 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.7-beta] - 2026-12-28
+
+### Dynamic-Resolution Screen Stretch Fix (`#28`, `#32`), OW Giga Missile Direct-Hit Fireball (`#25`) & EdgeGeom SPU Schema 6 (`#21`, `#31`)
+- **ACV Dynamic-Resolution Screen Stretch & Double/Triple HUD Feedback Loop Fix (`#28`, `#32`, `patches/0166`):**
+  - Preserved intra-frame `OffRT` / `ZetaRT` submission-order tracking (`rsx_lw_tracker`) across mid-frame non-present sub-batch flushes (`!s_rf_present`, such as ZPASS occlusion query waits or label-sync bakes), resetting only after a presented batch (`s_rf_present != 0`) and invalidating slots immediately on drop/eviction/recreation.
+  - Updated `off_rt_find_for_tex` and `zeta_find_for_tex` (`rsx_offrt_select.h`) so an active full-height sub-width `1024x720` render target (`best_sub_used`) beats an inactive `1280x720` render target from the previous frame (`best_exact_any`), breaking same-activity ties by write generation (`color_write_gen` / `c2d_synced_gen`). Eliminates the `1.0x -> 1.25x -> 1.5625x` compounding horizontal stretch and ghosted double/triple HUD when ACV drops horizontal dynamic resolution to `1024x720`.
+  - Raised the FIFO-idle ZPASS occlusion query watchdog timeout from `15 ms` to `100 ms` (`RSX_ZQ_IDLE_MS`) and added automatic L0 system-RAM fallback for `UPLOAD` / `READBACK` D3D12 buffers on `E_OUTOFMEMORY`.
+- **OW Giga Missile Direct/Proximity AC Hit Fireball Fix (`#25`, `port/acv_fps.*`, `port/titles/acvd/acvd_fps.cpp`):**
+  - Restored `DamageObj` Bit-0 (`BulletHitSFX`, `0x8000000000000000`) inside `DamageObj::Update` when `ProximityFuseSensor::OnTrigger` terminates an OW Giga Missile (`BulletHitSFX` `61010` / DLC `61013`) via `OnHitTerminate` (`0x6000000000000000`), so the 35m volumetric fireball (`f0001808.ffx`) spawns on direct/proximity enemy AC hits just as it does on terrain hits.
+- **ACVD Mission 07-8 LOD0 EdgeGeom Ring Wraparound & SPU Lift Cache Auto-Heal (`#21`, `#31`, `scripts/overedv_builder.py`, `port/acv_jq_native.c`, `port/acv_spu_hooks.c`, `port/titles/acvd/acvd_spu_hooks.c`, `port/acv_edge_hooks.c`, `port/titles/acvd/acvd_edge_hooks.c`):**
+  - Bumped **`OVEREDV_SPU_SCHEMA` from `5` to `6`** and unlinked `.lift_ppu.stamp`, `.lift_prx.stamp`, and `.lift_spu.stamp` *before* mutating lifted files so an interrupted `v0.9.5-beta` setup (`#30`, `#33`) can never leave an unhooked SPU dispatcher lift (`[spu-smc] microstep img=1`) behind a stale stamp in `v0.9.6-beta`.
+  - Enforced strict FIFO push-order 512 KB EdgeGeom output ring serialization (`0x9B28`) and parked-RSX demand-sync (`acv_jqn_rsx_parked`) across **SPURS `jq_pm` workers** as well as native geometry threads (`acv_jqn_ext_push` + `0x0128-0x012C` `acv_hook_edge_job_end_{a,b}` epilogue hook for 100%-culled partitions), preventing out-of-order SPURS ring wraps from rewinding RSX label `0x860` and overwriting undrawn LOD 0 Enemy AC index buffers.
+- **One-time game module rebuild required (`spu_schema=6`):** Launching `v0.9.7-beta` will automatically prompt you to click **`BUILD GAME`** once per installed title (`ACV` / `ACVD`) to cleanly relift SPU programs and compile the new `spu_schema=6` hooks into `overedv_game` / `overedvd_game` (existing PPU/PRX caches, saves, and shader caches are preserved).
+
+---
+
 ## [v0.9.6-beta] - 2026-12-27
 
 ### Hotfix: `BUILD GAME` / `--setup` SPU Dispatcher Lift Failure (`#30`)

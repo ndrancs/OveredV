@@ -1308,6 +1308,38 @@ class TestOveredvBuilder(unittest.TestCase):
             else:
                 self.assertEqual(ob.find_rpcs3_binary(rpcs3_dirs_auto), str(appimage))
 
+    def test_lift_stamps_unlinked_before_mutation_and_spu_schema_6(self) -> None:
+        # Regression test for Issue #21 / #30 poisoned .lift_spu.stamp cache bug:
+        #   1. OVEREDV_SPU_SCHEMA must be >= 6 so v0.9.5/v0.9.6 installs whose
+        #      .lift_spu.stamp matched v0.9.4 after an interrupted Step-3 relift
+        #      are forced to cleanly relift SPU images and overlays.
+        #   2. Every lift step (PPU, PRX, SPU) in cmd_build must unlink its
+        #      .lift_*.stamp BEFORE mutating any lifted files so an interrupted
+        #      build can never leave mutated files behind a valid old stamp.
+        self.assertGreaterEqual(ob.OVEREDV_SPU_SCHEMA, 6)
+        builder_src = (ROOT / "scripts" / "overedv_builder.py").read_text(encoding="utf-8")
+        self.assertRegex(
+            builder_src,
+            r"ppu_stamp\.unlink\(missing_ok=True\)\s+for stale in recomp_dir\.glob",
+        )
+        self.assertRegex(
+            builder_src,
+            r"prx_stamp\.unlink\(missing_ok=True\)\s+for idx_m,",
+        )
+        self.assertRegex(
+            builder_src,
+            r"spu_stamp\.unlink\(missing_ok=True\)\s+_run_logged\(\s*\[\s*sys\.executable,\s*\"-B\",\s*str\(tools\s*/\s*\"extract_spu_images\.py\"\)",
+        )
+        for ov_table in ("spu_table.json", "acvd_spu_table.json"):
+            tbl = json.loads((ROOT / "scripts" / ov_table).read_text(encoding="utf-8"))
+            edge_ovs = [o for o in tbl.get("overlays", []) if o.get("name") == "jq_edgegeom"]
+            self.assertEqual(len(edge_ovs), 1)
+            nh = edge_ovs[0].get("native_hooks", {})
+            nb = edge_ovs[0].get("native_blocks", {})
+            self.assertEqual(nb.get("0x0128-0x012C"), "acv_hook_edge_job_end_{slot}")
+            self.assertEqual(nh.get("0x1F28"), "acv_hook_edge_alloc_gate_{slot}")
+            self.assertEqual(nh.get("0x2008"), "acv_hook_edge_alloc_done_{slot}")
+
 
 if __name__ == "__main__":
     unittest.main()

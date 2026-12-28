@@ -494,7 +494,7 @@ def ensure_compiler(
 
 OVEREDV_SPLIT_ABI = 4
 OVEREDV_MANIFEST_VERSION = 1
-OVEREDV_SPU_SCHEMA = 5
+OVEREDV_SPU_SCHEMA = 6
 EXPECTED_TITLE_ID = "BLUS30516"
 DLC_RAP_NAME = "UP0700-BLUS30516_00-ACVDLC0000010000.rap"
 SAVE_DIR_NAME = "BLUS30516GAMEDAT0C8"
@@ -3919,6 +3919,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
     ppu_hooks_tag = ",".join(ppu_native_hooks)
     ppu_key = f"{title_key}:{got_sha}:{lift_ppu_fp}:hooks={ppu_hooks_tag}:chunk=150000"
     if not (recomp_dir / "ppu_recomp.h").is_file() or not ppu_stamp.is_file() or ppu_stamp.read_text(encoding="utf-8", errors="ignore").strip() != ppu_key:
+        ppu_stamp.unlink(missing_ok=True)
         for stale in recomp_dir.glob("*.cpp"):
             stale.unlink(missing_ok=True)
         for stale in recomp_dir.glob("*.h"):
@@ -3960,6 +3961,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         or not prx_stamp.is_file()
         or prx_stamp.read_text().strip() != prx_key
     ):
+        prx_stamp.unlink(missing_ok=True)
         for idx_m, (mod, prx_p, base) in enumerate((
             ("libsre", libsre_prx, "0x30000000"),
             ("libspurs_jq", libspurs_jq_prx, "0x30200000"),
@@ -4025,6 +4027,7 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         or not spu_stamp.is_file()
         or spu_stamp.read_text().strip() != spu_key
     ):
+        spu_stamp.unlink(missing_ok=True)
         _run_logged(
             [sys.executable, "-B", str(tools / "extract_spu_images.py"), str(eboot_elf), "-o", str(spu_raw_dir)],
             title_dir, em, label="Extracting SPU images from EBOOT.elf...",

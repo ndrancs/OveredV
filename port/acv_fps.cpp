@@ -1369,6 +1369,11 @@ void hook_damage_obj_update(ppu_context* ctx)
     uint32_t prev_owner_ref = 0u;
     if (vm_base && valid_guest_ptr(obj_va)) {
         entity_safety_acv_damage_pre(obj_va, &prev_owner_ref);
+        const uint64_t dmg_flags = vm_read64(obj_va + 0x298u);
+        const uint32_t hit_sfx   = vm_read32(obj_va + 0x264u);
+        if (fps_should_restore_prox_hit_sfx(dmg_flags, hit_sfx)) {
+            vm_write64(obj_va + 0x298u, dmg_flags | kDmgFlagBulletHitSfx);
+        }
     }
     if (!fps_is_compensating_30fps() || !vm_base || !valid_guest_ptr(obj_va)) {
         func_00C895E0(ctx);

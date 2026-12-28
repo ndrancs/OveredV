@@ -43,7 +43,7 @@ struct TitleDescriptor {
     int         default_world_port;  /* 50017 | 50011 */
     uint32_t    gprog_min_bytes;     /* 0x38510u | 0x16B38u */
     int         expected_abi;        /* 4 */
-    int         expected_spu_schema; /* 5 */
+    int         expected_spu_schema; /* 6 */
     bool        online_enabled;      /* ACV: true | ACVD: false (singleplayer-only in Alpha) */
     bool        world_enabled;       /* ACV: true | ACVD: false (Phase M4 Verdict War) */
     bool        builder_ready;       /* ACV: true | ACVD: false until Phase M1 builder lands */
@@ -72,7 +72,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         50017,
         0x38510u,
         4,
-        5,
+        6,
         true,
         true,
         true,
@@ -98,7 +98,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         50011,
         0x16B38u,
         4,
-        5,
+        6,
         true,
         true,
         true,

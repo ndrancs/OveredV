@@ -895,7 +895,7 @@ is_ready_to_play() {
     mf="$(dirname "$GAME_MOD")/build_manifest.json"
     if [ -r "$mf" ]; then
         grep -Eq '"abi"[[:space:]]*:[[:space:]]*4(,|\}|[[:space:]]|$)' "$mf" || return 1
-        grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*5(,|\}|[[:space:]]|$)' "$mf" || return 1
+        grep -Eq '"spu_schema"[[:space:]]*:[[:space:]]*6(,|\}|[[:space:]]|$)' "$mf" || return 1
         if [ "$IS_ACVD_REQ" = "1" ]; then
             grep -Eq '"title_id"[[:space:]]*:[[:space:]]*"BLUS31194"' "$mf" || return 1
         elif grep -Eq '"title_id"[[:space:]]*:' "$mf"; then

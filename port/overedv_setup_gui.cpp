@@ -1178,7 +1178,7 @@ bool win_game_ready(const std::filesystem::path& data_dir,
         if (!mf_in) return false;
         std::string mf_txt((std::istreambuf_iterator<char>(mf_in)), std::istreambuf_iterator<char>());
         constexpr int kExpectedSplitAbi  = 4;
-        constexpr int kExpectedSpuSchema = 5;
+        constexpr int kExpectedSpuSchema = 6;
         if (static_cast<int>(json_get_number(mf_txt, "abi", 0.0)) != kExpectedSplitAbi ||
             static_cast<int>(json_get_number(mf_txt, "spu_schema", 0.0)) != kExpectedSpuSchema) {
             return false;
