@@ -1,5 +1,11 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
+  - name: Feature Roadmap & Milestones
+    url: https://github.com/shameless-vibecoder/OveredV/milestones
+    about: Browse active and planned feature milestones across OveredV and OveredLink.
   - name: Setup Guide & Troubleshooting
     url: https://github.com/shameless-vibecoder/OveredV/blob/main/docs/setup-guide.md
-    about: End-user setup guide, CLI options, and save editor documentation.
+    about: End-user setup guide, CLI options, crossplay instructions, and save tooling.
+  - name: OveredLink Live Network Portal
+    url: https://overed.link
+    about: Live ACV Conquest & ACVD Verdict War world map, server status, and account setup.

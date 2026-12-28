@@ -1,0 +1,49 @@
+name: Feature Request
+description: Suggest a feature or improvement for OveredV (ACV / ACVD), Overed Hub, or OveredLink / overed.link
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement! Check our [Feature Milestones](https://github.com/shameless-vibecoder/OveredV/milestones) to see planned capabilities across **OveredV** and **OveredLink**.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / Component
+      options:
+        - "OveredV — Gameplay, Graphics & Performance (ACV / ACVD)"
+        - "Overed Hub — Launcher, Setup, Saves & Packaging"
+        - "OveredLink — Multiplayer Server, World Mode & overed.link Portal"
+        - "Localization, Dubbing & Multi-Region Disc Support"
+        - "Modding, Replay Tooling & New Platform Support (e.g. Xbox 360)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Title / Scope
+      options:
+        - "Both Armored Core V & Verdict Day"
+        - "Armored Core V (BLUS30516)"
+        - "Armored Core: Verdict Day (BLUS31194)"
+        - "OveredLink Server / Web Portal"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Proposal & Use Case
+      description: What capability or workflow improvement would you like to see, and what problem does it solve?
+      placeholder: "Describe the feature clearly..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context or Implementation Notes (Optional)
+      description: Relevant details, disc IDs, protocol notes, or prototype links (never upload copyrighted game files or keys).
