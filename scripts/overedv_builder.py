@@ -35,6 +35,20 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _detect_setup_version(src_root: Path) -> str:
+    try:
+        ver_txt = (src_root / "port" / "overedv_version.h").read_text(encoding="utf-8")
+        m = re.search(r'#define\s+OVEREDV_VERSION_STR\s+"v?(\d+\.\d+\.\d+)', ver_txt)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "0.9.8"
+
+
+SETUP_USER_AGENT = f"OveredV-Setup/{_detect_setup_version(ROOT)}"
+
+
 def load_spu_table(src_root: Path, title: str = "acv") -> dict:
     spec = get_title_spec(title)
     return json.loads((src_root / spec["spu_table_rel"]).read_text(encoding="utf-8"))
@@ -268,7 +282,7 @@ def _download_with_curl(
             curl_bin,
             "-q",
             "--timeout=30",
-            "-U", "OveredV-Setup/0.8.2",
+            "-U", SETUP_USER_AGENT,
             "-O", dl_tmp.name,
             url,
         ]
@@ -280,7 +294,7 @@ def _download_with_curl(
             "--show-error",
             "--connect-timeout", "30",
             "--max-time", str(max(60, int(timeout_s))),
-            "-A", "OveredV-Setup/0.8.2",
+            "-A", SETUP_USER_AGENT,
             "-o", dl_tmp.name,
             url,
         ]
@@ -380,7 +394,7 @@ def download_and_extract_tool(entry: dict, dst_dir: Path, em: Emitter, label_pre
                 if use_curl_fallback and is_http:
                     got, got_sha = _download_with_curl(url, dl_tmp, exp_size, em, label_prefix, 0.85, 600.0)
                 else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OveredV-Setup/0.8.2"})
+                    req = urllib.request.Request(url, headers={"User-Agent": SETUP_USER_AGENT})
                     h = hashlib.sha256()
                     got = 0
                     t0 = time.monotonic()
@@ -1076,7 +1090,7 @@ def ensure_update_pkg(
                         else:
                             req = urllib.request.Request(
                                 pkg_url,
-                                headers={"User-Agent": "OveredV-Setup/0.8.2"},
+                                headers={"User-Agent": SETUP_USER_AGENT},
                             )
                             h256 = hashlib.sha256()
                             got = 0

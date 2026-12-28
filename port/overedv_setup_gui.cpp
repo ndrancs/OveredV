@@ -61,6 +61,7 @@
 #include "acv_maintenance.h"
 #include "acv_update_archive.h"
 #include "acv_setup_engine.h"
+#include "overedv_version.h"
 
 #include <algorithm>
 #include <array>
@@ -699,9 +700,6 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(204, 42, 0.94f, kColText, "// SETUP & RECOMPILER");
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (BLUS30516) & Verdict Day (BLUS31194)  |  Clean-room local build");
-#ifndef OVEREDV_VERSION_STR
-#  define OVEREDV_VERSION_STR "v0.8.2-beta"
-#endif
     {
         const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
         const int pw = static_cast<int>(std::ceil(vw)) + 20;

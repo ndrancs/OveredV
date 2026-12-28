@@ -212,7 +212,7 @@ if [ -n "${OVEREDV_BUNDLE_LICENSES_DIRS:-}" ]; then
 fi
 
 # Stage clean-room freestanding game-module glue & PPU/SPU/Edge hooks
-for f in acv_game_calls.h acv_game_module.cpp acv_spu_hooks.c acv_edge_hooks.c acv_ppu_hooks.c; do
+for f in overedv_version.h acv_game_calls.h acv_game_module.cpp acv_spu_hooks.c acv_edge_hooks.c acv_ppu_hooks.c; do
     install -m 0644 "$DIR/port/$f" "$APPDIR/usr/share/overedv/port/$f"
 done
 for f in acvd_spu_hooks.c acvd_edge_hooks.c acvd_ppu_hooks.c; do

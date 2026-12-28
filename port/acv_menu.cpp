@@ -9319,14 +9319,14 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- Hotfix: fixed v0.9.5 BUILD GAME / Setup SPU dispatcher lift error (#30)",
+        "- Fixed ACVD Overed Weapon Workshop arm & activation DoF glow (#34)",
+        "- Enlarged ACV/ACVD DLStaticHeap 4 MB -> 32 MB for long sessions (#27)",
+        "- Fixed ACV dynamic-res 1024x720 horizontal stretch & double HUD (#28/#32)",
+        "- Restored OW Giga Missile direct/proximity AC hit 35m fireball (#25)",
+        "- Enforced EdgeGeom FIFO ring order across SPURS workers (spu_schema=6, #21)",
         "- 90 FPS Online (3x physics/netcode + OveredLink 90Hz) & 120 FPS Offline",
         "- Startup & background PSO/Shader Precompilation + Rebuild Shader Cache",
         "- Fixed Story 00 tank-destruction [LBL-SYNC] stalls & water flicker in Max",
-        "- Fixed ACVD load/mid-mission DLTemporaryHeap & thread-stack crashes (#27)",
-        "- Fixed RX 6650 XT dynamic-res frame flickering (#28) & Workshop glow (#18)",
-        "- Fixed Mission 06-7 Giga Missile point-sprite UC0 clip-plane culling (#25)",
-        "- Hardened EdgeGeom 512 KB output ring wraparound for ACVD 07-8 (#21)",
         "- Hardened Windows 120Hz SPURS pacing, 1MB P2P Winsock & D3D12 queue locks",
         "- Cleaned up Frame Rate & Combat Pass Budget menus with online safety locks",
     };

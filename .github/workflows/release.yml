@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish (e.g. v0.3.7-beta)'
+        description: 'Release tag to publish (e.g. v0.9.8-beta)'
         required: true
         type: string
       prerelease:
         description: 'Mark GitHub Release as pre-release'
         required: true
-        default: true
+        default: false
         type: boolean
       publish:
         description: 'Publish to GitHub Releases (off: build & verify artifacts only)'
@@ -483,7 +483,7 @@ jobs:
           foreach ($f in @("overedv_builder.py","ps3_iso.py","acv_setup.py","build_spu_jobs.py","gen_prx_glue.py","rap2rifkey.py","spu_table.json","acvd_spu_table.json","toolchain.json")) {
             Copy-Item "scripts\$f" "$stage\scripts\$f"
           }
-          foreach ($f in @("acv_game_calls.h","acv_game_module.cpp","acv_spu_hooks.c","acv_edge_hooks.c","acv_ppu_hooks.c")) {
+          foreach ($f in @("overedv_version.h","acv_game_calls.h","acv_game_module.cpp","acv_spu_hooks.c","acv_edge_hooks.c","acv_ppu_hooks.c")) {
             Copy-Item "port\$f" "$stage\port\$f"
           }
           foreach ($f in @("acvd_game_calls.h","acvd_spu_hooks.c","acvd_edge_hooks.c","acvd_ppu_hooks.c")) {
@@ -617,7 +617,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
-            if [[ "$REL_TAG" == *-* ]]; then
+            if [[ "$REL_TAG" == *-alpha* || "$REL_TAG" == *-rc* ]]; then
               IS_PRE="true"
             else
               IS_PRE="false"
@@ -654,10 +654,14 @@ jobs:
               OveredV-x86_64.AppImage OveredV-win64.zip SHA256SUMS.txt \
               --repo "$GITHUB_REPOSITORY" --clobber
             PRE_EDIT="--prerelease=false"
-            if [ "$IS_PRE" = "true" ]; then PRE_EDIT="--prerelease"; fi
-            gh release edit "$REL_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md "$PRE_EDIT"
+            LATEST_EDIT="--latest"
+            if [ "$IS_PRE" = "true" ]; then
+              PRE_EDIT="--prerelease"
+              LATEST_EDIT="--latest=false"
+            fi
+            gh release edit "$REL_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md "$PRE_EDIT" "$LATEST_EDIT"
           else
-            PRE_FLAG=""
+            PRE_FLAG="--latest"
             if [ "$IS_PRE" = "true" ]; then PRE_FLAG="--prerelease"; fi
             gh release create "$REL_TAG" \
               OveredV-x86_64.AppImage OveredV-win64.zip SHA256SUMS.txt \

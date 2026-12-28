@@ -13,9 +13,9 @@
 
 OveredV is a clean-room static recompilation of *Armored Core V* and *Armored Core: Verdict Day* (PS3) for Linux and Windows, built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). **No game files, assets, encryption keys, or Sony firmware are included.**
 
-**Current release:** **`v0.8.2-beta`**
-- **Armored Core V (`BETA`, US `BLUS30516` v01.03 only):** Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, 60 FPS (offline & online, including Boost Charge kick parity), Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** are playable.
-- **Armored Core: Verdict Day (`ALPHA`, US `BLUS31194` v01.02 only):** **Online Free Battle, Co-op, Hardcore Leaderboards & OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink) (`v.overed.link` / `vd.overed.link`), plus singleplayer dynamic-`dt` 30/60 FPS, 16:10/21:9/32:9 Ultrawide + FOV, KB+M mouse menus & dynamic glyphs, live 3D Hub preview, read-only ACV → ACVD save import, Workshop bloom & imported emblem thumbnail fixes, and native 6-thread EdgeGeometry pool. *(Verdict War World Mode coming in Phase M4.)*
+**Current release:** **`v0.9.8-beta`**
+- **Armored Core V (`BETA`, US `BLUS30516` v01.03 only):** Campaign, Order Missions, World Bosses, Workshop/Paint/Emblem/Decals, FMVs, **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, Ultrawide, **OveredV ↔ RPCS3 crossplay**, and **World Mode** (`v.overed.link`) are playable.
+- **Armored Core: Verdict Day (`ALPHA`, US `BLUS31194` v01.02 only):** **Verdict War World Mode (`vd.overed.link`)**, **Online Free Battle, Co-op, Hardcore Leaderboards & OveredV ↔ RPCS3 crossplay** via [OveredLink](https://github.com/shameless-vibecoder/OveredLink), plus **30 / 60 / 90 FPS (offline & online)** + **120 FPS (offline)**, Startup & Background PSO/Shader Precompilation, 16:10/21:9/32:9 Ultrawide + FOV, KB+M mouse menus & dynamic glyphs, live 3D Hub preview, read-only ACV → ACVD save import, and native EdgeGeometry thread pool.
 
 ## Quick Start
 
@@ -31,7 +31,7 @@ No terminal, Python, or C++ compiler install required — Setup downloads portab
 
 ## Highlights
 
-- **Graphics & Performance:** Live **30 / 60 FPS** toggle (both offline and online, with dynamic-`dt` physics parity), **720p–4K** scaling, native **16:10 / 21:9 / 32:9** aspect ratios + FOV slider, **FXAA / SMAA**, **FSR 1.0 / CAS**, 16× AF, 4-cascade scissored shadows + Shadow Scale, Visual Clarity toggles, and Mute on Unfocus.
+- **Graphics & Performance:** Live **30 / 60 / 90 FPS** (offline & online, with dynamic-`dt` physics parity) + **120 FPS (Offline)**, Startup & Background **PSO / Shader Precompilation**, **Combat Pass Budget** (`Off` / `Balanced` / `Max`), **720p–4K** scaling, native **16:10 / 21:9 / 32:9** aspect ratios + FOV slider, **FXAA / SMAA**, **FSR 1.0 / CAS**, 16× AF, 4-cascade scissored shadows + Shadow Scale, Visual Clarity toggles, and Mute on Unfocus.
 - **Controls:** Full **Keyboard + Mouse** (`Type-A` & `AC6 Modern` presets, custom saveable schemes, Chase Reticle / Direct Stick aim, mouse menus, Workshop orbit drag), **Steam Deck / DualSense Gyro** (Linux), dynamic **KB+M / PS / Xbox / Steam Deck** button prompts, and an optional On-Screen Keyboard.
 - **Saves & Overlay:** Press **`ESC`**, **`F1`**, or **`Hold Start + Select`** (configurable) anytime for the live 4-page overlay with controller tooltips. Includes isolated **Save Profiles**, RPCS3 save/emblem import, 1-click **PvP-Ready Clone**, and **AC Schematic / Emblem Share Codes**.
 - **Online & Crossplay ([`overed.link`](https://overed.link/)):**

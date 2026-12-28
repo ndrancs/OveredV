@@ -3,9 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#ifndef OVEREDV_VERSION_STR
-#define OVEREDV_VERSION_STR "v0.9.8-beta"
-#endif
+#include "overedv_version.h"
 
 namespace acv {
 
