@@ -176,12 +176,14 @@ int main()
         const auto unpacked = root / "unpacked";
         std::string err;
         assert(acv::update_archive_extract_verified(file, unpacked, &err));
-        std::ifstream f_exe(unpacked / "OveredV.exe", std::ios::binary);
-        std::string got_exe((std::istreambuf_iterator<char>(f_exe)), std::istreambuf_iterator<char>());
-        assert(got_exe == exe_txt);
-        std::ifstream f_dll(unpacked / "SDL2.dll", std::ios::binary);
-        std::string got_dll((std::istreambuf_iterator<char>(f_dll)), std::istreambuf_iterator<char>());
-        assert(got_dll == dll_txt);
+        {
+            std::ifstream f_exe(unpacked / "OveredV.exe", std::ios::binary);
+            std::string got_exe((std::istreambuf_iterator<char>(f_exe)), std::istreambuf_iterator<char>());
+            assert(got_exe == exe_txt);
+            std::ifstream f_dll(unpacked / "SDL2.dll", std::ios::binary);
+            std::string got_dll((std::istreambuf_iterator<char>(f_dll)), std::istreambuf_iterator<char>());
+            assert(got_dll == dll_txt);
+        }
 
         // Corrupt 1 payload byte -> CRC-32 mismatch rejected!
         loc[30 + 11] ^= 0xFFu;
@@ -193,6 +195,7 @@ int main()
         assert(!acv::update_archive_extract_verified(file, unpacked, &err));
     }
 
-    std::filesystem::remove_all(root);
+    std::error_code rm_ec;
+    std::filesystem::remove_all(root, rm_ec);
     std::cout << "PASS: test_acv_update_archive (truncation, paths, local/central mismatch, links, extras)\n";
 }

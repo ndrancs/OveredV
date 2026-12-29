@@ -74,9 +74,9 @@ inline bool update_archive_path_allowed(const std::string &raw)
 // Validate both central and local names before extraction. Reject links,
 // alternate Unicode-path extras, multidisk/ZIP64/encrypted archives and aliases.
 // Bounds keep a signed but malformed release from consuming unbounded resources.
-inline bool update_archive_preflight(const std::string &filename)
+inline bool update_archive_preflight_path(const std::filesystem::path &zip_path)
 {
-    std::ifstream in(filename, std::ios::binary | std::ios::ate);
+    std::ifstream in(zip_path, std::ios::binary | std::ios::ate);
     if (!in)
         return false;
     const auto size = in.tellg();
@@ -157,6 +157,12 @@ inline bool update_archive_preflight(const std::string &filename)
         p += 46 + n + extra + comment;
     }
     return p == end && seen.contains("overedv.exe");
+}
+
+inline bool update_archive_preflight(const std::string &filename)
+{
+    return update_archive_preflight_path(
+        std::filesystem::path(std::u8string(filename.begin(), filename.end())));
 }
 
 namespace detail_zip
@@ -431,9 +437,7 @@ inline bool update_archive_extract_verified(const std::filesystem::path &zip_pat
             *err = msg;
         return false;
     };
-    const auto zip_u8 = zip_path.u8string();
-    const std::string zip_s(zip_u8.begin(), zip_u8.end());
-    if (!update_archive_preflight(zip_s))
+    if (!update_archive_preflight_path(zip_path))
         return fail("Update ZIP failed archive preflight checks");
 
     std::error_code ec;
@@ -443,16 +447,19 @@ inline bool update_archive_extract_verified(const std::filesystem::path &zip_pat
     if (ec || fs::is_symlink(fs::symlink_status(dest_dir, ec)))
         return fail("Cannot prepare extraction directory");
 
-    std::ifstream in(zip_path, std::ios::binary | std::ios::ate);
-    if (!in)
-        return fail("Cannot open update ZIP");
-    const auto size = in.tellg();
-    if (size < 22 || size > 256 * 1024 * 1024)
-        return fail("Update ZIP size out of bounds");
-    std::vector<uint8_t> b(static_cast<size_t>(size));
-    in.seekg(0);
-    if (!in.read(reinterpret_cast<char *>(b.data()), size))
-        return fail("Cannot read update ZIP");
+    std::vector<uint8_t> b;
+    {
+        std::ifstream in(zip_path, std::ios::binary | std::ios::ate);
+        if (!in)
+            return fail("Cannot open update ZIP");
+        const auto size = in.tellg();
+        if (size < 22 || size > 256 * 1024 * 1024)
+            return fail("Update ZIP size out of bounds");
+        b.resize(static_cast<size_t>(size));
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char *>(b.data()), size))
+            return fail("Cannot read update ZIP");
+    }
 
     auto u16 = [&](size_t p) -> uint32_t { return uint32_t(b[p]) | (uint32_t(b[p + 1]) << 8); };
     auto u32 = [&](size_t p) -> uint32_t { return u16(p) | (u16(p + 2) << 16); };
@@ -515,12 +522,14 @@ inline bool update_archive_extract_verified(const std::filesystem::path &zip_pat
         fs::create_directories(dst.parent_path(), ec);
         if (ec)
             return fail("Cannot create parent directory during extraction");
-        for (fs::path cur = dst.parent_path(); !cur.empty() && cur != dest_dir; cur = cur.parent_path())
+        fs::path walk = dest_dir;
+        for (const auto &part : rel_p.parent_path())
         {
-            if (fs::is_symlink(fs::symlink_status(cur, ec)) || ec)
+            if (part.empty() || part == ".")
+                continue;
+            walk /= part;
+            if (fs::is_symlink(fs::symlink_status(walk, ec)) || ec)
                 return fail("Symlink detected inside extraction tree");
-            if (cur == cur.parent_path())
-                break;
         }
         if (fs::exists(fs::symlink_status(dst, ec)))
             return fail("Duplicate extracted destination path");
