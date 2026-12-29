@@ -104,6 +104,10 @@
     X(00CD8B38) /* ExplodeParamLookup::Get (regulation.bnd ExplodeParam table 0x34 lookup) */ \
     X(00CD9AA8) /* BulletParamLookup::Get (regulation.bnd Bullet*.bin table lookup) */ \
     X(00CF16D0) /* CLockSightManager::Update */ \
+    X(00D17F64) /* WorldRayCastPairManager::FlipAndDispatchBatch (nop entry, Issue #70 drain guard) */ \
+    X(00D17F68) /* WorldRayCastPairManager::FlipAndDispatchBatch (+4 body entry, Issue #70 drain guard) */ \
+    X(00D1A8A8) /* WorldRayCastPair::OnRayCastFinished virtual (Issue #70 Cleared-pair DL_PANIC guard) */ \
+    X(00D1AF14) /* WorldRayCastPairTask::Execute virtual (Issue #70 pre-Clear RAYCAST drain guard) */ \
     X(00DC3BF8) /* CamDesc::GetViewMatrix (camera aspect & FOV hook) */ \
     X(00DC9EC8) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
     X(00DCA0AC) /* Camera follow Update virtual (60 FPS 0x01BE71FC 0.2f lerp bracket) */ \
@@ -243,6 +247,10 @@ ACV_ALL_GAME_CALLS(ACV_GAME_CALL_DECL_)
 #define func_00CD8B38 acv_game_calls::f_00CD8B38
 #define func_00CD9AA8 acv_game_calls::f_00CD9AA8
 #define func_00CF16D0 acv_game_calls::f_00CF16D0
+#define func_00D17F64 acv_game_calls::f_00D17F64
+#define func_00D17F68 acv_game_calls::f_00D17F68
+#define func_00D1A8A8 acv_game_calls::f_00D1A8A8
+#define func_00D1AF14 acv_game_calls::f_00D1AF14
 #define func_00DC3BF8 acv_game_calls::f_00DC3BF8
 #define func_00DC9EC8 acv_game_calls::f_00DC9EC8
 #define func_00DCA0AC acv_game_calls::f_00DCA0AC

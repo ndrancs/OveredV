@@ -1234,7 +1234,7 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
     const fs::path old_exe = exe_dir / L"OveredV.exe.old";
     auto safe_ancestors = [&](fs::path p)
     {
-        while (!p.empty())
+        while (!p.empty() && p != p.root_path())
         {
             if (is_name_surrogate_reparse(p))
                 return false;
@@ -1303,6 +1303,10 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
     if (!is_name_surrogate_reparse(old_exe) &&
         (!fs::exists(backup, ec) || fs::exists(backup / L"update.applied", ec)))
         fs::remove(old_exe, ec);
+    const fs::path old_sdl = exe_dir / L"SDL2.dll.old";
+    if (!is_name_surrogate_reparse(old_sdl) &&
+        (!fs::exists(backup, ec) || fs::exists(backup / L"update.applied", ec)))
+        fs::remove(old_sdl, ec);
 
     ec.clear();
     if (!fs::exists(pending, ec))
@@ -1357,19 +1361,26 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
         if (is_name_surrogate_reparse(pending) || !fs::is_regular_file(fs::symlink_status(pending)) ||
             fs::file_size(pending) > 1024)
             return fail(L"Invalid update.pending metadata.");
-        std::ifstream f(pending, std::ios::binary);
         std::map<std::string, std::string> fields;
-        std::string line;
-        while (std::getline(f, line))
+        bool reached_eof = false;
         {
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            const size_t eq = line.find('=');
-            if (eq == std::string::npos || !fields.emplace(line.substr(0, eq), line.substr(eq + 1)).second)
-                return fail(L"Malformed update metadata.");
+            std::ifstream f(pending, std::ios::binary);
+            std::string line;
+            while (std::getline(f, line))
+            {
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos || !fields.emplace(line.substr(0, eq), line.substr(eq + 1)).second)
+                {
+                    f.close();
+                    return fail(L"Malformed update metadata.");
+                }
+            }
+            reached_eof = f.eof();
         }
         const std::string sha = fields["sha256"];
-        if (!f.eof() || fields.size() != 3 || fields["tag"].empty() || fields["zip"] != "OveredV-win64.zip" ||
+        if (!reached_eof || fields.size() != 3 || fields["tag"].empty() || fields["zip"] != "OveredV-win64.zip" ||
             sha.size() != 64 ||
             !std::all_of(sha.begin(), sha.end(),
                          [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
@@ -1437,14 +1448,23 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
             out.push_back(L'\'');
             return out;
         };
-        const fs::path tar = win_sys32_tool(L"tar.exe");
-        DWORD result = static_cast<DWORD>(-1);
-        if (!tar.empty() && fs::is_regular_file(tar, ec))
+        std::string inproc_err;
+        DWORD result = acv::update_archive_extract_verified(zip, unpacked, &inproc_err)
+                           ? 0u
+                           : static_cast<DWORD>(-1);
+        if (result == static_cast<DWORD>(-1))
         {
-            const std::wstring cmd = quote_win_arg_w(tar.wstring()) + L" -xf " +
-                                     quote_win_arg_w(zip.wstring()) + L" -C " +
-                                     quote_win_arg_w(unpacked.wstring());
-            result = run_extract_tool(tar, cmd);
+            fs::remove_all(unpacked, ec);
+            ec.clear();
+            fs::create_directory(unpacked);
+            const fs::path tar = win_sys32_tool(L"tar.exe");
+            if (!tar.empty() && fs::is_regular_file(tar, ec))
+            {
+                const std::wstring cmd = quote_win_arg_w(tar.wstring()) + L" -xf " +
+                                         quote_win_arg_w(zip.wstring()) + L" -C " +
+                                         quote_win_arg_w(unpacked.wstring());
+                result = run_extract_tool(tar, cmd);
+            }
         }
         if (result == static_cast<DWORD>(-1))
         {
@@ -1517,10 +1537,13 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
             std::ofstream applied(backup / L"update.applied", std::ios::binary | std::ios::trunc);
             applied << "applied\n";
             applied.flush();
+            if (!applied)
+                return fail(L"Could not write update commit marker.");
         }
-        fs::remove(pending);
         installed.clear();
         backed.clear();
+        ec.clear();
+        fs::remove(pending, ec);
         {
             const fs::path prev_rb = exe_dir / L"OveredV.rollback";
             std::error_code rbec;
@@ -1547,10 +1570,12 @@ WinUpdateResult win_apply_pending_update(const std::filesystem::path &data_dir, 
                     if (!is_name_surrogate_reparse(old_exe) && fs::is_regular_file(old_exe, rbec)) {
                         fs::copy_file(old_exe, prev_rb / L"OveredV.exe", fs::copy_options::overwrite_existing, rbec);
                     }
-                    std::ofstream meta(prev_rb / L"rollback_meta.txt", std::ios::binary | std::ios::trunc);
-                    if (meta) {
-                        const auto tag_it = fields.find("tag");
-                        meta << "replaced_by=" << (tag_it != fields.end() ? tag_it->second : "unknown") << "\n";
+                    {
+                        std::ofstream meta(prev_rb / L"rollback_meta.txt", std::ios::binary | std::ios::trunc);
+                        if (meta) {
+                            const auto tag_it = fields.find("tag");
+                            meta << "replaced_by=" << (tag_it != fields.end() ? tag_it->second : "unknown") << "\n";
+                        }
                     }
                 }
             }
@@ -1661,6 +1686,10 @@ bool win_apply_pending_rollback(const std::filesystem::path &data_dir,
         }
     }
     if (all_ok) {
+        for (const auto &mv : moved_aside) {
+            std::error_code rm_ec;
+            fs::remove(mv.second, rm_ec);
+        }
         fs::remove_all(rb, ec);
         return true;
     }
@@ -1811,6 +1840,25 @@ int win_launch_host(const std::filesystem::path& host_exe,
         }
         set_ev_default("PS3_TITLE", "OveredV");
         set_ev_default("PS3_SHADER_CACHE", wide_to_utf8((data_dir / "shader_cache").wstring()));
+    }
+    {
+        const fs::path dst_mp3 = gd / "dev_flash" / "sys" / "external" / "flashMP3.pic";
+        if (!fs::is_regular_file(dst_mp3, ec) || ec) {
+            const fs::path mp3_cands[] = {
+                title_root / "work" / "firmware" / "flashMP3.pic",
+                data_dir / "work" / "firmware" / "flashMP3.pic",
+                data_dir / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic",
+                data_dir / "acvd" / "work" / "firmware" / "flashMP3.pic",
+            };
+            for (const auto& cand : mp3_cands) {
+                std::error_code cec;
+                if (fs::is_regular_file(cand, cec) && !cec && fs::file_size(cand, cec) >= 256u && !cec) {
+                    fs::create_directories(dst_mp3.parent_path(), cec);
+                    if (!cec) fs::copy_file(cand, dst_mp3, fs::copy_options::overwrite_existing, cec);
+                    break;
+                }
+            }
+        }
     }
     if (fs::is_directory(gd / "dev_flash", ec)) {
         set_ev_default("PS3_DEV_FLASH", wide_to_utf8((gd / "dev_flash").wstring()));

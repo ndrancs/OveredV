@@ -639,6 +639,23 @@ static void test_hub_health_inspector_and_verify_repair(const fs::path& root)
     assert(h_ok.any_installed && h_ok.all_installed_healthy && !h_ok.any_repairable && h_ok.issues_count == 0);
     assert(h_ok.titles[0].healthy && h_ok.titles[1].healthy);
 
+    // 5. Issue #70B: Direct PS3UPDAT.PUP extraction leaves work/firmware/flashMP3.pic without
+    //    gamedata/dev_flash/sys/external/flashMP3.pic; Verify & Repair + ensure_staged_flash_mp3_pic
+    //    must stage it for both ACV and ACVD without mutating source firmware.
+    const std::string fake_mp3_pic(1024, 'M');
+    write_text(dd / "work" / "firmware" / "flashMP3.pic", fake_mp3_pic);
+    assert(!fs::exists(dd / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic"));
+    assert(!fs::exists(dd / "acvd" / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic"));
+    auto rep_mp3 = acv::maint::verify_and_repair_hub(acv::maint::detail::path_to_u8(dd));
+    assert(rep_mp3.ok && rep_mp3.actions_taken == 2);
+    assert(fs::is_regular_file(dd / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic"));
+    assert(fs::is_regular_file(dd / "acvd" / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic"));
+    assert(fs::file_size(dd / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic") == 1024u);
+    assert(fs::file_size(dd / "acvd" / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic") == 1024u);
+    // Second call is idempotent (returns false, 0 actions).
+    assert(!acv::maint::ensure_staged_flash_mp3_pic(acv::maint::detail::path_to_u8(dd), overed::TitleId::Acv));
+    assert(!acv::maint::ensure_staged_flash_mp3_pic(acv::maint::detail::path_to_u8(dd), overed::TitleId::Acvd));
+
     std::printf("  [PASS] test_hub_health_inspector_and_verify_repair\n");
 }
 

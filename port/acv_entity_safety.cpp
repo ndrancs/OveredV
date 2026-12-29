@@ -1,8 +1,10 @@
 #include "acv_entity_safety.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #  include <intrin.h>
@@ -73,6 +75,16 @@ inline bool range_in_mem(const GuestMemView& mem, uint32_t ea, uint32_t size)
 inline bool valid_aligned_ptr(const GuestMemView& mem, uint32_t ea, uint32_t size)
 {
     return (ea & 3u) == 0u && range_in_mem(mem, ea, size);
+}
+
+/* RayCastResult (0x530 bytes) may reside in heap/main/static_heap OR on a
+ * PPU worker thread's guest stack ([0xD0000000, 0xE0000000)). */
+inline bool valid_aligned_ptr_or_ppu_stack(const GuestMemView& mem, uint32_t ea, uint32_t size)
+{
+    if ((ea & 3u) != 0u || !mem.base || ea == 0u || size == 0u) return false;
+    if (range_in_mem(mem, ea, size)) return true;
+    const uint64_t end = static_cast<uint64_t>(ea) + static_cast<uint64_t>(size);
+    return ea >= 0xD0000000u && end <= 0xE0000000ull;
 }
 
 inline uint32_t rd_be32(const uint8_t* base, uint32_t ea)
@@ -273,6 +285,80 @@ bool cmfc_singleton_dtor_target_valid(uint32_t this_va,
     return false;
 }
 
+bool world_raycast_pair_mgr_has_inflight_old_slice(const GuestMemView& mem,
+                                                   uint32_t mgr_va)
+{
+    constexpr uint32_t kPairStride = 0x58u;
+    if (!valid_aligned_ptr(mem, mgr_va, 0x168u)) return false;
+    /* Embedded RayCastChunkTask at mgr + 0x74 stores its owner pointer at
+     * task + 0xE4 == mgr + 0x158. Verify self-pointer before reading fields. */
+    if (rd_be32(mem.base, mgr_va + 0x158u) != mgr_va) return false;
+    if (rd_be32(mem.base, mgr_va + 0x160u) != 0u) return true;
+
+    const uint32_t active_idx    = rd_be32(mem.base, mgr_va + 0x28u);
+    const uint32_t old_slice_off = (active_idx == 0u) ? 0x20u : 0x18u;
+    const uint32_t old_start     = rd_be32(mem.base, mgr_va + old_slice_off);
+    const uint32_t old_count     = rd_be32(mem.base, mgr_va + old_slice_off + 4u);
+    if (old_count == 0u) return false;
+
+    const uint32_t pairs_base = rd_be32(mem.base, mgr_va + 0x0Cu);
+    const uint32_t capacity   = rd_be32(mem.base, mgr_va + 0x10u);
+    if (capacity == 0u || capacity > 65536u || old_start >= capacity || old_count > capacity) {
+        return false;
+    }
+    if (!valid_aligned_ptr(mem, pairs_base, capacity * kPairStride)) {
+        return false;
+    }
+
+    uint32_t idx = old_start;
+    for (uint32_t i = 0u; i < old_count; ++i) {
+        const uint32_t pair_va = pairs_base + idx * kPairStride;
+        if (rd_be32(mem.base, pair_va + 0x24u) != 0u) {
+            return true;
+        }
+        ++idx;
+        if (idx >= capacity) idx -= capacity;
+    }
+    return false;
+}
+
+WorldRayCastCallbackCheck sanitize_world_raycast_pair_callback(const GuestMemView& mem,
+                                                               uint32_t pair_va,
+                                                               uint32_t result_va)
+{
+    WorldRayCastCallbackCheck chk{};
+    if (!valid_aligned_ptr(mem, pair_va, 0x58u)) {
+        chk.invalid_pair_ptr = true;
+        return chk;
+    }
+
+    const uint32_t rtype = rd_be32(mem.base, pair_va + 0x50u);
+    chk.raycast_type = rtype;
+    if (rtype == 0u || rtype > 6u) {
+        /* Retire in-flight raycast handle (+0x24). When rtype == 0, Clear()
+         * already reset bit 31 of +0x54 for the recycled slot; when rtype > 6,
+         * mark bit 31 resolved so no caller spins waiting on completion. */
+        wr_be32(mem.base, pair_va + 0x24u, 0u);
+        if (rtype > 6u) {
+            const uint32_t flags = rd_be32(mem.base, pair_va + 0x54u);
+            wr_be32(mem.base, pair_va + 0x54u, flags | 0x80000000u);
+        }
+        chk.cleared_or_invalid_type = true;
+        return chk;
+    }
+
+    if (!valid_aligned_ptr_or_ppu_stack(mem, result_va, 0x530u)) {
+        wr_be32(mem.base, pair_va + 0x24u, 0u);
+        const uint32_t flags = rd_be32(mem.base, pair_va + 0x54u);
+        wr_be32(mem.base, pair_va + 0x54u, flags | 0x80000000u);
+        chk.invalid_result_ptr = true;
+        return chk;
+    }
+
+    chk.allow_dispatch = true;
+    return chk;
+}
+
 #ifndef ACV_ENTITY_SAFETY_UNIT_TEST
 
 namespace {
@@ -291,6 +377,10 @@ constexpr uint32_t kAcvCmfcMgrDtor         = 0x010A3098u;
 constexpr uint32_t kAcvCmfcMgrDelDtor      = 0x010A3048u;
 constexpr uint32_t kAcvCmfcMgrSingletonPtr = 0x020EBDD0u;
 constexpr uint32_t kAcvCmfcMgrSingletonBss = 0x020EBDD8u;
+constexpr uint32_t kAcvRayCastMgrFlipNop   = 0x00D17F64u;
+constexpr uint32_t kAcvRayCastMgrFlipBody  = 0x00D17F68u;
+constexpr uint32_t kAcvRayCastPairDone     = 0x00D1A8A8u;
+constexpr uint32_t kAcvRayCastTaskExec     = 0x00D1AF14u;
 
 #ifdef PS3_GAME_SPLIT
 /* Verified BLUS31194 v01.02 addresses (Armored Core: Verdict Day):
@@ -302,6 +392,11 @@ constexpr uint32_t kAcvdCmfcMgrDtor         = 0x011BB5C0u;
 constexpr uint32_t kAcvdCmfcMgrDelDtor      = 0x011BB57Cu;
 constexpr uint32_t kAcvdCmfcMgrSingletonPtr = 0x021C9CA8u;
 constexpr uint32_t kAcvdCmfcMgrSingletonBss = 0x021C9CB0u;
+constexpr uint32_t kAcvdRayCastMgrFlipNop   = 0x00D1D37Cu;
+constexpr uint32_t kAcvdRayCastMgrFlipBody  = 0x00D1D380u;
+constexpr uint32_t kAcvdRayCastPairDoneThk  = 0x00D1FF7Cu;
+constexpr uint32_t kAcvdRayCastPairDone     = 0x00D1FF80u;
+constexpr uint32_t kAcvdRayCastTaskExec     = 0x00D20584u;
 #endif
 
 inline void safety_drain_trampoline(ppu_context* ctx)
@@ -390,6 +485,73 @@ void hook_acv_cmfc_mgr_del_dtor(ppu_context* ctx)
                         kAcvCmfcMgrSingletonPtr, kAcvCmfcMgrSingletonBss, func_010A3048);
 }
 
+void drain_raycast_pair_mgr_before_flip(uint32_t mgr_va)
+{
+    if (mgr_va == 0u || !world_raycast_pair_mgr_has_inflight_old_slice(live_guest_mem(), mgr_va)) {
+        return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+    do {
+        std::this_thread::yield();
+        if (!world_raycast_pair_mgr_has_inflight_old_slice(live_guest_mem(), mgr_va)) {
+            return;
+        }
+    } while (std::chrono::steady_clock::now() < deadline);
+}
+
+void guard_raycast_pair_finished(ppu_context* ctx, const char* title, void (*orig)(ppu_context*))
+{
+    const uint32_t pair_va   = static_cast<uint32_t>(ctx->gpr[3]);
+    const uint32_t result_va = static_cast<uint32_t>(ctx->gpr[4]);
+    const WorldRayCastCallbackCheck chk =
+        sanitize_world_raycast_pair_callback(live_guest_mem(), pair_va, result_va);
+    if (!chk.allow_dispatch) {
+        static std::atomic<uint32_t> s_suppressed{0u};
+        const uint32_t n = s_suppressed.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n <= 16u || (n & (n - 1u)) == 0u) {
+            std::fprintf(stderr,
+                "[entity-safety] %s suppressed late/invalid WorldRayCastPair::OnRayCastFinished "
+                "(pair=0x%08X result=0x%08X type=%u bad_pair=%d bad_res=%d, lr=0x%08X, count=%u)\n",
+                title, pair_va, result_va, chk.raycast_type,
+                chk.invalid_pair_ptr ? 1 : 0, chk.invalid_result_ptr ? 1 : 0,
+                static_cast<uint32_t>(ctx->lr), n);
+        }
+        return;
+    }
+    orig(ctx);
+    safety_drain_trampoline(ctx);
+}
+
+void hook_acv_raycast_mgr_flip_nop(ppu_context* ctx)
+{
+    drain_raycast_pair_mgr_before_flip(static_cast<uint32_t>(ctx->gpr[3]));
+    func_00D17F64(ctx);
+    safety_drain_trampoline(ctx);
+}
+
+void hook_acv_raycast_mgr_flip_body(ppu_context* ctx)
+{
+    drain_raycast_pair_mgr_before_flip(static_cast<uint32_t>(ctx->gpr[3]));
+    func_00D17F68(ctx);
+    safety_drain_trampoline(ctx);
+}
+
+void hook_acv_raycast_task_exec(ppu_context* ctx)
+{
+    const uint32_t task_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const GuestMemView mem = live_guest_mem();
+    if (valid_aligned_ptr(mem, task_va, 8u)) {
+        drain_raycast_pair_mgr_before_flip(rd_be32(mem.base, task_va + 0x04u));
+    }
+    func_00D1AF14(ctx);
+    safety_drain_trampoline(ctx);
+}
+
+void hook_acv_raycast_pair_done(ppu_context* ctx)
+{
+    guard_raycast_pair_finished(ctx, "ACV", func_00D1A8A8);
+}
+
 #ifdef PS3_GAME_SPLIT
 void hook_acvd_cmfc_mgr_dtor(ppu_context* ctx)
 {
@@ -403,6 +565,36 @@ void hook_acvd_cmfc_mgr_del_dtor(ppu_context* ctx)
     guard_cmfc_mgr_dtor(ctx, "ACVD-CMfcObject+0x1C(011BB57C)",
                         kAcvdCmfcMgrSingletonPtr, kAcvdCmfcMgrSingletonBss,
                         ACVD_LIFTED_FN(011BB57C));
+}
+
+void hook_acvd_raycast_mgr_flip_nop(ppu_context* ctx)
+{
+    drain_raycast_pair_mgr_before_flip(static_cast<uint32_t>(ctx->gpr[3]));
+    ACVD_LIFTED_FN(00D1D37C)(ctx);
+    safety_drain_trampoline(ctx);
+}
+
+void hook_acvd_raycast_mgr_flip_body(ppu_context* ctx)
+{
+    drain_raycast_pair_mgr_before_flip(static_cast<uint32_t>(ctx->gpr[3]));
+    ACVD_LIFTED_FN(00D1D380)(ctx);
+    safety_drain_trampoline(ctx);
+}
+
+void hook_acvd_raycast_task_exec(ppu_context* ctx)
+{
+    const uint32_t task_va = static_cast<uint32_t>(ctx->gpr[3]);
+    const GuestMemView mem = live_guest_mem();
+    if (valid_aligned_ptr(mem, task_va, 8u)) {
+        drain_raycast_pair_mgr_before_flip(rd_be32(mem.base, task_va + 0x04u));
+    }
+    ACVD_LIFTED_FN(00D20584)(ctx);
+    safety_drain_trampoline(ctx);
+}
+
+void hook_acvd_raycast_pair_done(ppu_context* ctx)
+{
+    guard_raycast_pair_finished(ctx, "ACVD", ACVD_LIFTED_FN(00D1FF80));
 }
 #endif
 
@@ -428,12 +620,16 @@ void log_damage_sanitize(const char* title, uint32_t obj_va, const DamageObjSani
 
 void entity_safety_install_hooks()
 {
-    ppu_register_function(kAcvEntityAddRef,      hook_acv_entity_addref);
-    ppu_register_function(kAcvEntityRelease,     hook_acv_entity_release);
-    ppu_register_function(kAcvMiniEntityAddRef,  hook_acv_entity_addref);
-    ppu_register_function(kAcvMiniEntityRelease, hook_acv_entity_release);
-    ppu_register_function(kAcvCmfcMgrDtor,       hook_acv_cmfc_mgr_dtor);
-    ppu_register_function(kAcvCmfcMgrDelDtor,    hook_acv_cmfc_mgr_del_dtor);
+    ppu_register_function(kAcvEntityAddRef,       hook_acv_entity_addref);
+    ppu_register_function(kAcvEntityRelease,      hook_acv_entity_release);
+    ppu_register_function(kAcvMiniEntityAddRef,   hook_acv_entity_addref);
+    ppu_register_function(kAcvMiniEntityRelease,  hook_acv_entity_release);
+    ppu_register_function(kAcvCmfcMgrDtor,        hook_acv_cmfc_mgr_dtor);
+    ppu_register_function(kAcvCmfcMgrDelDtor,     hook_acv_cmfc_mgr_del_dtor);
+    ppu_register_function(kAcvRayCastMgrFlipNop,  hook_acv_raycast_mgr_flip_nop);
+    ppu_register_function(kAcvRayCastMgrFlipBody, hook_acv_raycast_mgr_flip_body);
+    ppu_register_function(kAcvRayCastTaskExec,    hook_acv_raycast_task_exec);
+    ppu_register_function(kAcvRayCastPairDone,    hook_acv_raycast_pair_done);
 }
 
 void entity_safety_acv_damage_pre(uint32_t obj_va, uint32_t* out_prev_owner_ref)
@@ -451,8 +647,13 @@ void entity_safety_acv_damage_post(uint32_t obj_va, uint32_t prev_owner_ref)
 void entity_safety_acvd_install_hooks()
 {
 #ifdef PS3_GAME_SPLIT
-    ppu_register_function(kAcvdCmfcMgrDtor,    hook_acvd_cmfc_mgr_dtor);
-    ppu_register_function(kAcvdCmfcMgrDelDtor, hook_acvd_cmfc_mgr_del_dtor);
+    ppu_register_function(kAcvdCmfcMgrDtor,        hook_acvd_cmfc_mgr_dtor);
+    ppu_register_function(kAcvdCmfcMgrDelDtor,     hook_acvd_cmfc_mgr_del_dtor);
+    ppu_register_function(kAcvdRayCastMgrFlipNop,  hook_acvd_raycast_mgr_flip_nop);
+    ppu_register_function(kAcvdRayCastMgrFlipBody, hook_acvd_raycast_mgr_flip_body);
+    ppu_register_function(kAcvdRayCastTaskExec,    hook_acvd_raycast_task_exec);
+    ppu_register_function(kAcvdRayCastPairDoneThk, hook_acvd_raycast_pair_done);
+    ppu_register_function(kAcvdRayCastPairDone,    hook_acvd_raycast_pair_done);
 #endif
 }
 

@@ -1170,8 +1170,30 @@ int acv_jqn_rsx_parked(spu_context* ctx)
     } else {
         hole = s_w[t].cur_hole;
     }
-    if (hole < 0x10000u || __atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) != hole)
+    if (hole < 0x10000u)
         return 0;
+    if (__atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) != hole) {
+        /* If RSX_FIFO is still draining earlier draw commands while the EdgeGeom
+         * output ring is full, do a brief L1-cached read-only pause poll (~4-5 us
+         * total, zero OS timer oversleep) watching for either the RSX label in
+         * r24 (0x20000860 / 0x20000810) to advance or RSX_FIFO to park on `hole`.
+         * Cuts 200k cross-CCD MFC_GET spin storms on dual-CCD Ryzen Windows hosts
+         * by ~500x even for existing player-compiled overedv_game.dll modules. */
+        const uint32_t lbl_ea = ctx ? ctx->gpr[24]._u32[0] : 0u;
+        if (vm_base && (lbl_ea & 0xFFFF0003u) == 0x20000000u) {
+            const uint32_t* const lbl_ptr = (const uint32_t*)(vm_base + lbl_ea);
+            const uint32_t init_raw = __atomic_load_n(lbl_ptr, __ATOMIC_RELAXED);
+            for (int round = 0; round < 8; ++round) {
+                for (int k = 0; k < 64; ++k) JQN_PAUSE();
+                if (__atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) == hole)
+                    break;
+                if (__atomic_load_n(lbl_ptr, __ATOMIC_ACQUIRE) != init_raw)
+                    return 0;
+            }
+        }
+        if (__atomic_load_n(&g_gcm_park_ea, __ATOMIC_ACQUIRE) != hole)
+            return 0;
+    }
     if (__atomic_load_n(&g_gcm_park_synced, __ATOMIC_ACQUIRE) == hole)
         return 1;
     /* Ask the parked FIFO thread to drain vpj/VF_ONCE before we overwrite the Edge ring. */

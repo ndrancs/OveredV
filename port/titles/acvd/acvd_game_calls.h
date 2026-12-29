@@ -105,6 +105,10 @@
     X(00C948C8) /* DamageObj::Update (+0x2AA int8 delay countdown) */ \
     X(00C983A8) /* DamageObjBase::SetTransform virtual (vt[+0x58] on 5/8 DamageObj subclasses) */ \
     X(00CF8868) /* CLockSightManager::Update */ \
+    X(00D1D37C) /* WorldRayCastPairManager::FlipAndDispatchBatch (nop entry, Issue #70 drain guard) */ \
+    X(00D1D380) /* WorldRayCastPairManager::FlipAndDispatchBatch (+4 body entry, Issue #70 drain guard) */ \
+    X(00D1FF80) /* WorldRayCastPair::OnRayCastFinished virtual (Issue #70 Cleared-pair DL_PANIC guard) */ \
+    X(00D20584) /* WorldRayCastPairTask::Execute virtual (Issue #70 pre-Clear RAYCAST drain guard) */ \
     X(00E94318) /* Battlefield selector getter (unassigned -1 -> Area 1 guard) */ \
     X(00EA9014) /* NetVsSceneAdminImpl::Update secondary-vtable thunk (-> 00EA9018) */ \
     X(00EA9018) /* NetVsSceneAdminImpl::Update virtual (120 FPS P2P 58 Hz pacer & ring guard) */ \

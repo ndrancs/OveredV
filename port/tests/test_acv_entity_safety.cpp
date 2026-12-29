@@ -267,6 +267,97 @@ void test_static_heap_slab_window(const acv::DamageObjLayout& layout)
     assert(rd_be32(ram.data(), kDmgVa + layout.hit_ref_off) == 0u);
 }
 
+void test_issue70_world_raycast_pair_guards()
+{
+    std::vector<uint8_t> ram(0x9000u, 0u);
+    const acv::GuestMemView mem{ ram.data(), 0x1000u, 0x3000u, 0x4000u, 0x8800u };
+
+    constexpr uint32_t kPairVa   = 0x4100u;
+    constexpr uint32_t kResultVa = 0x5000u;
+
+    /* 1. Valid types 1..6 with valid heap result -> allow_dispatch = true. */
+    for (uint32_t rtype = 1u; rtype <= 6u; ++rtype) {
+        wr_be32(ram.data(), kPairVa + 0x24u, 0xCAFE0001u);
+        wr_be32(ram.data(), kPairVa + 0x50u, rtype);
+        wr_be32(ram.data(), kPairVa + 0x54u, 0x00000005u);
+        const auto chk = acv::sanitize_world_raycast_pair_callback(mem, kPairVa, kResultVa);
+        assert(chk.allow_dispatch);
+        assert(chk.raycast_type == rtype);
+        assert(!chk.cleared_or_invalid_type);
+        assert(rd_be32(ram.data(), kPairVa + 0x24u) == 0xCAFE0001u);
+    }
+
+    /* 2. Exact Issue #70 race: FlipAndDispatchBatch called Clear() (pair+0x50 == 0,
+     *    bit 31 of pair+0x54 == 0) while tid=12 still had pair+0x24 in flight. */
+    wr_be32(ram.data(), kPairVa + 0x24u, 0xBEEF1234u);
+    wr_be32(ram.data(), kPairVa + 0x50u, 0u);
+    wr_be32(ram.data(), kPairVa + 0x54u, 0x00000003u);
+    {
+        const auto chk = acv::sanitize_world_raycast_pair_callback(mem, kPairVa, kResultVa);
+        assert(!chk.allow_dispatch);
+        assert(chk.raycast_type == 0u);
+        assert(chk.cleared_or_invalid_type);
+        assert(rd_be32(ram.data(), kPairVa + 0x24u) == 0u);
+        assert(rd_be32(ram.data(), kPairVa + 0x54u) == 0x00000003u);
+    }
+
+    /* 3. Out-of-range raycast_type > 6 -> retires handle AND sets bit 31 so callers don't spin. */
+    wr_be32(ram.data(), kPairVa + 0x24u, 0xBEEF5678u);
+    wr_be32(ram.data(), kPairVa + 0x50u, 99u);
+    wr_be32(ram.data(), kPairVa + 0x54u, 0x00000003u);
+    {
+        const auto chk = acv::sanitize_world_raycast_pair_callback(mem, kPairVa, kResultVa);
+        assert(!chk.allow_dispatch);
+        assert(chk.cleared_or_invalid_type);
+        assert(rd_be32(ram.data(), kPairVa + 0x24u) == 0u);
+        assert(rd_be32(ram.data(), kPairVa + 0x54u) == 0x80000003u);
+    }
+
+    /* 4. Unmapped pair_va or unmapped result_va rejected cleanly. */
+    {
+        const auto bad_pair = acv::sanitize_world_raycast_pair_callback(mem, 0x3800u, kResultVa);
+        assert(!bad_pair.allow_dispatch);
+        assert(bad_pair.invalid_pair_ptr);
+
+        wr_be32(ram.data(), kPairVa + 0x24u, 0x11112222u);
+        wr_be32(ram.data(), kPairVa + 0x50u, 2u);
+        wr_be32(ram.data(), kPairVa + 0x54u, 0x00000001u);
+        const auto bad_res = acv::sanitize_world_raycast_pair_callback(mem, kPairVa, 0x3800u);
+        assert(!bad_res.allow_dispatch);
+        assert(bad_res.invalid_result_ptr);
+        assert(rd_be32(ram.data(), kPairVa + 0x24u) == 0u);
+        assert(rd_be32(ram.data(), kPairVa + 0x54u) == 0x80000001u);
+    }
+
+    /* 5. WorldRayCastPairManager pre-flip in-flight detector (circular wrap + chunk counter). */
+    constexpr uint32_t kMgrVa   = 0x6000u;
+    constexpr uint32_t kPairsVa = 0x7000u; /* 8 slots * 0x58 = 0x2C0 bytes */
+    wr_be32(ram.data(), kMgrVa + 0x0Cu, kPairsVa);
+    wr_be32(ram.data(), kMgrVa + 0x10u, 8u);
+    wr_be32(ram.data(), kMgrVa + 0x18u, 2u);  /* slice[0]: start=2, count=3 */
+    wr_be32(ram.data(), kMgrVa + 0x1Cu, 3u);
+    wr_be32(ram.data(), kMgrVa + 0x20u, 6u);  /* slice[1]: start=6, count=4 -> wraps 6,7,0,1 */
+    wr_be32(ram.data(), kMgrVa + 0x24u, 4u);
+    wr_be32(ram.data(), kMgrVa + 0x28u, 0u);  /* active=0 -> old slice is slice[1] */
+    wr_be32(ram.data(), kMgrVa + 0x158u, kMgrVa);
+    wr_be32(ram.data(), kMgrVa + 0x160u, 0u);
+    assert(!acv::world_raycast_pair_mgr_has_inflight_old_slice(mem, kMgrVa));
+
+    /* Unsubmitted chunks remaining -> in-flight. */
+    wr_be32(ram.data(), kMgrVa + 0x160u, 12u);
+    assert(acv::world_raycast_pair_mgr_has_inflight_old_slice(mem, kMgrVa));
+    wr_be32(ram.data(), kMgrVa + 0x160u, 0u);
+
+    /* Wrapped slot 1 in inactive slice[1] still has in-flight raycast handle -> detected! */
+    wr_be32(ram.data(), kPairsVa + 1u * 0x58u + 0x24u, 0x77770001u);
+    assert(acv::world_raycast_pair_mgr_has_inflight_old_slice(mem, kMgrVa));
+
+    /* Active slice[0] slot 3 handle does NOT block clearing inactive slice[1]. */
+    wr_be32(ram.data(), kPairsVa + 1u * 0x58u + 0x24u, 0u);
+    wr_be32(ram.data(), kPairsVa + 3u * 0x58u + 0x24u, 0x77770002u);
+    assert(!acv::world_raycast_pair_mgr_has_inflight_old_slice(mem, kMgrVa));
+}
+
 } // namespace
 
 int main()
@@ -280,6 +371,7 @@ int main()
     test_cmfc_singleton_guard();
     test_static_heap_slab_window(acv::kAcvDamageObjLayout);
     test_static_heap_slab_window(acv::kAcvdDamageObjLayout);
+    test_issue70_world_raycast_pair_guards();
     std::printf("test_acv_entity_safety: ALL PASS\n");
     return 0;
 }

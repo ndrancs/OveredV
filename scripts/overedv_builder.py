@@ -4237,9 +4237,9 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         "PS3_NP_SERVICE_ID": "UP0700-BLUS31194_00" if title_key == "acvd" else "UP0700-BLUS30516_00",
         "PS3_NP_PRESENCE_TITLE": display_name,
     }
+    local_df = title_dir / "gamedata" / "dev_flash"
     if info["firmware"]["dev_flash"]:
         src_df = Path(info["firmware"]["dev_flash"])
-        local_df = title_dir / "gamedata" / "dev_flash"
         src_mp3 = src_df / "sys" / "external" / "flashMP3.pic"
         if src_mp3.is_file():
             dst_mp3 = local_df / "sys" / "external" / "flashMP3.pic"
@@ -4255,6 +4255,14 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
             env_kv["PS3_DEV_FLASH"] = str(local_df)
         else:
             env_kv["PS3_DEV_FLASH"] = info["firmware"]["dev_flash"]
+    if flash_mp3_pic_dst.is_file():
+        dst_mp3 = local_df / "sys" / "external" / "flashMP3.pic"
+        if not dst_mp3.is_file():
+            dst_mp3.parent.mkdir(parents=True, exist_ok=True)
+            if flash_mp3_pic_dst.resolve() != dst_mp3.resolve():
+                shutil.copy2(flash_mp3_pic_dst, dst_mp3)
+        if "PS3_DEV_FLASH" not in env_kv:
+            env_kv["PS3_DEV_FLASH"] = str(local_df)
     if info["rpcs3"]["dirs"]:
         env_kv["RPCS3_DIR"] = info["rpcs3"]["dirs"][0]
     write_env_file(title_dir / "gamedata" / spec["paths_env_name"], env_kv)

@@ -1,0 +1,151 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 432f3816..5ace3394 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -17490,13 +17490,15 @@ static DWORD WINAPI rsx_submit_thread_proc(LPVOID unused)
+             if (pick_off >= 0) break;
+ 
+             /* After a preemptible multi-pass LOCAL bake (e.g. ACV 0x5400000 decal
+-             * sub-passes draws=8, draws=5, draws=6), briefly wait up to 2 ms for the
+-             * follow-up sub-pass before committing to a queued 2,800-draw 3D frame,
+-             * unless RSX_FIFO is already waiting to flip/drain. */
++             * sub-passes draws=8, draws=5, draws=6), briefly wait up to 1 ms for the
++             * follow-up sub-pass ONLY when no complete 3D present frame is already
++             * queued at the head of s_sub_q and RSX_FIFO is not waiting. */
++            const int head_has_present =
++                (s_sub_q_cnt > 0 && s_sub_q[s_sub_q_head].present_this_frame);
+             if (local_wb_coalesce && !s_sub_stop && s_sub_fifo_waiting == 0 &&
+-                s_sub_q_cnt < RSX_SUB_Q_CAP && rsx_wb_preempt_on()) {
++                !head_has_present && s_sub_q_cnt < RSX_SUB_Q_CAP && rsx_wb_preempt_on()) {
+                 local_wb_coalesce = 0;
+-                const BOOL woke = SleepConditionVariableSRW(&s_sub_cv_work, &s_sub_lk, 2, 0);
++                const BOOL woke = SleepConditionVariableSRW(&s_sub_cv_work, &s_sub_lk, 1, 0);
+                 if (woke) {
+                     s_sub_wb_grace_wake_cnt++;
+                     continue;
+@@ -22229,10 +22231,13 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+ 
+     /* Preserve strict FIFO ordering for any label that still has an earlier
+      * async writeback-sync release queued on the Submit thread without stalling
+-     * RSX_FIFO: attach the follow-up value behind that wb_sync job. Also match
+-     * cross-label finish fences (e.g. sem=0xFF0 with draws=0 immediately after
+-     * sem=0x810 dispatched the wb_sync batch) when !skip_local_on_lbl. */
+-    if (!has_sync_draw && rsx_submit_defer_tail_lbl_ex(masked_off, val, !skip_local_on_lbl)) {
++     * RSX_FIFO: attach the follow-up value behind that wb_sync job. Only match
++     * across different labels for cellGcmFinish fence label 255 (sem=0xFF0 with
++     * draws=0 immediately after sem=0x810 dispatched the wb_sync batch), so
++     * unrelated scene/EdgeGeom labels during the first 128 draws of a frame are
++     * never artificially delayed behind an async decal bake (Issue #71). */
++    const int cross_label_finish = (!skip_local_on_lbl && masked_off == 0xFF0u);
++    if (!has_sync_draw && rsx_submit_defer_tail_lbl_ex(masked_off, val, cross_label_finish)) {
+         if (ls_log > 1)
+             fprintf(stderr, "[LBL-SYNC-TAIL] sem=0x%X val=0x%08X deferred behind wb_sync\n", sem_off, val);
+         return 1;
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 82633543..eb2a9320 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1499,13 +1499,31 @@ static int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
+      * fences, which the long way below reads, stay skipped.
+      * SPU_PUTLLC_RESV=0 (live) takes the long way. */
+     if (g_spu_putllc_resv) {
+-        if (!__atomic_exchange_n(&ctx->resv_valid, 0, __ATOMIC_SEQ_CST)) return 0;
++        if (!__atomic_exchange_n(&ctx->resv_valid, 0, __ATOMIC_SEQ_CST)) {
++            ctx->atomic_stat = 1;
++            spu_coh_clear_hint(ctx);
++            t_llu_n++;
++            return 1;
++        }
+         if (memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) != 0) {
+-            const unsigned long long n = ++g_spu_putllc_stale;
+-            if (n <= 8 || (n & (n - 1)) == 0)
+-                fprintf(stderr, "[putllc] line 0x%08X img=%d changed under a held reservation "
+-                        "(a store that clears none); PUTLLC fails (%llu so far)%c", ea, ctx->image_id, n, 10);
+-            return 0;
++            /* A concurrent PPU vm_write* writes guest memory immediately before
++             * acquiring the stripe lock in spu_coh_notify_write; only count an
++             * unnotified vector/cache-line store when the line's stripe lock is
++             * currently idle across the check, and complete the failed PUTLLC
++             * inline instead of bouncing through spu_wrch_full's stripe lock. */
++            long seq = 0;
++            if (spu_lockline_read_begin(ea, &seq) &&
++                memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) != 0 &&
++                spu_lockline_read_ok(ea, seq)) {
++                const unsigned long long n = ++g_spu_putllc_stale;
++                if (g_spu_atom_diag && (n <= 8 || (n & (n - 1)) == 0))
++                    fprintf(stderr, "[putllc] line 0x%08X img=%d changed under a held reservation "
++                            "(a store that clears none); PUTLLC fails (%llu so far)%c", ea, ctx->image_id, n, 10);
++            }
++            ctx->atomic_stat = 1;
++            spu_coh_clear_hint(ctx);
++            t_llu_n++;
++            return 1;
+         }
+         ctx->atomic_stat = 0;
+         spu_coh_clear_hint(ctx);
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index f28b81eb..ccc7e928 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -1078,6 +1078,7 @@ static MFC_NOINLINE void mfc_repeat_check_match(mfc_engine* mfc, spu_context* sp
+             struct timespec ts = { 0, 50000 }; /* 50 us backoff so polling SPUs yield CPU cleanly */
+             nanosleep(&ts, NULL);
+ #else
++            for (int k = 0; k < 64; ++k) YieldProcessor();
+             SwitchToThread();
+ #endif
+         }
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index 8747fd5a..1281d9ca 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -133,6 +133,9 @@ static int usleep_short_in_place(void)
+ 
+ /* Short-usleep idle detection (see the sub-millisecond branch below). */
+ static PLAT_THREAD_LOCAL int64_t t_last_end;
++#ifdef _WIN32
++static PLAT_THREAD_LOCAL int64_t t_streak_start;
++#endif
+ static PLAT_THREAD_LOCAL unsigned t_streak;
+ static PLAT_THREAD_LOCAL plat_timer t_timer;   /* opened on first use */
+ 
+@@ -316,12 +319,35 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+          * to waited with it. */
+         const int64_t start = plat_clock_now();
+         { static int s_spin = -1;
++          static int s_gap_us = -1;
+           PS3_KNOB(s_spin, getenv("USLEEP_SPIN") ? 1 : 0);
+-          const int64_t gap_ticks = (int64_t)(200 * (uint64_t)plat_clock_freq() / 1000000ULL);
+-          if (t_last_end && start - t_last_end <= gap_ticks) t_streak++;
+-          else t_streak = 0;
++          /* Tighten streak-reset gap from 200 us to 50 us so active intra-frame
++           * PPU logic (> 50 us between sub-stage polls) resets t_streak instead
++           * of inheriting idle waitable-timer quantization across a frame. */
++          PS3_KNOB(s_gap_us, getenv("USLEEP_STREAK_GAP_US") ? atoi(getenv("USLEEP_STREAK_GAP_US")) : 50);
++          const uint64_t freq = (uint64_t)plat_clock_freq();
++          const int64_t gap_ticks = (int64_t)((uint64_t)(s_gap_us > 0 ? s_gap_us : 50) * freq / 1000000ULL);
++          if (t_last_end && start - t_last_end <= gap_ticks) {
++              t_streak++;
++          } else {
++              t_streak = 0;
++#ifdef _WIN32
++              t_streak_start = start;
++#endif
++          }
+           if (!s_spin) plat_timer_open(&t_timer);
+-          if (!s_spin && t_streak >= 64 && usec > usleep_yield_us()) {
++#ifdef _WIN32
++          /* Windows 11 SetWaitableTimer quantizes short 30 us waits to ~0.5-1.0 ms.
++           * Keep sub-500 us intra-frame polls on plat_sleep_precise until the thread
++           * has genuinely idle-polled with <= 50 us gaps for >= 8 ms (>= 256 polls),
++           * matching cellSpurs' 8 ms active-to-idle threshold (GitHub Issue #71). */
++          const int idle_streak = (usec >= 500)
++              ? (t_streak >= 64)
++              : (t_streak >= 256 && (start - t_streak_start) >= (int64_t)(8ULL * freq / 1000ULL));
++#else
++          const int idle_streak = (t_streak >= 64);
++#endif
++          if (!s_spin && idle_streak && usec > usleep_yield_us()) {
+               if (plat_timer_is_open(&t_timer)) {
+                   plat_timer_sleep_us(&t_timer, usec);
+                   t_last_end = plat_clock_now();

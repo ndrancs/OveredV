@@ -49,9 +49,16 @@ bool updater_start_install(const std::string& data_dir);
 bool updater_cancel_install();
 bool updater_has_pending_windows_update(const std::string& data_dir,
                                         std::string* out_tag = nullptr);
-// Integration hook: pending ZIP extraction must use the entry allowlist. The
-// standalone updater stages only; this returns false until an extractor is
-// wired.
+// Transactional Windows ZIP update & rollback appliers (preflight + allowlist +
+// CRC-32 verified extraction + atomic OveredV.rollback backup + interrupted-apply
+// self-healing; preserves all user saves, profiles, world_backups, and game modules).
+bool updater_apply_pending_windows_update_to_dir(const std::string& data_dir,
+                                                 const std::string& install_dir,
+                                                 std::string* err = nullptr);
+bool updater_apply_windows_rollback_to_dir(const std::string& data_dir,
+                                           const std::string& install_dir,
+                                           bool cli_requested,
+                                           std::string* err = nullptr);
 bool updater_apply_pending_windows_update(const std::string& data_dir, std::string* err = nullptr);
 
 // SemVer 2.0 ordering, accepting an optional lowercase 'v'. Build metadata is

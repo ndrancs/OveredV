@@ -3,6 +3,23 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.12-beta] - 2026-12-29
+
+### `WorldRayCastPair` Async Teardown Guard (`#70`), Windows Multi-CCD Combat Frame-Pacing (`#71`) & Transactional Windows/Linux Self-Updater (`#40`)
+- **`WorldRayCastPair` Async Worker Drain & `DL_PANIC` Guard + `flashMP3.pic` Auto-Staging (`#70`, `port/acv_entity_safety.*`, `scripts/overedv_builder.py`, `port/acv_maintenance.h`):**
+  - Guarded `WorldRayCastPairManager::FlipAndDispatchBatch`, `WorldRayCastPairTask::Execute`, and `WorldRayCastPair::OnRayCastFinished` via host-side `ppu_register_function` overrides in both *Armored Core V* (`BLUS30516` v01.03) and *Armored Core: Verdict Day* (`BLUS31194` v01.02), draining in-flight `RAYCAST` (`tid=12`) jobs before slice flip/`Clear()` and retiring late callbacks cleanly when `raycast_type == 0` instead of firing `DL_PANIC("WorldRayCastPair.cpp", 292)`.
+  - Fixed direct Sony `PS3UPDAT.PUP` firmware setup skipping `<title_dir>/gamedata/dev_flash/sys/external/flashMP3.pic` staging and `PS3_DEV_FLASH` export (which left `cellAdec`/`flashMP3.pic` MP3 audio silent), and added automatic non-destructive self-healing on launch and `VERIFY & REPAIR`.
+- **Windows Movement/Combat Frame-Pacing & Multi-CCD Spin Contention Fixes (`#71`, `patches/0172`, `port/acv_jq_native.c`, `port/acv_edge_hooks.c`, `port/titles/acvd/acvd_edge_hooks.c`):**
+  - Prevented Windows `sys_timer_usleep(30)` combat sync loops from escalating into `0.5–1.0 ms` `SetWaitableTimer` sleeps after short streaks by tightening the streak-reset gap to `50 us` and requiring `>= 256` continuous idle polls (`>= 8 ms`) before yielding to OS waitable timers on Win32.
+  - Replaced cross-CCD `SwitchToThread()` spin storms on RSX label `0x20000860` with L1-cached read-only pause-polling in `acv_jqn_rsx_parked`, `64x YieldProcessor()` backoff in `spu_dma.h`, and early label wakeups in `edge_ring_wait_impl`.
+  - Restricted D3D12 `rsx_submit_defer_tail_lbl_ex` cross-label `match_any_wb` deferral strictly to `0xFF0` (`cellGcmFinish`), bypassed `local_wb_coalesce` sleeps whenever a `present_this_frame` batch is already queued, and handled failed `PUTLLC` reservations inline inside `spu_atomic_lean` without stripe-lock bounce or false `[putllc]` log spam.
+- **Transactional Windows/Linux Self-Updater, Zero-Dependency `DEFLATE` Extractor & Rollback Hardening (`#40`, `port/acv_update_archive.h`, `port/acv_updater.*`, `port/overedv_setup_gui.cpp`):**
+  - Fixed a Windows self-updater `ERROR_SHARING_VIOLATION` (`0xC0000043`) where an unclosed `std::ifstream` on `update_stage/update.pending` caused `fs::remove(pending)` at commit time to throw and roll back newly installed binaries, fixed drive-root `safe_ancestors` reparse false positives on mounted volumes/VHDs, and cleaned up `SDL2.dll.old` after `--rollback`.
+  - Replaced external `tar.exe` / PowerShell extraction with an in-process C++20 `STORE` + RFC 1951 `DEFLATE` + `CRC-32` verified extractor (`update_archive_extract_verified`) and hardened dual-title archive path protection (`overedvd_game.{so,dll}`, `build_manifest.json`, `world_backups/`, `acvd/`).
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.11-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.11-beta] - 2026-12-29
 
 ### AltiVec `vsubsws` Particle Depth-Sort Fix (`#21`), In-Hub Build/Schema/Cache Health Inspector (`#46`) & `ps3recomp` Stability Backports

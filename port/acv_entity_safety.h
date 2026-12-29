@@ -93,6 +93,31 @@ bool cmfc_singleton_dtor_target_valid(uint32_t this_va,
                                       uint32_t singleton_ptr_val,
                                       uint32_t expected_bss_va);
 
+struct WorldRayCastCallbackCheck {
+    bool     allow_dispatch          = false;
+    uint32_t raycast_type            = 0u;
+    bool     invalid_pair_ptr        = false;
+    bool     invalid_result_ptr      = false;
+    bool     cleared_or_invalid_type = false;
+};
+
+/* Returns true if WorldRayCastPairManager (0x58-byte pair slots) still has
+ * unsubmitted chunks (mgr + 0x160 != 0) or an in-flight async Havok raycast
+ * handle (pair + 0x24 != 0) inside the inactive slice about to be Clear()ed
+ * by FlipAndDispatchBatch (ACV 0x00D17F64 / ACVD 0x00D1D37C). */
+bool world_raycast_pair_mgr_has_inflight_old_slice(const GuestMemView& mem,
+                                                   uint32_t mgr_va);
+
+/* Validates WorldRayCastPair::OnRayCastFinished (ACV 0x00D1A8A8 / ACVD 0x00D1FF80)
+ * before the switch on pair->raycast_type (+0x50). If FlipAndDispatchBatch
+ * wrapped and Clear()ed the slot while tid=12 (RAYCAST) still had the pair's
+ * raycast in flight (raycast_type == 0), retires pair + 0x24 = 0 cleanly and
+ * returns allow_dispatch = false instead of triggering DL_PANIC at
+ * WorldRayCastPair.cpp(292/293) (GitHub Issue #70). */
+WorldRayCastCallbackCheck sanitize_world_raycast_pair_callback(const GuestMemView& mem,
+                                                               uint32_t pair_va,
+                                                               uint32_t result_va);
+
 /* Runtime hook installers & DamageObj::Update wrappers. */
 void entity_safety_set_static_heap_range(uint32_t start_ea, uint32_t end_ea);
 void entity_safety_install_hooks();

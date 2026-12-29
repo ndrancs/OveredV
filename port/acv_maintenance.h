@@ -2245,6 +2245,75 @@ inline bool sfo_contains_ascii_token(const std::filesystem::path& sfo_path, cons
 
 } // namespace detail
 
+/* Auto-stages work/firmware/flashMP3.pic into <title>/gamedata/dev_flash/sys/external/flashMP3.pic
+ * when Setup extracted PS3UPDAT.PUP directly without an RPCS3 dev_flash directory (Issue #70).
+ * Returns true when a missing flashMP3.pic was newly staged. */
+inline bool ensure_staged_flash_mp3_pic(const std::string& data_dir_u8,
+                                        overed::TitleId title,
+                                        std::string* out_dev_flash_u8 = nullptr)
+{
+    namespace fs = std::filesystem;
+    if (out_dev_flash_u8) out_dev_flash_u8->clear();
+    if (data_dir_u8.empty()) return false;
+
+    std::error_code ec;
+    const fs::path base_dd = detail::u8_to_path(data_dir_u8);
+    if (!fs::is_directory(base_dd, ec) || ec || detail::is_reparse_or_symlink(base_dd)) {
+        return false;
+    }
+    const fs::path dd = overed::title_root_dir(base_dd, title);
+    const fs::path gd = dd / "gamedata";
+    const fs::path dev_flash = gd / "dev_flash";
+    const fs::path dst_mp3 = dev_flash / "sys" / "external" / "flashMP3.pic";
+    if (fs::is_regular_file(dst_mp3, ec) && !ec && fs::file_size(dst_mp3, ec) >= 256u && !ec) {
+        if (out_dev_flash_u8) *out_dev_flash_u8 = detail::path_to_u8(dev_flash);
+        return false;
+    }
+
+    const fs::path cands[] = {
+        dd / "work" / "firmware" / "flashMP3.pic",
+        base_dd / "work" / "firmware" / "flashMP3.pic",
+        base_dd / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic",
+        base_dd / "acvd" / "work" / "firmware" / "flashMP3.pic",
+        base_dd / "acvd" / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic",
+    };
+    fs::path src_mp3;
+    for (const auto& c : cands) {
+        std::error_code cec;
+        if (!detail::is_reparse_or_symlink(c) &&
+            fs::is_regular_file(c, cec) && !cec &&
+            fs::file_size(c, cec) >= 256u && !cec) {
+            src_mp3 = c;
+            break;
+        }
+    }
+    if (src_mp3.empty()) return false;
+    if (fs::exists(gd, ec) && detail::is_reparse_or_symlink(gd)) return false;
+    if (fs::exists(dev_flash, ec) && detail::is_reparse_or_symlink(dev_flash)) return false;
+
+    fs::create_directories(dst_mp3.parent_path(), ec);
+    if (ec || detail::is_reparse_or_symlink(dst_mp3.parent_path())) return false;
+
+    const fs::path tmp_mp3 = dst_mp3.parent_path() / "flashMP3.pic.tmp";
+    fs::remove(tmp_mp3, ec);
+    ec.clear();
+    fs::copy_file(src_mp3, tmp_mp3, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        fs::remove(tmp_mp3, ec);
+        return false;
+    }
+    fs::rename(tmp_mp3, dst_mp3, ec);
+    if (ec) {
+        ec.clear();
+        fs::copy_file(tmp_mp3, dst_mp3, fs::copy_options::overwrite_existing, ec);
+        std::error_code rm_ec;
+        fs::remove(tmp_mp3, rm_ec);
+        if (ec) return false;
+    }
+    if (out_dev_flash_u8) *out_dev_flash_u8 = detail::path_to_u8(dev_flash);
+    return true;
+}
+
 inline TitleHealthReport inspect_title_health(const std::string& data_dir_u8,
                                               overed::TitleId title,
                                               int expected_abi = 4,
@@ -2574,6 +2643,13 @@ inline HubRepairResult verify_and_repair_hub(const std::string& data_dir_u8,
                 res.notes.push_back(trep.short_name + ": purged " + std::to_string(c_removed) +
                                     " corrupt (0-byte) shader-cache file(s)");
             }
+        }
+
+        // 3. Ensure extracted PS3UPDAT.PUP flashMP3.pic is staged under gamedata/dev_flash (Issue #70)
+        if ((trep.module_ok || trep.firmware_ok) &&
+            ensure_staged_flash_mp3_pic(data_dir_u8, trep.title)) {
+            ++res.actions_taken;
+            res.notes.push_back(trep.short_name + ": staged flashMP3.pic -> gamedata/dev_flash/sys/external/");
         }
     }
 

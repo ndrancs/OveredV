@@ -70,9 +70,26 @@ if [ -z "${PS3_VFS_ROOT:-}" ]; then
     done
 fi
 
+# Auto-stage extracted PS3UPDAT.PUP flashMP3.pic into dev_flash if missing (Issue #70).
+_TITLE_ROOT="$DIR"
+[ "$TITLE_MODE" = "acvd" ] && _TITLE_ROOT="$DIR/acvd"
+if [ ! -r "$_TITLE_ROOT/gamedata/dev_flash/sys/external/flashMP3.pic" ]; then
+    for _mp3_src in \
+        "$_TITLE_ROOT/work/firmware/flashMP3.pic" \
+        "$DIR/work/firmware/flashMP3.pic" \
+        "$DIR/gamedata/dev_flash/sys/external/flashMP3.pic"; do
+        if [ -f "$_mp3_src" ] && [ ! -L "$_mp3_src" ]; then
+            mkdir -p "$_TITLE_ROOT/gamedata/dev_flash/sys/external" 2>/dev/null && \
+                cp -f "$_mp3_src" "$_TITLE_ROOT/gamedata/dev_flash/sys/external/flashMP3.pic" 2>/dev/null || true
+            break
+        fi
+    done
+fi
+
 # Auto-discover PS3_DEV_FLASH (read-only PS3 firmware files, optional if already staged).
 if [ -z "${PS3_DEV_FLASH:-}" ]; then
     for cand in \
+        "$_TITLE_ROOT/gamedata/dev_flash" \
         "$DIR/gamedata/dev_flash" \
         "${RPCS3_DIR:+$RPCS3_DIR/dev_flash}"; do
         if [ -n "$cand" ] && [ -d "$cand" ]; then

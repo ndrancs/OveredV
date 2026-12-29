@@ -869,7 +869,20 @@ resolve_game_paths() {
         done
     fi
 
-    # 6. Optional PS3_DEV_FLASH
+    # 6. Optional PS3_DEV_FLASH (auto-staging extracted PS3UPDAT.PUP flashMP3.pic when present)
+    if [ ! -r "$DATA_DIR/dev_flash/sys/external/flashMP3.pic" ]; then
+        for _mp3_src in \
+            "$TITLE_BASE/work/firmware/flashMP3.pic" \
+            "$DATA_BASE/work/firmware/flashMP3.pic" \
+            "$DATA_BASE/gamedata/dev_flash/sys/external/flashMP3.pic" \
+            "$TITLE_HOST/work/firmware/flashMP3.pic"; do
+            if [ -f "$_mp3_src" ] && [ ! -L "$_mp3_src" ]; then
+                mkdir -p "$DATA_DIR/dev_flash/sys/external" 2>/dev/null && \
+                    cp -f "$_mp3_src" "$DATA_DIR/dev_flash/sys/external/flashMP3.pic" 2>/dev/null || true
+                break
+            fi
+        done
+    fi
     if [ -z "${PS3_DEV_FLASH:-}" ] || [ ! -d "${PS3_DEV_FLASH}" ]; then
         for cand in \
             "$DATA_DIR/dev_flash" \

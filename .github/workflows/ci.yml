@@ -123,6 +123,8 @@ jobs:
           /tmp/test_acv_setup_engine
           clang++ $FLAGS port/tests/test_acv_maintenance.cpp -o /tmp/test_acv_maintenance
           /tmp/test_acv_maintenance
+          clang++ $FLAGS port/tests/test_acv_task40_drill.cpp port/acv_config.cpp port/acv_save_backup.cpp port/acv_updater.cpp -o /tmp/test_acv_task40_drill
+          /tmp/test_acv_task40_drill
           clang++ $FLAGS port/tests/test_dl_static_heap.cpp -o /tmp/test_dl_static_heap
           /tmp/test_dl_static_heap
           clang++ $FLAGS port/tests/test_overed_title.cpp -o /tmp/test_overed_title
@@ -298,6 +300,8 @@ jobs:
           Run-Checked .\test_acv_setup_engine.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_maintenance.cpp", "user32.lib", "/Fe:test_acv_maintenance.exe"))
           Run-Checked .\test_acv_maintenance.exe @()
+          Run-Checked cl ($flags + @("port/tests/test_acv_task40_drill.cpp", "port/acv_config.cpp", "port/acv_save_backup.cpp", "port/acv_updater.cpp", "user32.lib", "/Fe:test_acv_task40_drill.exe"))
+          Run-Checked .\test_acv_task40_drill.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_dl_static_heap.cpp", "/Fe:test_dl_static_heap.exe"))
           Run-Checked .\test_dl_static_heap.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_overed_title.cpp", "/Fe:test_overed_title.exe"))

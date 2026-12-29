@@ -1,4 +1,5 @@
 #include "acv_updater.h"
+#include "acv_update_archive.h"
 
 #include <algorithm>
 #include <array>
@@ -869,13 +870,14 @@ bool updater_validate_zip_entry_path(const std::string& path) {
         for (char& c : lower)
             if (c >= 'A' && c <= 'Z')
                 c = static_cast<char>(c - 'A' + 'a');
-        for (auto denied : {"overedv_game.dll", "overedv_game.so", "gamedata", "portable.txt",
-                            "acv_launcher.ini", "rpcn_account.ini", "overedv.log",
+        for (auto denied : {"overedv_game.dll", "overedv_game.so", "overedvd_game.dll",
+                            "overedvd_game.so", "build_manifest.json", "gamedata", "world_backups",
+                            "portable.txt", "acv_launcher.ini", "rpcn_account.ini", "overedv.log",
                             "overedv.prev.log"})
             if (lower == denied)
                 return false;
         if (start == 0) {
-            for (auto top_denied : {"work", "tools", "shader_cache"})
+            for (auto top_denied : {"acvd", "work", "tools", "shader_cache"})
                 if (lower == top_denied)
                     return false;
         }
@@ -1594,13 +1596,447 @@ bool updater_has_pending_windows_update(const std::string& dir, std::string* tag
         *tag = t.substr(4);
     return true;
 }
-bool updater_apply_pending_windows_update(const std::string& dir, std::string* err) {
-    const bool pending = updater_has_pending_windows_update(dir);
+bool updater_apply_pending_windows_update_to_dir(const std::string& data_dir,
+                                                 const std::string& install_dir,
+                                                 std::string* err) {
+    namespace fs = std::filesystem;
     if (err)
-        *err = pending ? "Verified update pending; setup ZIP extractor integration "
-                         "required"
-                       : "No valid pending update";
-    return false;
+        err->clear();
+    if (data_dir.empty() || install_dir.empty()) {
+        if (err) *err = "Missing data_dir or install_dir";
+        return false;
+    }
+
+    const fs::path data_p = utf8_path(data_dir);
+    const fs::path exe_dir = utf8_path(install_dir);
+    const fs::path stage = data_p / "update_stage";
+    const fs::path pending = stage / "update.pending";
+    const fs::path backup = exe_dir / "OveredV.update.rollback";
+    const fs::path old_exe = exe_dir / "OveredV.exe.old";
+
+    auto is_link = [](const fs::path& p) {
+        std::error_code ec;
+#ifdef _WIN32
+        const DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+            return true;
+#endif
+        return fs::is_symlink(fs::symlink_status(p, ec));
+    };
+    auto safe_ancestors = [&](fs::path p) {
+        while (!p.empty() && p != p.root_path()) {
+            if (is_link(p))
+                return false;
+            const auto parent = p.parent_path();
+            if (parent == p)
+                break;
+            p = parent;
+        }
+        return true;
+    };
+    auto ascii_ieq = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            char ca = a[i], cb = b[i];
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+
+    std::error_code ec;
+    if (!fs::is_directory(exe_dir, ec) || ec || !safe_ancestors(exe_dir)) {
+        if (err) *err = "Invalid or unsafe installation directory";
+        return false;
+    }
+
+    auto cleanup_committed_backup = [&]() {
+        std::error_code cec;
+        if (!fs::is_regular_file(backup / "update.applied", cec) || is_link(backup / "update.applied"))
+            return;
+        bool complete = true;
+        for (fs::directory_iterator it(backup, cec), end; !cec && it != end; it.increment(cec)) {
+            if (it->path().filename() == "update.applied") continue;
+            std::error_code rm_ec;
+            fs::remove_all(it->path(), rm_ec);
+            if (rm_ec) complete = false;
+        }
+        if (complete && !cec) {
+            fs::remove(backup / "update.applied", cec);
+            if (!cec) fs::remove(backup, cec);
+        }
+    };
+
+    // 1. Self-heal any interrupted prior apply before inspecting update.pending.
+    if (!is_link(backup) && fs::is_directory(backup, ec) && !fs::exists(backup / "update.applied", ec)) {
+        bool heal_ok = true;
+        std::error_code rec_ec;
+        for (fs::recursive_directory_iterator it(backup, rec_ec), end; !rec_ec && it != end; it.increment(rec_ec)) {
+            std::error_code iec;
+            if (it->is_regular_file(iec) && !iec) {
+                const fs::path rel = it->path().lexically_relative(backup);
+                const fs::path dst = exe_dir / rel;
+                fs::create_directories(dst.parent_path(), iec);
+                iec.clear();
+                if (fs::exists(dst, iec)) {
+                    iec.clear();
+                    fs::remove(dst, iec);
+                }
+                iec.clear();
+                fs::rename(it->path(), dst, iec);
+                if (iec) heal_ok = false;
+            }
+        }
+        if (rec_ec) heal_ok = false;
+        std::error_code exe_ec;
+        if (!is_link(old_exe) && fs::is_regular_file(old_exe, exe_ec) &&
+            !fs::exists(exe_dir / "OveredV.exe", exe_ec)) {
+            exe_ec.clear();
+            fs::rename(old_exe, exe_dir / "OveredV.exe", exe_ec);
+            if (exe_ec) heal_ok = false;
+        }
+        if (heal_ok) {
+            std::error_code rm_ec;
+            fs::remove_all(backup, rm_ec);
+        }
+    }
+    cleanup_committed_backup();
+    if (!is_link(old_exe) && (!fs::exists(backup, ec) || fs::exists(backup / "update.applied", ec))) {
+        fs::remove(old_exe, ec);
+    }
+    const fs::path old_sdl = exe_dir / "SDL2.dll.old";
+    if (!is_link(old_sdl) && (!fs::exists(backup, ec) || fs::exists(backup / "update.applied", ec))) {
+        fs::remove(old_sdl, ec);
+    }
+
+    // 2. Require an existing Windows install marker (OveredV.exe) in exe_dir.
+    ec.clear();
+    if (is_link(exe_dir / "OveredV.exe") || !fs::is_regular_file(exe_dir / "OveredV.exe", ec) || ec) {
+        if (err) *err = "No active Windows OveredV.exe installation in target directory";
+        return false;
+    }
+
+    std::string pending_tag;
+    if (!updater_has_pending_windows_update(data_dir, &pending_tag)) {
+        if (err) *err = "No valid pending update";
+        return false;
+    }
+    if (!safe_ancestors(stage) || !safe_ancestors(backup) || is_link(pending)) {
+        fs::remove(pending, ec);
+        if (err) *err = "Refusing update: symlink or reparse point in stage or install path";
+        return false;
+    }
+
+    const fs::path zip = stage / "OveredV-win64.zip";
+    const fs::path unpacked = stage / "unpacked";
+    bool rollback_ok = true, own_backup = false;
+    std::vector<fs::path> installed, backed;
+
+    auto fail = [&](const std::string& why) {
+        for (auto it = installed.rbegin(); it != installed.rend(); ++it) {
+            ec.clear();
+            fs::remove(exe_dir / *it, ec);
+            if (ec) rollback_ok = false;
+        }
+        for (auto it = backed.rbegin(); it != backed.rend(); ++it) {
+            ec.clear();
+            const std::string rel_s = path_utf8(*it);
+            const fs::path from = ascii_ieq(rel_s, "OveredV.exe") ? old_exe : (backup / *it);
+            fs::rename(from, exe_dir / *it, ec);
+            if (ec) rollback_ok = false;
+        }
+        ec.clear();
+        fs::remove(pending, ec);
+        if (rollback_ok) {
+            ec.clear();
+            fs::remove_all(stage, ec);
+            if (own_backup) {
+                ec.clear();
+                fs::remove_all(backup, ec);
+            }
+        }
+        if (err) *err = why;
+        return false;
+    };
+
+    if (fs::exists(unpacked, ec)) {
+        if (is_link(unpacked))
+            return fail("Update extraction directory is a symlink or reparse point");
+        fs::remove_all(unpacked, ec);
+    }
+    if (fs::exists(backup, ec))
+        return fail("Stale rollback directory could not be cleared");
+
+    std::string extract_err;
+    if (!update_archive_extract_verified(zip, unpacked, &extract_err))
+        return fail(extract_err.empty() ? "Update ZIP extraction failed" : extract_err);
+
+    std::vector<fs::path> files;
+    for (fs::recursive_directory_iterator it(unpacked, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path rel = it->path().lexically_relative(unpacked);
+        const auto u = rel.generic_u8string();
+        std::string name(u.begin(), u.end());
+        const bool dir = it->is_directory(ec);
+        if (dir) name += '/';
+        if (is_link(it->path()) || !update_archive_path_allowed(name) ||
+            (!dir && !it->is_regular_file(ec)))
+            return fail("Unsafe path in extracted update");
+        if (!dir) {
+            const fs::path target = exe_dir / rel;
+            if (!safe_ancestors(target))
+                return fail("Installation destination is a symlink or reparse point");
+            if (fs::exists(target, ec) && !fs::is_regular_file(target, ec))
+                return fail("Installation destination is not a regular file");
+            files.push_back(rel);
+        }
+    }
+    if (ec || files.empty() || !fs::is_regular_file(unpacked / "OveredV.exe", ec))
+        return fail("Update archive is missing OveredV.exe");
+
+    own_backup = fs::create_directory(backup, ec) && !ec;
+    if (!own_backup)
+        return fail("Could not reserve rollback staging directory");
+
+    for (const auto& rel : files) {
+        const fs::path target = exe_dir / rel;
+        fs::create_directories(target.parent_path(), ec);
+        if (ec) return fail("Cannot create installation subdirectory");
+        if (fs::exists(target, ec) && !ec) {
+            const std::string rel_s = path_utf8(rel);
+            const fs::path dst_bak = ascii_ieq(rel_s, "OveredV.exe") ? old_exe : (backup / rel);
+            if (!ascii_ieq(rel_s, "OveredV.exe")) {
+                fs::create_directories(dst_bak.parent_path(), ec);
+                if (ec) return fail("Cannot create backup subdirectory");
+            }
+            fs::rename(target, dst_bak, ec);
+            if (ec) return fail("Cannot move existing binary into rollback storage");
+            backed.push_back(rel);
+        }
+        installed.push_back(rel);
+        fs::copy_file(unpacked / rel, target, fs::copy_options::overwrite_existing, ec);
+        if (ec) return fail("Cannot write updated binary into installation directory");
+    }
+
+    // Commit marker BEFORE removing update.pending or populating OveredV.rollback.
+    {
+        std::ofstream applied(backup / "update.applied", std::ios::binary | std::ios::trunc);
+        applied << "applied\n";
+        applied.flush();
+        if (!applied) return fail("Cannot write update commit marker");
+    }
+    fs::remove(pending, ec);
+    installed.clear();
+    backed.clear();
+
+    // Populate persistent 1-click rollback directory OveredV.rollback.
+    {
+        const fs::path prev_rb = exe_dir / "OveredV.rollback";
+        std::error_code rbec;
+        if (!is_link(prev_rb)) {
+            fs::remove_all(prev_rb, rbec);
+            rbec.clear();
+            fs::create_directories(prev_rb, rbec);
+            if (!rbec) {
+                for (fs::recursive_directory_iterator it(backup, rbec), end; !rbec && it != end; it.increment(rbec)) {
+                    if (is_link(it->path())) {
+                        it.disable_recursion_pending();
+                        continue;
+                    }
+                    std::error_code iec;
+                    if (it->is_regular_file(iec) && !iec) {
+                        const fs::path rel = it->path().lexically_relative(backup);
+                        if (rel.filename() == "update.applied") continue;
+                        const fs::path dst = prev_rb / rel;
+                        fs::create_directories(dst.parent_path(), iec);
+                        iec.clear();
+                        fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, iec);
+                    }
+                }
+                if (!is_link(old_exe) && fs::is_regular_file(old_exe, rbec)) {
+                    fs::copy_file(old_exe, prev_rb / "OveredV.exe", fs::copy_options::overwrite_existing, rbec);
+                }
+                std::ofstream meta(prev_rb / "rollback_meta.txt", std::ios::binary | std::ios::trunc);
+                if (meta) {
+                    meta << "replaced_by=" << (pending_tag.empty() ? "unknown" : pending_tag) << "\n";
+                }
+            }
+        }
+    }
+
+    cleanup_committed_backup();
+    if (!is_link(old_exe)) fs::remove(old_exe, ec);
+    ec.clear();
+    fs::remove_all(stage, ec);
+    return true;
+}
+
+bool updater_apply_windows_rollback_to_dir(const std::string& data_dir,
+                                           const std::string& install_dir,
+                                           bool cli_requested,
+                                           std::string* err) {
+    namespace fs = std::filesystem;
+    if (err) err->clear();
+    if (data_dir.empty() || install_dir.empty()) {
+        if (err) *err = "Missing data_dir or install_dir";
+        return false;
+    }
+
+    auto is_link = [](const fs::path& p) {
+        std::error_code ec;
+#ifdef _WIN32
+        const DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+            return true;
+#endif
+        return fs::is_symlink(fs::symlink_status(p, ec));
+    };
+
+    std::error_code ec;
+    const fs::path data_p = utf8_path(data_dir);
+    const fs::path exe_dir = utf8_path(install_dir);
+    const fs::path req = data_p / "update_stage" / "rollback.requested";
+    const bool has_req = fs::is_regular_file(req, ec) && !ec && !is_link(req);
+    if (!cli_requested && !has_req) {
+        if (err) *err = "No rollback requested";
+        return false;
+    }
+    fs::remove(req, ec);
+
+    const fs::path rb = exe_dir / "OveredV.rollback";
+    if (!fs::is_directory(rb, ec) || ec || is_link(rb) || is_link(exe_dir)) {
+        if (err) *err = "No previous version backup (OveredV.rollback) was found";
+        return false;
+    }
+
+    std::vector<fs::path> rel_files;
+    for (fs::recursive_directory_iterator it(rb, ec), end; !ec && it != end; it.increment(ec)) {
+        if (is_link(it->path())) {
+            if (err) *err = "Refusing rollback: symlink or reparse point inside OveredV.rollback";
+            return false;
+        }
+        std::error_code iec;
+        if (!it->is_regular_file(iec) || iec) continue;
+        const fs::path rel = it->path().lexically_relative(rb);
+        if (rel.empty() || rel.is_absolute() || rel.filename() == "rollback_meta.txt") continue;
+        for (const auto& part : rel) {
+            if (part == ".." || part == ".") {
+                if (err) *err = "Refusing rollback: path traversal in OveredV.rollback";
+                return false;
+            }
+        }
+        const auto rel_u8 = rel.generic_u8string();
+        if (!update_archive_path_allowed(std::string(rel_u8.begin(), rel_u8.end()))) {
+            if (err) *err = "Refusing rollback: disallowed file path in OveredV.rollback";
+            return false;
+        }
+        rel_files.push_back(rel);
+    }
+    if (ec || rel_files.empty()) {
+        if (err) *err = "OveredV.rollback backup is empty or unreadable";
+        return false;
+    }
+
+    std::vector<std::pair<fs::path, fs::path>> moved_aside;
+    std::vector<fs::path> newly_created;
+    auto undo_all = [&]() {
+        std::error_code uec;
+        for (auto it = newly_created.rbegin(); it != newly_created.rend(); ++it) {
+            fs::remove(*it, uec);
+            uec.clear();
+        }
+        for (auto it = moved_aside.rbegin(); it != moved_aside.rend(); ++it) {
+            fs::remove(it->first, uec);
+            uec.clear();
+            fs::rename(it->second, it->first, uec);
+            uec.clear();
+        }
+    };
+
+    bool all_ok = true;
+    for (const auto& rel : rel_files) {
+        const fs::path src = rb / rel;
+        const fs::path dst = exe_dir / rel;
+        std::error_code iec;
+        if (is_link(dst)) {
+            all_ok = false;
+            break;
+        }
+        fs::create_directories(dst.parent_path(), iec);
+        if (iec) {
+            all_ok = false;
+            break;
+        }
+        if (fs::exists(dst, iec) && !iec) {
+            fs::path old_dst = dst;
+            old_dst += ".old";
+            fs::remove(old_dst, iec);
+            iec.clear();
+            fs::rename(dst, old_dst, iec);
+            if (iec) {
+                all_ok = false;
+                break;
+            }
+            moved_aside.emplace_back(dst, old_dst);
+        } else {
+            newly_created.push_back(dst);
+        }
+        iec.clear();
+        fs::copy_file(src, dst, fs::copy_options::overwrite_existing, iec);
+        if (iec) {
+            all_ok = false;
+            break;
+        }
+    }
+    if (!all_ok) {
+        undo_all();
+        if (err) *err = "Could not restore all previous binaries from OveredV.rollback";
+        return false;
+    }
+
+    for (const auto& mv : moved_aside) {
+        std::error_code rm_ec;
+        fs::remove(mv.second, rm_ec);
+    }
+    fs::remove_all(rb, ec);
+    return true;
+}
+
+bool updater_apply_pending_windows_update(const std::string& dir, std::string* err) {
+    if (!updater_has_pending_windows_update(dir)) {
+        if (err) *err = "No valid pending update";
+        return false;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string install_dir;
+    if (const char* app_env = std::getenv("OVEREDV_APP_DIR"); app_env && *app_env) {
+        const fs::path p = utf8_path(app_env);
+        if (fs::is_regular_file(p / "OveredV.exe", ec) && !ec)
+            install_dir = app_env;
+    }
+#ifdef _WIN32
+    if (install_dir.empty()) {
+        wchar_t mod_buf[4096]{};
+        const DWORD n = GetModuleFileNameW(nullptr, mod_buf, 4095);
+        if (n > 0 && n < 4095) {
+            fs::path mod_dir = fs::path(mod_buf).parent_path();
+            if (mod_dir.filename() == L"bin") mod_dir = mod_dir.parent_path();
+            if (fs::is_regular_file(mod_dir / L"OveredV.exe", ec) && !ec)
+                install_dir = path_utf8(mod_dir);
+        }
+    }
+#endif
+    if (install_dir.empty()) {
+        const fs::path dp = utf8_path(dir);
+        if (fs::is_regular_file(dp / "OveredV.exe", ec) && !ec)
+            install_dir = dir;
+    }
+    if (install_dir.empty()) {
+        if (err) *err = "Verified update pending; no active Windows OveredV.exe installation in target directory";
+        return false;
+    }
+    return updater_apply_pending_windows_update_to_dir(dir, install_dir, err);
 }
 
 void updater_start_check(const char* current_version, bool enabled) {

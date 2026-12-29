@@ -370,6 +370,142 @@ void phase2_tests() {
     require(!updater_sha256_file((root / "missing").string(), hex, &size) && hex.empty() &&
                 size == 0,
             "missing hash file clears output");
+
+    // Transactional Windows ZIP apply, interrupted-apply self-heal, rollback, and
+    // v0.6..v0.9 dual-title save/profile/world_backups preservation drill (Task #40).
+    {
+        auto build_store_zip = [](const std::vector<std::pair<std::string, std::string>>& entries) {
+            std::vector<uint8_t> loc, cd;
+            auto put16 = [](std::vector<uint8_t>& b, uint32_t v) {
+                b.push_back(static_cast<uint8_t>(v & 0xFFu));
+                b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            };
+            auto put32 = [&](std::vector<uint8_t>& b, uint32_t v) {
+                put16(b, v & 0xFFFFu);
+                put16(b, v >> 16);
+            };
+            for (const auto& [name, body] : entries) {
+                const uint32_t off = static_cast<uint32_t>(loc.size());
+                const uint32_t crc = acv::detail_zip::crc32_ieee(
+                    reinterpret_cast<const uint8_t*>(body.data()), body.size());
+                const uint32_t len = static_cast<uint32_t>(body.size());
+                put32(loc, 0x04034b50u);
+                put16(loc, 20); put16(loc, 0); put16(loc, 0); put16(loc, 0); put16(loc, 0);
+                put32(loc, crc); put32(loc, len); put32(loc, len);
+                put16(loc, static_cast<uint32_t>(name.size())); put16(loc, 0);
+                loc.insert(loc.end(), name.begin(), name.end());
+                loc.insert(loc.end(), body.begin(), body.end());
+
+                put32(cd, 0x02014b50u);
+                put16(cd, 0x0314u); put16(cd, 20); put16(cd, 0); put16(cd, 0);
+                put16(cd, 0); put16(cd, 0);
+                put32(cd, crc); put32(cd, len); put32(cd, len);
+                put16(cd, static_cast<uint32_t>(name.size()));
+                put16(cd, 0); put16(cd, 0); put16(cd, 0); put16(cd, 0);
+                put32(cd, 0100644u << 16); put32(cd, off);
+                cd.insert(cd.end(), name.begin(), name.end());
+            }
+            const uint32_t cd_off = static_cast<uint32_t>(loc.size());
+            loc.insert(loc.end(), cd.begin(), cd.end());
+            put32(loc, 0x06054b50u);
+            put16(loc, 0); put16(loc, 0);
+            put16(loc, static_cast<uint32_t>(entries.size()));
+            put16(loc, static_cast<uint32_t>(entries.size()));
+            put32(loc, static_cast<uint32_t>(cd.size()));
+            put32(loc, cd_off);
+            put16(loc, 0);
+            return std::string(reinterpret_cast<const char*>(loc.data()), loc.size());
+        };
+
+        const fs::path win_dir = root / "win_portable";
+        fs::create_directories(win_dir / "bin");
+        fs::create_directories(win_dir / "port" / "titles" / "acvd");
+        fs::create_directories(win_dir / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8");
+        fs::create_directories(win_dir / "gamedata" / "profiles" / "v06_legacy" / "BLUS30516GAMEDAT0C8");
+        fs::create_directories(win_dir / "acvd" / "gamedata" / "savedata" / "BLUS31194GAME20C8");
+        fs::create_directories(win_dir / "world_backups" / "20261229");
+        fs::create_directories(win_dir / "update_stage");
+
+        write(win_dir / "OveredV.exe", "EXE_V0910");
+        write(win_dir / "SDL2.dll", "SDL2_V0910");
+        write(win_dir / "bin" / "OveredV-Host.exe", "HOST_V0910");
+        write(win_dir / "port" / "titles" / "acvd" / "acvd_game_calls.h", "CALLS_V0910");
+        write(win_dir / "overedv_game.dll", "USER_ACV_GAME_DLL");
+        write(win_dir / "acvd" / "overedvd_game.dll", "USER_ACVD_GAME_DLL");
+        write(win_dir / "acv_launcher.ini", "fps_cap=90\nacv_import_profile=v06_legacy\n");
+        write(win_dir / "rpcn_account.ini", "online_id=RavenOne\n");
+        write(win_dir / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", "ACV_DEFAULT_SAVE");
+        write(win_dir / "gamedata" / "profiles" / "v06_legacy" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT", "ACV_V06_PROFILE_SAVE");
+        write(win_dir / "acvd" / "gamedata" / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT", "ACVD_DEFAULT_SAVE");
+        write(win_dir / "world_backups" / "20261229" / "world_state.bin", "WORLD_BACKUP_V09");
+
+        const std::string zip_bytes = build_store_zip({
+            {"OveredV.exe", "EXE_V0911"},
+            {"SDL2.dll", "SDL2_V0911"},
+            {"bin/OveredV-Host.exe", "HOST_V0911"},
+            {"port/titles/acvd/acvd_game_calls.h", "CALLS_V0911"},
+            {"README.txt", "README_V0911"},
+        });
+        const std::string zip_sha = updater_sha256_bytes(zip_bytes.data(), zip_bytes.size());
+        write(win_dir / "update_stage" / "OveredV-win64.zip", zip_bytes);
+        write(win_dir / "update_stage" / "update.pending",
+              "tag=v0.9.11-beta\nsha256=" + zip_sha + "\nzip=OveredV-win64.zip\n");
+
+        // Hold an open descriptor on SDL2.dll during apply (simulating mapped DLL).
+        const int locked_fd = open((win_dir / "SDL2.dll").c_str(), O_RDONLY | O_CLOEXEC);
+        require(locked_fd >= 0, "open simulated mapped SDL2.dll");
+        require(updater_apply_pending_windows_update(win_dir.string(), &error),
+                "transactional Windows ZIP update applied");
+        close(locked_fd);
+
+        require(read(win_dir / "OveredV.exe") == "EXE_V0911" &&
+                    read(win_dir / "SDL2.dll") == "SDL2_V0911" &&
+                    read(win_dir / "bin" / "OveredV-Host.exe") == "HOST_V0911" &&
+                    read(win_dir / "port" / "titles" / "acvd" / "acvd_game_calls.h") == "CALLS_V0911" &&
+                    read(win_dir / "README.txt") == "README_V0911",
+                "updated Windows binaries installed");
+        require(read(win_dir / "OveredV.rollback" / "OveredV.exe") == "EXE_V0910" &&
+                    read(win_dir / "OveredV.rollback" / "SDL2.dll") == "SDL2_V0910" &&
+                    read(win_dir / "OveredV.rollback" / "rollback_meta.txt") == "replaced_by=v0.9.11-beta\n" &&
+                    !fs::exists(win_dir / "update_stage"),
+                "OveredV.rollback populated and update_stage cleaned");
+
+        // Verify 100% user-data & dual-title module preservation.
+        require(read(win_dir / "overedv_game.dll") == "USER_ACV_GAME_DLL" &&
+                    read(win_dir / "acvd" / "overedvd_game.dll") == "USER_ACVD_GAME_DLL" &&
+                    read(win_dir / "acv_launcher.ini") == "fps_cap=90\nacv_import_profile=v06_legacy\n" &&
+                    read(win_dir / "rpcn_account.ini") == "online_id=RavenOne\n" &&
+                    read(win_dir / "gamedata" / "savedata" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT") == "ACV_DEFAULT_SAVE" &&
+                    read(win_dir / "gamedata" / "profiles" / "v06_legacy" / "BLUS30516GAMEDAT0C8" / "GPROG.DAT") == "ACV_V06_PROFILE_SAVE" &&
+                    read(win_dir / "acvd" / "gamedata" / "savedata" / "BLUS31194GAME20C8" / "GPROG.DAT") == "ACVD_DEFAULT_SAVE" &&
+                    read(win_dir / "world_backups" / "20261229" / "world_state.bin") == "WORLD_BACKUP_V09",
+                "all user saves, profiles, world_backups, INIs, and game modules preserved");
+
+        // Rollback via rollback.requested restores v0.9.10 binaries cleanly.
+        fs::create_directories(win_dir / "update_stage");
+        write(win_dir / "update_stage" / "rollback.requested", "rollback=1\n");
+        require(updater_apply_windows_rollback_to_dir(win_dir.string(), win_dir.string(), false, &error) &&
+                    read(win_dir / "OveredV.exe") == "EXE_V0910" &&
+                    read(win_dir / "SDL2.dll") == "SDL2_V0910" &&
+                    read(win_dir / "bin" / "OveredV-Host.exe") == "HOST_V0910" &&
+                    !fs::exists(win_dir / "OveredV.rollback") &&
+                    !fs::exists(win_dir / "update_stage" / "rollback.requested"),
+                "Windows transactional rollback restored v0.9.10 binaries");
+
+        // Simulate interrupted prior apply (OveredV.update.rollback without update.applied)
+        // and verify self-healing restores consistent pre-crash binaries.
+        fs::create_directories(win_dir / "OveredV.update.rollback" / "bin");
+        fs::rename(win_dir / "OveredV.exe", win_dir / "OveredV.exe.old");
+        write(win_dir / "bin" / "OveredV-Host.exe", "PARTIAL_CRASHED_HOST");
+        write(win_dir / "OveredV.update.rollback" / "bin" / "OveredV-Host.exe", "HOST_V0910");
+        require(!updater_apply_pending_windows_update_to_dir(win_dir.string(), win_dir.string(), &error) &&
+                    read(win_dir / "OveredV.exe") == "EXE_V0910" &&
+                    read(win_dir / "bin" / "OveredV-Host.exe") == "HOST_V0910" &&
+                    !fs::exists(win_dir / "OveredV.update.rollback") &&
+                    !fs::exists(win_dir / "OveredV.exe.old"),
+                "interrupted Windows apply self-healed cleanly");
+    }
+
     fs::remove_all(root);
 #endif
     require(!updater_start_install("/tmp"), "idle install refused");
@@ -800,6 +936,9 @@ int main(int argc, char** argv) {
                              "bin/a ",
                              "bin//a",
                              "bin/overedv_game.dll",
+                             "bin/overedvd_game.dll",
+                             "acvd/overedvd_game.dll",
+                             "world_backups/a",
                              "bin/gamedata/a",
                              "portable.txt",
                              "acv_launcher.ini",

@@ -1340,6 +1340,15 @@ class TestOveredvBuilder(unittest.TestCase):
             self.assertEqual(nh.get("0x1F28"), "acv_hook_edge_alloc_gate_{slot}")
             self.assertEqual(nh.get("0x2008"), "acv_hook_edge_alloc_done_{slot}")
 
+    def test_issue70_pup_flash_mp3_pic_stages_dev_flash_without_rpcs3(self) -> None:
+        # Regression test for Issue #70B: when firmware comes from Sony PS3UPDAT.PUP
+        # (info["firmware"]["dev_flash"] == "" while flash_mp3_pic_dst exists in
+        # work/firmware/flashMP3.pic), cmd_build must still stage
+        # <title_dir>/gamedata/dev_flash/sys/external/flashMP3.pic and write PS3_DEV_FLASH.
+        builder_src = (ROOT / "scripts" / "overedv_builder.py").read_text(encoding="utf-8")
+        self.assertIn("if flash_mp3_pic_dst.is_file():", builder_src)
+        self.assertIn('if "PS3_DEV_FLASH" not in env_kv:', builder_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3527,8 +3527,14 @@ static int edge_ring_wait_impl(spu_context* ctx)
         r[4] = spu_il(2400); r[5] = spu_il(2400);
         return 1;
     }
-    /* Waiting for the RSX thread: let it have the core. */
-    for (int k = 0; k < 32; k++) _mm_pause();
+    /* Waiting for the RSX thread: let it have the core, and wake early if RSX
+     * already moved the ring label during acv_jqn_rsx_parked's pause poll. */
+    if (lbl_ok && edge_ring_lbl_has_room(edge_vm_be32_acq(lbl_ea), start, end, cur, alloc_end, wrap_end)) {
+        r[17] = spu_il(1);
+        r[4] = spu_il(2400); r[5] = spu_il(2400);
+        return 1;
+    }
+    for (int k = 0; k < 64; k++) _mm_pause();
 #ifdef PS3_GAME_FREESTANDING
     { extern void acv_host_yield(void); acv_host_yield(); }
 #elif !defined(_WIN32)
