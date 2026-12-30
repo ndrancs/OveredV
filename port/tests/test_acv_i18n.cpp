@@ -166,7 +166,7 @@ static void test_all_tooltips_localized_in_zh_cn()
     acv::i18n_set_locale(acv::UiLocale::ZhCn);
     int checked = 0;
     size_t translated_titles = 0;
-    for (int act = 1; act <= static_cast<int>(acv::ACT_CYCLE_UI_LANGUAGE); ++act) {
+    for (int act = 1; act <= static_cast<int>(acv::ACT_CLEAR_SECONDARY_DISC); ++act) {
         const auto tip = acv::menu_action_tooltip(act, 0, false);
         if (!tip.valid()) continue;
         ++checked;

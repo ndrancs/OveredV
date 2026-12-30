@@ -118,6 +118,9 @@ int main()
         ACT_TOGGLE_VFS_MOD_PACK, ACT_MOVE_VFS_MOD_PACK_UP,
         ACT_MOVE_VFS_MOD_PACK_DOWN, ACT_RESCAN_VFS_MODS,
         ACT_VFS_MODS_SCROLL, ACT_CYCLE_UI_LANGUAGE,
+        ACT_OPEN_DUAL_AUDIO_MODAL, ACT_CYCLE_VOICE_LANG,
+        ACT_CYCLE_TEXT_LANG, ACT_EDIT_SECONDARY_DISC,
+        ACT_CLEAR_SECONDARY_DISC,
     };
     for (int a : other_actions) {
         check_tip(a, 0, false);

@@ -1,6 +1,7 @@
 #include "acv_config.h"
 #include "acv_input.h"
 #include "acv_maintenance.h"
+#include "overed_sku.h"
 #include "overed_title.h"
 #ifdef ACV_DIAGNOSTICS_RUNTIME
 #include "acv_diagnostics.h"
@@ -2051,6 +2052,10 @@ void config_reset_all_settings(LauncherConfig& cfg)
     cfg.detail_level = 0;
     cfg.discord_rpc = true;
     cfg.share_map_region = true;
+    cfg.acv_voice_language = "auto";
+    cfg.acv_text_language = "auto";
+    cfg.acvd_voice_language = "auto";
+    cfg.acvd_text_language = "auto";
     const bool on_deck = is_steam_deck_env();
     cfg.kbm_enabled = !on_deck;
     cfg.kbm_preset = 0;
@@ -2704,6 +2709,517 @@ bool move_mod_pack_priority(LauncherConfig& cfg, const std::string& pack_id, int
     return true;
 }
 
+std::string normalize_voice_language_code(const std::string& raw)
+{
+    std::string s = to_lower_ascii(trim_ascii(raw));
+    for (char& c : s) if (c == '_') c = '-';
+    if (s == "en" || s == "en-us" || s == "en-gb" || s == "eng" || s == "english") return "en";
+    if (s == "jp" || s == "ja" || s == "ja-jp" || s == "jpn" || s == "japanese") return "jp";
+    return "auto";
+}
+
+std::string normalize_text_language_code(const std::string& raw)
+{
+    std::string s = to_lower_ascii(trim_ascii(raw));
+    for (char& c : s) if (c == '_') c = '-';
+    if (s == "en" || s == "en-us" || s == "en-gb" || s == "eng" || s == "english") return "en";
+    if (s == "jp" || s == "ja" || s == "ja-jp" || s == "jpn" || s == "japanese") return "jp";
+    if (s == "cn" || s == "zh" || s == "zh-tw" || s == "zh-hk" || s == "zh-cn" ||
+        s == "zh-hant" || s == "zh-hans" || s == "chinese") return "cn";
+    if (s == "kr" || s == "ko" || s == "ko-kr" || s == "kor" || s == "korean") return "kr";
+    if (s == "fr" || s == "fr-fr" || s == "fre" || s == "french") return "fr";
+    if (s == "sp" || s == "es" || s == "es-es" || s == "spa" || s == "spanish") return "sp";
+    if (s == "ge" || s == "de" || s == "de-de" || s == "ger" || s == "german") return "ge";
+    if (s == "it" || s == "it-it" || s == "ita" || s == "italian") return "it";
+    return "auto";
+}
+
+const char* voice_language_label(const std::string& code)
+{
+    const std::string c = normalize_voice_language_code(code);
+    if (c == "en") return "English";
+    if (c == "jp") return "Japanese";
+    return "Auto (Disc Default)";
+}
+
+const char* text_language_label(const std::string& code)
+{
+    const std::string c = normalize_text_language_code(code);
+    if (c == "en") return "English";
+    if (c == "jp") return "Japanese";
+    if (c == "cn") return "Traditional Chinese";
+    if (c == "kr") return "Korean";
+    if (c == "fr") return "French";
+    if (c == "sp") return "Spanish";
+    if (c == "ge") return "German";
+    if (c == "it") return "Italian";
+    return "Auto (Disc Default)";
+}
+
+std::string cycle_voice_language_code(const std::string& cur, int dir)
+{
+    static const char* const kCodes[] = { "auto", "en", "jp" };
+    constexpr int kN = 3;
+    const std::string norm = normalize_voice_language_code(cur);
+    int idx = 0;
+    for (int i = 0; i < kN; ++i) {
+        if (norm == kCodes[i]) { idx = i; break; }
+    }
+    const int step = (dir < 0) ? -1 : 1;
+    idx = (idx + step + kN) % kN;
+    return kCodes[idx];
+}
+
+std::string cycle_text_language_code(const std::string& cur, int dir)
+{
+    static const char* const kCodes[] = {
+        "auto", "en", "jp", "cn", "kr", "fr", "sp", "ge", "it"
+    };
+    constexpr int kN = 9;
+    const std::string norm = normalize_text_language_code(cur);
+    int idx = 0;
+    for (int i = 0; i < kN; ++i) {
+        if (norm == kCodes[i]) { idx = i; break; }
+    }
+    const int step = (dir < 0) ? -1 : 1;
+    idx = (idx + step + kN) % kN;
+    return kCodes[idx];
+}
+
+bool validate_secondary_disc_path_syntax(const std::string& path, std::string* err)
+{
+    if (path.size() > 512) {
+        if (err) *err = "Secondary disc path must be 512 characters or fewer";
+        return false;
+    }
+    for (unsigned char ch : path) {
+        if (ch < 0x20u || ch == 0x7Fu) {
+            if (err) *err = "Secondary disc path cannot contain control characters";
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+
+bool is_non_symlink_dir_cfg(const fs::path& p)
+{
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(p, ec);
+    return !ec && fs::exists(st) && !fs::is_symlink(st) && fs::is_directory(st);
+}
+
+bool is_non_symlink_reg_cfg(const fs::path& p)
+{
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(p, ec);
+    return !ec && fs::exists(st) && !fs::is_symlink(st) && fs::is_regular_file(st);
+}
+
+bool check_file_magic4_cfg(const fs::path& p, const char* m1, const char* m2 = nullptr)
+{
+    if (!is_non_symlink_reg_cfg(p)) return false;
+    std::ifstream in(p, std::ios::binary);
+    if (!in.is_open()) return false;
+    char hdr[4] = {};
+    in.read(hdr, 4);
+    if (in.gcount() != 4) return false;
+    if (m1 && std::memcmp(hdr, m1, 4) == 0) return true;
+    if (m2 && std::memcmp(hdr, m2, 4) == 0) return true;
+    return false;
+}
+
+bool parse_param_sfo_serial_cfg(const fs::path& sfo_path, std::string& out_serial)
+{
+    out_serial.clear();
+    if (!is_non_symlink_reg_cfg(sfo_path)) return false;
+    std::ifstream in(sfo_path, std::ios::binary);
+    if (!in.is_open()) return false;
+    std::vector<uint8_t> buf(16384, 0);
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    const size_t n = static_cast<size_t>(in.gcount());
+    if (n < 4) return false;
+    buf.resize(n);
+
+    auto rd_le16 = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>(buf[off] | (static_cast<uint16_t>(buf[off + 1]) << 8));
+    };
+    auto rd_le32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(buf[off]) |
+               (static_cast<uint32_t>(buf[off + 1]) << 8) |
+               (static_cast<uint32_t>(buf[off + 2]) << 16) |
+               (static_cast<uint32_t>(buf[off + 3]) << 24);
+    };
+
+    /* Standard binary PS3 PARAM.SFO ("\0PSF") key/data table lookup */
+    if (n >= 20 && buf[0] == 0x00 && buf[1] == 'P' && buf[2] == 'S' && buf[3] == 'F') {
+        const uint32_t key_off  = rd_le32(8);
+        const uint32_t data_off = rd_le32(12);
+        const uint32_t count    = rd_le32(16);
+        if (count <= 256 && key_off < n && data_off <= n && 20u + count * 16u <= n) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const size_t eoff = 20u + static_cast<size_t>(i) * 16u;
+                const uint16_t koff = rd_le16(eoff + 0);
+                const uint32_t dlen = rd_le32(eoff + 4);
+                const uint32_t doff = rd_le32(eoff + 12);
+                if (key_off + koff >= n || data_off + doff >= n) continue;
+                std::string key;
+                for (size_t k = key_off + koff; k < n && buf[k] != 0 && key.size() < 64; ++k) {
+                    key.push_back(static_cast<char>(buf[k]));
+                }
+                if (key == "TITLE_ID" || key == "DISC_ID") {
+                    const size_t dstart = data_off + doff;
+                    const size_t dend = std::min(n, dstart + static_cast<size_t>(dlen));
+                    std::string val;
+                    for (size_t d = dstart; d < dend && buf[d] != 0; ++d) {
+                        val.push_back(static_cast<char>(buf[d]));
+                    }
+                    char s9[10] = {};
+                    if (overed_extract_ps3_serial_c(val.c_str(), s9)) {
+                        out_serial = s9;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Fallback for compact synthetic test PARAM.SFO fixtures starting with PSF */
+    if ((buf[0] == 'P' && buf[1] == 'S' && buf[2] == 'F') ||
+        (buf[0] == 0x00 && buf[1] == 'P' && buf[2] == 'S' && buf[3] == 'F')) {
+        std::string flat;
+        flat.reserve(n);
+        for (uint8_t b : buf) {
+            flat.push_back((b >= 0x20u && b <= 0x7Eu) ? static_cast<char>(b) : ' ');
+        }
+        char s9[10] = {};
+        if (overed_extract_ps3_serial_c(flat.c_str(), s9)) {
+            out_serial = s9;
+            return true;
+        }
+    }
+    return true; /* file existed, even if out_serial is empty */
+}
+
+fs::path locate_usrdir_under_root_cfg(const fs::path& root)
+{
+    if (!is_non_symlink_dir_cfg(root)) return {};
+    const fs::path p1 = root / "PS3_GAME";
+    const fs::path p1u = p1 / "USRDIR";
+    if (is_non_symlink_dir_cfg(p1) && is_non_symlink_dir_cfg(p1u)) return p1u;
+    const fs::path p2u = root / "USRDIR";
+    if (is_non_symlink_dir_cfg(p2u)) return p2u;
+    if (is_non_symlink_dir_cfg(root / "sound") || is_non_symlink_dir_cfg(root / "lang")) return root;
+    return {};
+}
+
+bool usrdir_has_lang_text_fmg_cfg(const fs::path& usrdir, const std::string& lang_code)
+{
+    if (usrdir.empty() || lang_code.empty()) return false;
+    const fs::path ldir = usrdir / "lang";
+    const fs::path lgd = ldir / u8_to_path(lang_code);
+    const fs::path tdir = lgd / "text";
+    if (!is_non_symlink_dir_cfg(ldir) || !is_non_symlink_dir_cfg(lgd) || !is_non_symlink_dir_cfg(tdir))
+        return false;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(tdir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code sec;
+        const fs::file_status st = it->symlink_status(sec);
+        if (sec || fs::is_symlink(st)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (!fs::is_regular_file(st)) continue;
+        const std::string fn = to_lower_ascii(path_to_u8(it->path().filename()));
+        if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".fmg") == 0) return true;
+    }
+    return false;
+}
+
+std::string read_vfs_root_from_paths_env_cfg(const LauncherConfig& cfg)
+{
+    if (cfg.gamedata_root.empty()) return {};
+    const fs::path env_file = u8_to_path(cfg.gamedata_root) /
+                              (cfg.save_title_is_acvd ? "acvd_paths.env" : "acv_paths.env");
+    if (!is_non_symlink_reg_cfg(env_file)) return {};
+    std::ifstream in(env_file);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim_ascii(line);
+        if (line.empty() || line[0] == '#') continue;
+        if (line.rfind("export ", 0) == 0) line = trim_ascii(line.substr(7));
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = trim_ascii(line.substr(0, eq));
+        if (key != "PS3_VFS_ROOT") continue;
+        std::string val = trim_ascii(line.substr(eq + 1));
+        if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                                (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2);
+        }
+        return trim_ascii(val);
+    }
+    return {};
+}
+
+} // namespace
+
+SecondaryDiscValidation validate_secondary_disc_for_title(bool is_acvd, const std::string& raw_path)
+{
+    SecondaryDiscValidation out;
+    const std::string trimmed = trim_ascii(raw_path);
+    if (trimmed.empty()) {
+        out.status_summary = "No secondary regional disc configured";
+        return out;
+    }
+    out.configured = true;
+    std::string syn_err;
+    if (!validate_secondary_disc_path_syntax(trimmed, &syn_err)) {
+        out.status_summary = syn_err;
+        return out;
+    }
+
+    const fs::path root = u8_to_path(trimmed);
+    std::error_code ec;
+    const fs::file_status rst = fs::symlink_status(root, ec);
+    if (ec || !fs::exists(rst)) {
+        out.status_summary = "Secondary disc folder not found";
+        return out;
+    }
+    if (fs::is_symlink(rst)) {
+        out.status_summary = "Symlink or reparse-point root is not permitted";
+        return out;
+    }
+    if (!fs::is_directory(rst)) {
+        out.status_summary = "Secondary disc path is not a directory";
+        return out;
+    }
+    out.root_dir = path_to_u8(root);
+
+    /* Inspect PARAM.SFO if present at <root>/PS3_GAME/PARAM.SFO, <root>/PARAM.SFO,
+     * or parent of a directly-selected USRDIR folder. */
+    fs::path sfo_cand;
+    if (is_non_symlink_dir_cfg(root / "PS3_GAME") && is_non_symlink_reg_cfg(root / "PS3_GAME" / "PARAM.SFO")) {
+        sfo_cand = root / "PS3_GAME" / "PARAM.SFO";
+    } else if (is_non_symlink_reg_cfg(root / "PARAM.SFO")) {
+        sfo_cand = root / "PARAM.SFO";
+    } else if (to_lower_ascii(path_to_u8(root.filename())) == "usrdir" &&
+               !root.parent_path().empty() &&
+               is_non_symlink_dir_cfg(root.parent_path()) &&
+               is_non_symlink_reg_cfg(root.parent_path() / "PARAM.SFO")) {
+        sfo_cand = root.parent_path() / "PARAM.SFO";
+    }
+
+    if (!sfo_cand.empty()) {
+        std::string serial;
+        if (!parse_param_sfo_serial_cfg(sfo_cand, serial) || serial.empty()) {
+            out.status_summary = "PARAM.SFO is missing a valid PS3 TITLE_ID";
+            return out;
+        }
+        out.detected_serial = serial;
+        const OveredSkuDescriptorC* sku = overed_find_sku_by_serial_c(serial.c_str());
+        if (!sku) {
+            out.wrong_title = true;
+            out.status_summary = "Unsupported PS3 title serial " + serial;
+            return out;
+        }
+        out.detected_region = sku->region_code ? sku->region_code : "";
+        const int want_tid = is_acvd ? OVERED_TITLE_ACVD : OVERED_TITLE_ACV;
+        if (sku->title_id != want_tid) {
+            out.wrong_title = true;
+            out.status_summary = std::string("Title mismatch: ") + sku->serial +
+                                 " belongs to " + (sku->display_name ? sku->display_name : "another title");
+            return out;
+        }
+        if (out.detected_region == "JP" || out.detected_region == "JP-PSN") {
+            out.inferred_voice_lang = "jp";
+        } else if (out.detected_region == "ASIA") {
+            out.inferred_voice_lang = "any";
+        } else {
+            out.inferred_voice_lang = "en";
+        }
+    } else {
+        out.inferred_voice_lang = "any";
+    }
+
+    const fs::path usrdir = locate_usrdir_under_root_cfg(root);
+    if (usrdir.empty()) {
+        out.status_summary = "USRDIR (with sound/ or lang/) not found inside folder";
+        return out;
+    }
+    out.usrdir_path = path_to_u8(usrdir);
+
+    /* Title-exclusive voice FEV sentinel check catches cross-title folders even without PARAM.SFO */
+    const fs::path snd_dir = usrdir / "sound";
+    if (is_non_symlink_dir_cfg(snd_dir)) {
+        const fs::path want_fev  = snd_dir / (is_acvd ? "acv2_voice.fev" : "acv_voice.fev");
+        const fs::path other_fev = snd_dir / (is_acvd ? "acv_voice.fev" : "acv2_voice.fev");
+        const fs::path voice_fsb = snd_dir / "voice.fsb";
+        if (!is_non_symlink_reg_cfg(want_fev) && is_non_symlink_reg_cfg(other_fev)) {
+            out.wrong_title = true;
+            out.status_summary = is_acvd
+                ? "Title mismatch: folder contains Armored Core V voice banks (acv_voice.fev)"
+                : "Title mismatch: folder contains Verdict Day voice banks (acv2_voice.fev)";
+            return out;
+        }
+        if (check_file_magic4_cfg(want_fev, "FEV1", "RIFF") &&
+            check_file_magic4_cfg(voice_fsb, "FSB4", "FSB5")) {
+            out.has_voice_banks = true;
+        }
+    }
+
+    static const char* const kAllDantelionLangs[] = {
+        "en", "jp", "cn", "kr", "fr", "sp", "ge", "it"
+    };
+    for (const char* lg : kAllDantelionLangs) {
+        if (usrdir_has_lang_text_fmg_cfg(usrdir, lg)) {
+            out.has_text_fmgs = true;
+            break;
+        }
+    }
+
+    if (!out.has_voice_banks && !out.has_text_fmgs) {
+        out.status_summary = "No valid FEV1/FSB4 voice banks or FMG text binders found";
+        return out;
+    }
+
+    out.valid = true;
+    std::string tag = !out.detected_serial.empty()
+        ? (out.detected_serial + (out.detected_region.empty() ? "" : (" [" + out.detected_region + "]")))
+        : std::string("USRDIR");
+    if (out.has_voice_banks && out.has_text_fmgs) {
+        out.status_summary = tag + " verified (Voice FEV1/FSB4 + Text FMGs)";
+    } else if (out.has_voice_banks) {
+        out.status_summary = tag + " verified (Voice FEV1/FSB4)";
+    } else {
+        out.status_summary = tag + " verified (Text FMGs only - no voice banks)";
+    }
+    return out;
+}
+
+DualAudioMountPlan resolve_dual_audio_mount_plan(const LauncherConfig& cfg,
+                                                 const std::string& primary_disc_override)
+{
+    DualAudioMountPlan plan;
+    plan.is_acvd = cfg.save_title_is_acvd;
+    plan.primary_serial = plan.is_acvd ? "BLUS31194" : "BLUS30516";
+    plan.primary_voice_lang = "en";
+    plan.primary_base_lang = "en";
+
+    std::string prim_root_str = trim_ascii(primary_disc_override);
+    if (prim_root_str.empty()) {
+        prim_root_str = read_vfs_root_from_paths_env_cfg(cfg);
+    }
+    if (prim_root_str.empty()) {
+        if (const char* env_vfs = std::getenv("PS3_VFS_ROOT"); env_vfs && *env_vfs) {
+            prim_root_str = trim_ascii(env_vfs);
+        }
+    }
+
+    fs::path prim_usrdir;
+    if (!prim_root_str.empty()) {
+        const fs::path pr = u8_to_path(prim_root_str);
+        prim_usrdir = locate_usrdir_under_root_cfg(pr);
+        fs::path psfo;
+        if (is_non_symlink_dir_cfg(pr / "PS3_GAME") && is_non_symlink_reg_cfg(pr / "PS3_GAME" / "PARAM.SFO")) {
+            psfo = pr / "PS3_GAME" / "PARAM.SFO";
+        } else if (is_non_symlink_reg_cfg(pr / "PARAM.SFO")) {
+            psfo = pr / "PARAM.SFO";
+        }
+        std::string pser;
+        if (!psfo.empty() && parse_param_sfo_serial_cfg(psfo, pser) && !pser.empty()) {
+            const OveredSkuDescriptorC* psku = overed_find_sku_by_serial_c(pser.c_str());
+            const int want_tid = plan.is_acvd ? OVERED_TITLE_ACVD : OVERED_TITLE_ACV;
+            if (psku && psku->title_id == want_tid) {
+                plan.primary_serial = psku->serial;
+                const std::string preg = psku->region_code ? psku->region_code : "";
+                if (preg == "JP" || preg == "JP-PSN") {
+                    plan.primary_voice_lang = "jp";
+                    plan.primary_base_lang = "jp";
+                }
+            }
+        }
+    }
+
+    plan.requested_voice_lang = normalize_voice_language_code(
+        plan.is_acvd ? cfg.acvd_voice_language : cfg.acv_voice_language);
+    plan.requested_text_lang = normalize_text_language_code(
+        plan.is_acvd ? cfg.acvd_text_language : cfg.acv_text_language);
+    const std::string& sec_raw = plan.is_acvd ? cfg.acvd_secondary_disc_path : cfg.acv_secondary_disc_path;
+    plan.secondary = validate_secondary_disc_for_title(plan.is_acvd, sec_raw);
+
+    plan.effective_sysutil_lang = plan.primary_base_lang;
+    plan.effective_vfs_base_lang = plan.primary_base_lang;
+
+    auto append_reason = [&](const std::string& r) {
+        if (r.empty()) return;
+        if (!plan.fallback_reason.empty()) plan.fallback_reason += " | ";
+        plan.fallback_reason += r;
+    };
+
+    /* 1. Voice Dubbing Mount Decision */
+    if (plan.requested_voice_lang != "auto" &&
+        plan.requested_voice_lang != plan.primary_voice_lang) {
+        if (!plan.secondary.configured) {
+            plan.voice_fell_back = true;
+            append_reason("Secondary regional disc path not set; falling back to native disc voice audio");
+        } else if (!plan.secondary.valid) {
+            plan.voice_fell_back = true;
+            append_reason(plan.secondary.status_summary + "; falling back to native disc voice audio");
+        } else if (!plan.secondary.has_voice_banks) {
+            plan.voice_fell_back = true;
+            append_reason("Secondary disc has no valid FEV1/FSB4 voice banks; falling back to native disc voice audio");
+        } else if (!plan.secondary.inferred_voice_lang.empty() &&
+                   plan.secondary.inferred_voice_lang != "any" &&
+                   plan.secondary.inferred_voice_lang != plan.requested_voice_lang) {
+            plan.voice_fell_back = true;
+            append_reason("Secondary disc " + plan.secondary.detected_serial + " carries '" +
+                          plan.secondary.inferred_voice_lang + "' voice audio (requested '" +
+                          plan.requested_voice_lang + "'); falling back to native disc voice audio");
+        } else {
+            plan.effective_vfs_voice_root = plan.secondary.root_dir;
+            plan.voice_routed = true;
+        }
+    }
+
+    /* 2. In-Game Text & Subtitles FMG Mount Decision */
+    if (plan.requested_text_lang != "auto" &&
+        plan.requested_text_lang != plan.primary_base_lang) {
+        const bool sec_has_lang =
+            plan.secondary.valid &&
+            usrdir_has_lang_text_fmg_cfg(u8_to_path(plan.secondary.usrdir_path), plan.requested_text_lang);
+        const bool have_prim_usrdir = !prim_usrdir.empty();
+        const bool prim_has_lang =
+            have_prim_usrdir && usrdir_has_lang_text_fmg_cfg(prim_usrdir, plan.requested_text_lang);
+
+        if (sec_has_lang) {
+            plan.effective_vfs_text_lang = plan.requested_text_lang;
+            plan.effective_vfs_text_root = plan.secondary.root_dir;
+            plan.text_routed = true;
+        } else if (prim_has_lang) {
+            plan.effective_vfs_text_lang = plan.requested_text_lang;
+            plan.text_routed = true;
+        } else if (have_prim_usrdir || plan.secondary.configured) {
+            plan.text_fell_back = true;
+            append_reason("Text FMGs for '" + plan.requested_text_lang +
+                          "' not found on installed disc(s); falling back to native '" +
+                          plan.primary_base_lang + "' text");
+        } else {
+            /* Primary disc path not yet configured in paths.env: export target lang
+             * and rely on vfs_lang_router.h per-file existence fallback at runtime. */
+            plan.effective_vfs_text_lang = plan.requested_text_lang;
+            plan.text_routed = true;
+        }
+    } else if (plan.requested_text_lang == plan.primary_base_lang &&
+               plan.secondary.valid &&
+               usrdir_has_lang_text_fmg_cfg(u8_to_path(plan.secondary.usrdir_path), plan.requested_text_lang)) {
+        /* Primary disc already uses this base language; leave native unless secondary overrides needed */
+    }
+
+    return plan;
+}
+
 bool is_directory_writable_probe(const std::string& dir)
 {
     if (dir.empty()) return false;
@@ -2973,6 +3489,15 @@ void config_init(LauncherConfig& cfg, const char* base_savedata_dir)
     const bool launcher_owned_jq = (jq_owned && std::strcmp(jq_owned, "1") == 0);
     if (jq_env && jq_env[0] && !launcher_owned_jq) {
         cfg.user_jq_native_override = true;
+    }
+    const char* vlang_owned = std::getenv("ACV_LAUNCHER_VFS_LANG");
+    const bool launcher_owned_vlang = (vlang_owned && std::strcmp(vlang_owned, "1") == 0);
+    const char* vroot_env = std::getenv("PS3_VFS_VOICE_ROOT");
+    const char* tlang_env = std::getenv("PS3_VFS_TEXT_LANG");
+    const char* slang_env = std::getenv("PS3_SYSUTIL_LANG");
+    if (!launcher_owned_vlang &&
+        ((vroot_env && vroot_env[0]) || (tlang_env && tlang_env[0]) || (slang_env && slang_env[0]))) {
+        cfg.user_vfs_lang_override = true;
     }
 
     init_default_servers(cfg);
@@ -5361,6 +5886,18 @@ bool config_load(LauncherConfig& cfg)
             cfg.enabled_mods_acv = parse_mod_pack_list_str(val);
         } else if (key == "enabled_mods_acvd") {
             cfg.enabled_mods_acvd = parse_mod_pack_list_str(val);
+        } else if (key == "acv_voice_language") {
+            cfg.acv_voice_language = normalize_voice_language_code(val);
+        } else if (key == "acv_text_language") {
+            cfg.acv_text_language = normalize_text_language_code(val);
+        } else if (key == "acv_secondary_disc_path") {
+            if (validate_secondary_disc_path_syntax(val)) cfg.acv_secondary_disc_path = val;
+        } else if (key == "acvd_voice_language") {
+            cfg.acvd_voice_language = normalize_voice_language_code(val);
+        } else if (key == "acvd_text_language") {
+            cfg.acvd_text_language = normalize_text_language_code(val);
+        } else if (key == "acvd_secondary_disc_path") {
+            if (validate_secondary_disc_path_syntax(val)) cfg.acvd_secondary_disc_path = val;
         } else if (key == "kbm_enabled") {
             cfg.kbm_enabled = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "kbm_preset") {
@@ -5623,6 +6160,16 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     if (!mods_acv_csv.empty()) oss << "enabled_mods_acv=" << mods_acv_csv << "\n";
     const std::string mods_acvd_csv = format_mod_pack_list_str(cfg.enabled_mods_acvd);
     if (!mods_acvd_csv.empty()) oss << "enabled_mods_acvd=" << mods_acvd_csv << "\n";
+    oss << "acv_voice_language=" << normalize_voice_language_code(cfg.acv_voice_language) << "\n";
+    oss << "acv_text_language=" << normalize_text_language_code(cfg.acv_text_language) << "\n";
+    if (!cfg.acv_secondary_disc_path.empty() && validate_secondary_disc_path_syntax(cfg.acv_secondary_disc_path)) {
+        oss << "acv_secondary_disc_path=" << cfg.acv_secondary_disc_path << "\n";
+    }
+    oss << "acvd_voice_language=" << normalize_voice_language_code(cfg.acvd_voice_language) << "\n";
+    oss << "acvd_text_language=" << normalize_text_language_code(cfg.acvd_text_language) << "\n";
+    if (!cfg.acvd_secondary_disc_path.empty() && validate_secondary_disc_path_syntax(cfg.acvd_secondary_disc_path)) {
+        oss << "acvd_secondary_disc_path=" << cfg.acvd_secondary_disc_path << "\n";
+    }
     oss << "kbm_enabled=" << (cfg.kbm_enabled ? 1 : 0) << "\n";
     const bool has_schemes = !cfg.control_schemes.empty();
     const ControlScheme& active_sc = active_control_scheme_const(cfg);
@@ -6013,6 +6560,23 @@ void config_apply_env(const LauncherConfig& cfg)
             }
         }
         ps3_setenv("PS3_MOD_OVERLAY_DIRS", joined_mods.c_str());
+    }
+
+    // Independent Voice-Dub vs Text-Subtitle VFS Selector (#66):
+    // Exports validated cross-SKU voice root and localized text/subtitle FMG router
+    // env vars (falling back cleanly to native disc assets on any missing/mismatched path).
+    if (!cfg.user_vfs_lang_override) {
+        const DualAudioMountPlan dplan = resolve_dual_audio_mount_plan(cfg);
+        ps3_setenv("PS3_SYSUTIL_LANG", dplan.effective_sysutil_lang.c_str());
+        ps3_setenv("PS3_VFS_BASE_LANG", dplan.effective_vfs_base_lang.c_str());
+        ps3_setenv("PS3_VFS_TEXT_LANG", dplan.effective_vfs_text_lang.c_str());
+        ps3_setenv("PS3_VFS_TEXT_ROOT", dplan.effective_vfs_text_root.c_str());
+        ps3_setenv("PS3_VFS_VOICE_ROOT", dplan.effective_vfs_voice_root.c_str());
+        ps3_setenv("ACV_LAUNCHER_VFS_LANG", "1");
+        if (!dplan.fallback_reason.empty()) {
+            std::fprintf(stderr, "[config] dual-audio/text fallback: %s\n",
+                         dplan.fallback_reason.c_str());
+        }
     }
 
     // In Steam Deck Gaming Mode (Gamescope / SteamGamepadUI), Steam's Desktop Layout

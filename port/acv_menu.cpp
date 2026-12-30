@@ -220,6 +220,8 @@ enum class ModalKind {
     ServerBookmarks,
     NewServerBookmark,
     VfsMods,
+    DualAudioLang,
+    EditSecondaryDisc,
 };
 
 struct HitRect {
@@ -356,6 +358,9 @@ struct MenuState {
     int         vfs_mods_scroll = 0;
     bool        vfs_mods_cache_valid = false;
     std::vector<acv::ModPackInfo> vfs_mods_cache;
+    bool        dual_audio_return_after_edit = false;
+    bool        dual_audio_cache_valid = false;
+    acv::DualAudioMountPlan dual_audio_plan_cache;
 
     /* F12 Screenshot Corner Toast (works both hidden in-game and in Hub) */
     std::mutex  shot_toast_mtx;
@@ -1873,7 +1878,7 @@ size_t modal_max_len_locked(ModalKind mk)
     if (mk == ModalKind::EditServerPort || mk == ModalKind::EditP2PPort || mk == ModalKind::EditWorldPort) return 5;
     if (mk == ModalKind::EditRpcnPass || mk == ModalKind::EditRpcnNewPass || mk == ModalKind::EditRpcnToken) return 64;
     if (mk == ModalKind::EditServerHost || mk == ModalKind::EditWorldHost || mk == ModalKind::EditRpcnEmail) return 128;
-    if (mk == ModalKind::EditWorldPubkey) return 256;
+    if (mk == ModalKind::EditWorldPubkey || mk == ModalKind::EditSecondaryDisc) return 512;
     if (mk == ModalKind::NewControlScheme || mk == ModalKind::CloneControlScheme ||
         mk == ModalKind::RenameControlScheme) return 28;
     return 32;
@@ -2107,9 +2112,13 @@ void close_modal_locked()
     }
     const bool return_auth = (g_menu.modal != ModalKind::RpcnAuth && g_menu.modal_return_to_auth);
     const bool return_bms = (g_menu.modal == ModalKind::NewServerBookmark && g_menu.server_bookmarks_return_after_save);
+    const bool return_dual = (g_menu.modal == ModalKind::EditSecondaryDisc && g_menu.dual_audio_return_after_edit);
     g_menu.modal_return_to_auth = false;
     g_menu.server_bookmarks_return_after_save = false;
-    g_menu.modal = return_auth ? ModalKind::RpcnAuth : (return_bms ? ModalKind::ServerBookmarks : ModalKind::None);
+    g_menu.dual_audio_return_after_edit = false;
+    g_menu.modal = return_auth ? ModalKind::RpcnAuth
+                               : (return_bms ? ModalKind::ServerBookmarks
+                                             : (return_dual ? ModalKind::DualAudioLang : ModalKind::None));
     g_menu.rebind_action_idx = -1;
     scrub_string(g_menu.modal_input);
     g_menu.modal_err.clear();
@@ -2654,6 +2663,7 @@ void commit_modal_locked()
     case ModalKind::AcvdAlphaPreview:
     case ModalKind::ServerBookmarks:
     case ModalKind::VfsMods:
+    case ModalKind::DualAudioLang:
         g_menu.modal = ModalKind::None;
         break;
     case ModalKind::DisplayRevertConfirm:
@@ -2856,6 +2866,27 @@ void commit_modal_locked()
                                   ? "World PublicKey.pem path cleared"
                                   : ("World PublicKey.pem path saved"));
             g_menu.modal = ModalKind::None;
+            g_menu.modal_err.clear();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    case ModalKind::EditSecondaryDisc:
+        if (acv::validate_secondary_disc_path_syntax(g_menu.modal_input, &err)) {
+            std::string& dst = g_menu.cfg.save_title_is_acvd
+                ? g_menu.cfg.acvd_secondary_disc_path
+                : g_menu.cfg.acv_secondary_disc_path;
+            dst = g_menu.modal_input;
+            g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
+            g_menu.dual_audio_cache_valid = true;
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked(dst.empty()
+                ? "Secondary regional disc path cleared"
+                : ("Secondary disc: " + g_menu.dual_audio_plan_cache.secondary.status_summary));
+            const bool reopen = g_menu.dual_audio_return_after_edit;
+            g_menu.dual_audio_return_after_edit = false;
+            g_menu.modal = reopen ? ModalKind::DualAudioLang : ModalKind::None;
             g_menu.modal_err.clear();
         } else {
             g_menu.modal_err = err;
@@ -4179,6 +4210,70 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         }
         const int max_s = std::max(0, static_cast<int>(g_menu.vfs_mods_cache.size()) - 4);
         g_menu.vfs_mods_scroll = std::clamp(g_menu.vfs_mods_scroll + param, 0, max_s);
+        break;
+    }
+    case ACT_OPEN_DUAL_AUDIO_MODAL: {
+        const bool want_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+        if (g_menu.cfg.save_title_is_acvd != want_vd) {
+            acv::config_set_save_title(g_menu.cfg, want_vd);
+        }
+        capture_modal_return_locked();
+        g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
+        g_menu.dual_audio_cache_valid = true;
+        g_menu.modal = ModalKind::DualAudioLang;
+        g_menu.modal_anim_t = 0.0f;
+        g_menu.modal_err.clear();
+        g_menu.hits.clear();
+        g_menu.focus_items.clear();
+        g_menu.nav.reset(g_menu.nav.pad_focus_active());
+        g_menu.nav.focus_target(ACT_CYCLE_VOICE_LANG, 0);
+        break;
+    }
+    case ACT_CYCLE_VOICE_LANG: {
+        const int dir = (param < 0) ? -1 : 1;
+        std::string& vslot = g_menu.cfg.save_title_is_acvd
+            ? g_menu.cfg.acvd_voice_language
+            : g_menu.cfg.acv_voice_language;
+        vslot = acv::cycle_voice_language_code(vslot, dir);
+        g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
+        g_menu.dual_audio_cache_valid = true;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(std::string("Voice Dubbing -> ") + acv::voice_language_label(vslot) + " (next launch)");
+        break;
+    }
+    case ACT_CYCLE_TEXT_LANG: {
+        const int dir = (param < 0) ? -1 : 1;
+        std::string& tslot = g_menu.cfg.save_title_is_acvd
+            ? g_menu.cfg.acvd_text_language
+            : g_menu.cfg.acv_text_language;
+        tslot = acv::cycle_text_language_code(tslot, dir);
+        g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
+        g_menu.dual_audio_cache_valid = true;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(std::string("In-Game Subtitles -> ") + acv::text_language_label(tslot) + " (next launch)");
+        break;
+    }
+    case ACT_EDIT_SECONDARY_DISC: {
+        const bool from_dual = (g_menu.modal == ModalKind::DualAudioLang);
+        const std::string& cur_p = g_menu.cfg.save_title_is_acvd
+            ? g_menu.cfg.acvd_secondary_disc_path
+            : g_menu.cfg.acv_secondary_disc_path;
+        open_text_modal_locked(ModalKind::EditSecondaryDisc, cur_p);
+        g_menu.dual_audio_return_after_edit = from_dual;
+        break;
+    }
+    case ACT_CLEAR_SECONDARY_DISC: {
+        std::string& dst = g_menu.cfg.save_title_is_acvd
+            ? g_menu.cfg.acvd_secondary_disc_path
+            : g_menu.cfg.acv_secondary_disc_path;
+        dst.clear();
+        g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
+        g_menu.dual_audio_cache_valid = true;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked("Secondary regional disc path cleared");
         break;
     }
     case ACT_SAVE_SERVER_BOOKMARK: {
@@ -9644,17 +9739,25 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
             d.text(lx + 22, ty, 0.68f, tcol, row_l1.c_str(), col_w - 40.0f);
         }
 
-        d.acv_button(lx + 12, top_y + grp_h - 134.0f, 188.0f, 30.0f,
-                     "HEALTH & MAINT...",
-                     ACT_OPEN_MAINTENANCE_MODAL, 0, 1, 0.76f, 18);
-        d.acv_button(lx + 208.0f, top_y + grp_h - 134.0f, 176.0f, 30.0f,
+        const bool want_vd_tab4 = (g_menu.selected_title == overed::TitleId::Acvd);
+        const std::string& tab4_vlang = want_vd_tab4 ? c.acvd_voice_language : c.acv_voice_language;
+        const std::string& tab4_tlang = want_vd_tab4 ? c.acvd_text_language : c.acv_text_language;
+        const bool dual_custom = (acv::normalize_voice_language_code(tab4_vlang) != "auto") ||
+                                 (acv::normalize_text_language_code(tab4_tlang) != "auto");
+        d.acv_button(lx + 12.0f, top_y + grp_h - 134.0f, 136.0f, 30.0f,
+                     "HEALTH & MAINT",
+                     ACT_OPEN_MAINTENANCE_MODAL, 0, 1, 0.72f, 18);
+        d.acv_button(lx + 154.0f, top_y + grp_h - 134.0f, 122.0f, 30.0f,
                      c.vfs_mods_enabled
-                         ? (acv::are_vfs_mods_permitted(c) ? "MODS (ON)..." : "MODS (LOCKED)...")
-                         : "MODS (OFFLINE)...",
-                     ACT_OPEN_VFS_MODS_MODAL, 0, (c.vfs_mods_enabled && acv::are_vfs_mods_permitted(c)) ? 1 : 0, 0.74f, 18);
-        d.acv_button(lx + 392.0f, top_y + grp_h - 134.0f, 140.0f, 30.0f,
+                         ? (acv::are_vfs_mods_permitted(c) ? "MODS (ON)..." : "MODS (LOCK)")
+                         : "MODS...",
+                     ACT_OPEN_VFS_MODS_MODAL, 0, (c.vfs_mods_enabled && acv::are_vfs_mods_permitted(c)) ? 1 : 0, 0.72f, 18);
+        d.acv_button(lx + 282.0f, top_y + grp_h - 134.0f, 140.0f, 30.0f,
+                     "VOICE / SUBS...",
+                     ACT_OPEN_DUAL_AUDIO_MODAL, 0, dual_custom ? 1 : 0, 0.72f, 18);
+        d.acv_button(lx + 428.0f, top_y + grp_h - 134.0f, 104.0f, 30.0f,
                      "SUPPORT .ZIP",
-                     ACT_EXPORT_SUPPORT_ZIP, 0, 0, 0.74f, 18);
+                     ACT_EXPORT_SUPPORT_ZIP, 0, 0, 0.72f, 18);
         d.acv_button(lx + 12, top_y + grp_h - 98.0f, col_w - 24, 30.0f,
                      "RE-RUN SETUP / INSTALL WIZARD (ISO, UPDATE, RPCS3, FIRMWARE)",
                      ACT_RUN_SETUP_WIZARD, 0, 1, 0.78f, 19);
@@ -11930,6 +12033,95 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
         return;
     }
+    if (g_menu.modal == ModalKind::DualAudioLang)
+    {
+        if (!g_menu.dual_audio_cache_valid) {
+            g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
+            g_menu.dual_audio_cache_valid = true;
+        }
+        const auto& dp = g_menu.dual_audio_plan_cache;
+        const float mw = 860.0f, mh = 486.0f;
+        const float mx = (1280.0f - mw) * 0.5f;
+        const float my = (720.0f - mh) * 0.5f;
+        d.add_hit(mx, my, mw, mh, ACT_NONE, 0);
+        d.grad(mx, my, mw, mh, 0x131E2AF8u, 0x070B11FAu);
+        d.acv_chamfer_frame(mx, my, mw, mh, 14.0f, kColCyan);
+        d.acv_section_header(mx + 20.0f, my + 14.0f, mw - 40.0f, 32.0f,
+                             "VOICE DUBBING & IN-GAME SUBTITLES  //  VFS SELECTOR",
+                             kColTitleOrange, 0.92f);
+
+        const float gx = mx + 20.0f, gw = mw - 40.0f;
+        const bool is_vd = g_menu.cfg.save_title_is_acvd;
+        const std::string& cur_v = is_vd ? g_menu.cfg.acvd_voice_language : g_menu.cfg.acv_voice_language;
+        const std::string& cur_t = is_vd ? g_menu.cfg.acvd_text_language : g_menu.cfg.acv_text_language;
+        const std::string& cur_sec = is_vd ? g_menu.cfg.acvd_secondary_disc_path : g_menu.cfg.acv_secondary_disc_path;
+
+        const float cy = my + 54.0f, ch = 80.0f;
+        const bool has_fb = (dp.voice_fell_back || dp.text_fell_back);
+        const uint32_t strip_col = has_fb ? kColTitleOrange
+                                          : ((dp.voice_routed || dp.text_routed) ? kOlOk : kColCyan);
+        d.rect(gx, cy, gw, ch, 0x0A141EE8u);
+        d.border(gx, cy, gw, ch, 1.0f, 0x3A5870FFu);
+        d.rect(gx + 1.0f, cy + 1.0f, 4.0f, ch - 2.0f, strip_col);
+
+        const std::string title_line = std::string("ACTIVE TITLE (") +
+                                       (is_vd ? "ARMORED CORE: VERDICT DAY" : "ARMORED CORE V") +
+                                       "):  Primary Disc " + dp.primary_serial +
+                                       " (Native Audio: " + acv::voice_language_label(dp.primary_voice_lang) + ")";
+        d.text(gx + 14.0f, cy + 9.0f, 0.78f, 0xF4FAFFFFu, title_line.c_str(), gw - 28.0f);
+
+        std::string mount_line;
+        if (has_fb) {
+            mount_line = "FALLBACK ACTIVE: " + dp.fallback_reason;
+        } else if (dp.voice_routed || dp.text_routed) {
+            mount_line = std::string("VFS MOUNT ARMED: Voice = ") +
+                         (dp.voice_routed ? (std::string(acv::voice_language_label(dp.requested_voice_lang)) + " [Secondary SKU]")
+                                          : (std::string(acv::voice_language_label(dp.primary_voice_lang)) + " [Primary Disc]")) +
+                         "   |   Text & Subtitles = " +
+                         (dp.text_routed ? acv::text_language_label(dp.effective_vfs_text_lang)
+                                         : acv::text_language_label(dp.primary_base_lang));
+        } else {
+            mount_line = "STATUS: Using native primary disc voice audio and text/subtitle FMGs.";
+        }
+        d.text(gx + 14.0f, cy + 33.0f, 0.73f, has_fb ? kColTitleOrange : ((dp.voice_routed || dp.text_routed) ? kOlOk : kColCyanSoft),
+               mount_line.c_str(), gw - 28.0f);
+        d.text(gx + 14.0f, cy + 54.0f, 0.70f, kOlMuted,
+               "Read-only VFS routing: BGM, weapon SFX, regulation.bnd, and save profiles remain untouched (safe online & offline).",
+               gw - 28.0f);
+
+        const float sy = cy + ch + 16.0f;
+        d.acv_setting_row(gx, sy, gw, 36.0f, "In-Game Voice Dubbing",
+                          acv::voice_language_label(cur_v), ACT_CYCLE_VOICE_LANG);
+        d.acv_setting_row(gx, sy + 46.0f, gw, 36.0f, "In-Game Text & Subtitles",
+                          acv::text_language_label(cur_t), ACT_CYCLE_TEXT_LANG);
+
+        const float py = sy + 100.0f, ph = 136.0f;
+        d.rect(gx, py, gw, ph, 0x05090EE8u);
+        d.border(gx, py, gw, ph, 1.0f, 0x263A4CFFu);
+        const std::string sec_hdr = std::string("SECONDARY REGIONAL DISC (") +
+                                    (is_vd ? "e.g. JP BLJM61014 / Asia BLAS50618" : "e.g. JP BLJM60378 / Asia BLAS50448") + ")";
+        d.text(gx + 14.0f, py + 10.0f, 0.78f, kColCyan, sec_hdr.c_str(), gw - 28.0f);
+        const std::string path_disp = cur_sec.empty()
+            ? std::string("(not set - optional for subtitles; required for cross-region Japanese/English voice dubbing)")
+            : cur_sec;
+        d.text(gx + 14.0f, py + 36.0f, 0.74f, cur_sec.empty() ? kOlMuted : 0xF4FAFFFFu,
+               path_disp.c_str(), gw - 28.0f);
+
+        const uint32_t vcol = !dp.secondary.configured ? kOlMuted : (dp.secondary.valid ? kOlOk : kColTitleOrange);
+        d.text(gx + 14.0f, py + 60.0f, 0.72f, vcol, dp.secondary.status_summary.c_str(), gw - 28.0f);
+
+        d.acv_button(gx + 14.0f, py + 88.0f, 250.0f, 36.0f, "SET SECONDARY DISC PATH...",
+                     ACT_EDIT_SECONDARY_DISC, 0, 1, 0.76f, 15);
+        d.acv_button(gx + 274.0f, py + 88.0f, 140.0f, 36.0f, "CLEAR PATH",
+                     ACT_CLEAR_SECONDARY_DISC, 0, 0, 0.76f, 15);
+
+        const float fy = my + mh - 50.0f;
+        d.text(gx, fy + 8.0f, 0.72f, kOlMuted,
+               "Changes apply on next game launch. Missing or mismatched secondary files fall back automatically.",
+               gw - 150.0f);
+        d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
+        return;
+    }
     if (g_menu.modal == ModalKind::VfsMods)
     {
         if (!g_menu.vfs_mods_cache_valid) {
@@ -12052,6 +12244,95 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.acv_button(gx + 84.0f,  fy, 78.0f,  36.0f, "NEXT", ACT_VFS_MODS_SCROLL, +vis, 0, 0.78f, 20);
         d.acv_button(gx + 172.0f, fy, 196.0f, 36.0f, "RESCAN MODS", ACT_RESCAN_VFS_MODS, 0, 0, 0.78f, 20);
         d.acv_button(gx + 378.0f, fy, 224.0f, 36.0f, "OPEN MODS FOLDER", ACT_OPEN_FOLDER, 4, 1, 0.78f, 20);
+        d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
+        return;
+    }
+    if (g_menu.modal == ModalKind::DualAudioLang)
+    {
+        if (!g_menu.dual_audio_cache_valid) {
+            g_menu.dual_audio_plan_cache = acv::resolve_dual_audio_mount_plan(g_menu.cfg);
+            g_menu.dual_audio_cache_valid = true;
+        }
+        const auto& dp = g_menu.dual_audio_plan_cache;
+        const float mw = 860.0f, mh = 486.0f;
+        const float mx = (1280.0f - mw) * 0.5f;
+        const float my = (720.0f - mh) * 0.5f;
+        d.add_hit(mx, my, mw, mh, ACT_NONE, 0);
+        d.grad(mx, my, mw, mh, 0x131E2AF8u, 0x070B11FAu);
+        d.acv_chamfer_frame(mx, my, mw, mh, 14.0f, kColCyan);
+        d.acv_section_header(mx + 20.0f, my + 14.0f, mw - 40.0f, 32.0f,
+                             "VOICE DUBBING & IN-GAME SUBTITLES  //  VFS SELECTOR",
+                             kColTitleOrange, 0.92f);
+
+        const float gx = mx + 20.0f, gw = mw - 40.0f;
+        const bool is_vd = g_menu.cfg.save_title_is_acvd;
+        const std::string& cur_v = is_vd ? g_menu.cfg.acvd_voice_language : g_menu.cfg.acv_voice_language;
+        const std::string& cur_t = is_vd ? g_menu.cfg.acvd_text_language : g_menu.cfg.acv_text_language;
+        const std::string& cur_sec = is_vd ? g_menu.cfg.acvd_secondary_disc_path : g_menu.cfg.acv_secondary_disc_path;
+
+        const float cy = my + 54.0f, ch = 80.0f;
+        const bool has_fb = (dp.voice_fell_back || dp.text_fell_back);
+        const uint32_t strip_col = has_fb ? kColTitleOrange
+                                          : ((dp.voice_routed || dp.text_routed) ? kOlOk : kColCyan);
+        d.rect(gx, cy, gw, ch, 0x0A141EE8u);
+        d.border(gx, cy, gw, ch, 1.0f, 0x3A5870FFu);
+        d.rect(gx + 1.0f, cy + 1.0f, 4.0f, ch - 2.0f, strip_col);
+
+        const std::string title_line = std::string("ACTIVE TITLE (") +
+                                       (is_vd ? "ARMORED CORE: VERDICT DAY" : "ARMORED CORE V") +
+                                       "):  Primary Disc " + dp.primary_serial +
+                                       " (Native Audio: " + acv::voice_language_label(dp.primary_voice_lang) + ")";
+        d.text(gx + 14.0f, cy + 9.0f, 0.78f, 0xF4FAFFFFu, title_line.c_str(), gw - 28.0f);
+
+        std::string mount_line;
+        if (has_fb) {
+            mount_line = "FALLBACK ACTIVE: " + dp.fallback_reason;
+        } else if (dp.voice_routed || dp.text_routed) {
+            mount_line = std::string("VFS MOUNT ARMED: Voice = ") +
+                         (dp.voice_routed ? (std::string(acv::voice_language_label(dp.requested_voice_lang)) + " [Secondary SKU]")
+                                          : (std::string(acv::voice_language_label(dp.primary_voice_lang)) + " [Primary Disc]")) +
+                         "   |   Text & Subtitles = " +
+                         (dp.text_routed ? acv::text_language_label(dp.effective_vfs_text_lang)
+                                         : acv::text_language_label(dp.primary_base_lang));
+        } else {
+            mount_line = "STATUS: Using native primary disc voice audio and text/subtitle FMGs.";
+        }
+        d.text(gx + 14.0f, cy + 33.0f, 0.73f, has_fb ? kColTitleOrange : ((dp.voice_routed || dp.text_routed) ? kOlOk : kColCyanSoft),
+               mount_line.c_str(), gw - 28.0f);
+        d.text(gx + 14.0f, cy + 54.0f, 0.70f, kOlMuted,
+               "Read-only VFS routing: BGM, weapon SFX, regulation.bnd, and save profiles remain untouched (safe online & offline).",
+               gw - 28.0f);
+
+        const float sy = cy + ch + 16.0f;
+        d.acv_setting_row(gx, sy, gw, 36.0f, "In-Game Voice Dubbing",
+                          acv::voice_language_label(cur_v), ACT_CYCLE_VOICE_LANG);
+        d.acv_setting_row(gx, sy + 46.0f, gw, 36.0f, "In-Game Text & Subtitles",
+                          acv::text_language_label(cur_t), ACT_CYCLE_TEXT_LANG);
+
+        const float py = sy + 100.0f, ph = 136.0f;
+        d.rect(gx, py, gw, ph, 0x05090EE8u);
+        d.border(gx, py, gw, ph, 1.0f, 0x263A4CFFu);
+        const std::string sec_hdr = std::string("SECONDARY REGIONAL DISC (") +
+                                    (is_vd ? "e.g. JP BLJM61014 / Asia BLAS50618" : "e.g. JP BLJM60378 / Asia BLAS50448") + ")";
+        d.text(gx + 14.0f, py + 10.0f, 0.78f, kColCyan, sec_hdr.c_str(), gw - 28.0f);
+        const std::string path_disp = cur_sec.empty()
+            ? std::string("(not set - optional for subtitles; required for cross-region Japanese/English voice dubbing)")
+            : cur_sec;
+        d.text(gx + 14.0f, py + 36.0f, 0.74f, cur_sec.empty() ? kOlMuted : 0xF4FAFFFFu,
+               path_disp.c_str(), gw - 28.0f);
+
+        const uint32_t vcol = !dp.secondary.configured ? kOlMuted : (dp.secondary.valid ? kOlOk : kColTitleOrange);
+        d.text(gx + 14.0f, py + 60.0f, 0.72f, vcol, dp.secondary.status_summary.c_str(), gw - 28.0f);
+
+        d.acv_button(gx + 14.0f, py + 88.0f, 250.0f, 36.0f, "SET SECONDARY DISC PATH...",
+                     ACT_EDIT_SECONDARY_DISC, 0, 1, 0.76f, 15);
+        d.acv_button(gx + 274.0f, py + 88.0f, 140.0f, 36.0f, "CLEAR PATH",
+                     ACT_CLEAR_SECONDARY_DISC, 0, 0, 0.76f, 15);
+
+        const float fy = my + mh - 50.0f;
+        d.text(gx, fy + 8.0f, 0.72f, kOlMuted,
+               "Changes apply on next game launch. Missing or mismatched secondary files fall back automatically.",
+               gw - 150.0f);
         d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
         return;
     }
@@ -12285,6 +12566,7 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
     else if (g_menu.modal == ModalKind::EditWorldHost)   title = "EDIT WORLD GATE HOSTNAME / IP";
     else if (g_menu.modal == ModalKind::EditWorldPort)   title = "EDIT WORLD GATE PORT";
     else if (g_menu.modal == ModalKind::EditWorldPubkey) title = "EDIT WORLD PUBLICKEY.PEM PATH";
+    else if (g_menu.modal == ModalKind::EditSecondaryDisc) title = "SET SECONDARY REGIONAL PS3 DISC FOLDER";
     else if (g_menu.modal == ModalKind::EditRpcnUser)    title = "EDIT OVERED CALLSIGN";
     else if (g_menu.modal == ModalKind::EditRpcnPass)    title = "EDIT OVERED PASSWORD";
     else if (g_menu.modal == ModalKind::EditRpcnNewPass) title = "SET NEW RECOVERY PASSWORD";
@@ -14528,6 +14810,11 @@ extern "C" void acv_launcher_options_init(void)
             g_menu.settings_tab = 4;
             g_menu.preboot_screen = PrebootScreen::Options;
             g_menu.modal = ModalKind::VfsMods;
+        } else if (std::strcmp(itab, "dualaudio") == 0) {
+            g_menu.blade = 3;
+            g_menu.settings_tab = 4;
+            g_menu.preboot_screen = PrebootScreen::Options;
+            g_menu.modal = ModalKind::DualAudioLang;
         } else if (std::strcmp(itab, "news") == 0) {
             g_menu.preboot_screen = PrebootScreen::News;
         } else if (std::strcmp(itab, "friends") == 0) {

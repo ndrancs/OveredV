@@ -1,0 +1,645 @@
+diff --git a/include/ps3emu/vfs_lang_router.h b/include/ps3emu/vfs_lang_router.h
+new file mode 100644
+index 00000000..7185d034
+--- /dev/null
++++ b/include/ps3emu/vfs_lang_router.h
+@@ -0,0 +1,474 @@
++#pragma once
++/*
++ * ps3recomp - Multi-SKU Independent Voice-Dub & Text/Subtitle VFS Router (#66)
++ *
++ * Allows mixing spoken voice/cutscene audio dubbing from a validated secondary
++ * regional PS3_GAME dump (PS3_VFS_VOICE_ROOT) alongside localized in-game text,
++ * subtitle FMGs, and CJK/Hangul/Latin font tables (PS3_VFS_TEXT_LANG,
++ * PS3_VFS_BASE_LANG, optional PS3_VFS_TEXT_ROOT) without mutating any installed
++ * disc or update files.
++ *
++ * Safety & Online Parity Guarantees:
++ *   - Strictly read-only USRDIR asset routing (never savedata, syscache,
++ *     firmware, EBOOT.BIN, PARAM.SFO, *.sprx, regulation.bnd, patch.bnd,
++ *     param/<name>.bin, model/, bullet/, or mission/<name>.xml).
++ *   - Safe across both Offline and Online OVERED sessions (zero gameplay,
++ *     physics, hitbox, or regulation parameter divergence).
++ *   - Every candidate path is verified free of symlinks / Windows reparse
++ *     points via ps3_vfs_safe_regular_mod_file().
++ *   - Voice banks (.fev, .fsb, .pam) are header-magic verified (FEV1/RIFF,
++ *     FSB4/FSB5, PAMF) per file; any missing, truncated, or mismatched file
++ *     falls back automatically to the primary disc path.
++ *
++ * Header-only, C99 and C++20 compatible.
++ */
++
++#include "ps3emu/vfs_mod_overlay.h"
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum {
++    PS3_VFS_VOICE_NONE = 0,
++    PS3_VFS_VOICE_FEV  = 1,
++    PS3_VFS_VOICE_FSB  = 2,
++    PS3_VFS_VOICE_PAM  = 3
++};
++
++/* Normalize language token to Dantelion2 canonical folder code:
++ * "en", "jp", "cn", "kr", "fr", "sp", "ge", "it".
++ * Returns 1 on valid match, 0 for empty / "auto" / unrecognized. */
++static inline int ps3_vfs_norm_dantelion_lang(const char* raw, char out_code[4])
++{
++    out_code[0] = '\0';
++    if (!raw || !*raw) return 0;
++    while (*raw == ' ' || *raw == '\t') raw++;
++    char buf[16];
++    size_t n = 0;
++    while (raw[n] && raw[n] != ' ' && raw[n] != '\t' && raw[n] != '\r' && raw[n] != '\n') {
++        if (n + 1 >= sizeof(buf)) return 0;
++        char c = ps3_vfs_ascii_lower(raw[n]);
++        buf[n] = (c == '_') ? '-' : c;
++        n++;
++    }
++    buf[n] = '\0';
++    if (n == 0 || strcmp(buf, "auto") == 0 || strcmp(buf, "default") == 0)
++        return 0;
++
++    const char* canon = NULL;
++    if (strcmp(buf, "en") == 0 || strcmp(buf, "en-us") == 0 ||
++        strcmp(buf, "en-gb") == 0 || strcmp(buf, "eng") == 0 ||
++        strcmp(buf, "english") == 0) {
++        canon = "en";
++    } else if (strcmp(buf, "jp") == 0 || strcmp(buf, "ja") == 0 ||
++               strcmp(buf, "ja-jp") == 0 || strcmp(buf, "jpn") == 0 ||
++               strcmp(buf, "japanese") == 0) {
++        canon = "jp";
++    } else if (strcmp(buf, "cn") == 0 || strcmp(buf, "zh") == 0 ||
++               strcmp(buf, "zh-tw") == 0 || strcmp(buf, "zh-hk") == 0 ||
++               strcmp(buf, "zh-cn") == 0 || strcmp(buf, "zh-hant") == 0 ||
++               strcmp(buf, "zh-hans") == 0 || strcmp(buf, "chinese") == 0) {
++        canon = "cn";
++    } else if (strcmp(buf, "kr") == 0 || strcmp(buf, "ko") == 0 ||
++               strcmp(buf, "ko-kr") == 0 || strcmp(buf, "kor") == 0 ||
++               strcmp(buf, "korean") == 0) {
++        canon = "kr";
++    } else if (strcmp(buf, "fr") == 0 || strcmp(buf, "fr-fr") == 0 ||
++               strcmp(buf, "fre") == 0 || strcmp(buf, "french") == 0) {
++        canon = "fr";
++    } else if (strcmp(buf, "sp") == 0 || strcmp(buf, "es") == 0 ||
++               strcmp(buf, "es-es") == 0 || strcmp(buf, "spa") == 0 ||
++               strcmp(buf, "spanish") == 0) {
++        canon = "sp";
++    } else if (strcmp(buf, "ge") == 0 || strcmp(buf, "de") == 0 ||
++               strcmp(buf, "de-de") == 0 || strcmp(buf, "ger") == 0 ||
++               strcmp(buf, "german") == 0) {
++        canon = "ge";
++    } else if (strcmp(buf, "it") == 0 || strcmp(buf, "it-it") == 0 ||
++               strcmp(buf, "ita") == 0 || strcmp(buf, "italian") == 0) {
++        canon = "it";
++    }
++    if (!canon) return 0;
++    out_code[0] = canon[0];
++    out_code[1] = canon[1];
++    out_code[2] = '\0';
++    return 1;
++}
++
++/* Classify whether a USRDIR-relative path is a spoken voice bank or cutscene
++ * movie eligible for PS3_VFS_VOICE_ROOT routing (strictly excluding BGM & SFX). */
++static inline int ps3_vfs_classify_voice_rel(const char* rel)
++{
++    if (!rel || !*rel) return PS3_VFS_VOICE_NONE;
++    char low[512];
++    size_t len = strlen(rel);
++    if (len == 0 || len >= sizeof(low)) return PS3_VFS_VOICE_NONE;
++    for (size_t i = 0; i < len; i++) {
++        char c = rel[i];
++        low[i] = (c == '\\') ? '/' : ps3_vfs_ascii_lower(c);
++    }
++    low[len] = '\0';
++
++    if (strncmp(low, "sound/", 6) == 0) {
++        const char* base = low + 6;
++        if (!*base || strchr(base, '/') != NULL) return PS3_VFS_VOICE_NONE;
++        if (ps3_vfs_str_ends_with_ci(base, ".fev")) {
++            /* ACV: acv_voice*.fev; ACVD: acv2_voice*.fev & acv2_com_*.fev */
++            if (strstr(base, "_voice") != NULL || strstr(base, "_com_") != NULL)
++                return PS3_VFS_VOICE_FEV;
++            return PS3_VFS_VOICE_NONE;
++        }
++        if (ps3_vfs_str_ends_with_ci(base, ".fsb")) {
++            /* Exclude BGM (bgm.fsb, bgm_menu.fsb) and SFX (se_*.fsb, dlc_se.fsb). */
++            if (strncmp(base, "bgm", 3) == 0) return PS3_VFS_VOICE_NONE;
++            if (strncmp(base, "se_", 3) == 0) return PS3_VFS_VOICE_NONE;
++            if (strcmp(base, "dlc_se.fsb") == 0) return PS3_VFS_VOICE_NONE;
++            return PS3_VFS_VOICE_FSB;
++        }
++        return PS3_VFS_VOICE_NONE;
++    }
++
++    if (strncmp(low, "movie/", 6) == 0 && ps3_vfs_str_ends_with_ci(low, ".pam")) {
++        return PS3_VFS_VOICE_PAM;
++    }
++    return PS3_VFS_VOICE_NONE;
++}
++
++static inline int ps3_vfs_check_voice_magic(const char* host_file, int voice_kind)
++{
++    if (!host_file || !*host_file || voice_kind == PS3_VFS_VOICE_NONE) return 0;
++    FILE* fp = NULL;
++#ifdef _WIN32
++    if (fopen_s(&fp, host_file, "rb") != 0 || !fp) return 0;
++#else
++    fp = fopen(host_file, "rb");
++    if (!fp) return 0;
++#endif
++    unsigned char hdr[4] = {0, 0, 0, 0};
++    size_t got = fread(hdr, 1, 4, fp);
++    fclose(fp);
++    if (got != 4) return 0;
++
++    if (voice_kind == PS3_VFS_VOICE_FEV) {
++        return (memcmp(hdr, "FEV1", 4) == 0 || memcmp(hdr, "RIFF", 4) == 0) ? 1 : 0;
++    }
++    if (voice_kind == PS3_VFS_VOICE_FSB) {
++        return (memcmp(hdr, "FSB4", 4) == 0 || memcmp(hdr, "FSB5", 4) == 0) ? 1 : 0;
++    }
++    if (voice_kind == PS3_VFS_VOICE_PAM) {
++        return (memcmp(hdr, "PAMF", 4) == 0) ? 1 : 0;
++    }
++    return 0;
++}
++
++static inline int ps3_vfs_try_disc_usrdir_file(const char* disc_root,
++                                               const char* rel,
++                                               char* out_host,
++                                               size_t cap)
++{
++    if (!disc_root || !*disc_root || !rel || !*rel) return 0;
++    if (ps3_vfs_safe_regular_mod_file(disc_root, "PS3_GAME/USRDIR", rel, out_host, cap) ||
++        ps3_vfs_safe_regular_mod_file(disc_root, "USRDIR", rel, out_host, cap) ||
++        ps3_vfs_safe_regular_mod_file(disc_root, "", rel, out_host, cap)) {
++        return 1;
++    }
++    return 0;
++}
++
++/* Extract the primary USRDIR host prefix directly from an already-translated
++ * host file path ending in /<rel> or \<rel>. */
++static inline int ps3_vfs_extract_primary_usrdir_from_host(const char* io_host,
++                                                           const char* rel,
++                                                           char* out_usrdir,
++                                                           size_t cap)
++{
++    if (!io_host || !rel || !out_usrdir || cap < 4) return 0;
++    size_t hlen = strlen(io_host);
++    size_t rlen = strlen(rel);
++    if (rlen == 0 || hlen <= rlen + 1) return 0;
++    char sep = io_host[hlen - rlen - 1];
++    if (sep != '/' && sep != '\\') return 0;
++    const char* tail = io_host + (hlen - rlen);
++    for (size_t i = 0; i < rlen; i++) {
++        char a = (tail[i] == '\\') ? '/' : ps3_vfs_ascii_lower(tail[i]);
++        char b = (rel[i] == '\\') ? '/' : ps3_vfs_ascii_lower(rel[i]);
++        if (a != b) return 0;
++    }
++    size_t ulen = hlen - rlen - 1;
++    if (ulen == 0 || ulen + 1 > cap) return 0;
++    memcpy(out_usrdir, io_host, ulen);
++    out_usrdir[ulen] = '\0';
++    return 1;
++}
++
++/* Map a USRDIR-relative text/subtitle/font asset from base_lang to target_lang.
++ * Writes primary candidate to out_rel and optional secondary candidate (e.g.
++ * unsuffixed FMG or font_international fallback) to out_alt_rel.
++ * Never rewrites menu/<name>.drb, param/<name>.bin, system/keyguide.bin, or regulation. */
++static inline int ps3_vfs_rewrite_text_rel(const char* rel,
++                                           const char* base_lang,
++                                           const char* target_lang,
++                                           char* out_rel,
++                                           size_t cap,
++                                           char* out_alt_rel,
++                                           size_t alt_cap)
++{
++    if (out_rel && cap > 0) out_rel[0] = '\0';
++    if (out_alt_rel && alt_cap > 0) out_alt_rel[0] = '\0';
++    if (!rel || !base_lang || !target_lang || !out_rel || cap < 16) return 0;
++    if (strcmp(base_lang, target_lang) == 0) return 0;
++
++    char low[512];
++    size_t len = strlen(rel);
++    if (len == 0 || len >= sizeof(low)) return 0;
++    for (size_t i = 0; i < len; i++) {
++        char c = rel[i];
++        low[i] = (c == '\\') ? '/' : ps3_vfs_ascii_lower(c);
++    }
++    low[len] = '\0';
++
++    /* 1. Localized text FMGs & non-layout localized graphics under lang/<base_lang>/ */
++    char base_prefix[16];
++    int bpn = snprintf(base_prefix, sizeof(base_prefix), "lang/%s/", base_lang);
++    if (bpn > 0 && (size_t)bpn < sizeof(base_prefix) &&
++        strncmp(low, base_prefix, (size_t)bpn) == 0) {
++        const char* after = low + bpn;
++        const int allowed_section =
++            (strncmp(after, "text/", 5) == 0) ||
++            (strncmp(after, "nowload/", 8) == 0) ||
++            (strncmp(after, "briefing/", 9) == 0) ||
++            (strncmp(after, "manual/", 7) == 0) ||
++            (strncmp(after, "thumbnail/", 10) == 0);
++        if (!allowed_section) return 0;
++
++        char plain_target[512];
++        int pn = snprintf(plain_target, sizeof(plain_target), "lang/%s/%s", target_lang, after);
++        if (pn <= 0 || (size_t)pn >= sizeof(plain_target)) return 0;
++
++        /* Rewrite language-suffixed FMGs such as partsname_en.fmg -> partsname_jp.fmg */
++        char base_suf[16];
++        int bsn = snprintf(base_suf, sizeof(base_suf), "_%s.fmg", base_lang);
++        size_t plen = (size_t)pn;
++        if (strncmp(after, "text/", 5) == 0 && bsn > 0 && plen > (size_t)bsn &&
++            strcmp(plain_target + (plen - (size_t)bsn), base_suf) == 0) {
++            size_t stem_len = plen - (size_t)bsn;
++            char suf_target[512];
++            if (stem_len + 16 < sizeof(suf_target)) {
++                memcpy(suf_target, plain_target, stem_len);
++                int sn = snprintf(suf_target + stem_len, sizeof(suf_target) - stem_len,
++                                  "_%s.fmg", target_lang);
++                if (sn > 0 && stem_len + (size_t)sn < cap) {
++                    memcpy(out_rel, suf_target, stem_len + (size_t)sn + 1);
++                    if (out_alt_rel && plen + 1 <= alt_cap) {
++                        memcpy(out_alt_rel, plain_target, plen + 1);
++                    }
++                    return 1;
++                }
++            }
++        }
++
++        if (plen + 1 > cap) return 0;
++        memcpy(out_rel, plain_target, plen + 1);
++        return 1;
++    }
++
++    /* 2. ACV per-language font definition XMLs (font/fontdef*.xml) */
++    if (strncmp(low, "font/fontdef", 12) == 0 && ps3_vfs_str_ends_with_ci(low, ".xml")) {
++        const char* want_xml = "font/fontdef.xml";
++        if (strcmp(target_lang, "cn") == 0) want_xml = "font/fontdef_c.xml";
++        else if (strcmp(target_lang, "kr") == 0) want_xml = "font/fontdef_k.xml";
++        else if (strcmp(target_lang, "fr") == 0) want_xml = "font/fontdef_f.xml";
++        else if (strcmp(target_lang, "ge") == 0) want_xml = "font/fontdef_g.xml";
++        else if (strcmp(target_lang, "it") == 0) want_xml = "font/fontdef_i.xml";
++        else if (strcmp(target_lang, "sp") == 0) want_xml = "font/fontdef_s.xml";
++        if (strcmp(low, want_xml) != 0) {
++            size_t wlen = strlen(want_xml);
++            if (wlen + 1 > cap) return 0;
++            memcpy(out_rel, want_xml, wlen + 1);
++            return 1;
++        }
++        return 0;
++    }
++
++    /* 3. ACVD single-fontdef.xml CJK/Hangul/JP/EU glyph bank rewrites */
++    if (strncmp(low, "font/j1_16_ext/j1_16_ext", 24) == 0) {
++        const char* tail = low + 24;
++        const char* rep_stem = NULL;
++        if (strcmp(target_lang, "cn") == 0) rep_stem = "font/c1_ext/c1_ext";
++        else if (strcmp(target_lang, "kr") == 0) rep_stem = "font/k1_ext/k1_ext";
++        else if (strcmp(target_lang, "jp") == 0) rep_stem = "font/j1_16/j1_16";
++        if (rep_stem) {
++            int wn = snprintf(out_rel, cap, "%s%s", rep_stem, tail);
++            return (wn > 0 && (size_t)wn < cap) ? 1 : 0;
++        }
++    }
++    if (strcmp(target_lang, "jp") == 0 && strncmp(low, "font/e", 6) == 0) {
++        static const struct { const char* from; const char* to; } kJpExtMap[] = {
++            { "font/e1_ext/e1_ext",   "font/e1/e1" },
++            { "font/e3_ext/e3_ext",   "font/e3/e3" },
++            { "font/e14_ext/e14_ext", "font/e14/e14" },
++            { "font/e16_ext/e16_ext", "font/e16/e16" },
++            { "font/e17_ext/e17_ext", "font/e17/e17" }
++        };
++        for (size_t i = 0; i < sizeof(kJpExtMap) / sizeof(kJpExtMap[0]); i++) {
++            size_t fl = strlen(kJpExtMap[i].from);
++            if (strncmp(low, kJpExtMap[i].from, fl) == 0) {
++                int wn = snprintf(out_rel, cap, "%s%s", kJpExtMap[i].to, low + fl);
++                return (wn > 0 && (size_t)wn < cap) ? 1 : 0;
++            }
++        }
++    }
++    if (strcmp(low, "font/s1_ps3/s1_ps3_t.bnd") == 0) {
++        if (strcmp(target_lang, "fr") == 0 || strcmp(target_lang, "ge") == 0 ||
++            strcmp(target_lang, "it") == 0 || strcmp(target_lang, "sp") == 0) {
++            int wn = snprintf(out_rel, cap, "font/s1_ps3_%s/s1_ps3_%s_t.bnd",
++                              target_lang, target_lang);
++            if (wn > 0 && (size_t)wn < cap) {
++                if (out_alt_rel && alt_cap > 32) {
++                    snprintf(out_alt_rel, alt_cap,
++                             "font_international/s1_ps3_%s/s1_ps3_%s_t.bnd",
++                             target_lang, target_lang);
++                }
++                return 1;
++            }
++        }
++    }
++
++    /* 4. ACV font/<bank>/... -> font_international/<bank>/... when $(FontData) == font */
++    if (strncmp(low, "font/c1/", 8) == 0 || strncmp(low, "font/k1/", 8) == 0 ||
++        strncmp(low, "font/d1/", 8) == 0 || strncmp(low, "font/s1_ps3_", 12) == 0) {
++        int wn = snprintf(out_rel, cap, "font_international/%s", low + 5);
++        return (wn > 0 && (size_t)wn < cap) ? 1 : 0;
++    }
++
++    return 0;
++}
++
++static inline void ps3_vfs_lang_log_hit(const char* kind, const char* from_rel, const char* to_host)
++{
++    const char* lg = getenv("PS3_VFS_LANG_LOG");
++    if (!lg || !*lg || lg[0] == '0') return;
++    static char s_seen[256][96];
++    static size_t s_seen_n = 0;
++    char key[96];
++    snprintf(key, sizeof(key), "%s:%s", kind, from_rel);
++    for (size_t i = 0; i < s_seen_n; i++) {
++        if (strcmp(s_seen[i], key) == 0) return;
++    }
++    if (s_seen_n < 256) {
++        memcpy(s_seen[s_seen_n], key, sizeof(key));
++        s_seen_n++;
++        fprintf(stderr, "[vfs-lang] %s: %s -> %s\n", kind, from_rel, to_host);
++    }
++}
++
++/* Resolve a read-only guest USRDIR path through the independent Voice-Dub and
++ * Text/Subtitle VFS router (#66).
++ *
++ * io_host[0..cap) should hold the primary translated host path on entry (or ""
++ * in standalone unit tests using PS3_VFS_ROOT). On hit, overwrites io_host and
++ * returns 1; on miss or validation failure, leaves io_host untouched and
++ * returns 0 so native disc audio/text loads cleanly. */
++static inline int ps3_vfs_resolve_lang_router(const char* guest_path, char* io_host, size_t cap)
++{
++    const char* voice_root = getenv("PS3_VFS_VOICE_ROOT");
++    const char* text_lang_env = getenv("PS3_VFS_TEXT_LANG");
++    const int has_voice = (voice_root && *voice_root) ? 1 : 0;
++    const int has_text_env = (text_lang_env && *text_lang_env) ? 1 : 0;
++    if (!has_voice && !has_text_env) return 0;
++    if (!guest_path || !io_host || cap < 16) return 0;
++
++    char rel[1024];
++    if (!ps3_vfs_extract_usrdir_rel(guest_path, rel, sizeof(rel))) return 0;
++
++    /* A. Independent Voice-Dub & Cutscene Audio Routing */
++    if (has_voice) {
++        int vkind = ps3_vfs_classify_voice_rel(rel);
++        if (vkind != PS3_VFS_VOICE_NONE) {
++            char cand[1024];
++            if (ps3_vfs_try_disc_usrdir_file(voice_root, rel, cand, sizeof(cand)) &&
++                ps3_vfs_check_voice_magic(cand, vkind)) {
++                size_t clen = strlen(cand);
++                if (clen + 1 <= cap) {
++                    memcpy(io_host, cand, clen + 1);
++                    ps3_vfs_lang_log_hit("voice", rel, io_host);
++                    return 1;
++                }
++            }
++            /* Missing, symlinked, or invalid magic -> fall back to primary disc */
++            return 0;
++        }
++    }
++
++    /* B. Independent Text, Subtitle FMG & CJK/Hangul Font Routing */
++    if (has_text_env) {
++        char target_lang[4];
++        if (!ps3_vfs_norm_dantelion_lang(text_lang_env, target_lang)) return 0;
++
++        char base_lang[4] = { 'e', 'n', '\0', '\0' };
++        const char* base_env = getenv("PS3_VFS_BASE_LANG");
++        if (base_env && *base_env) {
++            char parsed_base[4];
++            if (ps3_vfs_norm_dantelion_lang(base_env, parsed_base)) {
++                memcpy(base_lang, parsed_base, 3);
++            }
++        }
++
++        char target_rel[512];
++        char alt_rel[512];
++        if (!ps3_vfs_rewrite_text_rel(rel, base_lang, target_lang,
++                                      target_rel, sizeof(target_rel),
++                                      alt_rel, sizeof(alt_rel))) {
++            return 0;
++        }
++
++        const char* cands[2] = { target_rel, (alt_rel[0] != '\0') ? alt_rel : NULL };
++        const char* text_root = getenv("PS3_VFS_TEXT_ROOT");
++        const char* vfs_root = getenv("PS3_VFS_ROOT");
++        char primary_usrdir[1024];
++        const int have_primary_usrdir =
++            ps3_vfs_extract_primary_usrdir_from_host(io_host, rel, primary_usrdir, sizeof(primary_usrdir));
++
++        for (size_t ci = 0; ci < 2; ci++) {
++            const char* trel = cands[ci];
++            if (!trel || !*trel) continue;
++            char cand[1024];
++
++            /* 1. Optional secondary regional disc text root (if configured) */
++            if (text_root && *text_root &&
++                ps3_vfs_try_disc_usrdir_file(text_root, trel, cand, sizeof(cand))) {
++                size_t clen = strlen(cand);
++                if (clen + 1 <= cap) {
++                    memcpy(io_host, cand, clen + 1);
++                    ps3_vfs_lang_log_hit("text", rel, io_host);
++                    return 1;
++                }
++            }
++
++            /* 2. Primary disc USRDIR (derived directly from translated io_host) */
++            if (have_primary_usrdir &&
++                ps3_vfs_safe_regular_mod_file(primary_usrdir, "", trel, cand, sizeof(cand))) {
++                size_t clen = strlen(cand);
++                if (clen + 1 <= cap) {
++                    memcpy(io_host, cand, clen + 1);
++                    ps3_vfs_lang_log_hit("text", rel, io_host);
++                    return 1;
++                }
++            }
++
++            /* 3. PS3_VFS_ROOT fallback (standalone callers / flattened trees) */
++            if (vfs_root && *vfs_root &&
++                ps3_vfs_try_disc_usrdir_file(vfs_root, trel, cand, sizeof(cand))) {
++                size_t clen = strlen(cand);
++                if (clen + 1 <= cap) {
++                    memcpy(io_host, cand, clen + 1);
++                    ps3_vfs_lang_log_hit("text", rel, io_host);
++                    return 1;
++                }
++            }
++        }
++    }
++
++    return 0;
++}
+diff --git a/libs/filesystem/cellFs.c b/libs/filesystem/cellFs.c
+index 4ef6a1a2..a55dd39b 100644
+--- a/libs/filesystem/cellFs.c
++++ b/libs/filesystem/cellFs.c
+@@ -10,6 +10,7 @@
+ #include "ps3emu/endian.h"
+ #include "ps3emu/vfs_path.h"
+ #include "ps3emu/vfs_mod_overlay.h"
++#include "ps3emu/vfs_lang_router.h"
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -220,7 +221,11 @@ static const char* gpath(const char* guest)
+ 
+ int cellfs_translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
+ {
+-    return translate_path(ps3_path, host_buf, buf_size);
++    int rc = translate_path(ps3_path, host_buf, buf_size);
++    if (rc == 0) {
++        (void)ps3_vfs_resolve_lang_router(ps3_path, host_buf, buf_size);
++    }
++    return rc;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -431,6 +436,7 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
+     }
+     if ((flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY &&
+         !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND))) {
++        (void)ps3_vfs_resolve_lang_router(gpath(path), host_path, sizeof(host_path));
+         (void)ps3_vfs_resolve_mod_overlay(gpath(path), host_path, sizeof(host_path));
+     }
+ 
+@@ -634,6 +640,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
+     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
++    (void)ps3_vfs_resolve_lang_router(gpath(path), host_path, sizeof(host_path));
+     (void)ps3_vfs_resolve_mod_overlay(gpath(path), host_path, sizeof(host_path));
+ 
+     HOST_STAT_T hst;
+diff --git a/libs/system/cellSysutil.c b/libs/system/cellSysutil.c
+index 533436ba..2db9355d 100644
+--- a/libs/system/cellSysutil.c
++++ b/libs/system/cellSysutil.c
+@@ -289,6 +289,43 @@ s32 cellSysutilCheckCallback(void)
+  * near the guest's variable, and nothing on the way says a word.
+  *
+  * A u32 cannot be passed a host pointer by accident. */
++static s32 sysutil_resolve_system_lang(void)
++{
++    const char* env = getenv("PS3_SYSUTIL_LANG");
++    if (!env || !*env) return CELL_SYSUTIL_LANG_ENGLISH_US;
++    while (*env == ' ' || *env == '\t') env++;
++    if (*env >= '0' && *env <= '9') {
++        char* endp = NULL;
++        long parsed = strtol(env, &endp, 10);
++        if (endp != env && parsed >= 0 && parsed <= 19)
++            return (s32)parsed;
++    }
++    char buf[16];
++    size_t n = 0;
++    while (env[n] && env[n] != ' ' && env[n] != '\t' && n + 1 < sizeof(buf)) {
++        char c = env[n];
++        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
++        if (c == '_') c = '-';
++        buf[n++] = c;
++    }
++    buf[n] = '\0';
++    if (strcmp(buf, "jp") == 0 || strcmp(buf, "ja") == 0) return CELL_SYSUTIL_LANG_JAPANESE;
++    if (strcmp(buf, "en") == 0 || strcmp(buf, "en-us") == 0 || strcmp(buf, "auto") == 0) return CELL_SYSUTIL_LANG_ENGLISH_US;
++    if (strcmp(buf, "en-gb") == 0) return CELL_SYSUTIL_LANG_ENGLISH_GB;
++    if (strcmp(buf, "fr") == 0) return CELL_SYSUTIL_LANG_FRENCH;
++    if (strcmp(buf, "sp") == 0 || strcmp(buf, "es") == 0) return CELL_SYSUTIL_LANG_SPANISH;
++    if (strcmp(buf, "ge") == 0 || strcmp(buf, "de") == 0) return CELL_SYSUTIL_LANG_GERMAN;
++    if (strcmp(buf, "it") == 0) return CELL_SYSUTIL_LANG_ITALIAN;
++    if (strcmp(buf, "nl") == 0) return CELL_SYSUTIL_LANG_DUTCH;
++    if (strcmp(buf, "pt") == 0 || strcmp(buf, "pt-pt") == 0) return CELL_SYSUTIL_LANG_PORTUGUESE_PT;
++    if (strcmp(buf, "pt-br") == 0) return CELL_SYSUTIL_LANG_PORTUGUESE_BR;
++    if (strcmp(buf, "ru") == 0) return CELL_SYSUTIL_LANG_RUSSIAN;
++    if (strcmp(buf, "kr") == 0 || strcmp(buf, "ko") == 0) return CELL_SYSUTIL_LANG_KOREAN;
++    if (strcmp(buf, "cn") == 0 || strcmp(buf, "zh-tw") == 0 || strcmp(buf, "zh-hant") == 0) return CELL_SYSUTIL_LANG_CHINESE_T;
++    if (strcmp(buf, "zh-cn") == 0 || strcmp(buf, "zh-hans") == 0) return CELL_SYSUTIL_LANG_CHINESE_S;
++    return CELL_SYSUTIL_LANG_ENGLISH_US;
++}
++
+ s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
+ {
+     if (!value_ea)
+@@ -297,7 +334,7 @@ s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
+     s32 v = 0;
+     switch (id) {
+     case CELL_SYSUTIL_SYSTEMPARAM_ID_LANG:
+-        v = CELL_SYSUTIL_LANG_ENGLISH_US;
++        v = sysutil_resolve_system_lang();
+         break;
+     case CELL_SYSUTIL_SYSTEMPARAM_ID_ENTER_BUTTON_ASSIGN:
+         v = CELL_SYSUTIL_ENTER_BUTTON_ASSIGN_CROSS;
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index c66deecc..a005a7ae 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -17,6 +17,7 @@
+ #include "ps3emu/ps3_knob.h"
+ #include "ps3emu/vfs_path.h"
+ #include "ps3emu/vfs_mod_overlay.h"
++#include "ps3emu/vfs_lang_router.h"
+ #include "../../libs/filesystem/edat.h"
+ #include "ps3emu/nid.h"      /* ps3_compute_nid */
+ #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
+@@ -276,8 +277,9 @@ static void cellFsOpen(ppu_context* ctx)
+     if (flags & CELL_FS_O_TRUNC)  oflags |= O_TRUNC;
+     if (flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
+ 
+-    /* Sandboxed read-only Offline/LAN VFS mod overlay (#57; hard-disabled on OVERED). */
++    /* Multi-SKU dual-audio / text router (#66) + sandboxed Offline/LAN VFS mod overlay (#57). */
+     if (acc == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND))) {
++        (void)ps3_vfs_resolve_lang_router(gpath, hpath, sizeof hpath);
+         (void)ps3_vfs_resolve_mod_overlay(gpath, hpath, sizeof hpath);
+     }
+ 
+@@ -384,6 +386,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+     host_path(hpath, sizeof hpath, gpath);
++    (void)ps3_vfs_resolve_lang_router(gpath, hpath, sizeof hpath);
+     (void)ps3_vfs_resolve_mod_overlay(gpath, hpath, sizeof hpath);
+ 
+     /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
+@@ -696,6 +699,7 @@ static void cellFsStat(ppu_context* ctx)
+     if (g_fs_stat_hook) g_fs_stat_hook(gpath);
+     uint32_t sb = (uint32_t)ctx->gpr[4];
+     host_path(hpath, sizeof hpath, gpath);
++    (void)ps3_vfs_resolve_lang_router(gpath, hpath, sizeof hpath);
+     (void)ps3_vfs_resolve_mod_overlay(gpath, hpath, sizeof hpath);
+     HOST_STAT_T st;
+     if (fs_hidden(gpath) || HOST_STAT(hpath, &st) != 0) {
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+index d32a7259..bbf96087 100644
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -7,6 +7,7 @@
+ #include "../memory/vm.h"
+ #include "ps3emu/vfs_path.h"
+ #include "ps3emu/vfs_mod_overlay.h"
++#include "ps3emu/vfs_lang_router.h"
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -308,6 +309,7 @@ int64_t sys_fs_open(ppu_context* ctx)
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+     if ((flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY &&
+         !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND))) {
++        (void)ps3_vfs_resolve_lang_router(ps3_path, host_path, sizeof(host_path));
+         (void)ps3_vfs_resolve_mod_overlay(ps3_path, host_path, sizeof(host_path));
+     }
+ 
+@@ -712,6 +714,7 @@ int64_t sys_fs_stat(ppu_context* ctx)
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+     char host_path[1024];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
++    (void)ps3_vfs_resolve_lang_router(ps3_path, host_path, sizeof(host_path));
+     (void)ps3_vfs_resolve_mod_overlay(ps3_path, host_path, sizeof(host_path));
+ 
+     struct stat st;

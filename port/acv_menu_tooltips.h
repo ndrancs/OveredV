@@ -264,6 +264,11 @@ enum MenuActionId : int {
     ACT_RESCAN_VFS_MODS,
     ACT_VFS_MODS_SCROLL,
     ACT_CYCLE_UI_LANGUAGE,
+    ACT_OPEN_DUAL_AUDIO_MODAL,
+    ACT_CYCLE_VOICE_LANG,
+    ACT_CYCLE_TEXT_LANG,
+    ACT_EDIT_SECONDARY_DISC,
+    ACT_CLEAR_SECONDARY_DISC,
 };
 
 struct MenuTooltip {
@@ -1024,6 +1029,26 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "LIVE", "UI LANGUAGE",
                  "Switches Overed Hub, Setup Wizard, tooltips, and in-game overlay language live.",
                  "INI keys, CLI flags, and diagnostic logs remain locale-invariant English.", false, false };
+    case ACT_OPEN_DUAL_AUDIO_MODAL:
+        return { "AUDIO / TEXT", "VOICE DUBBING & SUBTITLES (VFS)",
+                 "Mix voice dubbing (English/Japanese) and in-game subtitle FMGs across installed regional discs.",
+                 "Automatically falls back to native disc audio or text if secondary SKU files are absent.", false, false };
+    case ACT_CYCLE_VOICE_LANG:
+        return { "NEXT LAUNCH", "IN-GAME VOICE DUBBING",
+                 "Selects spoken voice and cutscene audio: Auto (Disc Default), English, or Japanese.",
+                 "Cross-region voice dubbing mounts FEV1/FSB4 banks from your secondary regional PS3 disc.", true, true };
+    case ACT_CYCLE_TEXT_LANG:
+        return { "NEXT LAUNCH", "IN-GAME TEXT & SUBTITLES",
+                 "Routes in-game menu, part, and Story subtitle FMGs + CJK/Hangul fonts on next launch.",
+                 "Supports Auto, English, Japanese, Traditional Chinese, Korean, French, Spanish, German & Italian.", true, true };
+    case ACT_EDIT_SECONDARY_DISC:
+        return { "ACTION", "SET SECONDARY REGIONAL DISC PATH",
+                 "Point to a second regional PS3 dump (e.g. JP BLJM60378 / BLJM61014) for dual-audio VFS routing.",
+                 "Validates PARAM.SFO title ID and FEV1/FSB4 voice headers; base files are never modified.", false, false };
+    case ACT_CLEAR_SECONDARY_DISC:
+        return { "ACTION", "CLEAR SECONDARY DISC PATH",
+                 "Clears the secondary regional disc path for the active title and uses primary disc audio.",
+                 "", false, false };
     default:
         return {};
     }

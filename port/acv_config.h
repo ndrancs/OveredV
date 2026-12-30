@@ -269,6 +269,13 @@ struct LauncherConfig {
     bool        vfs_mods_enabled = false; // opt-in sandboxed VFS mods/ loader (Offline & Custom/LAN only; locked out on OVERED)
     std::vector<std::string> enabled_mods_acv;  // ordered ACV mod pack directory names under <data_dir>/mods/
     std::vector<std::string> enabled_mods_acvd; // ordered ACVD mod pack directory names under <data_dir>/acvd/mods/
+    std::string acv_voice_language = "auto";    // "auto", "en", "jp" (#66 per-title voice dubbing selector)
+    std::string acv_text_language = "auto";     // "auto", "en", "jp", "cn", "kr", "fr", "sp", "ge", "it" (#66)
+    std::string acv_secondary_disc_path;        // optional secondary regional PS3_GAME/disc root for ACV cross-SKU voice/FMG
+    std::string acvd_voice_language = "auto";   // "auto", "en", "jp" (#66 per-title voice dubbing selector)
+    std::string acvd_text_language = "auto";    // "auto", "en", "jp", "cn", "kr", "fr", "sp", "ge", "it" (#66)
+    std::string acvd_secondary_disc_path;       // optional secondary regional PS3_GAME/disc root for ACVD cross-SKU voice/FMG
+    bool        user_vfs_lang_override = false; // runtime-only: preserve explicit PS3_VFS_VOICE_ROOT / PS3_VFS_TEXT_LANG env vars
     bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
     bool        competitive_rules_locked = false; // runtime-only: active server/room competitive ruleset lock
     uint8_t     competitive_fps_mask = 0; // runtime-only: 0=any online tier (30/60/90), else OVCP bitmask (0x01=30,0x02=60,0x04=90)
@@ -551,6 +558,52 @@ bool set_mod_pack_enabled(LauncherConfig& cfg, const std::string& pack_id, bool 
 bool move_mod_pack_priority(LauncherConfig& cfg, const std::string& pack_id, int delta);
 std::vector<std::string> resolve_active_mod_overlay_dirs(const LauncherConfig& cfg);
 bool are_vfs_mods_active(const LauncherConfig& cfg);
+
+// Multi-SKU Independent Voice-Dub vs Text-Subtitle VFS Selector (#66).
+struct SecondaryDiscValidation {
+    bool        configured = false;        // raw path non-empty
+    bool        valid = false;             // non-symlink directory + matching title + voice/FMG verified
+    bool        wrong_title = false;       // e.g. ACVD disc supplied for ACV
+    bool        has_voice_banks = false;   // title sentinel FEV1 + FSB4 verified
+    bool        has_text_fmgs = false;     // USRDIR/lang/<lg>/text/*.fmg verified
+    std::string root_dir;                  // validated disc / USRDIR root directory
+    std::string usrdir_path;               // resolved USRDIR directory inside root_dir
+    std::string detected_serial;           // e.g. "BLJM60378", "BLJM61014", "BLAS50448"
+    std::string detected_region;           // e.g. "JP", "US", "EU", "ASIA"
+    std::string inferred_voice_lang;       // "jp" (JP/JP-PSN), "en" (US/EU), "any" (ASIA / bare USRDIR)
+    std::string status_summary;            // concise English status / fallback reason
+};
+
+struct DualAudioMountPlan {
+    bool        is_acvd = false;
+    std::string primary_serial;            // e.g. "BLUS30516" or "BLUS31194"
+    std::string primary_voice_lang;        // "en" on US/EU, "jp" on JP
+    std::string primary_base_lang;         // "en" on US/EU/ASIA, "jp" on JP
+    std::string requested_voice_lang;      // "auto", "en", "jp"
+    std::string requested_text_lang;       // "auto", "en", "jp", "cn", "kr", "fr", "sp", "ge", "it"
+    std::string effective_sysutil_lang;    // exported to PS3_SYSUTIL_LANG
+    std::string effective_vfs_base_lang;   // exported to PS3_VFS_BASE_LANG
+    std::string effective_vfs_text_lang;   // exported to PS3_VFS_TEXT_LANG ("" when native/auto)
+    std::string effective_vfs_text_root;   // exported to PS3_VFS_TEXT_ROOT
+    std::string effective_vfs_voice_root;  // exported to PS3_VFS_VOICE_ROOT
+    bool        voice_routed = false;      // true when PS3_VFS_VOICE_ROOT is mounted
+    bool        voice_fell_back = false;   // true when cross-SKU voice fell back to primary disc
+    bool        text_routed = false;       // true when PS3_VFS_TEXT_LANG is active
+    bool        text_fell_back = false;    // true when requested text lang fell back to primary disc
+    std::string fallback_reason;           // non-empty reason when voice_fell_back or text_fell_back
+    SecondaryDiscValidation secondary;
+};
+
+std::string normalize_voice_language_code(const std::string& raw);
+std::string normalize_text_language_code(const std::string& raw);
+const char* voice_language_label(const std::string& code);
+const char* text_language_label(const std::string& code);
+std::string cycle_voice_language_code(const std::string& cur, int dir = 1);
+std::string cycle_text_language_code(const std::string& cur, int dir = 1);
+bool validate_secondary_disc_path_syntax(const std::string& path, std::string* err = nullptr);
+SecondaryDiscValidation validate_secondary_disc_for_title(bool is_acvd, const std::string& raw_path);
+DualAudioMountPlan resolve_dual_audio_mount_plan(const LauncherConfig& cfg,
+                                                 const std::string& primary_disc_override = "");
 
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
 // Loads acv_launcher.ini if present and scans save profiles.
