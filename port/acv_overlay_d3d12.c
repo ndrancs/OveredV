@@ -9,6 +9,7 @@
  */
 #include "acv_overlay_d3d12.h"
 #include "acv_font.h"
+#include "acv_cjk_font.h"
 #include "rsx_d3d12_backend.h"
 
 #ifdef _WIN32
@@ -32,7 +33,8 @@
 
 #define ACV_UI_MAX_BUFFERS 4
 #define ACV_UI_MAX_VERTS   (16384 * 6) /* 16,384 quads per frame */
-#define ACV_UI_MAX_TEX     64          /* slot 0 = SDF font atlas, 1..63 = RGBA8 images */
+#define ACV_UI_MAX_TEX     64          /* slot 0 = SDF font atlas, 1..62 = RGBA8 images, 63 = CJK glyph atlas */
+#define ACV_UI_CJK_SLOT    (ACV_UI_MAX_TEX - 1)
 #define ACV_UI_MAX_RUNS    512
 #define ACV_UI_MAX_SCISSOR 16
 #define ACV_UI_ATLAS_W     512
@@ -53,6 +55,8 @@ typedef struct {
     unsigned        w;
     unsigned        h;
     UINT            row_pitch;
+    UINT            dirty_y0;
+    UINT            dirty_y1;
     int             in_use;
     int             dirty;
     int             state_is_srv;
@@ -86,6 +90,7 @@ struct AcvUiDraw {
     ID3D12Resource*            font_tex;
     ID3D12Resource*            font_up;
     int                        font_uploaded;
+    uint32_t                   cjk_uploaded_ver;
     AcvUiTexSlot               tex[ACV_UI_MAX_TEX];
 
     ID3D12CommandAllocator*    alloc[ACV_UI_MAX_BUFFERS];
@@ -621,11 +626,11 @@ int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
 
     int idx = slot;
     if (idx < 0) {
-        for (int i = 1; i < ACV_UI_MAX_TEX; i++) {
+        for (int i = 1; i < ACV_UI_CJK_SLOT; i++) {
             if (!ui->tex[i].in_use) { idx = i; break; }
         }
         if (idx <= 0) return 0;
-    } else if (idx == 0 || idx >= ACV_UI_MAX_TEX) {
+    } else if (idx == 0 || idx >= ACV_UI_CJK_SLOT) {
         return 0;
     }
 
@@ -708,6 +713,8 @@ int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
                rgba + (size_t)y * (size_t)w * 4u, (size_t)w * 4u);
     }
     ts->up->lpVtbl->Unmap(ts->up, 0, NULL);
+    ts->dirty_y0 = 0;
+    ts->dirty_y1 = h;
     ts->in_use = 1;
     ts->dirty = 1;
     return idx;
@@ -717,7 +724,7 @@ int acv_ui_tex_bind_external_srv(AcvUiDraw* ui, int slot, void* d3d12_resource,
                                  unsigned w, unsigned h)
 {
     if (!ui || !ui->dev || !ui->srv_heap || !d3d12_resource ||
-        slot <= 0 || slot >= ACV_UI_MAX_TEX || w == 0 || h == 0)
+        slot <= 0 || slot >= ACV_UI_CJK_SLOT || w == 0 || h == 0)
         return 0;
 
     AcvUiTexSlot* ts = &ui->tex[slot];
@@ -889,41 +896,6 @@ static int acv_glyph_index_cp(uint32_t cp)
     return (int)(cp - (uint32_t)ACV_FONT_FIRST);
 }
 
-/* Decode one UTF-8 codepoint from *pp (advancing *pp; malformed bytes yield U+FFFD). */
-static uint32_t acv_utf8_next(const unsigned char** pp)
-{
-    const unsigned char* p = *pp;
-    const unsigned char b0 = *p;
-    if (!b0) return 0;
-    if (b0 < 0x80u) {
-        *pp = p + 1;
-        return (uint32_t)b0;
-    }
-    if ((b0 & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
-        const uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
-        *pp = p + 2;
-        return cp >= 0x80u ? cp : 0xFFFDu;
-    }
-    if ((b0 & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
-        const uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
-                            ((uint32_t)(p[1] & 0x3Fu) << 6) |
-                            (uint32_t)(p[2] & 0x3Fu);
-        *pp = p + 3;
-        return (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) ? cp : 0xFFFDu;
-    }
-    if ((b0 & 0xF8u) == 0xF0u && (p[1] & 0xC0u) == 0x80u &&
-        (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
-        const uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
-                            ((uint32_t)(p[1] & 0x3Fu) << 12) |
-                            ((uint32_t)(p[2] & 0x3Fu) << 6) |
-                            (uint32_t)(p[3] & 0x3Fu);
-        *pp = p + 4;
-        return (cp >= 0x10000u && cp <= 0x10FFFFu) ? cp : 0xFFFDu;
-    }
-    *pp = p + 1;
-    return 0xFFFDu;
-}
-
 static float acv_glyph_advance(int g, float scale)
 {
     return ((float)g_acv_font_adv16[g] / 16.0f) * scale;
@@ -951,14 +923,46 @@ static void acv_push_glyph(AcvUiDraw* ui, int g, float cx, float y, float scale,
     acv_ui_push_quad(ui, gx0, gy0, gx1, gy1, u0, v0, u1, v1, c, c);
 }
 
+static void acv_push_cjk_glyph(AcvUiDraw* ui, const AcvCjkGlyph* gl, float cx, float y,
+                               float scale, const float c[4])
+{
+    if (!gl || gl->slot == 0u) return;
+    const float w_px = gl->draw_w16 * scale;
+    const float h_px = gl->draw_h16 * scale;
+    const float xoff = gl->xoff16 * scale;
+    const float yoff = (h_px - 17.0f * scale) * 0.5f;
+
+    const float gx0 = floorf(cx - xoff + 0.5f);
+    const float gy0 = floorf(y - yoff + 0.5f);
+    const float gx1 = gx0 + w_px;
+    const float gy1 = gy0 + h_px;
+
+    const float tx = (float)((gl->slot % ACV_CJK_COLS) * ACV_CJK_CELL);
+    const float ty = (float)((gl->slot / ACV_CJK_COLS) * ACV_CJK_CELL);
+    const float u0 = (tx + 0.5f) / (float)ACV_CJK_TEX_W;
+    const float v0 = (ty + 0.5f) / (float)ACV_CJK_TEX_H;
+    const float u1 = (tx + (float)ACV_CJK_CELL - 0.5f) / (float)ACV_CJK_TEX_W;
+    const float v1 = (ty + (float)ACV_CJK_CELL - 0.5f) / (float)ACV_CJK_TEX_H;
+    acv_ui_push_quad_tex(ui, ACV_UI_CJK_SLOT, gx0, gy0, gx1, gy1, u0, v0, u1, v1, c, c);
+}
+
 float acv_ui_text_width(const char* text, float scale)
 {
     if (!text || scale <= 0.0f) return 0.0f;
     float w = 0.0f;
-    const unsigned char* p = (const unsigned char*)text;
+    const char* p = text;
     while (*p) {
         const uint32_t cp = acv_utf8_next(&p);
-        w += acv_glyph_advance(acv_glyph_index_cp(cp), scale);
+        if (cp < 0x80u) {
+            w += acv_glyph_advance(acv_glyph_index_cp(cp), scale);
+        } else {
+            AcvCjkGlyph gl;
+            if (acv_cjk_get_glyph(cp, &gl)) {
+                w += gl.adv16 * scale;
+            } else {
+                w += acv_glyph_advance(acv_glyph_index_cp('?'), scale);
+            }
+        }
     }
     return w;
 }
@@ -977,17 +981,39 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max
 
     float cx = x;
     int clipped = 0;
-    const unsigned char* p = (const unsigned char*)text;
+    const char* p = text;
     while (*p) {
         const uint32_t cp = acv_utf8_next(&p);
-        int g = acv_glyph_index_cp(cp);
-        float adv = acv_glyph_advance(g, scale);
-        if (need_clip && (cx + adv - x) > limit) {
-            clipped = 1;
-            break;
+        if (cp < 0x80u) {
+            const int g = acv_glyph_index_cp(cp);
+            const float adv = acv_glyph_advance(g, scale);
+            if (need_clip && (cx + adv - x) > limit) {
+                clipped = 1;
+                break;
+            }
+            acv_push_glyph(ui, g, cx, y, scale, c);
+            cx += adv;
+        } else {
+            AcvCjkGlyph gl;
+            if (acv_cjk_get_glyph(cp, &gl)) {
+                const float adv = gl.adv16 * scale;
+                if (need_clip && (cx + adv - x) > limit) {
+                    clipped = 1;
+                    break;
+                }
+                acv_push_cjk_glyph(ui, &gl, cx, y, scale, c);
+                cx += adv;
+            } else {
+                const int g = acv_glyph_index_cp('?');
+                const float adv = acv_glyph_advance(g, scale);
+                if (need_clip && (cx + adv - x) > limit) {
+                    clipped = 1;
+                    break;
+                }
+                acv_push_glyph(ui, g, cx, y, scale, c);
+                cx += adv;
+            }
         }
-        acv_push_glyph(ui, g, cx, y, scale, c);
-        cx += adv;
     }
     if (clipped && max_w > ellip_w) {
         int dg = acv_glyph_index_cp('.');
@@ -998,10 +1024,123 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max
     }
 }
 
+static void acv_ui_sync_cjk_atlas(AcvUiDraw* ui)
+{
+    if (!ui || !ui->dev || !ui->srv_heap) return;
+    int uses_cjk = 0;
+    for (uint32_t ri = 0; ri < ui->run_n; ri++) {
+        if (ui->runs[ri].tex_id == ACV_UI_CJK_SLOT) { uses_cjk = 1; break; }
+    }
+    if (!uses_cjk) return;
+
+    const uint32_t ver = acv_cjk_version();
+    if (ver == 0u) return;
+    AcvUiTexSlot* ts = &ui->tex[ACV_UI_CJK_SLOT];
+    if (ts->in_use && ui->cjk_uploaded_ver == ver) return;
+    const uint8_t* rgba = acv_cjk_pixels();
+    if (!rgba) return;
+
+    const unsigned w = ACV_CJK_TEX_W;
+    const unsigned h = ACV_CJK_TEX_H;
+    const UINT row_pitch = ((w * 4u) + 255u) & ~255u;
+
+    int first_alloc = 0;
+    if (!ts->tex || !ts->up) {
+        D3D12_HEAP_PROPERTIES hp;
+        memset(&hp, 0, sizeof hp);
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td;
+        memset(&td, 0, sizeof td);
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = w;
+        td.Height = h;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        if (FAILED(ui->dev->lpVtbl->CreateCommittedResource(ui->dev, &hp, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&ts->tex))) {
+            return;
+        }
+        D3D12_HEAP_PROPERTIES hu;
+        memset(&hu, 0, sizeof hu);
+        hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd;
+        memset(&bd, 0, sizeof bd);
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = (UINT64)row_pitch * h;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(ui->dev->lpVtbl->CreateCommittedResource(ui->dev, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&ts->up))) {
+            ts->tex->lpVtbl->Release(ts->tex);
+            ts->tex = NULL;
+            return;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv;
+        memset(&sv, 0, sizeof sv);
+        sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE sh;
+        ui->srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(ui->srv_heap, &sh);
+        sh.ptr += (SIZE_T)ACV_UI_CJK_SLOT * ui->srv_inc;
+        ui->dev->lpVtbl->CreateShaderResourceView(ui->dev, ts->tex, &sv, sh);
+        ts->w = w;
+        ts->h = h;
+        ts->row_pitch = row_pitch;
+        ts->state_is_srv = 0;
+        ts->is_external = 0;
+        first_alloc = 1;
+    } else if (ui->fence_seq > 0) {
+        if (!acv_ui_wait_fence(ui, ui->fence_seq, 5000)) return;
+    }
+
+    int min_row = 0;
+    int max_row = ACV_CJK_ROWS - 1;
+    if (!first_alloc && ui->cjk_uploaded_ver > 0u) {
+        min_row = ACV_CJK_ROWS;
+        max_row = -1;
+        for (int r = 0; r < ACV_CJK_ROWS; ++r) {
+            if (acv_cjk_row_version(r) > ui->cjk_uploaded_ver) {
+                if (r < min_row) min_row = r;
+                if (r > max_row) max_row = r;
+            }
+        }
+        if (min_row > max_row) {
+            ui->cjk_uploaded_ver = ver;
+            return;
+        }
+    }
+
+    const unsigned y0 = (unsigned)(min_row * ACV_CJK_CELL);
+    const unsigned y1 = (unsigned)((max_row + 1) * ACV_CJK_CELL);
+    void* mp = NULL;
+    D3D12_RANGE nr = { 0, 0 };
+    if (FAILED(ts->up->lpVtbl->Map(ts->up, 0, &nr, &mp)) || !mp) return;
+    for (unsigned y = y0; y < y1; y++) {
+        memcpy((uint8_t*)mp + (size_t)y * row_pitch,
+               rgba + (size_t)y * (size_t)w * 4u, (size_t)w * 4u);
+    }
+    D3D12_RANGE wr = { (SIZE_T)y0 * row_pitch, (SIZE_T)y1 * row_pitch };
+    ts->up->lpVtbl->Unmap(ts->up, 0, &wr);
+    ts->dirty_y0 = y0;
+    ts->dirty_y1 = y1;
+    ts->in_use = 1;
+    ts->dirty = 1;
+    ui->cjk_uploaded_ver = ver;
+}
+
 void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
                            unsigned win_w, unsigned win_h)
 {
     if (!ui || !back_buffer || ui->vert_n == 0 || !win_w || !win_h) return;
+    acv_ui_sync_cjk_atlas(ui);
     const unsigned slot = index % ui->buf_count;
     if (!acv_ui_wait_fence(ui, ui->slot_fence[slot], 5000)) return;
 
@@ -1074,7 +1213,14 @@ void acv_ui_end_and_submit(AcvUiDraw* ui, void* back_buffer, unsigned index,
         sloc.PlacedFootprint.Footprint.Height = ts->h;
         sloc.PlacedFootprint.Footprint.Depth = 1;
         sloc.PlacedFootprint.Footprint.RowPitch = ts->row_pitch;
-        ui->cl->lpVtbl->CopyTextureRegion(ui->cl, &dloc, 0, 0, 0, &sloc, NULL);
+        if (ts->dirty_y1 > ts->dirty_y0 && (ts->dirty_y0 > 0u || ts->dirty_y1 < ts->h)) {
+            D3D12_BOX box = { 0u, ts->dirty_y0, 0u, ts->w, ts->dirty_y1, 1u };
+            ui->cl->lpVtbl->CopyTextureRegion(ui->cl, &dloc, 0, ts->dirty_y0, 0, &sloc, &box);
+        } else {
+            ui->cl->lpVtbl->CopyTextureRegion(ui->cl, &dloc, 0, 0, 0, &sloc, NULL);
+        }
+        ts->dirty_y0 = 0;
+        ts->dirty_y1 = ts->h;
 
         D3D12_RESOURCE_BARRIER tb;
         memset(&tb, 0, sizeof tb);
@@ -1340,7 +1486,7 @@ void acv_ui_border(AcvUiDraw* ui, float x, float y, float w, float h, float t, u
 { (void)ui; (void)x; (void)y; (void)w; (void)h; (void)t; (void)c; }
 void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float s, float m, uint32_t c, const char* t)
 { (void)ui; (void)x; (void)y; (void)s; (void)m; (void)c; (void)t; }
-float acv_ui_text_width(const char* t, float s) { (void)t; (void)s; return 0.0f; }
+float acv_ui_text_width(const char* t, float s) { return acv_cjk_measure_utf8(t, s); }
 int acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int s, unsigned w, unsigned h, const uint8_t* p)
 { (void)ui; (void)s; (void)w; (void)h; (void)p; return 0; }
 int acv_ui_tex_bind_external_srv(AcvUiDraw* ui, int s, void* r, unsigned w, unsigned h)

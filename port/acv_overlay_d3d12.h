@@ -34,9 +34,9 @@ void acv_ui_text_clipped(AcvUiDraw* ui, float x, float y, float scale, float max
                          uint32_t rgba, const char* text);
 float acv_ui_text_width(const char* text, float scale);
 
-/* RGBA8 texture slots (1..63; 0 is reserved for the SDF font atlas).
- * Pass slot < 0 to allocate a fresh slot, or an existing slot (1..63) to update it.
- * Returns slot id (1..63) on success, or 0 on failure. */
+/* RGBA8 texture slots (1..62; 0 is reserved for the SDF font atlas, 63 for the dynamic CJK atlas).
+ * Pass slot < 0 to allocate a fresh slot, or an existing slot (1..62) to update it.
+ * Returns slot id (1..62) on success, or 0 on failure. */
 int  acv_ui_tex_upload_rgba8(AcvUiDraw* ui, int slot, unsigned w, unsigned h,
                              const uint8_t* rgba);
 /* Bind an externally-owned D3D12 Texture2D (must stay in PIXEL_SHADER_RESOURCE

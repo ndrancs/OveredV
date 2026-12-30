@@ -235,6 +235,7 @@ set(OVERED_CORE_SOURCES
     acv_save_pvp.cpp
     acv_save_backup.cpp
     acv_share_codes.cpp
+    acv_cjk_font.cpp
     acv_overlay_d3d12.c
     acv_ac_preview_d3d12.c
 )
@@ -545,7 +546,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
     find_package(SDL2 QUIET)
     if(SDL2_FOUND)
         if(WIN32)
-            add_executable(overedv-setup WIN32 overedv_setup_gui.cpp)
+            add_executable(overedv-setup WIN32 overedv_setup_gui.cpp acv_cjk_font.cpp)
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
                 target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
             endif()
@@ -553,7 +554,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
                 target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
             endif()
         else()
-            add_executable(overedv-setup overedv_setup_gui.cpp)
+            add_executable(overedv-setup overedv_setup_gui.cpp acv_cjk_font.cpp)
         endif()
         target_include_directories(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_compile_definitions(overedv-setup PRIVATE "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\"")
@@ -565,7 +566,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
         endif()
         if(WIN32)
             target_compile_definitions(overedv-setup PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-            target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32 uuid user32)
+            target_link_libraries(overedv-setup PRIVATE comdlg32 shell32 ole32 uuid user32 gdi32)
             if(MSVC)
                 target_link_options(overedv-setup PRIVATE "/ENTRY:mainCRTStartup")
                 if(PS3RECOMP_STATIC_CRT)

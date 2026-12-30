@@ -16,6 +16,7 @@
 #include "acv_menu_tooltips.h"
 #include "acv_osk_logic.h"
 #include "acv_overlay_d3d12.h"
+#include "acv_cjk_font.h"
 #include "acv_save_backup.h"
 #include "acv_save_pvp.h"
 #include "acv_setup_engine.h"
@@ -4181,7 +4182,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const std::string def_name = (abm >= 0 && abm < static_cast<int>(g_menu.cfg.custom_server_bookmarks.size()))
             ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].name
             : g_menu.cfg.custom_server_host;
-        open_text_modal_locked(ModalKind::NewServerBookmark, def_name.substr(0, 28));
+        open_text_modal_locked(ModalKind::NewServerBookmark, acv::utf8_truncate_bytes(def_name, 28));
         g_menu.server_bookmarks_return_after_save = from_browser;
         break;
     }
@@ -9659,26 +9660,14 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     if (motd.active && !motd.message.empty()) {
         d.rect(lx + 15, motd_y + 1, 4, motd_h - 2, m_acc);
         d.text(lx + 28, motd_y + 14, 1.02f, m_acc, motd.title.empty() ? "SERVER NOTICE" : motd.title.c_str(), lw - 56);
-        /* Wrap message across up to 6 clean lines */
-        std::string rem = motd.message;
-        for (int ln = 0; ln < 6 && !rem.empty(); ++ln) {
-            size_t take = std::min<size_t>(rem.size(), 58u);
-            if (take < rem.size()) {
-                while (take > 0 && (static_cast<unsigned char>(rem[take]) & 0xC0u) == 0x80u) {
-                    --take;
-                }
-                if (take == 0) {
-                    take = 1;
-                    while (take < rem.size() && (static_cast<unsigned char>(rem[take]) & 0xC0u) == 0x80u) {
-                        ++take;
-                    }
-                }
-                size_t sp = rem.rfind(' ', take);
-                if (sp != std::string::npos && sp > 24) take = sp;
+        /* Wrap message across up to 6 pixel-accurate UTF-8/CJK lines (#47) */
+        const auto motd_lines = acv::utf8_wrap_lines(motd.message, 0.84f, lw - 56.0f, acv_ui_text_width);
+        for (size_t ln = 0; ln < motd_lines.size() && ln < 6u; ++ln) {
+            std::string ltxt = motd_lines[ln];
+            if (ln == 5u && motd_lines.size() > 6u) {
+                ltxt = acv::utf8_clip_ellipsis(ltxt + "...", 0.84f, lw - 56.0f, acv_ui_text_width);
             }
-            d.text(lx + 28, motd_y + 44.0f + ln * 22.0f, 0.84f, kColText, rem.substr(0, take).c_str(), lw - 56);
-            rem.erase(0, take);
-            while (!rem.empty() && rem.front() == ' ') rem.erase(rem.begin());
+            d.text(lx + 28, motd_y + 44.0f + static_cast<float>(ln) * 22.0f, 0.84f, kColText, ltxt.c_str(), lw - 56);
         }
         if (!motd.url.empty()) {
             d.acv_button(lx + 28, motd_y + motd_h - 42.0f, 220.0f, 30.0f, "OPEN NOTICE LINK", ACT_OPEN_MOTD_URL, 0, 1, 0.82f);
@@ -12146,27 +12135,15 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         d.acv_chamfer_frame(312, 204, 656, 268, 14.0f, accent);
         const std::string heading = motd.title.empty() ? std::string(tag) : (std::string(tag) + " // " + motd.title);
         d.acv_section_header(332, 220, 616, 34, heading.c_str(), accent, 1.0f);
-        // Word-wrap message cleanly across up to 4 lines (~64 chars/line)
-        std::vector<std::string> lines;
-        std::string cur;
-        size_t pos = 0;
-        while (pos < motd.message.size() && lines.size() < 4)
-        {
-            while (pos < motd.message.size() && motd.message[pos] == ' ') ++pos;
-            size_t end = motd.message.find(' ', pos);
-            if (end == std::string::npos) end = motd.message.size();
-            const std::string word = motd.message.substr(pos, end - pos);
-            if (!word.empty())
-            {
-                if (cur.empty()) cur = word;
-                else if (cur.size() + 1 + word.size() <= 64) cur += " " + word;
-                else { lines.push_back(cur); cur = word; }
+        // Pixel-accurate UTF-8 & CJK Kinsoku-aware word-wrap across up to 4 lines (#47)
+        const auto lines = acv::utf8_wrap_lines(motd.message, 0.95f, 608.0f, acv_ui_text_width);
+        for (size_t li = 0; li < lines.size() && li < 4u; ++li) {
+            std::string ltxt = lines[li];
+            if (li == 3u && lines.size() > 4u) {
+                ltxt = acv::utf8_clip_ellipsis(ltxt + "...", 0.95f, 608.0f, acv_ui_text_width);
             }
-            pos = end;
+            d.text(336, 274.f + 24.f * static_cast<float>(li), .95f, kOlFg, ltxt.c_str(), 608);
         }
-        if (!cur.empty() && lines.size() < 4) lines.push_back(cur);
-        for (size_t li = 0; li < lines.size(); ++li)
-            d.text(336, 274.f + 24.f * static_cast<float>(li), .95f, kOlFg, lines[li].c_str(), 608);
         if (!motd.url.empty())
             d.text(336, 378, .8f, kColCyanSoft, motd.url.c_str(), 608);
         else
@@ -12318,16 +12295,7 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
         std::string raw = (is_pw && !g_menu.modal_show_pass)
             ? std::string(g_menu.modal_input.size(), '*')
             : g_menu.modal_input;
-        std::string disp = raw + "_";
-        constexpr size_t kMaxModalVis = 58;
-        if (disp.size() > kMaxModalVis) {
-            size_t tail_off = disp.size() - (kMaxModalVis - 3);
-            while (tail_off < disp.size() &&
-                   (static_cast<unsigned char>(disp[tail_off]) & 0xC0u) == 0x80u) {
-                ++tail_off;
-            }
-            disp = "..." + disp.substr(tail_off);
-        }
+        std::string disp = acv::utf8_tail_fit_ellipsis(raw + "_", 1.0f, box_w - 28.0f, acv_ui_text_width);
         d.text(mx + 36, my + 96, 1.0f, kColText, disp.c_str(), box_w - 24.0f);
         if (is_pw) {
             d.acv_button(mx + 24 + box_w + 8.0f, my + 82, 88.0f, 44.0f,
@@ -13199,11 +13167,8 @@ void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
 
     d.rect(px + 24, py + 86, pw - 48, 48, kColInsetBg);
     d.border(px + 24, py + 86, pw - 48, 48, 1.5f, kColCyan);
-    std::string disp = g_menu.osk.display_text_ascii() + "_";
-    constexpr size_t kMaxVis = 64;
-    if (disp.size() > kMaxVis) {
-        disp = "..." + disp.substr(disp.size() - (kMaxVis - 3));
-    }
+    std::string disp = acv::utf8_tail_fit_ellipsis(
+        g_menu.osk.display_text_ascii() + "_", 1.0f, pw - 80.0f, acv_ui_text_width);
     d.text(px + 38, py + 102, 1.0f, kColText, disp.c_str(), pw - 76.0f);
 
     if (show_vkb) {

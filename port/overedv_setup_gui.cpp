@@ -57,6 +57,7 @@
 #endif
 
 #include "acv_font.h"
+#include "acv_cjk_font.h"
 #include "acv_config.h"
 #include "acv_maintenance.h"
 #include "acv_update_archive.h"
@@ -312,50 +313,8 @@ public:
 
     ~SdfFont()
     {
+        if (cjk_tex_) SDL_DestroyTexture(cjk_tex_);
         if (tex_) SDL_DestroyTexture(tex_);
-    }
-
-    static uint32_t utf8_next(const char*& p, const char* end)
-    {
-        if (p >= end) return 0u;
-        const unsigned char c0 = static_cast<unsigned char>(*p++);
-        if (c0 < 0x80u) return c0;
-        if ((c0 & 0xE0u) == 0xC0u && p < end) {
-            const unsigned char c1 = static_cast<unsigned char>(p[0]);
-            if ((c1 & 0xC0u) == 0x80u) {
-                ++p;
-                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x1Fu) << 6) | (c1 & 0x3Fu));
-                return cp >= 0x80u ? cp : 0xFFFDu;
-            }
-            return 0xFFFDu;
-        }
-        if ((c0 & 0xF0u) == 0xE0u && end - p >= 2) {
-            const unsigned char c1 = static_cast<unsigned char>(p[0]);
-            const unsigned char c2 = static_cast<unsigned char>(p[1]);
-            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
-                p += 2;
-                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x0Fu) << 12) |
-                                     (static_cast<uint32_t>(c1 & 0x3Fu) << 6)  |
-                                     (c2 & 0x3Fu));
-                return (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) ? cp : 0xFFFDu;
-            }
-            return 0xFFFDu;
-        }
-        if ((c0 & 0xF8u) == 0xF0u && end - p >= 3) {
-            const unsigned char c1 = static_cast<unsigned char>(p[0]);
-            const unsigned char c2 = static_cast<unsigned char>(p[1]);
-            const unsigned char c3 = static_cast<unsigned char>(p[2]);
-            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
-                p += 3;
-                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x07u) << 18) |
-                                     (static_cast<uint32_t>(c1 & 0x3Fu) << 12) |
-                                     (static_cast<uint32_t>(c2 & 0x3Fu) << 6)  |
-                                     (c3 & 0x3Fu));
-                return (cp >= 0x10000u && cp <= 0x10FFFFu) ? cp : 0xFFFDu;
-            }
-            return 0xFFFDu;
-        }
-        return 0xFFFDu;
     }
 
     static int glyph_index_for_cp(uint32_t cp)
@@ -370,86 +329,42 @@ public:
         return 0;
     }
 
+    float codepoint_advance(uint32_t cp, float scale) const
+    {
+        if (cp < 0x80u) {
+            const int idx = glyph_index_for_cp(cp);
+            return (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
+        }
+        AcvCjkGlyph gl{};
+        if (acv_cjk_get_glyph(cp, &gl)) {
+            return gl.adv16 * scale;
+        }
+        const int idx = glyph_index_for_cp('?');
+        return (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
+    }
+
     float measure(const char* text, float scale) const
     {
-        if (!text) return 0.0f;
+        if (!text || scale <= 0.0f) return 0.0f;
         float w = 0.0f;
         const char* p = text;
-        const char* end = text + std::strlen(text);
-        while (p < end) {
-            const int idx = glyph_index_for_cp(utf8_next(p, end));
-            w += (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
+        while (*p) {
+            const uint32_t cp = acv_utf8_next(&p);
+            w += codepoint_advance(cp, scale);
         }
         return w;
     }
 
-    /* Word-wrap text into crisp lines that never shrink below `scale`, preserving '\n'. */
+    /* Word-wrap text into crisp lines that never shrink below `scale`, preserving '\n'
+     * and respecting CJK Kinsoku break rules (#47). */
     std::vector<std::string> wrap(const std::string& text, float scale, float max_w) const
     {
-        std::vector<std::string> out;
-        if (max_w <= 16.0f) {
-            out.push_back(text);
-            return out;
-        }
-        auto emit_paragraph = [&](const std::string& para) {
-            if (para.empty()) {
-                out.emplace_back();
-                return;
-            }
-            size_t pos = 0;
-            const size_t n = para.size();
-            const char* base = para.data();
-            const char* end  = base + n;
-            while (pos < n) {
-                while (pos < n && para[pos] == ' ' && pos > 0) ++pos;
-                if (pos >= n) break;
-                size_t best_end = pos;
-                size_t last_break = std::string::npos;
-                float cur_w = 0.0f;
-                const char* p = base + pos;
-                while (p < end) {
-                    const size_t cp_start = static_cast<size_t>(p - base);
-                    const uint32_t cp = utf8_next(p, end);
-                    const size_t cp_end = static_cast<size_t>(p - base);
-                    const int idx = glyph_index_for_cp(cp);
-                    const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
-                    if (cur_w + adv > max_w && cp_start > pos) {
-                        break;
-                    }
-                    cur_w += adv;
-                    best_end = cp_end;
-                    if (cp == ' ' || cp == '/' || cp == '\\' || cp == '-' || cp == ':' || cp == ',') {
-                        last_break = (cp == ' ') ? cp_start : cp_end;
-                    }
-                }
-                if (best_end < n && last_break != std::string::npos && last_break > pos) {
-                    best_end = last_break;
-                }
-                if (best_end <= pos) {
-                    const char* step = base + pos;
-                    (void)utf8_next(step, end);
-                    best_end = static_cast<size_t>(step - base);
-                }
-                std::string seg = para.substr(pos, best_end - pos);
-                while (!seg.empty() && seg.back() == ' ') seg.pop_back();
-                out.push_back(std::move(seg));
-                pos = best_end;
-            }
-        };
-
-        size_t start = 0;
-        for (size_t i = 0; i <= text.size(); ++i) {
-            if (i == text.size() || text[i] == '\n') {
-                size_t end = i;
-                if (end > start && text[end - 1] == '\r') --end;
-                emit_paragraph(text.substr(start, end - start));
-                start = i + 1;
-            }
-        }
-        return out;
+        return acv::utf8_wrap_lines(
+            text, scale, max_w,
+            [this](const char* s, float sc) { return this->measure(s, sc); });
     }
 
-    /* Draw single line, gently scaling down at most to 80% then truncating cleanly with "...". */
+    /* Draw single line, gently scaling down at most to 82% then truncating cleanly on UTF-8 boundary with "...". */
     void draw_clipped(float x, float y, float scale, uint32_t rgba, const std::string& text, float max_w) const
     {
         if (text.empty()) return;
@@ -467,22 +382,51 @@ public:
             draw(x, y, scale, rgba, flat.c_str(), max_w);
             return;
         }
-        const float ell_w = measure("...", min_scale);
-        std::string trimmed;
-        float w = 0.0f;
-        const char* p = flat.data();
-        const char* end = p + flat.size();
-        while (p < end) {
-            const char* cp_start = p;
-            const uint32_t cp = utf8_next(p, end);
-            const int idx = glyph_index_for_cp(cp);
-            const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * min_scale;
-            if (w + adv + ell_w > max_w) break;
-            w += adv;
-            trimmed.append(cp_start, static_cast<size_t>(p - cp_start));
-        }
-        trimmed += "...";
+        const std::string trimmed = acv::utf8_clip_ellipsis(
+            flat, min_scale, max_w,
+            [this](const char* s, float sc) { return this->measure(s, sc); });
         draw(x, y, min_scale, rgba, trimmed.c_str());
+    }
+
+    void sync_cjk_tex() const
+    {
+        if (!renderer_) return;
+        const uint32_t ver = acv_cjk_version();
+        if (ver == 0u || (cjk_tex_ && cjk_uploaded_ver_ == ver)) return;
+        const uint8_t* pixels = acv_cjk_pixels();
+        if (!pixels) return;
+
+        bool first_upload = false;
+        if (!cjk_tex_) {
+            cjk_tex_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ABGR8888,
+                                         SDL_TEXTUREACCESS_STREAMING,
+                                         ACV_CJK_TEX_W, ACV_CJK_TEX_H);
+            if (!cjk_tex_) return;
+            SDL_SetTextureBlendMode(cjk_tex_, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureScaleMode(cjk_tex_, SDL_ScaleModeLinear);
+            first_upload = true;
+        }
+
+        const int stride = ACV_CJK_TEX_W * 4;
+        if (first_upload || cjk_uploaded_ver_ == 0u) {
+            SDL_UpdateTexture(cjk_tex_, nullptr, pixels, stride);
+        } else {
+            /* Coalesce contiguous dirty 32px cell-rows for hitch-free partial streaming. */
+            int r = 0;
+            while (r < ACV_CJK_ROWS) {
+                if (acv_cjk_row_version(r) <= cjk_uploaded_ver_) {
+                    ++r;
+                    continue;
+                }
+                const int r0 = r;
+                while (r < ACV_CJK_ROWS && acv_cjk_row_version(r) > cjk_uploaded_ver_) ++r;
+                SDL_Rect band{ 0, r0 * ACV_CJK_CELL, ACV_CJK_TEX_W, (r - r0) * ACV_CJK_CELL };
+                SDL_UpdateTexture(cjk_tex_, &band,
+                                  pixels + static_cast<size_t>(band.y) * static_cast<size_t>(stride),
+                                  stride);
+            }
+        }
+        cjk_uploaded_ver_ = ver;
     }
 
     void draw(float x, float y, float scale, uint32_t rgba, const char* text, float max_w = 0.0f) const
@@ -495,47 +439,90 @@ public:
                 eff_scale = scale * (max_w / mw);
             }
         }
-        SDL_SetTextureColorMod(
-            tex_,
-            static_cast<Uint8>((rgba >> 24) & 0xFFu),
-            static_cast<Uint8>((rgba >> 16) & 0xFFu),
-            static_cast<Uint8>((rgba >> 8) & 0xFFu));
-        SDL_SetTextureAlphaMod(tex_, static_cast<Uint8>(rgba & 0xFFu));
+        const Uint8 cr = static_cast<Uint8>((rgba >> 24) & 0xFFu);
+        const Uint8 cg = static_cast<Uint8>((rgba >> 16) & 0xFFu);
+        const Uint8 cb = static_cast<Uint8>((rgba >> 8) & 0xFFu);
+        const Uint8 ca = static_cast<Uint8>(rgba & 0xFFu);
+        SDL_SetTextureColorMod(tex_, cr, cg, cb);
+        SDL_SetTextureAlphaMod(tex_, ca);
 
-        /* Nominal 16px height maps 24px inner cell -> cell draws at (32/16)*16 = 2*16*scale?
-         * In acv_overlay_d3d12, ACV_FONT_CELL=32 with ACV_FONT_INNER=24 corresponds to
-         * glyph height 16px at scale=1.0 -> cell_draw_px = 21.333f * scale, pad = 2.667f. */
+        bool has_cjk = false;
+        for (const char* scan = text; *scan;) {
+            const uint32_t scp = acv_utf8_next(&scan);
+            if (scp >= 0x80u) {
+                has_cjk = true;
+                AcvCjkGlyph dummy{};
+                (void)acv_cjk_get_glyph(scp, &dummy);
+            }
+        }
+        if (has_cjk) {
+            sync_cjk_tex();
+            if (cjk_tex_) {
+                SDL_SetTextureColorMod(cjk_tex_, cr, cg, cb);
+                SDL_SetTextureAlphaMod(cjk_tex_, ca);
+            }
+        }
+
         const float cell_px = (static_cast<float>(ACV_FONT_CELL_W) / 24.0f) * 16.0f * eff_scale;
         const float pad_px  = (static_cast<float>(ACV_FONT_PAD) / 24.0f) * 16.0f * eff_scale;
         float pen_x = x;
         const char* p = text;
-        const char* end = text + std::strlen(text);
-        while (p < end) {
-            const int idx = glyph_index_for_cp(utf8_next(p, end));
-            const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * eff_scale;
-            if (idx != 0) {
-                const float xoff = (static_cast<float>(g_acv_font_xoff16[idx]) / 16.0f) * eff_scale;
-                SDL_Rect src{
-                    (idx % 16) * ACV_FONT_CELL_W,
-                    (idx / 16) * ACV_FONT_CELL_H,
-                    ACV_FONT_CELL_W,
-                    ACV_FONT_CELL_H
-                };
-                SDL_Rect dst{
-                    static_cast<int>(std::round(pen_x - xoff)),
-                    static_cast<int>(std::round(y - pad_px)),
-                    static_cast<int>(std::round(cell_px)),
-                    static_cast<int>(std::round(cell_px))
-                };
-                SDL_RenderCopy(renderer_, tex_, &src, &dst);
+        while (*p) {
+            const uint32_t cp = acv_utf8_next(&p);
+            if (cp < 0x80u) {
+                const int idx = glyph_index_for_cp(cp);
+                const float adv = (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * eff_scale;
+                if (idx != 0) {
+                    const float xoff = (static_cast<float>(g_acv_font_xoff16[idx]) / 16.0f) * eff_scale;
+                    SDL_Rect src{
+                        (idx % 16) * ACV_FONT_CELL_W,
+                        (idx / 16) * ACV_FONT_CELL_H,
+                        ACV_FONT_CELL_W,
+                        ACV_FONT_CELL_H
+                    };
+                    SDL_Rect dst{
+                        static_cast<int>(std::round(pen_x - xoff)),
+                        static_cast<int>(std::round(y - pad_px)),
+                        static_cast<int>(std::round(cell_px)),
+                        static_cast<int>(std::round(cell_px))
+                    };
+                    SDL_RenderCopy(renderer_, tex_, &src, &dst);
+                }
+                pen_x += adv;
+            } else {
+                AcvCjkGlyph gl{};
+                if (cjk_tex_ && acv_cjk_get_glyph(cp, &gl)) {
+                    const float w_px = gl.draw_w16 * eff_scale;
+                    const float h_px = gl.draw_h16 * eff_scale;
+                    const float xoff = gl.xoff16 * eff_scale;
+                    const float yoff = (h_px - 17.0f * eff_scale) * 0.5f;
+                    SDL_Rect src{
+                        (gl.slot % ACV_CJK_COLS) * ACV_CJK_CELL,
+                        (gl.slot / ACV_CJK_COLS) * ACV_CJK_CELL,
+                        ACV_CJK_CELL,
+                        ACV_CJK_CELL
+                    };
+                    SDL_Rect dst{
+                        static_cast<int>(std::round(pen_x - xoff)),
+                        static_cast<int>(std::round(y - yoff)),
+                        static_cast<int>(std::round(w_px)),
+                        static_cast<int>(std::round(h_px))
+                    };
+                    SDL_RenderCopy(renderer_, cjk_tex_, &src, &dst);
+                    pen_x += gl.adv16 * eff_scale;
+                } else {
+                    const int idx = glyph_index_for_cp('?');
+                    pen_x += (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * eff_scale;
+                }
             }
-            pen_x += adv;
         }
     }
 
 private:
     SDL_Renderer* renderer_ = nullptr;
     SDL_Texture* tex_ = nullptr;
+    mutable SDL_Texture* cjk_tex_ = nullptr;
+    mutable uint32_t cjk_uploaded_ver_ = 0;
 };
 
 
