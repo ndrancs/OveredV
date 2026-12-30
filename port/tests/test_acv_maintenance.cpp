@@ -652,9 +652,11 @@ static void test_hub_health_inspector_and_verify_repair(const fs::path& root)
     assert(fs::is_regular_file(dd / "acvd" / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic"));
     assert(fs::file_size(dd / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic") == 1024u);
     assert(fs::file_size(dd / "acvd" / "gamedata" / "dev_flash" / "sys" / "external" / "flashMP3.pic") == 1024u);
-    // Second call is idempotent (returns false, 0 actions).
+    // Second call is idempotent (returns false, 0 actions), including if a caller passes <hub_root>/acvd.
     assert(!acv::maint::ensure_staged_flash_mp3_pic(acv::maint::detail::path_to_u8(dd), overed::TitleId::Acv));
     assert(!acv::maint::ensure_staged_flash_mp3_pic(acv::maint::detail::path_to_u8(dd), overed::TitleId::Acvd));
+    assert(!acv::maint::ensure_staged_flash_mp3_pic(acv::maint::detail::path_to_u8(dd / "acvd"), overed::TitleId::Acvd));
+    assert(!fs::exists(dd / "acvd" / "acvd"));
 
     std::printf("  [PASS] test_hub_health_inspector_and_verify_repair\n");
 }

@@ -960,7 +960,7 @@ ResolvedGameFiles probe_game_files_locked(overed::TitleId tid)
     r.vfs_root    = pick_dir("PS3_VFS_ROOT", "PS3_GAME", { gd, dd / "game", dd, cwd_t / "gamedata", cwd_t });
     r.libsre      = pick_file("PS3_LIBSRE_IMAGE",      { dd / "work" / "libsre" / "libsre_image.bin", cwd_t / "work" / "libsre" / "libsre_image.bin" });
     r.libspurs_jq = pick_file("PS3_LIBSPURS_JQ_IMAGE", { dd / "work" / "libspurs_jq" / "libspurs_jq_image.bin", cwd_t / "work" / "libspurs_jq" / "libspurs_jq_image.bin" });
-    (void)acv::maint::ensure_staged_flash_mp3_pic(r.data_dir, tid);
+    (void)acv::maint::ensure_staged_flash_mp3_pic(acv::setup::path_u8(base_dd), tid);
     if (cwd != base_dd) {
         (void)acv::maint::ensure_staged_flash_mp3_pic(acv::setup::path_u8(cwd), tid);
     }

@@ -2257,9 +2257,16 @@ inline bool ensure_staged_flash_mp3_pic(const std::string& data_dir_u8,
     if (data_dir_u8.empty()) return false;
 
     std::error_code ec;
-    const fs::path base_dd = detail::u8_to_path(data_dir_u8);
+    fs::path base_dd = detail::u8_to_path(data_dir_u8);
     if (!fs::is_directory(base_dd, ec) || ec || detail::is_reparse_or_symlink(base_dd)) {
         return false;
+    }
+    const auto& tdesc = overed::title_descriptor(title);
+    if (tdesc.data_subdir && tdesc.data_subdir[0] &&
+        detail::path_to_u8(base_dd.filename()) == tdesc.data_subdir &&
+        !fs::is_directory(base_dd / tdesc.data_subdir / "work", ec) &&
+        (fs::is_directory(base_dd / "work", ec) || fs::is_directory(base_dd / "gamedata", ec))) {
+        base_dd = base_dd.parent_path();
     }
     const fs::path dd = overed::title_root_dir(base_dd, title);
     const fs::path gd = dd / "gamedata";

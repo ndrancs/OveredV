@@ -3665,6 +3665,7 @@ def compile_freestanding_game_module(
     tasks.append(("jobmods_register", jm_src, [*c_flags, "-DPS3_GAME_MODULE", f"-I{ps3recomp_dir / 'runtime' / 'spu'}"]))
 
     # 5. Native title-specific SPU, EdgeGeometry SIMD, and optional PPU hooks
+    table = load_spu_table(src_root, title=title_key)
     edge_ov = next((ov for ov in (table.get("overlays") or []) if ov.get("name") == "jq_edgegeom"), None)
     sku_spu_defs: list[str] = []
     if edge_ov is not None and edge_ov.get("ea") and edge_ov.get("size"):
@@ -4361,7 +4362,10 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
         if sv_src.is_dir() and (sv_src / save_dir_name / "GPROG.DAT").is_file():
             sv_src = sv_src / save_dir_name
         if (sv_src / "GPROG.DAT").is_file():
+            src_gprog_sha = sha256_file(sv_src / "GPROG.DAT")
             sv_dst_default = title_dir / "gamedata" / "savedata" / save_dir_name
+            dst_root: Path | None = None
+            label_dst = ""
             if not (sv_dst_default / "GPROG.DAT").is_file():
                 dst_root = title_dir / "gamedata" / "savedata"
                 label_dst = "default save"
@@ -4370,23 +4374,36 @@ def run_full_build(args: argparse.Namespace, em: Emitter) -> int:
                 uid_clean = "".join(ch for ch in uid_hint if ch.isalnum() or ch in ("_", "-"))[:16] or "import"
                 prof_base = f"rpcs3_{uid_clean}"
                 profs_root = title_dir / "gamedata" / "profiles"
-                dst_root = profs_root / prof_base
-                suffix = 2
-                while dst_root.exists():
-                    dst_root = profs_root / f"{prof_base}_{suffix}"
-                    suffix += 1
-                label_dst = f"profile '{dst_root.name}'"
-            em.emit("log", line=f"Importing RPCS3 save from {sv_src} -> {label_dst}...")
-            shutil.copytree(sv_src, dst_root / save_dir_name, dirs_exist_ok=True)
-            sib_prefixes = spec["save_sibling_prefixes"]
-            for sib in sorted(sv_src.parent.iterdir()):
-                if not sib.is_dir() or sib.name == save_dir_name:
-                    continue
-                nm = sib.name.upper()
-                if any(nm.startswith(pref) for pref in sib_prefixes):
-                    dst_sib = dst_root / sib.name
-                    if not dst_sib.exists():
-                        shutil.copytree(sib, dst_sib, dirs_exist_ok=True)
+                existing_match = ""
+                if sha256_file(sv_dst_default / "GPROG.DAT") == src_gprog_sha:
+                    existing_match = "default save"
+                elif profs_root.is_dir():
+                    for cand_p in sorted(profs_root.glob(f"{prof_base}*")):
+                        cand_gp = cand_p / save_dir_name / "GPROG.DAT"
+                        if cand_gp.is_file() and sha256_file(cand_gp) == src_gprog_sha:
+                            existing_match = f"profile '{cand_p.name}'"
+                            break
+                if existing_match:
+                    em.emit("log", line=f"RPCS3 save already matches {existing_match}; skipping duplicate import.")
+                else:
+                    dst_root = profs_root / prof_base
+                    suffix = 2
+                    while dst_root.exists():
+                        dst_root = profs_root / f"{prof_base}_{suffix}"
+                        suffix += 1
+                    label_dst = f"profile '{dst_root.name}'"
+            if dst_root is not None:
+                em.emit("log", line=f"Importing RPCS3 save from {sv_src} -> {label_dst}...")
+                shutil.copytree(sv_src, dst_root / save_dir_name, dirs_exist_ok=True)
+                sib_prefixes = spec["save_sibling_prefixes"]
+                for sib in sorted(sv_src.parent.iterdir()):
+                    if not sib.is_dir() or sib.name == save_dir_name:
+                        continue
+                    nm = sib.name.upper()
+                    if any(nm.startswith(pref) for pref in sib_prefixes):
+                        dst_sib = dst_root / sib.name
+                        if not dst_sib.exists():
+                            shutil.copytree(sib, dst_sib, dirs_exist_ok=True)
 
     em.emit("progress", fraction=1.0, done=1, total=1, label="Inputs verified")
 

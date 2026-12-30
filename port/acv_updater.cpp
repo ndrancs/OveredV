@@ -45,6 +45,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pwd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -591,7 +592,22 @@ struct HostEnvironment {
     HostEnvironment() {
         const char* marker = std::getenv("OVEREDV_HAS_ORIG_LD_LIBRARY_PATH");
         const char* original = std::getenv("OVEREDV_ORIG_LD_LIBRARY_PATH");
-        const char* orig_home = std::getenv("APPIMAGE_ORIGINAL_HOME");
+        std::string resolved_home;
+        if (const char* env_orig = std::getenv("APPIMAGE_ORIGINAL_HOME"); env_orig && *env_orig) {
+            resolved_home = env_orig;
+        } else if (const char* cur_home = std::getenv("HOME");
+                   cur_home && std::string_view(cur_home).ends_with(".home")) {
+            // AppImage type2-runtime rewrites HOME to <AppImage>.home without setting
+            // APPIMAGE_ORIGINAL_HOME; recover the real user home via passwd entry so
+            // xdg-open launches the user's real browser profile instead of a blank one.
+            struct passwd pwd{}, *res = nullptr;
+            char pwbuf[4096];
+            if (getpwuid_r(getuid(), &pwd, pwbuf, sizeof(pwbuf), &res) == 0 &&
+                res && res->pw_dir && *res->pw_dir) {
+                resolved_home = res->pw_dir;
+            }
+        }
+        const char* orig_home = resolved_home.empty() ? nullptr : resolved_home.c_str();
         for (char** e = environ; *e; ++e) {
             std::string_view sv(*e);
             if (marker && sv.starts_with("LD_LIBRARY_PATH=")) continue;

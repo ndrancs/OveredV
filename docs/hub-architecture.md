@@ -2,7 +2,7 @@
 
 **OveredV** hosts both **Armored Core V** (`BLUS30516 v01.03` — **`BETA`**) and **Armored Core: Verdict Day** (`BLUS31194 v01.02` — **`ALPHA`**, Verdict War World Mode, Online Free Battle, Co-op, RPCS3 Crossplay & Singleplayer) inside **one clean-room repository** and **one unified host binary**, sharing a single `ps3recomp` patch series (`patches/0001..0177`, pinned at `9ff4bd23` with `PS3_GAME_ABI=4` for zero user-module breakage during `1.0` stabilization; `rsxcore`/native Vulkan deferred to `#67`–`#69`), D3D12/vkd3d renderer, Overed Hub UI, EN/`zh-CN` dynamic Unicode/CJK UI localization, inline 4-box Setup, PSO/Shader Precompilation, dynamic 8 GB/UMA VRAM budgeting, In-Hub Health Inspector & Maintenance/Updater, Community Server Bookmarks & Live Status Browser, Input/KB+M/Gyro/OSK, and Save Manager.
 
-## Architecture (`v0.9.14-beta` — Phases M0–M4 & High-Framerate/RSX Hardening Shipped)
+## Architecture (`v0.9.15-beta` — Phases M0–M4 & High-Framerate/RSX Hardening Shipped)
 
 - **One Host Binary + Per-Title Dynamic Game Modules (`PS3_GAME_SPLIT`):**
   - `OveredV` (`OveredV-x86_64.AppImage` / `OveredV-win64.zip`) ships **zero copyrighted assets, firmware, or lifted game code**.

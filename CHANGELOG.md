@@ -3,6 +3,20 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.15-beta] - 2026-12-30
+
+### Hotfix — Game Module Build / Rebuild `NameError` Fix & Portable `.appimage.home` Hardening
+- **Fixed Game Module Build / Rebuild Failure in `v0.9.14-beta` (`scripts/overedv_builder.py`, `scripts/test_overedv_builder.py`):**
+  - Fixed an undefined `table` variable inside `compile_freestanding_game_module()` introduced in `76d85cc` (`#63`) that aborted new builds and `spu_schema` rebuilds at the start of Step 5/7 (`ERROR: name 'table' is not defined`).
+  - Added a direct `compile_freestanding_game_module()` unit test for both *Armored Core V* and *Armored Core: Verdict Day* plus a repository-wide Python `symtable` undefined-symbol CI check across all 121 Python scripts.
+- **Portable `.appimage.home`, RPCS3 Save Deduplication & ACVD `flashMP3.pic` Path Fixes (`port/acv_updater.cpp`, `port/acv_menu.cpp`, `port/acv_maintenance.h`, `scripts/overedv_builder.py`):**
+  - Restored the real user `$HOME` via `getpwuid_r()` when AppImage's `type2-runtime` redirects `$HOME` to `<AppImage>.home` without setting `APPIMAGE_ORIGINAL_HOME`, so external URL launches (`xdg-open`) open the user's normal browser session instead of creating a blank profile inside `<AppImage>.home`.
+  - Deduplicated RPCS3 save imports during game-module rebuilds by `GPROG.DAT` SHA-256 so repeated rebuilds with `--import-save` do not create duplicate `rpcs3_<uid>_2` / `_3` profiles.
+  - Fixed `resolve_title_game_files()` passing `<hub_root>/acvd` instead of `<hub_root>` to `ensure_staged_flash_mp3_pic()`, preventing a nested `acvd/acvd/gamedata/dev_flash` directory from being created on boot.
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.14-beta` (`spu_schema=6`, `abi=4` unchanged; installs updating from `v0.9.6-beta` or older will rebuild cleanly to `spu_schema=6`).
+
+---
+
 ## [v0.9.14-beta] - 2026-12-30
 
 ### EN / `zh-CN` UI Localization (`#29`, `#47`–`#49`), 8 GB / Steam Deck Dynamic VRAM Budgeting (`#54`), Modding / UNAC / Telemetry Tools (`#57`–`#59`), Dual-Audio VFS (`#63`, `#66`) & Candidate RSX / Win32 SPURS Fixes (`#75`, `#76`)

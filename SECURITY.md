@@ -12,7 +12,7 @@ Use **GitHub Private Vulnerability Reporting** to submit a private advisory dire
   <https://github.com/shameless-vibecoder/OveredLink/security/advisories/new>
 
 Include in your report:
-1. Affected release tag (for example `v0.9.14-beta`) or commit SHA, host OS, and title (`BLUS30516` or `BLUS31194`).
+1. Affected release tag (for example `v0.9.15-beta`) or commit SHA, host OS, and title (`BLUS30516` or `BLUS31194`).
 2. Minimal reproduction steps or malformed input/packet sample (tested locally, never against live public lobbies).
 3. Impact assessment (memory corruption via untrusted network input, updater signature/hash verification bypass, path traversal in save/UGC/archive handling, or credential/IP leak).
 

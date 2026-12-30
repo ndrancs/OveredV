@@ -1593,6 +1593,111 @@ class TestOveredvBuilder(unittest.TestCase):
                 self.assertEqual(sc_opkg["eboot"]["detected_version"], "01.01")
                 self.assertIn("Wrong update PKG version", sc_opkg["eboot"]["message"])
 
+    def test_no_undefined_python_symbols_and_compile_freestanding_table(self) -> None:
+        import builtins
+        import subprocess
+        import symtable
+        from unittest import mock
+
+        # 1. Static symtable scan across all repo Python tools so NameError bugs
+        #    like undefined `table` in compile_freestanding_game_module can never ship.
+        builtin_names = set(dir(builtins)) | {
+            "__file__", "__name__", "__doc__", "__package__", "__spec__",
+            "__annotations__", "__conditional_annotations__",
+        }
+
+        def check_st(st, outer_names):
+            local_defs = {
+                s.get_name()
+                for s in st.get_symbols()
+                if s.is_imported() or s.is_assigned() or s.is_parameter() or s.is_namespace()
+            }
+            visible = outer_names | local_defs
+            child_outer = outer_names if st.get_type() == "class" else visible
+            bad = []
+            for s in st.get_symbols():
+                nm = s.get_name()
+                if s.is_referenced() and not (s.is_local() or s.is_parameter() or s.is_free()):
+                    if nm not in visible and nm not in builtin_names:
+                        bad.append((st.get_lineno(), st.get_name(), nm))
+            for child in st.get_children():
+                bad.extend(check_st(child, child_outer))
+            return bad
+
+        py_files = sorted((ROOT / "scripts").rglob("*.py"))
+        if (ROOT / "ps3recomp" / "tools").is_dir():
+            py_files.extend(sorted((ROOT / "ps3recomp" / "tools").glob("*.py")))
+        for pf in py_files:
+            src = pf.read_text(encoding="utf-8")
+            st = symtable.symtable(src, str(pf), "exec")
+            top_defs = {
+                s.get_name()
+                for s in st.get_symbols()
+                if s.is_imported() or s.is_assigned() or s.is_namespace()
+            }
+            undef = check_st(st, top_defs)
+            self.assertEqual(undef, [], f"Undefined Python symbol(s) in {pf}: {undef}")
+
+        # 2. Directly exercise compile_freestanding_game_module task assembly for both ACV & ACVD
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            fake_ps3 = root / "ps3recomp"
+            (fake_ps3 / "include" / "ps3emu" / "game_libc").mkdir(parents=True)
+            (fake_ps3 / "include" / "ps3emu" / "game_freestanding.h").write_text("/* stub */\n", encoding="utf-8")
+            (fake_ps3 / "runtime" / "ppu").mkdir(parents=True)
+            (fake_ps3 / "runtime" / "spu").mkdir(parents=True)
+            (fake_ps3 / "runtime" / "prx").mkdir(parents=True)
+            (fake_ps3 / "runtime" / "ppu" / "game_module.c").write_text("int gm;\n", encoding="utf-8")
+            (fake_ps3 / "runtime" / "ppu" / "game_libc.c").write_text("int gl;\n", encoding="utf-8")
+
+            for title_key, exp_edge_ea in (("acv", "0x01A25580u"), ("acvd", "0x01B8CC00u")):
+                tdir = ob.title_work_root(data_dir, title_key)
+                (tdir / "work" / "recomp").mkdir(parents=True, exist_ok=True)
+                (tdir / "work" / "recomp" / "ppu_recomp_000.cpp").write_text("int p;\n", encoding="utf-8")
+                for mod in ("libsre", "libspurs_jq"):
+                    (tdir / "work" / mod / "lifted").mkdir(parents=True, exist_ok=True)
+                    (tdir / "work" / mod / "lifted" / "ppu_recomp_000.cpp").write_text("int m;\n", encoding="utf-8")
+                (tdir / "work" / "gen").mkdir(parents=True, exist_ok=True)
+                (tdir / "work" / "gen" / "prx_glue.c").write_text("int g;\n", encoding="utf-8")
+                (tdir / "work" / "spu-lifted" / "spu_0000").mkdir(parents=True, exist_ok=True)
+                (tdir / "work" / "spu-lifted" / "spu_0000" / "spu_recomp.c").write_text("int s;\n", encoding="utf-8")
+                (tdir / "work" / "spu-lifted" / "spu_workloads.c").write_text("int sw;\n", encoding="utf-8")
+                (tdir / "work" / "spu-lifted" / "jobmods_register.c").write_text("int jm;\n", encoding="utf-8")
+
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd, **_kwargs):
+                    seen_cmds.append(list(cmd))
+                    for idx, tok in enumerate(cmd):
+                        if tok == "-o" and idx + 1 < len(cmd):
+                            Path(cmd[idx + 1]).write_bytes(b"OBJ")
+                        elif tok.startswith("/Fo") and len(tok) > 3:
+                            Path(tok[3:]).write_bytes(b"OBJ")
+                        elif tok.startswith("/OUT:") and len(tok) > 5:
+                            Path(tok[5:]).write_bytes(b"DLL")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                def fake_link(cmd, *_args, **_kwargs):
+                    seen_cmds.append(list(cmd))
+                    for idx, tok in enumerate(cmd):
+                        if tok == "-o" and idx + 1 < len(cmd):
+                            Path(cmd[idx + 1]).write_bytes(b"SO")
+                        elif tok.startswith("/OUT:") and len(tok) > 5:
+                            Path(tok[5:]).write_bytes(b"DLL")
+
+                em = ob.Emitter(json_mode=False)
+                with mock.patch.object(subprocess, "run", side_effect=fake_run), mock.patch.object(
+                    ob, "_run_logged", side_effect=fake_link
+                ):
+                    out_mod = ob.compile_freestanding_game_module(
+                        data_dir, ROOT, fake_ps3, "clang", "ld.lld", 2, em,
+                        step_index=4, total_steps=7, title=title_key,
+                    )
+                self.assertTrue(out_mod.is_file())
+                flat = "\n".join(" ".join(c) for c in seen_cmds)
+                self.assertIn(f"-DOVERED_SKU_EDGEGEOM_EA={exp_edge_ea}", flat)
+
 
 if __name__ == "__main__":
     unittest.main()
