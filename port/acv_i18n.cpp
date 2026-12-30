@@ -416,6 +416,13 @@ const char* translate_dynamic_zh(const char* text)
         { "Disabled mod pack ",             "已停用模组包 " },
         { "Updated load priority for ",     "已更新模组加载优先级：" },
         { "Rescanned mods folder (",        "已重新扫描模组目录（发现 " },
+        { "UNAC AI Chips export failed: ",  "UNAC AI 芯片导出失败：" },
+        { "UNAC AI Chips import failed: ",  "UNAC AI 芯片导入失败：" },
+        { "UNAC AC schematic import failed: ", "UNAC 机体配置导入失败：" },
+        { "Copied UNAC ",                   "已复制 UNAC " },
+        { "Imported UNAC AI Chips into slot ", "已将 UNAC AI 芯片导入槽位 " },
+        { "Imported AC schematic onto UNAC slot ", "已将机体配置应用至 UNAC 槽位 " },
+        { "Imported UNAC into slot ",       "已将 UNAC 导入槽位 " },
     };
     for (const auto& pm : kPrefixes) {
         const std::string_view ep(pm.en_pfx);

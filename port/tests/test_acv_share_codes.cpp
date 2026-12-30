@@ -385,24 +385,128 @@ int main() {
         assert(acv::export_equipped_emblem(vd_dst, &vd_em2, &err));
         assert(acv::decode_emblem_share_code(vd_em2, &decoded, &err) && decoded == expected);
 
-        /* ACVD UNAC OVUN1- export/import across AI000.DAT .. AI008.DAT */
+        /* ACVD UNAC OVUN1- full build & OVUC1- standalone AI Behavior Chip export/import (#58) */
         Bytes unac_src(0xD338u, 0u);
-        for (size_t i = 0; i < 64u; ++i) unac_src[i] = uint8_t(0x41u + (i & 31u));
+        put_be(unac_src.data() + 0x0018u, 'R', 2); /* UNAC category UTF-16BE */
+        put_be(unac_src.data() + 0x0050u, 'S', 2); /* UNAC AC name UTF-16BE */
+        put_be(unac_src.data() + 0x0052u, '1', 2);
+        put_be(unac_src.data() + 0x0110u, 0x00E323126FC742A5ULL, 8); /* Valid CellRtcTick */
+        put_be(unac_src.data() + 0x0128u + 0u, 220u, 2); /* head */
+        put_be(unac_src.data() + 0x0128u + 2u, 120u, 2); /* core */
         unac_src[0x5000u] = 0xABu;
-        unac_src[0xD337u] = 0x55u;
+        put_be(unac_src.data() + 0xA6E0u, 3u, 4); /* AI schema version */
+        put_be(unac_src.data() + 0xA6F0u, 'C', 2); /* AI chip-set UTF-16BE name */
+        put_be(unac_src.data() + 0xA6F2u, 'H', 2);
+        unac_src[0xA780u] = 0x7Eu;
+        unac_src[0xD333u] = 0x01u;
         write(vd_prof / "BLUS31194GAME20C8/AI002.DAT", unac_src);
         std::string unac_code;
         assert(acv::export_unac_slot(vd_prof, 2, &unac_code, &err));
         assert(unac_code.starts_with("OVUN1-"));
-        Bytes unac_old(0xD338u, 0x11u);
+        Bytes unac_old(0xD338u, 0u);
+        put_be(unac_old.data() + 0x0050u, 'O', 2);
+        put_be(unac_old.data() + 0x0128u + 0u, 999u, 2);
+        put_be(unac_old.data() + 0xA6E0u, 1u, 4);
         write(vd_dst / "BLUS31194GAME20C8/AI005.DAT", unac_old);
         assert(acv::import_unac_slot(vd_dst, 5, unac_code, &err));
         assert(read_file(vd_dst / "BLUS31194GAME20C8/AI005.DAT", 0xD338u) == unac_src);
         assert(read_file(vd_dst / "BLUS31194GAME20C8/AI005.DAT.bak", 0xD338u) == unac_old);
-        /* Invalid slot index rejected */
+        /* Invalid slot index & wrong prefix rejected */
         assert(!acv::export_unac_slot(vd_prof, -1, &unac_code, &err));
         assert(!acv::export_unac_slot(vd_prof, 9, &unac_code, &err));
         assert(!acv::import_unac_slot(vd_dst, 5, vd_code, &err));
+
+        /* Standalone OVUC1- UNAC AI Behavior Chip export & lossless grafting onto another UNAC frame */
+        std::string chips_code;
+        assert(acv::export_unac_chips_slot(vd_prof, 2, &chips_code, &err));
+        assert(chips_code.starts_with("OVUC1-"));
+        acv::ShareUnacChips decoded_chips;
+        assert(acv::decode_unac_chips_share_code(chips_code, &decoded_chips, &err));
+        assert(decoded_chips.size() == acv::kShareUnacChipsBytes);
+        assert(std::equal(decoded_chips.begin(), decoded_chips.end(),
+                          unac_src.begin() + static_cast<ptrdiff_t>(acv::kShareUnacChipsOffset)));
+
+        write(vd_dst / "BLUS31194GAME20C8/AI006.DAT", unac_old);
+        assert(acv::import_unac_chips_slot(vd_dst, 6, chips_code, &err));
+        auto grafted = read_file(vd_dst / "BLUS31194GAME20C8/AI006.DAT", 0xD338u);
+        /* Frame, weapons, paint & emblem [0x0000..0xA6E0) remain 100% unac_old! */
+        assert(std::equal(unac_old.begin(), unac_old.begin() + 0xA6E0, grafted.begin()));
+        /* AI Behavior Chips [0xA6E0..0xD338) match unac_src bit-identically! */
+        assert(std::equal(unac_src.begin() + 0xA6E0, unac_src.end(), grafted.begin() + 0xA6E0));
+
+        /* Grafting OVAC2- AC schematic onto UNAC slot preserves its AI Behavior Chips */
+        assert(acv::import_unac_ac_build_slot(vd_dst, 6, vd_code, &err));
+        auto frame_grafted = read_file(vd_dst / "BLUS31194GAME20C8/AI006.DAT", 0xD338u);
+        assert(be16(frame_grafted.data() + 0x0128u) == 6050u);
+        assert(be16(frame_grafted.data() + 0x012Au) == 6010u);
+        assert(std::equal(unac_src.begin() + 0xA6E0, unac_src.end(), frame_grafted.begin() + 0xA6E0));
+        /* Legacy ACV OVAC1- tuned build rejected for Verdict Day UNAC */
+        assert(!acv::import_unac_ac_build_slot(vd_dst, 6, build_code, &err));
+
+        /* Strict structural bounds checks on malformed OVUN1- and OVUC1- payloads */
+        {
+            assert(!acv::encode_unac_share_code(Bytes(0xD338u, 0u), &code, &err));
+            assert(!acv::encode_unac_chips_share_code(Bytes(0x2C58u, 0u), &code, &err));
+            auto bad_unac = unac_src;
+            bad_unac[0x0018u] = 0xDCu; /* unpaired low surrogate in category string */
+            assert(!acv::encode_unac_share_code(bad_unac, &code, &err));
+            bad_unac = unac_src;
+            std::fill_n(bad_unac.begin() + 0x0050, 96, uint8_t('X')); /* missing UTF-16BE NUL */
+            assert(!acv::encode_unac_share_code(bad_unac, &code, &err));
+            bad_unac = unac_src;
+            put_be(bad_unac.data() + 0x0110u, 0x0800000000000000ULL, 8); /* invalid CellRtcTick */
+            assert(!acv::encode_unac_share_code(bad_unac, &code, &err));
+            bad_unac = unac_src;
+            put_be(bad_unac.data() + 0xA6E0u, 0x00020000u, 4); /* invalid AI header */
+            assert(!acv::encode_unac_share_code(bad_unac, &code, &err));
+            bad_unac = unac_src;
+            bad_unac[0xA6F0u] = 0xD8u; /* unpaired high surrogate in AI chip-set name */
+            bad_unac[0xA6F2u] = 0x00u;
+            assert(!acv::encode_unac_share_code(bad_unac, &code, &err));
+
+            auto bad_chips = decoded_chips;
+            put_be(bad_chips.data(), 0x10000u, 4);
+            assert(!acv::encode_unac_chips_share_code(bad_chips, &code, &err));
+            bad_chips = decoded_chips;
+            std::fill_n(bad_chips.begin() + 0x10, 64, uint8_t('A'));
+            assert(!acv::encode_unac_chips_share_code(bad_chips, &code, &err));
+        }
+
+        /* Deterministic binary round-trip & corruption fuzzing for OVUN1- and OVUC1- (#58) */
+        for (int n = 0; n < 120; ++n) {
+            Bytes fuzz_chips(acv::kShareUnacChipsBytes, 0u);
+            put_be(fuzz_chips.data(), 1u + (uint32_t(n) % 4u), 4);
+            put_be(fuzz_chips.data() + 0x10u, uint16_t(0x41u + (n % 26)), 2);
+            for (size_t k = 0x50u; k < fuzz_chips.size(); k += (n % 7 == 0 ? 1u : 13u)) {
+                fuzz_chips[k] = uint8_t(rng());
+            }
+            std::string fcode;
+            assert(acv::encode_unac_chips_share_code(fuzz_chips, &fcode, &err));
+            acv::ShareUnacChips fdec;
+            assert(acv::decode_unac_chips_share_code(fcode, &fdec, &err) && fdec == fuzz_chips);
+
+            /* Flip random byte inside decoded base64 envelope -> must reject cleanly without mutating out */
+            auto env_bytes = unb64(fcode.substr(6));
+            env_bytes[size_t(rng()) % env_bytes.size()] ^= uint8_t(1u << (n & 7));
+            acv::ShareUnacChips untouched(4, 0xCCu);
+            assert(!acv::decode_unac_chips_share_code("OVUC1-" + b64(env_bytes), &untouched, &err));
+            assert(untouched == acv::ShareUnacChips(4, 0xCCu));
+
+            /* Full UNAC round-trip + random bit-flip rejection */
+            auto fuzz_unac = unac_src;
+            std::copy(fuzz_chips.begin(), fuzz_chips.end(),
+                      fuzz_unac.begin() + static_cast<ptrdiff_t>(acv::kShareUnacChipsOffset));
+            for (size_t k = 0x0200u; k < 0xA6D0u; k += 97u) {
+                fuzz_unac[k] = uint8_t(rng());
+            }
+            std::string ucode;
+            assert(acv::encode_unac_share_code(fuzz_unac, &ucode, &err));
+            acv::ShareUnac udec;
+            assert(acv::decode_unac_share_code(ucode, &udec, &err) && udec == fuzz_unac);
+            auto uenv = unb64(ucode.substr(6));
+            uenv[size_t(rng()) % uenv.size()] ^= 0x01u;
+            assert(!acv::decode_unac_share_code("OVUN1-" + b64(uenv), &udec, &err));
+        }
     }
     std::cout << "Share code tests passed\n";
 }

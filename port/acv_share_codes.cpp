@@ -12,6 +12,9 @@ constexpr size_t acvd_design_file_size = 0xA698u;
 constexpr size_t acvd_names_off        = 0x0008u;
 constexpr size_t acvd_design_off       = 0x00E0u;
 constexpr size_t acvd_emblem_off       = acvd_design_off + 0x5e98u; /* 0x5F78 */
+constexpr size_t acvd_unac_embed_shift = 0x0048u; /* Embedded DESIGN.DAT starts at +0x0048 in AI00x.DAT */
+constexpr size_t acvd_unac_names_off   = acvd_unac_embed_shift + acvd_names_off;  /* 0x0050 */
+constexpr size_t acvd_unac_design_off  = acvd_unac_embed_shift + acvd_design_off; /* 0x0128 */
 constexpr int    acvd_unac_slot_count  = 9; /* AI000.DAT .. AI008.DAT */
 constexpr size_t build_base = 192 + kShareDesignBytes + 1,
                  build_max = build_base + 4 * (1 + kShareWorgBytes);
@@ -511,6 +514,74 @@ bool decode_unac_share_code(const std::string &code, ShareUnac *out, std::string
         *out = std::move(raw);
     });
 }
+bool encode_unac_chips_share_code(const ShareUnacChips &chips, std::string *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        check_acvd_unac_chips_bytes(chips);
+        *out = encode("OVUC", chips, 1);
+    });
+}
+bool decode_unac_chips_share_code(const std::string &code, ShareUnacChips *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        Bytes raw = decode(code, "OVUC", kShareUnacChipsBytes, kShareUnacChipsBytes, 1);
+        check_acvd_unac_chips_bytes(raw);
+        *out = std::move(raw);
+    });
+}
+bool extract_unac_chips(const ShareUnac &unac, ShareUnacChips *out_chips, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out_chips != nullptr, "Missing output");
+        check_acvd_unac_bytes(unac);
+        ShareUnacChips chips(unac.begin() + static_cast<ptrdiff_t>(kShareUnacChipsOffset),
+                             unac.end());
+        check_acvd_unac_chips_bytes(chips);
+        *out_chips = std::move(chips);
+    });
+}
+bool apply_unac_chips(ShareUnac &unac, const ShareUnacChips &chips, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        check_acvd_unac_bytes(unac);
+        check_acvd_unac_chips_bytes(chips);
+        Bytes work = unac;
+        std::copy(chips.begin(), chips.end(),
+                  work.begin() + static_cast<ptrdiff_t>(kShareUnacChipsOffset));
+        check_acvd_unac_bytes(work);
+        unac.swap(work);
+    });
+}
+bool extract_unac_ac_build(const ShareUnac &unac, AcBuild *out_build, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out_build != nullptr, "Missing output");
+        check_acvd_unac_bytes(unac);
+        AcBuild b;
+        std::copy_n(unac.begin() + static_cast<ptrdiff_t>(acvd_unac_names_off), 192,
+                    b.names.begin());
+        std::copy_n(unac.begin() + static_cast<ptrdiff_t>(acvd_unac_design_off),
+                    kShareDesignBytes, b.design.begin());
+        std::fill_n(b.design.begin() + 0x78, 5 * 8, uint8_t(0));
+        validate_build(b);
+        clean_design(b);
+        *out_build = std::move(b);
+    });
+}
+bool apply_unac_ac_build(ShareUnac &unac, const AcBuild &build, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        check_acvd_unac_bytes(unac);
+        validate_build(build);
+        require(build.tuning.empty(),
+                "Legacy ACV WORG weapon tuning records cannot be imported into Verdict Day UNACs");
+        Bytes work = unac;
+        auto design = build.design;
+        std::fill_n(design.begin() + 0x78, 5 * 8, uint8_t(0));
+        std::copy(build.names.begin(), build.names.end(),
+                  work.begin() + static_cast<ptrdiff_t>(acvd_unac_names_off));
+        std::copy(design.begin(), design.end(),
+                  work.begin() + static_cast<ptrdiff_t>(acvd_unac_design_off));
+        check_acvd_unac_bytes(work);
+        unac.swap(work);
+    });
+}
 bool read_equipped_emblem(const Bytes &b, ShareEmblem *out, std::string *err) {
     return save_detail::attempt(err, [&] {
         require(out != nullptr, "Missing output");
@@ -604,6 +675,43 @@ bool import_unac_slot(const fs::path &dir, int slot, const std::string &code, st
         auto p = find_unac_file(dir, slot);
         auto original = read_file(p, kShareUnacBytes);
         backup_write(p, original, decoded);
+    });
+}
+bool export_unac_chips_slot(const fs::path &dir, int slot, std::string *out, std::string *err) {
+    return save_detail::attempt(err, [&] {
+        require(out != nullptr, "Missing output");
+        auto p = find_unac_file(dir, slot);
+        auto raw = read_file(p, kShareUnacBytes);
+        ShareUnacChips chips;
+        std::string failure;
+        require(extract_unac_chips(raw, &chips, &failure), failure);
+        *out = encode("OVUC", chips, 1);
+    });
+}
+bool import_unac_chips_slot(const fs::path &dir, int slot, const std::string &code,
+                            std::string *err) {
+    return save_detail::attempt(err, [&] {
+        ShareUnacChips chips;
+        std::string failure;
+        require(decode_unac_chips_share_code(code, &chips, &failure), failure);
+        auto p = find_unac_file(dir, slot);
+        auto original = read_file(p, kShareUnacBytes);
+        auto work = original;
+        require(apply_unac_chips(work, chips, &failure), failure);
+        backup_write(p, original, work);
+    });
+}
+bool import_unac_ac_build_slot(const fs::path &dir, int slot, const std::string &code,
+                               std::string *err) {
+    return save_detail::attempt(err, [&] {
+        AcBuild build;
+        std::string failure;
+        require(decode_acvd_build_share_code(code, &build, &failure), failure);
+        auto p = find_unac_file(dir, slot);
+        auto original = read_file(p, kShareUnacBytes);
+        auto work = original;
+        require(apply_unac_ac_build(work, build, &failure), failure);
+        backup_write(p, original, work);
     });
 }
 bool export_paint_emblem(const fs::path &path, int slot, std::string *out, std::string *err) {

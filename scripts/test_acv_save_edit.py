@@ -490,6 +490,158 @@ class TestAcvSaveEdit(unittest.TestCase):
                 1,
             )
 
+    def test_workshop_share_codes_and_unac_chips_fuzz(self) -> None:
+        """Verify OVAC1, OVAC2, OVEM1, OVUN1, and OVUC1 round-trips, CLI commands & binary fuzzing (#58)."""
+        import random
+
+        rng = random.Random(58058)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1) ACV profile with tuned WORG weapon + custom 128-layer emblem (OVAC1 + OVEM1)
+            acv_prof = root / "acv_src/BLUS30516GAMEDAT0C8"
+            acv_prof.mkdir(parents=True)
+            gp = bytearray(make_synthetic_gprog())
+            gp[0x1D098 : 0x1D098 + 8] = "Vanguard".encode("utf-16-be")[:8]
+            struct.pack_into(">I", gp, se.WORG_COUNT_OFF, 1)
+            wrec = bytearray(se.SHARE_WORG_BYTES)
+            wrec[0] = 10
+            wrec[1] = 0xC0
+            struct.pack_into(">H", wrec, 2, 1610)
+            struct.pack_into(">Q", wrec, 8, 777)
+            for k in range(16, se.SHARE_WORG_BYTES):
+                wrec[k] = k ^ 0x5A
+            gp[se.WORG_ENTRIES_OFF : se.WORG_ENTRIES_OFF + se.SHARE_WORG_BYTES] = wrec
+            struct.pack_into(">H", gp, se.ACV_DESIGN_OFF + 2 * 11, 1610)
+            struct.pack_into(">Q", gp, se.ACV_DESIGN_OFF + 0x80, 777)
+            # Populate 2 layers in equipped emblem
+            struct.pack_into(">H", gp, se.ACV_EMBLEM_OFF + 0xC + 6, 42)
+            struct.pack_into(">H", gp, se.ACV_EMBLEM_OFF + 0xC + 14 + 6, 99)
+            (acv_prof / "GPROG.DAT").write_bytes(bytes(gp))
+
+            ovac1 = se.export_share_code(acv_prof.parent, "ac")
+            self.assertTrue(ovac1.startswith("OVAC1-"))
+            info_ac1 = se.inspect_share_code(ovac1)
+            self.assertEqual(info_ac1["ac_name"], "Vang")
+            self.assertEqual(info_ac1["tuned_weapons"], 1)
+            self.assertEqual(info_ac1["equipped_emblem_layers"], 2)
+
+            ovem1 = se.export_share_code(acv_prof.parent, "emblem")
+            self.assertTrue(ovem1.startswith("OVEM1-"))
+            self.assertEqual(se.inspect_share_code(ovem1)["active_layers"], 2)
+
+            acv_dst = root / "acv_dst/BLUS30516GAMEDAT0C8"
+            acv_dst.mkdir(parents=True)
+            (acv_dst / "GPROG.DAT").write_bytes(make_synthetic_gprog())
+            code_file = root / "ovac1.txt"
+            self.assertEqual(
+                se.main(["export-code", str(acv_prof.parent), "--kind", "ac", "--out", str(code_file)]),
+                0,
+            )
+            self.assertEqual(
+                se.main(["import-code", str(acv_dst.parent), "--code-file", str(code_file)]),
+                0,
+            )
+            self.assertTrue((acv_dst / "GPROG.DAT.bak").is_file())
+            self.assertEqual(se.export_share_code(acv_dst.parent, "ac"), ovac1)
+
+            # PAINT.DAT 64-slot 128-layer emblem library round-trip
+            paint = bytearray(se.PAINT_DAT_SIZE)
+            struct.pack_into(">H", paint, 0, 0x190)
+            paint_path = root / "PAINT.DAT"
+            paint_path.write_bytes(bytes(paint))
+            self.assertEqual(
+                se.main(["import-code", str(paint_path), "--code", ovem1, "--slot", "12"]),
+                0,
+            )
+            self.assertEqual(se.export_share_code(paint_path, "emblem", slot=12), ovem1)
+
+            # 2) Verdict Day profile: DESIGN.DAT (OVAC2) + AI000..AI008.DAT (OVUN1 & OVUC1)
+            vd_src = root / "vd_src/BLUS31194GAME20C8"
+            vd_src.mkdir(parents=True)
+            vd_gp = bytearray(se.ACVD_GPROG_SIZE)
+            struct.pack_into(">I", vd_gp, 0x0018, 250_000)
+            (vd_src / "GPROG.DAT").write_bytes(bytes(vd_gp))
+
+            vd_des = bytearray(se.ACVD_DESIGN_SIZE)
+            vd_des[0x08 : 0x08 + 16] = "ReaperVD".encode("utf-16-be")
+            struct.pack_into(">Q", vd_des, 0x00C8, 0x00E323126FC71F5D)
+            struct.pack_into(">4H", vd_des, 0x00E0, 6050, 6010, 7110, 6110)
+            (vd_src / "DESIGN.DAT").write_bytes(bytes(vd_des))
+
+            unac0 = bytearray(se.SHARE_UNAC_BYTES)
+            unac0[0x0018 : 0x0018 + 10] = "Scout".encode("utf-16-be")
+            unac0[0x0050 : 0x0050 + 14] = "UNAC-01".encode("utf-16-be")
+            struct.pack_into(">Q", unac0, 0x0110, 0x00E323126FC742A5)
+            struct.pack_into(">4H", unac0, 0x0128, 220, 120, 6010, 130)
+            struct.pack_into(">I", unac0, se.SHARE_UNAC_CHIPS_OFF, 3)
+            unac0[se.SHARE_UNAC_CHIPS_OFF + 0x10 : se.SHARE_UNAC_CHIPS_OFF + 0x10 + 20] = (
+                "Aggressive".encode("utf-16-be")
+            )
+            for off in range(se.SHARE_UNAC_CHIPS_OFF + 0x50, se.SHARE_UNAC_BYTES, 19):
+                unac0[off] = rng.randrange(1, 256)
+            (vd_src / "AI003.DAT").write_bytes(bytes(unac0))
+
+            unac_target = bytearray(se.SHARE_UNAC_BYTES)
+            unac_target[0x0050 : 0x0050 + 12] = "BaseAC".encode("utf-16-be")
+            struct.pack_into(">4H", unac_target, 0x0128, 111, 211, 311, 111)
+            struct.pack_into(">I", unac_target, se.SHARE_UNAC_CHIPS_OFF, 1)
+            (vd_src / "AI004.DAT").write_bytes(bytes(unac_target))
+
+            ovac2 = se.export_share_code(vd_src.parent, "ac")
+            ovun1 = se.export_share_code(vd_src.parent, "unac", slot=3)
+            ovuc1 = se.export_share_code(vd_src.parent, "unac-chips", slot=3)
+            self.assertTrue(ovac2.startswith("OVAC2-"))
+            self.assertTrue(ovun1.startswith("OVUN1-"))
+            self.assertTrue(ovuc1.startswith("OVUC1-"))
+
+            self.assertEqual(se.inspect_share_code(ovun1)["ai_chip_set_name"], "Aggressive")
+            self.assertEqual(se.inspect_share_code(ovuc1)["ai_chip_set_name"], "Aggressive")
+            self.assertEqual(se.main(["inspect-code", "--code", ovuc1, "--json"]), 0)
+
+            # Graft OVUC1 AI chips onto slot 4: preserves BaseAC frame [0..0xA6E0), replaces chips!
+            self.assertEqual(
+                se.main(["import-code", str(vd_src.parent), "--code", ovuc1, "--slot", "4"]),
+                0,
+            )
+            ai4_after_chips = (vd_src / "AI004.DAT").read_bytes()
+            self.assertEqual(ai4_after_chips[: se.SHARE_UNAC_CHIPS_OFF], bytes(unac_target[: se.SHARE_UNAC_CHIPS_OFF]))
+            self.assertEqual(ai4_after_chips[se.SHARE_UNAC_CHIPS_OFF :], bytes(unac0[se.SHARE_UNAC_CHIPS_OFF :]))
+
+            # Graft OVAC2 AC schematic directly onto AI004.DAT: replaces AC frame, preserves Aggressive AI chips!
+            self.assertEqual(
+                se.main(["import-code", str(vd_src / "AI004.DAT"), "--code", ovac2]),
+                0,
+            )
+            ai4_after_ac = (vd_src / "AI004.DAT").read_bytes()
+            self.assertEqual(struct.unpack_from(">4H", ai4_after_ac, 0x0128), (6050, 6010, 7110, 6110))
+            self.assertEqual(ai4_after_ac[se.SHARE_UNAC_CHIPS_OFF :], bytes(unac0[se.SHARE_UNAC_CHIPS_OFF :]))
+
+            # Cross-title protection: OVAC1 rejected by ACVD DESIGN.DAT & AI004.DAT; OVAC2 rejected by ACV
+            with self.assertRaises(se.SaveError):
+                se.import_share_code(vd_src.parent, ovac1)
+            with self.assertRaises(se.SaveError):
+                se.import_share_code(vd_src / "AI004.DAT", ovac1)
+            with self.assertRaises(se.SaveError):
+                se.import_share_code(acv_dst.parent, ovac2)
+
+            # 3) Deterministic binary fuzzing against valid & malformed OVUN1 / OVUC1 payloads
+            for idx in range(60):
+                chips = bytearray(se.SHARE_UNAC_CHIPS_BYTES)
+                struct.pack_into(">I", chips, 0, 1 + (idx % 4))
+                chips[0x10 : 0x10 + 12] = f"Chip{idx:02d}".encode("utf-16-be")
+                for off in range(0x50, se.SHARE_UNAC_CHIPS_BYTES, 7 if (idx & 1) else 31):
+                    chips[off] = rng.randrange(0, 256)
+                ccode = se.encode_unac_chips_share_code(bytes(chips))
+                self.assertEqual(se.decode_unac_chips_share_code(ccode), bytes(chips))
+
+                # Corrupt random character in base64 body -> must raise SaveError
+                body = list(ccode)
+                pos = rng.randrange(6, len(body))
+                body[pos] = "A" if body[pos] != "A" else "B"
+                with self.assertRaises(se.SaveError):
+                    se.decode_unac_chips_share_code("".join(body))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

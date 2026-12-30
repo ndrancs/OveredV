@@ -326,6 +326,22 @@ inline void check_acvd_design_bytes(const Bytes &b) {
     require(b.size() == 0xA698u, "Invalid Verdict Day DESIGN.DAT size");
     require(utf16_name(b.data() + 0x0008u, 48) && utf16_name(b.data() + 0x0068u, 48),
             "Invalid Verdict Day AC UTF-16BE names");
+    require(be64(b.data() + 0x00C8u) < 0x0400000000000000ULL,
+            "Invalid Verdict Day DESIGN.DAT timestamp");
+}
+inline void check_acvd_unac_chips_bytes(std::span<const uint8_t> b) {
+    require(b.size() == 0x2C58u, "Invalid Verdict Day UNAC AI chip block size");
+    bool any_nonzero = false;
+    for (uint8_t c : b) {
+        if (c != 0u) {
+            any_nonzero = true;
+            break;
+        }
+    }
+    require(any_nonzero, "Empty Verdict Day UNAC AI chip block");
+    require(be32(b.data()) <= 0xFFFFu, "Invalid Verdict Day UNAC AI header");
+    require(utf16_name(b.data() + 0x0010u, 32),
+            "Invalid Verdict Day UNAC AI chip-set UTF-16BE name");
 }
 inline void check_acvd_unac_bytes(const Bytes &b) {
     require(b.size() == 0xD338u, "Invalid Verdict Day UNAC (AI00x.DAT) size");
@@ -337,6 +353,16 @@ inline void check_acvd_unac_bytes(const Bytes &b) {
         }
     }
     require(any_nonzero, "Empty Verdict Day UNAC file");
+    require(utf16_name(b.data() + 0x0018u, 24),
+            "Invalid Verdict Day UNAC category UTF-16BE string");
+    require(utf16_name(b.data() + 0x0050u, 48) && utf16_name(b.data() + 0x00B0u, 48),
+            "Invalid Verdict Day UNAC AC/pilot UTF-16BE names");
+    require(be64(b.data() + 0x0110u) < 0x0400000000000000ULL,
+            "Invalid Verdict Day UNAC timestamp");
+    require(be32(b.data() + 0xA6E0u) <= 0xFFFFu,
+            "Invalid Verdict Day UNAC AI header");
+    require(utf16_name(b.data() + 0xA6F0u, 32),
+            "Invalid Verdict Day UNAC AI chip-set UTF-16BE name");
 }
 inline void check_gprog_bytes(const Bytes &b) {
     if (b.size() == 0x16B38u) {

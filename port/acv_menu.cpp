@@ -5321,6 +5321,7 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_COPY_EMBLEM_CODE:
     case ACT_PASTE_EMBLEM_CODE:
     case ACT_COPY_UNAC_CODE:
+    case ACT_COPY_UNAC_CHIPS_CODE:
     case ACT_PASTE_UNAC_CODE: {
         if (g_menu.mode != Mode::PrebootMenu) {
             set_status_locked("Backup & Share Codes are available from the Pre-Boot Launcher -> SAVES tab", true);
@@ -5514,6 +5515,21 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                 ? ("Copied UNAC " + std::to_string(g_menu.unac_share_slot + 1) +
                    " code (" + std::to_string(code.size()) + " chars) from '" + prof.display_name + "'")
                 : "Clipboard unavailable for UNAC code", !copied);
+        } else if (action == ACT_COPY_UNAC_CHIPS_CODE) {
+            std::string code;
+            if (!acv::export_unac_chips_slot(prof_dir, g_menu.unac_share_slot, &code, &err)) {
+                set_status_locked("UNAC AI Chips export failed: " + err, true);
+                break;
+            }
+            bool copied = false;
+            {
+                ScopedMutexUnlock unlock(g_menu.mtx);
+                copied = acv::input_set_clipboard_text(code.c_str());
+            }
+            set_status_locked(copied
+                ? ("Copied UNAC " + std::to_string(g_menu.unac_share_slot + 1) +
+                   " AI Chips code (" + std::to_string(code.size()) + " chars) from '" + prof.display_name + "'")
+                : "Clipboard unavailable for UNAC AI Chips code", !copied);
         } else if (action == ACT_PASTE_UNAC_CODE) {
             std::string clip;
             {
@@ -5522,16 +5538,34 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             }
             clip = trim_ws(clip);
             if (clip.empty()) {
-                set_status_locked("Clipboard is empty - copy an OVUN1-... UNAC code first", true);
+                set_status_locked("Clipboard is empty - copy an OVUN1-..., OVUC1-..., or OVAC2-... code first", true);
                 break;
             }
-            if (!acv::import_unac_slot(prof_dir, g_menu.unac_share_slot, clip, &err)) {
-                set_status_locked("UNAC import failed: " + err, true);
-                break;
+            if (clip.rfind("OVUC1-", 0) == 0) {
+                if (!acv::import_unac_chips_slot(prof_dir, g_menu.unac_share_slot, clip, &err)) {
+                    set_status_locked("UNAC AI Chips import failed: " + err, true);
+                    break;
+                }
+                acv::profiles_refresh(g_menu.cfg);
+                set_status_locked("Imported UNAC AI Chips into slot " + std::to_string(g_menu.unac_share_slot + 1) +
+                                  " of '" + prof.display_name + "' (.bak saved)");
+            } else if (clip.rfind("OVAC2-", 0) == 0) {
+                if (!acv::import_unac_ac_build_slot(prof_dir, g_menu.unac_share_slot, clip, &err)) {
+                    set_status_locked("UNAC AC schematic import failed: " + err, true);
+                    break;
+                }
+                acv::profiles_refresh(g_menu.cfg);
+                set_status_locked("Imported AC schematic onto UNAC slot " + std::to_string(g_menu.unac_share_slot + 1) +
+                                  " of '" + prof.display_name + "' (.bak saved)");
+            } else {
+                if (!acv::import_unac_slot(prof_dir, g_menu.unac_share_slot, clip, &err)) {
+                    set_status_locked("UNAC import failed: " + err, true);
+                    break;
+                }
+                acv::profiles_refresh(g_menu.cfg);
+                set_status_locked("Imported UNAC into slot " + std::to_string(g_menu.unac_share_slot + 1) +
+                                  " of '" + prof.display_name + "' (.bak saved)");
             }
-            acv::profiles_refresh(g_menu.cfg);
-            set_status_locked("Imported UNAC into slot " + std::to_string(g_menu.unac_share_slot + 1) +
-                              " of '" + prof.display_name + "' (.bak saved)");
         } else if (action == ACT_COPY_EMBLEM_CODE) {
             std::string code;
             std::string src_label;
@@ -9357,12 +9391,18 @@ void draw_preboot_save_manager_body_locked(const DrawCtx& d, float px, float pw,
         d.acv_button(cx + bw2 + 8,  b2y + 86.0f, bw2, 28.0f, "PASTE EMBLEM",  ACT_PASTE_EMBLEM_CODE, 0, 0, 0.78f, 16);
 
         if (is_vd) {
-            /* UNAC AI share code row (AI000.DAT .. AI008.DAT) */
+            /* UNAC AI & behavior chip share code row (AI000.DAT .. AI008.DAT) */
             char unac_lbl[32];
-            std::snprintf(unac_lbl, sizeof(unac_lbl), "< UNAC %d / 9 >", g_menu.unac_share_slot + 1);
-            d.acv_button(cx,                b2y + 118.0f, bw3, 28.0f, unac_lbl,      ACT_CYCLE_UNAC_SLOT, +1, 0, 0.76f, 17);
-            d.acv_button(cx + bw3 + 8.0f,   b2y + 118.0f, bw3, 28.0f, "COPY UNAC",   ACT_COPY_UNAC_CODE,   0, 0, 0.78f, 17);
-            d.acv_button(cx + (bw3 + 8)*2,  b2y + 118.0f, bw3, 28.0f, "PASTE UNAC",  ACT_PASTE_UNAC_CODE,  0, 0, 0.78f, 17);
+            std::snprintf(unac_lbl, sizeof(unac_lbl), "< UNAC %d/9 >", g_menu.unac_share_slot + 1);
+            const float u_slot_w = 116.0f;
+            const float u_btn_w  = (cw - u_slot_w - 24.0f) / 3.0f;
+            const float ux1 = cx + u_slot_w + 8.0f;
+            const float ux2 = ux1 + u_btn_w + 8.0f;
+            const float ux3 = ux2 + u_btn_w + 8.0f;
+            d.acv_button(cx,  b2y + 118.0f, u_slot_w, 28.0f, unac_lbl,     ACT_CYCLE_UNAC_SLOT,      +1, 0, 0.74f, 17);
+            d.acv_button(ux1, b2y + 118.0f, u_btn_w,  28.0f, "COPY UNAC",  ACT_COPY_UNAC_CODE,        0, 0, 0.76f, 17);
+            d.acv_button(ux2, b2y + 118.0f, u_btn_w,  28.0f, "COPY CHIPS", ACT_COPY_UNAC_CHIPS_CODE,  0, 0, 0.76f, 17);
+            d.acv_button(ux3, b2y + 118.0f, u_btn_w,  28.0f, "PASTE UNAC", ACT_PASTE_UNAC_CODE,       0, 0, 0.76f, 17);
 
             /* Read-Only Virtual ACV -> ACVD Save Transfer */
             const float b3y = b2y + 152.0f;

@@ -41,6 +41,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import zlib
 from typing import Dict, List, Optional, Sequence, Tuple
 
 GPROG_SIZE = 0x38510  # 230,672 bytes
@@ -1136,6 +1137,848 @@ def _paths_overlap(a: pathlib.Path, b: pathlib.Path) -> bool:
     return ra == rb or ra in rb.parents or rb in ra.parents
 
 
+# ==============================================================================
+# Clean-Room Workshop Share-Code Suite (#58)
+# Wire-compatible with port/acv_share_codes.{h,cpp}:
+#   - OVEM1-: 128-layer emblem (0x70C bytes; PAINT.DAT / GPROG.DAT / DESIGN.DAT)
+#   - OVAC1-: Armored Core V AC schematic + normalized WORG weapon tuning
+#   - OVAC2-: Verdict Day AC schematic (DESIGN.DAT or UNAC frame graft)
+#   - OVUN1-: Verdict Day full UNAC slot (AI000..AI008.DAT, 0xD338 bytes)
+#   - OVUC1-: Verdict Day standalone UNAC AI behavior chips (0x2C58 bytes)
+# ==============================================================================
+
+SHARE_EMBLEM_BYTES = 0x70C
+SHARE_DESIGN_BYTES = 0x65A8
+SHARE_WORG_BYTES = 0x58
+SHARE_UNAC_BYTES = 0xD338
+SHARE_UNAC_CHIPS_OFF = 0xA6E0
+SHARE_UNAC_CHIPS_BYTES = 0x2C58
+ACVD_GPROG_SIZE = 0x16B38
+ACVD_DESIGN_SIZE = 0xA698
+PAINT_DAT_SIZE = 0x1C618
+
+ACV_NAMES_OFF = 0x1D098
+ACV_DESIGN_OFF = 0x1D170
+ACV_EMBLEM_OFF = ACV_DESIGN_OFF + 0x5E98
+ACV_SEC_NAMES_OFF = 0x2D550
+ACV_SEC_DESIGN_OFF = 0x2D628
+ACV_SEC_EMBLEM_OFF = ACV_SEC_DESIGN_OFF + 0x5E98
+
+ACVD_NAMES_OFF = 0x0008
+ACVD_DESIGN_OFF = 0x00E0
+ACVD_EMBLEM_OFF = ACVD_DESIGN_OFF + 0x5E98
+ACVD_UNAC_EMBED_SHIFT = 0x0048
+ACVD_UNAC_NAMES_OFF = ACVD_UNAC_EMBED_SHIFT + ACVD_NAMES_OFF
+ACVD_UNAC_DESIGN_OFF = ACVD_UNAC_EMBED_SHIFT + ACVD_DESIGN_OFF
+ACVD_UNAC_SLOT_COUNT = 9
+
+SHARE_BUILD_BASE = 192 + SHARE_DESIGN_BYTES + 1
+SHARE_BUILD_MAX = SHARE_BUILD_BASE + 4 * (1 + SHARE_WORG_BYTES)
+SHARE_WEAPON_PARTS: Tuple[int, ...] = (11, 10, 16, 15)
+_B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_B64_MAP = {ch: idx for idx, ch in enumerate(_B64_ALPHABET)}
+_CELL_RTC_MAX = 0x0400000000000000
+
+
+def _share_b64_encode(data: bytes) -> str:
+    out: List[str] = []
+    acc = 0
+    bits = 0
+    for c in data:
+        acc = (acc << 8) | c
+        bits += 8
+        while bits >= 6:
+            bits -= 6
+            out.append(_B64_ALPHABET[(acc >> bits) & 63])
+    if bits:
+        out.append(_B64_ALPHABET[(acc << (6 - bits)) & 63])
+    return "".join(out)
+
+
+def _share_b64_decode(text: str, maximum: int) -> bytes:
+    if len(text) > ((maximum + 2) // 3) * 4 or (len(text) % 4) == 1:
+        raise SaveError("Invalid base64 length")
+    out = bytearray()
+    acc = 0
+    bits = 0
+    for ch in text:
+        val = _B64_MAP.get(ch)
+        if val is None:
+            raise SaveError("Invalid unpadded base64url")
+        acc = (acc << 6) | val
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+            if len(out) > maximum:
+                raise SaveError("Envelope too large")
+    if bits and (acc & ((1 << bits) - 1)) != 0:
+        raise SaveError("Noncanonical base64 padding bits")
+    return bytes(out)
+
+
+def _share_rle_encode(payload: bytes) -> bytes:
+    out = bytearray()
+    n_total = len(payload)
+    i = 0
+
+    def run_len(at: int) -> int:
+        n = 1
+        b0 = payload[at]
+        while at + n < n_total and n < 130 and payload[at + n] == b0:
+            n += 1
+        return n
+
+    while i < n_total:
+        n = run_len(i)
+        if n >= 3:
+            out.append(128 + n - 3)
+            out.append(payload[i])
+            i += n
+        else:
+            start = i
+            i += n
+            while i < n_total and (i - start) < 128:
+                n = run_len(i)
+                if n >= 3:
+                    break
+                i += min(n, 128 - (i - start))
+            out.append(i - start - 1)
+            out.extend(payload[start:i])
+    return bytes(out)
+
+
+def encode_share_envelope(magic: str, payload: bytes, ver: int = 1) -> str:
+    if len(magic) != 4:
+        raise SaveError(f"Share-code magic must be 4 ASCII chars: {magic!r}")
+    packed = _share_rle_encode(payload)
+    compressed = len(packed) < len(payload)
+    stored = packed if compressed else payload
+    hdr = (
+        magic.encode("ascii")
+        + bytes([ver & 0xFF, 1 if compressed else 0])
+        + struct.pack("<HII", 1, len(payload), len(stored))
+    )
+    crc = zlib.crc32(payload, zlib.crc32(hdr)) & 0xFFFFFFFF
+    body = hdr + stored + struct.pack("<I", crc)
+    return f"{magic}{ver}-{_share_b64_encode(body)}"
+
+
+def decode_share_envelope(
+    code: str,
+    magic: str,
+    minimum: int,
+    maximum: int,
+    ver: int = 1,
+) -> Tuple[bytes, Dict[str, object]]:
+    prefix = f"{magic}{ver}-"
+    if not code.startswith(prefix):
+        raise SaveError("Invalid share-code prefix")
+    if len(code) > len(prefix) + ((maximum + 22) // 3) * 4:
+        raise SaveError("Share code exceeds size limit")
+    b = _share_b64_decode(code[len(prefix) :], maximum + 20)
+    if len(b) < 20:
+        raise SaveError("Truncated envelope")
+    schema, decoded_len, stored_len = struct.unpack_from("<HII", b, 6)
+    if b[:4] != magic.encode("ascii") or b[4] != ver or schema != 1:
+        raise SaveError("Invalid magic/version/schema")
+    if decoded_len < minimum or decoded_len > maximum or stored_len != len(b) - 20:
+        raise SaveError("Invalid payload length")
+    codec = b[5]
+    if codec == 0:
+        if stored_len != decoded_len:
+            raise SaveError("Raw length mismatch")
+        payload = b[16:-4]
+    elif codec == 1:
+        out = bytearray()
+        at = 16
+        stop = 16 + stored_len
+        while at < stop:
+            token = b[at]
+            at += 1
+            n = (token + 1) if token < 128 else ((token & 127) + 3)
+            if n > decoded_len - len(out):
+                raise SaveError("RLE expands beyond declared length")
+            if token < 128:
+                if n > stop - at:
+                    raise SaveError("Truncated RLE literals")
+                out.extend(b[at : at + n])
+                at += n
+            else:
+                if at >= stop:
+                    raise SaveError("Truncated RLE repeat")
+                out.extend(bytes([b[at]]) * n)
+                at += 1
+        if len(out) != decoded_len:
+            raise SaveError("RLE length mismatch")
+        payload = bytes(out)
+    else:
+        raise SaveError("Unsupported share-code codec")
+    expected_crc = struct.unpack_from("<I", b, len(b) - 4)[0]
+    actual_crc = zlib.crc32(payload, zlib.crc32(b[:16])) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise SaveError("Share-code CRC32 mismatch")
+    meta = {
+        "magic": magic,
+        "version": ver,
+        "compressed": codec == 1,
+        "decoded_bytes": decoded_len,
+        "stored_bytes": stored_len,
+        "crc32": f"0x{expected_crc:08x}",
+    }
+    return payload, meta
+
+
+def _check_utf16be_units(buf: bytes, off: int, units: int) -> bool:
+    if off + 2 * units > len(buf):
+        return False
+    i = 0
+    while i < units:
+        v = struct.unpack_from(">H", buf, off + 2 * i)[0]
+        if v == 0:
+            return True
+        if 0xD800 <= v <= 0xDBFF:
+            i += 1
+            if i >= units:
+                return False
+            v2 = struct.unpack_from(">H", buf, off + 2 * i)[0]
+            if not (0xDC00 <= v2 <= 0xDFFF):
+                return False
+        elif 0xDC00 <= v <= 0xDFFF:
+            return False
+        i += 1
+    return False
+
+
+def _emblem_layer_count(emblem: bytes) -> int:
+    return sum(
+        1
+        for i in range(128)
+        if struct.unpack_from(">H", emblem, 0xC + 14 * i + 6)[0] != 0
+    )
+
+
+def clean_share_emblem(raw: bytes) -> bytes:
+    if len(raw) != SHARE_EMBLEM_BYTES:
+        raise SaveError(f"Invalid emblem byte length: {len(raw)}")
+    p = bytearray(raw)
+    p[0xA] = 0
+    if _emblem_layer_count(p) == 0:
+        p[0:8] = b"\x00" * 8
+        p[0x8] = 0
+        return bytes(p)
+    if p[0x8] in (0, 2):
+        p[0x8] = 1
+    layers = bytes(p[0xC:])
+    h1 = zlib.crc32(layers, 0x4F56454D) & 0xFFFFFFFF
+    h2 = zlib.crc32(layers, 0x31454D42) & 0xFFFFFFFF
+    local_id = ((h1 << 32) | h2 | 1) & 0xFFFFFFFFFFFFFFFF
+    struct.pack_into(">Q", p, 0, local_id)
+    return bytes(p)
+
+
+def _clean_design_emblems(design: bytearray) -> None:
+    for i in range(10):
+        off = 0x3F8 + i * 0x710
+        design[off : off + SHARE_EMBLEM_BYTES] = clean_share_emblem(
+            bytes(design[off : off + SHARE_EMBLEM_BYTES])
+        )
+    design[0x5E98 : 0x5E98 + SHARE_EMBLEM_BYTES] = clean_share_emblem(
+        bytes(design[0x5E98 : 0x5E98 + SHARE_EMBLEM_BYTES])
+    )
+
+
+def _validate_ac_build_tuple(
+    names: bytes,
+    design: bytes,
+    tuning: Sequence[Tuple[int, bytes]],
+) -> None:
+    if len(names) != 192 or len(design) != SHARE_DESIGN_BYTES:
+        raise SaveError("Invalid AC build buffer dimensions")
+    if not (_check_utf16be_units(names, 0, 48) and _check_utf16be_units(names, 96, 48)):
+        raise SaveError("Invalid AC UTF-16BE names")
+    if len(tuning) > 4:
+        raise SaveError("Too many tuning records")
+    positions = set()
+    records: Dict[int, bytes] = {}
+    for pos, rec in tuning:
+        if pos < 0 or pos >= 4 or pos in positions or len(rec) != SHARE_WORG_BYTES:
+            raise SaveError("Duplicate/invalid UID position")
+        positions.add(pos)
+        uid = struct.unpack_from(">Q", rec, 8)[0]
+        design_uid = struct.unpack_from(">Q", design, 0x80 + 8 * pos)[0]
+        if uid == 0 or uid != design_uid:
+            raise SaveError("Tuning UID mismatch")
+        if uid in records and records[uid] != rec:
+            raise SaveError("Conflicting tuning records")
+        records[uid] = rec
+        part_id = struct.unpack_from(">H", rec, 2)[0]
+        design_part = struct.unpack_from(">H", design, 2 * SHARE_WEAPON_PARTS[pos])[0]
+        if rec[0] != 10 or part_id == 0 or part_id != design_part:
+            raise SaveError("Tuning category/part mismatch")
+    for i in range(4):
+        has_uid = struct.unpack_from(">Q", design, 0x80 + 8 * i)[0] != 0
+        if has_uid != (i in positions):
+            raise SaveError("Missing/orphan tuning record")
+
+
+def _serialize_ac_build(
+    names: bytes,
+    design: bytes,
+    tuning: Sequence[Tuple[int, bytes]],
+) -> bytes:
+    _validate_ac_build_tuple(names, design, tuning)
+    d_clean = bytearray(design)
+    _clean_design_emblems(d_clean)
+    out = bytearray(names)
+    out.extend(d_clean)
+    out.append(len(tuning))
+    for pos, rec in tuning:
+        out.append(pos)
+        out.extend(rec)
+    return bytes(out)
+
+
+def _parse_ac_build_payload(payload: bytes) -> Tuple[bytes, bytes, List[Tuple[int, bytes]]]:
+    if len(payload) < SHARE_BUILD_BASE:
+        raise SaveError("Truncated build")
+    count = payload[SHARE_BUILD_BASE - 1]
+    if count > 4 or len(payload) != SHARE_BUILD_BASE + count * (1 + SHARE_WORG_BYTES):
+        raise SaveError("Invalid tuning payload length")
+    names = payload[:192]
+    design = bytearray(payload[192 : 192 + SHARE_DESIGN_BYTES])
+    at = SHARE_BUILD_BASE
+    tuning: List[Tuple[int, bytes]] = []
+    for _ in range(count):
+        pos = payload[at]
+        at += 1
+        rec = payload[at : at + SHARE_WORG_BYTES]
+        at += SHARE_WORG_BYTES
+        tuning.append((pos, rec))
+    _validate_ac_build_tuple(names, bytes(design), tuning)
+    _clean_design_emblems(design)
+    return names, bytes(design), tuning
+
+
+def check_acvd_gprog_bytes(buf: bytes) -> None:
+    if len(buf) != ACVD_GPROG_SIZE:
+        raise SaveError("Invalid Verdict Day GPROG size")
+    if not any(buf):
+        raise SaveError("Empty Verdict Day GPROG.DAT")
+    if buf[0x0003] > 2:
+        raise SaveError("Invalid Verdict Day save mode")
+    m0, m1 = struct.unpack_from(">II", buf, 0x0014)
+    if m0 > MONEY_MAX or m1 > MONEY_MAX:
+        raise SaveError("Invalid Verdict Day money")
+    ic0 = struct.unpack_from(">I", buf, 0x0950)[0]
+    ic1 = struct.unpack_from(">I", buf, 0xC4EC)[0]
+    if ic0 > 3000 or ic1 > 3000:
+        raise SaveError("Invalid Verdict Day inventory count")
+    u0 = struct.unpack_from(">I", buf, 0x122B0)[0]
+    u1, u2 = struct.unpack_from(">II", buf, 0x142B4)
+    if u0 > 2048 or u1 > 32 or u2 > 2048:
+        raise SaveError("Invalid Verdict Day unlock counts")
+
+
+def check_acvd_design_bytes(buf: bytes) -> None:
+    if len(buf) != ACVD_DESIGN_SIZE:
+        raise SaveError("Invalid Verdict Day DESIGN.DAT size")
+    if not (_check_utf16be_units(buf, 0x0008, 48) and _check_utf16be_units(buf, 0x0068, 48)):
+        raise SaveError("Invalid Verdict Day AC UTF-16BE names")
+    if struct.unpack_from(">Q", buf, 0x00C8)[0] >= _CELL_RTC_MAX:
+        raise SaveError("Invalid Verdict Day DESIGN.DAT timestamp")
+
+
+def check_acvd_unac_chips_bytes(buf: bytes) -> None:
+    if len(buf) != SHARE_UNAC_CHIPS_BYTES:
+        raise SaveError("Invalid Verdict Day UNAC AI chip block size")
+    if not any(buf):
+        raise SaveError("Empty Verdict Day UNAC AI chip block")
+    if struct.unpack_from(">I", buf, 0)[0] > 0xFFFF:
+        raise SaveError("Invalid Verdict Day UNAC AI header")
+    if not _check_utf16be_units(buf, 0x0010, 32):
+        raise SaveError("Invalid Verdict Day UNAC AI chip-set UTF-16BE name")
+
+
+def check_acvd_unac_bytes(buf: bytes) -> None:
+    if len(buf) != SHARE_UNAC_BYTES:
+        raise SaveError("Invalid Verdict Day UNAC (AI00x.DAT) size")
+    if not any(buf):
+        raise SaveError("Empty Verdict Day UNAC file")
+    if not _check_utf16be_units(buf, 0x0018, 24):
+        raise SaveError("Invalid Verdict Day UNAC category UTF-16BE string")
+    if not (_check_utf16be_units(buf, 0x0050, 48) and _check_utf16be_units(buf, 0x00B0, 48)):
+        raise SaveError("Invalid Verdict Day UNAC AC/pilot UTF-16BE names")
+    if struct.unpack_from(">Q", buf, 0x0110)[0] >= _CELL_RTC_MAX:
+        raise SaveError("Invalid Verdict Day UNAC timestamp")
+    if struct.unpack_from(">I", buf, SHARE_UNAC_CHIPS_OFF)[0] > 0xFFFF:
+        raise SaveError("Invalid Verdict Day UNAC AI header")
+    if not _check_utf16be_units(buf, SHARE_UNAC_CHIPS_OFF + 0x10, 32):
+        raise SaveError("Invalid Verdict Day UNAC AI chip-set UTF-16BE name")
+
+
+def check_paint_dat_bytes(buf: bytes) -> None:
+    if len(buf) != PAINT_DAT_SIZE or struct.unpack_from(">H", buf, 0)[0] != 0x190:
+        raise SaveError("Invalid PAINT.DAT size/header")
+
+
+def encode_emblem_share_code(emblem: bytes) -> str:
+    return encode_share_envelope("OVEM", clean_share_emblem(emblem), 1)
+
+
+def decode_emblem_share_code(code: str) -> bytes:
+    payload, _ = decode_share_envelope(code, "OVEM", SHARE_EMBLEM_BYTES, SHARE_EMBLEM_BYTES, 1)
+    return clean_share_emblem(payload)
+
+
+def encode_unac_share_code(unac: bytes) -> str:
+    check_acvd_unac_bytes(unac)
+    return encode_share_envelope("OVUN", unac, 1)
+
+
+def decode_unac_share_code(code: str) -> bytes:
+    payload, _ = decode_share_envelope(code, "OVUN", SHARE_UNAC_BYTES, SHARE_UNAC_BYTES, 1)
+    check_acvd_unac_bytes(payload)
+    return payload
+
+
+def encode_unac_chips_share_code(chips: bytes) -> str:
+    check_acvd_unac_chips_bytes(chips)
+    return encode_share_envelope("OVUC", chips, 1)
+
+
+def decode_unac_chips_share_code(code: str) -> bytes:
+    payload, _ = decode_share_envelope(
+        code, "OVUC", SHARE_UNAC_CHIPS_BYTES, SHARE_UNAC_CHIPS_BYTES, 1
+    )
+    check_acvd_unac_chips_bytes(payload)
+    return payload
+
+
+def extract_unac_chips_bytes(unac: bytes) -> bytes:
+    check_acvd_unac_bytes(unac)
+    chips = unac[SHARE_UNAC_CHIPS_OFF:]
+    check_acvd_unac_chips_bytes(chips)
+    return chips
+
+
+def apply_unac_chips_bytes(unac: bytes, chips: bytes) -> bytes:
+    check_acvd_unac_bytes(unac)
+    check_acvd_unac_chips_bytes(chips)
+    work = bytearray(unac)
+    work[SHARE_UNAC_CHIPS_OFF:] = chips
+    out = bytes(work)
+    check_acvd_unac_bytes(out)
+    return out
+
+
+def export_ac_build_bytes(container: bytes) -> str:
+    if len(container) == ACVD_DESIGN_SIZE:
+        check_acvd_design_bytes(container)
+        names = container[ACVD_NAMES_OFF : ACVD_NAMES_OFF + 192]
+        design = bytearray(container[ACVD_DESIGN_OFF : ACVD_DESIGN_OFF + SHARE_DESIGN_BYTES])
+        design[0x78 : 0x78 + 40] = b"\x00" * 40
+        _clean_design_emblems(design)
+        return encode_share_envelope("OVAC", _serialize_ac_build(names, bytes(design), []), 2)
+    if len(container) == SHARE_UNAC_BYTES:
+        check_acvd_unac_bytes(container)
+        names = container[ACVD_UNAC_NAMES_OFF : ACVD_UNAC_NAMES_OFF + 192]
+        design = bytearray(container[ACVD_UNAC_DESIGN_OFF : ACVD_UNAC_DESIGN_OFF + SHARE_DESIGN_BYTES])
+        design[0x78 : 0x78 + 40] = b"\x00" * 40
+        _clean_design_emblems(design)
+        return encode_share_envelope("OVAC", _serialize_ac_build(names, bytes(design), []), 2)
+    if len(container) != GPROG_SIZE:
+        raise SaveError("Not an ACV GPROG.DAT or Verdict Day DESIGN.DAT")
+    errs = verify_gprog(container)
+    if errs:
+        raise SaveError("; ".join(errs))
+    names = container[ACV_NAMES_OFF : ACV_NAMES_OFF + 192]
+    design = bytearray(container[ACV_DESIGN_OFF : ACV_DESIGN_OFF + SHARE_DESIGN_BYTES])
+    worg_cnt = struct.unpack_from(">I", container, WORG_COUNT_OFF)[0]
+    normalized: Dict[int, int] = {}
+    tuning: List[Tuple[int, bytes]] = []
+    for i in range(4):
+        uid = struct.unpack_from(">Q", container, ACV_DESIGN_OFF + 0x80 + 8 * i)[0]
+        if uid == 0:
+            continue
+        found: Optional[bytes] = None
+        for j in range(worg_cnt):
+            rec_off = WORG_ENTRIES_OFF + j * SHARE_WORG_BYTES
+            rec = container[rec_off : rec_off + SHARE_WORG_BYTES]
+            if struct.unpack_from(">Q", rec, 8)[0] == uid:
+                if found is not None:
+                    raise SaveError("Duplicate source WORG UID")
+                found = rec
+        if found is None:
+            raise SaveError("Equipped weapon UID missing from WORG")
+        norm_uid = normalized.setdefault(uid, len(normalized) + 1)
+        rec_ba = bytearray(found)
+        struct.pack_into(">Q", rec_ba, 8, norm_uid)
+        struct.pack_into(">Q", design, 0x80 + 8 * i, norm_uid)
+        tuning.append((i, bytes(rec_ba)))
+    _clean_design_emblems(design)
+    return encode_share_envelope("OVAC", _serialize_ac_build(names, bytes(design), tuning), 1)
+
+
+def import_ac_build_bytes(container: bytes, code: str) -> bytes:
+    is_acvd = len(container) in (ACVD_DESIGN_SIZE, SHARE_UNAC_BYTES)
+    if not is_acvd and code.startswith("OVAC2-"):
+        raise SaveError("Verdict Day OVAC2 share codes cannot be imported into Armored Core V")
+    ver = 2 if (is_acvd and code.startswith("OVAC2-")) else 1
+    payload, _ = decode_share_envelope(code, "OVAC", SHARE_BUILD_BASE, SHARE_BUILD_MAX, ver)
+    names, design_in, tuning = _parse_ac_build_payload(payload)
+    if len(container) == ACVD_DESIGN_SIZE:
+        check_acvd_design_bytes(container)
+        if tuning:
+            raise SaveError("Legacy ACV WORG weapon tuning records cannot be imported into Verdict Day DESIGN.DAT")
+        work = bytearray(container)
+        design = bytearray(design_in)
+        design[0x78 : 0x78 + 40] = b"\x00" * 40
+        work[ACVD_NAMES_OFF : ACVD_NAMES_OFF + 192] = names
+        work[ACVD_DESIGN_OFF : ACVD_DESIGN_OFF + SHARE_DESIGN_BYTES] = design
+        out = bytes(work)
+        check_acvd_design_bytes(out)
+        return out
+    if len(container) == SHARE_UNAC_BYTES:
+        check_acvd_unac_bytes(container)
+        if tuning:
+            raise SaveError("Legacy ACV WORG weapon tuning records cannot be imported into Verdict Day UNACs")
+        work = bytearray(container)
+        design = bytearray(design_in)
+        design[0x78 : 0x78 + 40] = b"\x00" * 40
+        work[ACVD_UNAC_NAMES_OFF : ACVD_UNAC_NAMES_OFF + 192] = names
+        work[ACVD_UNAC_DESIGN_OFF : ACVD_UNAC_DESIGN_OFF + SHARE_DESIGN_BYTES] = design
+        out = bytes(work)
+        check_acvd_unac_bytes(out)
+        return out
+    if len(container) != GPROG_SIZE:
+        raise SaveError("Not an ACV GPROG.DAT")
+    errs = verify_gprog(container)
+    if errs:
+        raise SaveError("; ".join(errs))
+    work = bytearray(container)
+    design = bytearray(design_in)
+    wc = struct.unpack_from(">I", container, WORG_COUNT_OFF)[0]
+    ic = struct.unpack_from(">I", container, GARAGE_COUNT_OFF)[0]
+    cap = struct.unpack_from(">I", container, GARAGE_CAPACITY_OFF)[0]
+    cap = min(cap if cap else 1500, 1500)
+    used = set()
+    for i in range(wc):
+        used.add(struct.unpack_from(">Q", container, WORG_ENTRIES_OFF + i * SHARE_WORG_BYTES + 8)[0])
+    for i in range(ic):
+        used.add(struct.unpack_from(">Q", container, GARAGE_ENTRIES_OFF + i * 16 + 8)[0])
+    for i in range(4):
+        used.add(struct.unpack_from(">Q", container, ACV_DESIGN_OFF + 0x80 + i * 8)[0])
+    remap: Dict[int, int] = {}
+    parts: Dict[int, int] = {}
+    next_uid = 1
+    for pos, rec in tuning:
+        donor = struct.unpack_from(">Q", rec, 8)[0]
+        part = struct.unpack_from(">H", design_in, 2 * SHARE_WEAPON_PARTS[pos])[0]
+        if donor not in remap:
+            if wc >= WORG_MAX_ENTRIES or ic >= cap:
+                raise SaveError("Target tuning/inventory capacity exhausted")
+            while next_uid in used:
+                next_uid += 1
+            uid = next_uid
+            used.add(uid)
+            remap[donor] = uid
+            parts[donor] = part
+            rec_ba = bytearray(rec)
+            struct.pack_into(">Q", rec_ba, 8, uid)
+            w_off = WORG_ENTRIES_OFF + wc * SHARE_WORG_BYTES
+            work[w_off : w_off + SHARE_WORG_BYTES] = rec_ba
+            wc += 1
+            inv = bytearray(rec[:16])
+            inv[1] |= 0xC0
+            struct.pack_into(">Q", inv, 8, uid)
+            i_off = GARAGE_ENTRIES_OFF + ic * 16
+            work[i_off : i_off + 16] = inv
+            ic += 1
+        else:
+            uid = remap[donor]
+            if parts[donor] != part:
+                raise SaveError("One tuned UID refers to different parts")
+        struct.pack_into(">Q", design, 0x80 + 8 * pos, uid)
+    inv_rows = [
+        bytes(work[GARAGE_ENTRIES_OFF + i * 16 : GARAGE_ENTRIES_OFF + (i + 1) * 16])
+        for i in range(ic)
+    ]
+    inv_rows.sort(
+        key=lambda row: (
+            row[0],
+            struct.unpack_from(">H", row, 2)[0],
+            struct.unpack_from(">Q", row, 8)[0],
+        )
+    )
+    for i, row in enumerate(inv_rows):
+        work[GARAGE_ENTRIES_OFF + i * 16 : GARAGE_ENTRIES_OFF + (i + 1) * 16] = row
+    struct.pack_into(">I", work, WORG_COUNT_OFF, wc)
+    struct.pack_into(">I", work, GARAGE_COUNT_OFF, ic)
+    work[ACV_NAMES_OFF : ACV_NAMES_OFF + 192] = names
+    work[ACV_DESIGN_OFF : ACV_DESIGN_OFF + SHARE_DESIGN_BYTES] = design
+    work[ACV_SEC_NAMES_OFF : ACV_SEC_NAMES_OFF + 192] = names
+    work[ACV_SEC_DESIGN_OFF : ACV_SEC_DESIGN_OFF + SHARE_DESIGN_BYTES] = design
+    out = bytes(work)
+    post_errs = verify_gprog(out)
+    if post_errs:
+        raise SaveError("; ".join(post_errs))
+    return out
+
+
+def _find_profile_gprog_clean(profile_dir: pathlib.Path) -> pathlib.Path:
+    matches: List[pathlib.Path] = []
+    for root, dirs, files in os.walk(profile_dir, followlinks=False):
+        root_p = pathlib.Path(root)
+        keep_dirs = []
+        for d in dirs:
+            lo = d.lower()
+            if lo == "world_backups" or ".bak" in lo or ".tmp" in lo:
+                continue
+            if (root_p / d).is_symlink():
+                raise SaveError(f"Symlink in profile: {root_p / d}")
+            keep_dirs.append(d)
+        dirs[:] = keep_dirs
+        for fn in files:
+            fp = root_p / fn
+            lo = fn.lower()
+            if ".bak" in lo or ".tmp" in lo:
+                continue
+            if fp.is_symlink():
+                raise SaveError(f"Symlink in profile: {fp}")
+            if lo == "gprog.dat":
+                matches.append(fp)
+    if not matches:
+        raise SaveError(f"GPROG.DAT not found in profile: {profile_dir}")
+    if len(matches) > 1:
+        raise SaveError(f"Multiple GPROG.DAT files in profile: {profile_dir}")
+    return matches[0]
+
+
+def _resolve_workshop_file(target: pathlib.Path, kind: str, slot: int) -> Tuple[pathlib.Path, bool]:
+    """Return (resolved_file_path, is_paint_dat)."""
+    if target.is_symlink():
+        raise SaveError(f"Refusing symlink target: {target}")
+    if target.is_file():
+        return target, (target.name.lower() == "paint.dat" or target.stat().st_size == PAINT_DAT_SIZE)
+    if not target.is_dir():
+        raise SaveError(f"Target not found: {target}")
+    gprog = _find_profile_gprog_clean(target)
+    gsz = gprog.stat().st_size
+    if kind in ("unac", "unac-chips"):
+        if slot < 0 or slot >= ACVD_UNAC_SLOT_COUNT:
+            raise SaveError("UNAC slot out of range (expected 0..8)")
+        if gsz != ACVD_GPROG_SIZE:
+            raise SaveError("UNAC share codes require a Verdict Day save profile")
+        unac = gprog.parent / f"AI{slot:03d}.DAT"
+        if not unac.is_file() or unac.is_symlink():
+            raise SaveError(f"AI{slot:03d}.DAT not found alongside Verdict Day GPROG.DAT")
+        return unac, False
+    if gsz == ACVD_GPROG_SIZE:
+        check_acvd_gprog_bytes(gprog.read_bytes())
+        design = gprog.parent / "DESIGN.DAT"
+        if not design.is_file() or design.is_symlink():
+            raise SaveError("DESIGN.DAT not found alongside Verdict Day GPROG.DAT")
+        return design, False
+    return gprog, False
+
+
+def export_share_code(target: pathlib.Path, kind: str, slot: int = 0) -> str:
+    file_path, is_paint = _resolve_workshop_file(target, kind, slot)
+    raw = file_path.read_bytes()
+    if kind == "ac":
+        return export_ac_build_bytes(raw)
+    if kind == "emblem":
+        if is_paint:
+            check_paint_dat_bytes(raw)
+            if slot < 0 or slot >= 64:
+                raise SaveError("Emblem slot must be 0..63")
+            off = 0x218 + slot * 0x710
+            return encode_emblem_share_code(raw[off : off + SHARE_EMBLEM_BYTES])
+        if len(raw) == ACVD_DESIGN_SIZE:
+            check_acvd_design_bytes(raw)
+            return encode_emblem_share_code(raw[ACVD_EMBLEM_OFF : ACVD_EMBLEM_OFF + SHARE_EMBLEM_BYTES])
+        if len(raw) == GPROG_SIZE:
+            errs = verify_gprog(raw)
+            if errs:
+                raise SaveError("; ".join(errs))
+            return encode_emblem_share_code(raw[ACV_EMBLEM_OFF : ACV_EMBLEM_OFF + SHARE_EMBLEM_BYTES])
+        raise SaveError(f"Unsupported emblem container size: {len(raw)}")
+    if kind == "unac":
+        return encode_unac_share_code(raw)
+    if kind == "unac-chips":
+        return encode_unac_chips_share_code(extract_unac_chips_bytes(raw))
+    raise SaveError(f"Unknown share-code kind: {kind!r}")
+
+
+def import_share_code(
+    target: pathlib.Path,
+    code: str,
+    slot: int = 0,
+    backup: bool = True,
+) -> Tuple[pathlib.Path, Optional[pathlib.Path], str]:
+    clean_code = code.strip()
+    if clean_code.startswith("OVEM1-"):
+        emblem = decode_emblem_share_code(clean_code)
+        file_path, is_paint = _resolve_workshop_file(target, "emblem", slot)
+        original = file_path.read_bytes()
+        work = bytearray(original)
+        if is_paint:
+            check_paint_dat_bytes(original)
+            if slot < 0 or slot >= 64:
+                raise SaveError("Emblem slot must be 0..63")
+            off = 0x218 + slot * 0x710
+            work[off : off + SHARE_EMBLEM_BYTES] = emblem
+            summary = f"Imported OVEM1 128-layer emblem into PAINT.DAT slot {slot}"
+        elif len(original) == ACVD_DESIGN_SIZE:
+            check_acvd_design_bytes(original)
+            work[ACVD_EMBLEM_OFF : ACVD_EMBLEM_OFF + SHARE_EMBLEM_BYTES] = emblem
+            check_acvd_design_bytes(bytes(work))
+            summary = "Imported OVEM1 equipped emblem into Verdict Day DESIGN.DAT"
+        elif len(original) == GPROG_SIZE:
+            errs = verify_gprog(original)
+            if errs:
+                raise SaveError("; ".join(errs))
+            work[ACV_EMBLEM_OFF : ACV_EMBLEM_OFF + SHARE_EMBLEM_BYTES] = emblem
+            work[ACV_SEC_EMBLEM_OFF : ACV_SEC_EMBLEM_OFF + SHARE_EMBLEM_BYTES] = emblem
+            post = verify_gprog(bytes(work))
+            if post:
+                raise SaveError("; ".join(post))
+            summary = "Imported OVEM1 equipped emblem into Armored Core V GPROG.DAT"
+        else:
+            raise SaveError(f"Unsupported emblem destination size: {len(original)}")
+        modified = bytes(work)
+    elif clean_code.startswith(("OVAC1-", "OVAC2-")):
+        file_path, _ = _resolve_workshop_file(target, "ac", slot)
+        original = file_path.read_bytes()
+        modified = import_ac_build_bytes(original, clean_code)
+        tag = "OVAC2" if clean_code.startswith("OVAC2-") else "OVAC1"
+        summary = f"Imported {tag} AC schematic into {file_path.name}"
+    elif clean_code.startswith("OVUN1-"):
+        decoded_unac = decode_unac_share_code(clean_code)
+        file_path, _ = _resolve_workshop_file(target, "unac", slot)
+        original = file_path.read_bytes()
+        modified = decoded_unac
+        summary = f"Imported OVUN1 full UNAC build into {file_path.name}"
+    elif clean_code.startswith("OVUC1-"):
+        chips = decode_unac_chips_share_code(clean_code)
+        file_path, _ = _resolve_workshop_file(target, "unac-chips", slot)
+        original = file_path.read_bytes()
+        modified = apply_unac_chips_bytes(original, chips)
+        summary = f"Imported OVUC1 UNAC AI behavior chips into {file_path.name}"
+    else:
+        raise SaveError("Unrecognized share-code prefix (expected OVAC1-, OVAC2-, OVEM1-, OVUN1-, or OVUC1-)")
+
+    bak_path = atomic_write_backup(file_path, original) if backup else None
+    atomic_write_bytes(file_path, modified)
+    return file_path, bak_path, summary
+
+
+def inspect_share_code(code: str) -> Dict[str, object]:
+    clean_code = code.strip()
+    if clean_code.startswith("OVEM1-"):
+        payload, meta = decode_share_envelope(clean_code, "OVEM", SHARE_EMBLEM_BYTES, SHARE_EMBLEM_BYTES, 1)
+        em = clean_share_emblem(payload)
+        return {
+            **meta,
+            "kind": "emblem",
+            "prefix": "OVEM1",
+            "active_layers": _emblem_layer_count(em),
+        }
+    if clean_code.startswith(("OVAC1-", "OVAC2-")):
+        ver = 2 if clean_code.startswith("OVAC2-") else 1
+        payload, meta = decode_share_envelope(clean_code, "OVAC", SHARE_BUILD_BASE, SHARE_BUILD_MAX, ver)
+        names, design, tuning = _parse_ac_build_payload(payload)
+        if ver == 2 and tuning:
+            raise SaveError("Verdict Day OVAC2 share codes cannot carry ACV WORG tuning records")
+        return {
+            **meta,
+            "kind": "ac_build",
+            "prefix": f"OVAC{ver}",
+            "title": "acvd" if ver == 2 else "acv",
+            "ac_name": _decode_utf16be_fixed(names, 0, 96),
+            "sub_name": _decode_utf16be_fixed(names, 96, 96),
+            "part_ids": list(struct.unpack_from(">12H", design, 0)),
+            "tuned_weapons": len(tuning),
+            "equipped_emblem_layers": _emblem_layer_count(design[0x5E98 : 0x5E98 + SHARE_EMBLEM_BYTES]),
+        }
+    if clean_code.startswith("OVUN1-"):
+        payload, meta = decode_share_envelope(clean_code, "OVUN", SHARE_UNAC_BYTES, SHARE_UNAC_BYTES, 1)
+        check_acvd_unac_bytes(payload)
+        return {
+            **meta,
+            "kind": "unac",
+            "prefix": "OVUN1",
+            "title": "acvd",
+            "category_name": _decode_utf16be_fixed(payload, 0x0018, 48),
+            "unac_name": _decode_utf16be_fixed(payload, ACVD_UNAC_NAMES_OFF, 96),
+            "sub_name": _decode_utf16be_fixed(payload, ACVD_UNAC_NAMES_OFF + 96, 96),
+            "ai_chip_set_name": _decode_utf16be_fixed(payload, SHARE_UNAC_CHIPS_OFF + 0x10, 64),
+            "ai_schema_version": struct.unpack_from(">I", payload, SHARE_UNAC_CHIPS_OFF)[0],
+            "part_ids": list(struct.unpack_from(">12H", payload, ACVD_UNAC_DESIGN_OFF)),
+        }
+    if clean_code.startswith("OVUC1-"):
+        payload, meta = decode_share_envelope(
+            clean_code, "OVUC", SHARE_UNAC_CHIPS_BYTES, SHARE_UNAC_CHIPS_BYTES, 1
+        )
+        check_acvd_unac_chips_bytes(payload)
+        return {
+            **meta,
+            "kind": "unac_chips",
+            "prefix": "OVUC1",
+            "title": "acvd",
+            "ai_chip_set_name": _decode_utf16be_fixed(payload, 0x0010, 64),
+            "ai_schema_version": struct.unpack_from(">I", payload, 0)[0],
+        }
+    raise SaveError("Unrecognized share-code prefix (expected OVAC1-, OVAC2-, OVEM1-, OVUN1-, or OVUC1-)")
+
+
+def _read_code_arg(args: argparse.Namespace) -> str:
+    if args.code is not None:
+        return args.code.strip()
+    p = pathlib.Path(args.code_file)
+    if not p.is_file():
+        raise SaveError(f"Code file not found: {p}")
+    return p.read_text(encoding="utf-8").strip()
+
+
+def cmd_export_code(args: argparse.Namespace) -> int:
+    code = export_share_code(pathlib.Path(args.target), args.kind, args.slot)
+    if args.out:
+        out_p = pathlib.Path(args.out)
+        atomic_write_bytes(out_p, (code + "\n").encode("ascii"))
+        print(f"Wrote      : {out_p} ({len(code)} chars)")
+    else:
+        print(code)
+    return 0
+
+
+def cmd_import_code(args: argparse.Namespace) -> int:
+    code = _read_code_arg(args)
+    dst, bak, summary = import_share_code(
+        pathlib.Path(args.target),
+        code,
+        slot=args.slot,
+        backup=not args.no_backup,
+    )
+    if bak is not None:
+        print(f"Backup     : {bak}")
+    print(f"Wrote      : {dst}")
+    print(f"  - {summary}")
+    return 0
+
+
+def cmd_inspect_code(args: argparse.Namespace) -> int:
+    code = _read_code_arg(args)
+    info = inspect_share_code(code)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        for k, v in info.items():
+            print(f"{k:22s}: {v}")
+    return 0
+
+
 def cmd_clone_profile(args: argparse.Namespace) -> int:
     validate_profile_name(args.name)
     if args.from_profile != "default":
@@ -1221,7 +2064,7 @@ def cmd_clone_profile(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Armored Core V (BLUS30516) GPROG.DAT save editor & profile cloner"
+        description="OveredV clean-room save editor & Workshop share-code CLI (ACV & Verdict Day)"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1253,6 +2096,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--force", action="store_true", help="Replace existing target profile")
     _add_edit_flags(p_cl)
     p_cl.set_defaults(func=cmd_clone_profile)
+
+    p_ex = sub.add_parser(
+        "export-code",
+        help="Export an OVAC1/OVAC2 schematic, OVEM1 128-layer emblem, OVUN1 UNAC, or OVUC1 UNAC AI chip share code",
+    )
+    p_ex.add_argument("target", help="Path to profile directory or save file (GPROG.DAT, DESIGN.DAT, PAINT.DAT, AI00x.DAT)")
+    p_ex.add_argument(
+        "--kind",
+        choices=("ac", "emblem", "unac", "unac-chips"),
+        required=True,
+        help="Share-code payload type to export",
+    )
+    p_ex.add_argument("--slot", type=int, default=0, help="PAINT.DAT emblem slot (0..63) or UNAC slot (0..8)")
+    p_ex.add_argument("--out", type=str, default=None, help="Write share code to file instead of stdout")
+    p_ex.set_defaults(func=cmd_export_code)
+
+    p_im = sub.add_parser(
+        "import-code",
+        help="Import an OVAC1/OVAC2, OVEM1, OVUN1, or OVUC1 share code into a profile or save file (with automatic .bak)",
+    )
+    p_im.add_argument("target", help="Path to profile directory or save file (GPROG.DAT, DESIGN.DAT, PAINT.DAT, AI00x.DAT)")
+    p_im_grp = p_im.add_mutually_exclusive_group(required=True)
+    p_im_grp.add_argument("--code", type=str, default=None, help="Share code string (OVAC1-..., OVAC2-..., OVEM1-..., OVUN1-..., OVUC1-...)")
+    p_im_grp.add_argument("--code-file", type=str, default=None, help="Path to text file containing a share code")
+    p_im.add_argument("--slot", type=int, default=0, help="PAINT.DAT emblem slot (0..63) or UNAC slot (0..8)")
+    p_im.add_argument("--no-backup", action="store_true", help="Skip creating .bak backup before writing")
+    p_im.set_defaults(func=cmd_import_code)
+
+    p_ic = sub.add_parser(
+        "inspect-code",
+        help="Validate and inspect any OVAC1/OVAC2/OVEM1/OVUN1/OVUC1 Workshop share code",
+    )
+    p_ic_grp = p_ic.add_mutually_exclusive_group(required=True)
+    p_ic_grp.add_argument("--code", type=str, default=None, help="Share code string")
+    p_ic_grp.add_argument("--code-file", type=str, default=None, help="Path to text file containing a share code")
+    p_ic.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_ic.set_defaults(func=cmd_inspect_code)
 
     return parser
 

@@ -182,6 +182,7 @@ enum MenuActionId : int {
     ACT_PASTE_EMBLEM_CODE,
     ACT_CYCLE_UNAC_SLOT,
     ACT_COPY_UNAC_CODE,
+    ACT_COPY_UNAC_CHIPS_CODE,
     ACT_PASTE_UNAC_CODE,
     ACT_IMPORT_ACV_TO_ACVD,
     ACT_HUB_SELECT_GAME,
@@ -912,9 +913,13 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "UNAC", "COPY UNAC SHARE CODE (OVUN1-)",
                  "Exports the selected Verdict Day UNAC (assembly, paint & AI chip tree) to clipboard.",
                  "Share OVUN1-... codes with friends or back up tuned UNACs in plain text.", false, false };
+    case ACT_COPY_UNAC_CHIPS_CODE:
+        return { "UNAC", "COPY UNAC AI CHIPS (OVUC1-)",
+                 "Exports only the selected UNAC's AI behavior chips and operation tree to clipboard.",
+                 "Share OVUC1-... logic without overwriting another UNAC's AC frame, weapons, or paint.", false, false };
     case ACT_PASTE_UNAC_CODE:
-        return { "UNAC", "PASTE UNAC SHARE CODE (OVUN1-)",
-                 "Imports an OVUN1-... UNAC share code from clipboard into the selected slot.",
+        return { "UNAC", "PASTE UNAC / AI CHIPS",
+                 "Imports OVUN1- (full UNAC), OVUC1- (AI chips only), or OVAC2- (AC frame) into this slot.",
                  "Automatically saves an AI00X.DAT.bak backup before overwriting.", false, false };
     case ACT_IMPORT_ACV_TO_ACVD:
         return { "TRANSFER", "MOUNT ACV SAVE -> VERDICT DAY (READ-ONLY)",
