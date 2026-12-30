@@ -36,9 +36,7 @@
 
 #include "overed_sku.h"
 #include "spu_context.h"
-#ifdef _WIN32
 #include "ps3emu/ps3_pcore.h"
-#endif
 
 #ifndef VM_HLE_INJECT_BASE
 #define VM_HLE_INJECT_BASE 0x20000000u
@@ -569,25 +567,34 @@ static void jqn_watchdog_main(void);
 #ifdef _WIN32
 static DWORD WINAPI jqn_worker_entry(LPVOID arg)
 {
-    ps3_win_prefer_pcores(GetCurrentThread());
-    jqn_worker_main((unsigned)(uintptr_t)arg);
+    const unsigned idx = (unsigned)(uintptr_t)arg;
+    { char tnm[32]; snprintf(tnm, sizeof tnm, "jqn_worker%u", idx);
+      ps3_set_this_thread_name(tnm); }
+    if (!ps3_win_llc_groups_active())
+        ps3_win_prefer_pcores(GetCurrentThread());
+    jqn_worker_main(idx);
     return 0;
 }
 static DWORD WINAPI jqn_watchdog_entry(LPVOID arg)
 {
     (void)arg;
+    ps3_set_this_thread_name("jqn_watchdog");
     jqn_watchdog_main();
     return 0;
 }
 #else
 static void* jqn_worker_entry(void* arg)
 {
-    jqn_worker_main((unsigned)(uintptr_t)arg);
+    const unsigned idx = (unsigned)(uintptr_t)arg;
+    { char tnm[32]; snprintf(tnm, sizeof tnm, "jqn_worker%u", idx);
+      ps3_set_this_thread_name(tnm); }
+    jqn_worker_main(idx);
     return 0;
 }
 static void* jqn_watchdog_entry(void* arg)
 {
     (void)arg;
+    ps3_set_this_thread_name("jqn_watchdog");
     jqn_watchdog_main();
     return 0;
 }

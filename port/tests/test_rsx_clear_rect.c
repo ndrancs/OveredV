@@ -236,10 +236,87 @@ static void test_four_cascade_shadow_atlas_clears(void)
     rsx_set_backend(NULL);
 }
 
+typedef struct {
+    int calls;
+    u32 last_unit;
+    rsx_texture_state last_tex;
+} MockTexBindCtx;
+
+static void mock_bind_tex_cb(void* ud, u32 unit, const rsx_texture_state* tex)
+{
+    MockTexBindCtx* c = (MockTexBindCtx*)ud;
+    c->calls++;
+    c->last_unit = unit;
+    c->last_tex = *tex;
+}
+
+/* GitHub Issue #75 follow-up (KT-3N4 leg specular flicker after AC Test):
+ *   1. sizeof(rsx_texture_state) stays 40 bytes (.rcap RSXS binary compatibility).
+ *   2. Minimal synthetic setups that omit SET_TEXTURE_CONTROL0 flush with
+ *      (tex->dirty & RSX_TEX_CTRL0_SET) == 0.
+ *   3. Once SET_TEXTURE_CONTROL0 is written, RSX_TEX_CTRL0_SET persists across
+ *      SET_BEGIN_END flushes, and a subsequent SET_TEXTURE_CONTROL0(u, 0) without
+ *      rewriting OFFSET/FORMAT/IMAGE_RECT delivers bit 31 == 0 + RSX_TEX_CTRL0_SET
+ *      to bind_texture so the backend clears cur_texs[u].set = 0. */
+static void test_rsx_texture_control0_sticky_disable(void)
+{
+    CHECK(sizeof(rsx_texture_state) == 40u);
+
+    rsx_state st;
+    rsx_state_init(&st);
+
+    MockTexBindCtx tctx;
+    memset(&tctx, 0, sizeof(tctx));
+    rsx_backend bk;
+    memset(&bk, 0, sizeof(bk));
+    bk.userdata = &tctx;
+    bk.bind_texture = mock_bind_tex_cb;
+    rsx_set_backend(&bk);
+
+    /* Synthetic unit 0 setup without SET_TEXTURE_CONTROL0 */
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_OFFSET + 0 * 0x20u, 0x01000000u) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_FORMAT + 0 * 0x20u, 0x8501u) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_IMAGE_RECT + 0 * 0x20u, (2u << 16) | 2u) == 0);
+    CHECK(st.textures[0].dirty == RSX_TEX_DIRTY);
+    CHECK(rsx_process_method(&st, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_BEGIN_END, 0u) == 0);
+    CHECK(tctx.calls == 1 && tctx.last_unit == 0u);
+    CHECK((tctx.last_tex.dirty & RSX_TEX_CTRL0_SET) == 0);
+    CHECK(st.textures[0].dirty == 0);
+
+    /* Mission / AC Test enables specular unit 3 */
+    const u32 u3 = 3u * 0x20u;
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_OFFSET + u3, 0x02400000u) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_FORMAT + u3, 0x8601u) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_IMAGE_RECT + u3, (512u << 16) | 512u) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_CONTROL0 + u3, 0x8003FFC0u) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_BEGIN_END, 0u) == 0);
+    CHECK(tctx.calls == 2 && tctx.last_unit == 3u);
+    CHECK((tctx.last_tex.dirty & RSX_TEX_CTRL0_SET) != 0);
+    CHECK((tctx.last_tex.control0 & 0x80000000u) != 0u);
+    /* Sticky RSX_TEX_CTRL0_SET remains set while RSX_TEX_DIRTY is cleared! */
+    CHECK(st.textures[3].dirty == RSX_TEX_CTRL0_SET);
+
+    /* KT-3N4 (lg0410.flv missing lg0610_s): SPU_0001 writes ONLY SET_TEXTURE_CONTROL0
+     * with enable bit 31 = 0, leaving stale offset/format/image_rect in registers. */
+    CHECK(rsx_process_method(&st, NV4097_SET_TEXTURE_CONTROL0 + u3, 0x0003FFC0u) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES) == 0);
+    CHECK(rsx_process_method(&st, NV4097_SET_BEGIN_END, 0u) == 0);
+    CHECK(tctx.calls == 3 && tctx.last_unit == 3u);
+    CHECK((tctx.last_tex.dirty & RSX_TEX_CTRL0_SET) != 0);
+    CHECK((tctx.last_tex.control0 & 0x80000000u) == 0u);
+    CHECK(tctx.last_tex.offset == 0x02400000u);
+    CHECK(st.textures[3].dirty == RSX_TEX_CTRL0_SET);
+
+    rsx_set_backend(NULL);
+}
+
 int main(void)
 {
     test_rsx_commands_clear_rect_and_poly_offset();
     test_four_cascade_shadow_atlas_clears();
-    printf("PASS: test_rsx_clear_rect (NV4097 clear_rect, poly_offset, 4-cascade shadow atlas)\n");
+    test_rsx_texture_control0_sticky_disable();
+    printf("PASS: test_rsx_clear_rect (NV4097 clear_rect, poly_offset, 4-cascade shadow atlas, tex ctrl0)\n");
     return 0;
 }

@@ -96,9 +96,44 @@ int main(void)
      *    smt_siblings == 2) -> untouched (0). */
     {
         ps3_cpuset_desc d[16];
-        for (unsigned i = 0; i < 16; i++)
+        uint8_t llcs[16];
+        unsigned n_llcs = 99u;
+        for (unsigned i = 0; i < 16; i++) {
             d[i] = (ps3_cpuset_desc){ 0x300u + i, 0u, 0u, 2u };
+            llcs[i] = 0u;
+        }
         CHECK(ps3_select_pcore_cpusets(d, 16, out, 64) == 0u);
+        CHECK(ps3_select_llc_cpusets(d, llcs, 16, 1u, &n_llcs, out, 64) == 0u);
+        CHECK(n_llcs == 1u);
+    }
+
+    /* 8. AMD Ryzen 9 3900X topology (#76: 12C/24T across 4 Zen 2 CCX L3 caches,
+     *    6 threads per LastLevelCacheIndex group: 0, 6, 12, 18):
+     *    - PS3_WIN_LLC_GROUPS=0 (default): reports 4 LLCs, returns 0 (untouched).
+     *    - PS3_WIN_LLC_GROUPS=1: selects 6 threads of CCX 0 (0x400..0x405).
+     *    - PS3_WIN_LLC_GROUPS=2: selects 12 threads of CCD 0 (0x400..0x40B).
+     *    - PS3_WIN_LLC_GROUPS=4: >= total LLC count -> returns 0 (all cores). */
+    {
+        ps3_cpuset_desc d[24];
+        uint8_t llcs[24];
+        for (unsigned i = 0; i < 24; i++) {
+            d[i] = (ps3_cpuset_desc){ 0x400u + i, 0u, 0u, 2u };
+            llcs[i] = (uint8_t)((i / 6u) * 6u); /* 0, 6, 12, 18 */
+        }
+        unsigned n_llcs = 0u;
+        CHECK(ps3_select_llc_cpusets(d, llcs, 24, 0u, &n_llcs, out, 64) == 0u);
+        CHECK(n_llcs == 4u);
+
+        unsigned n1 = ps3_select_llc_cpusets(d, llcs, 24, 1u, &n_llcs, out, 64);
+        CHECK(n1 == 6u && n_llcs == 4u);
+        for (unsigned i = 0; i < 6; i++) CHECK(out[i] == 0x400u + i);
+
+        unsigned n2 = ps3_select_llc_cpusets(d, llcs, 24, 2u, &n_llcs, out, 64);
+        CHECK(n2 == 12u && n_llcs == 4u);
+        for (unsigned i = 0; i < 12; i++) CHECK(out[i] == 0x400u + i);
+
+        CHECK(ps3_select_llc_cpusets(d, llcs, 24, 4u, &n_llcs, out, 64) == 0u);
+        CHECK(n_llcs == 4u);
     }
 
     printf("ALL PS3_PCORE TESTS PASSED!\n");

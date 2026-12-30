@@ -1,0 +1,898 @@
+diff --git a/include/ps3emu/ps3_pcore.h b/include/ps3emu/ps3_pcore.h
+index 817a390d..4c57b348 100644
+--- a/include/ps3emu/ps3_pcore.h
++++ b/include/ps3emu/ps3_pcore.h
+@@ -68,6 +68,56 @@ static inline unsigned ps3_select_pcore_cpusets(const ps3_cpuset_desc* sets,
+     return n;
+ }
+ 
++/* Multi-CCX / multi-CCD L3 cache group selection for homogeneous CPUs
++ * (e.g. AMD Zen 2 Ryzen 9 3900X: 4 LLCs x 6 threads = 24 threads;
++ *       AMD Zen 3/4/5 Ryzen 9 5900X/7950X: 2 LLCs x 12..16 threads).
++ * Counts distinct unparked LastLevelCacheIndex groups into `*out_distinct_llcs`
++ * (if non-NULL). When `max_llc_groups > 0` (opt-in via PS3_WIN_LLC_GROUPS=1..2),
++ * selects all unparked logical processors belonging to the first `max_llc_groups`
++ * distinct LLC groups in enumeration order (so groups 0+1 on a 2-CCD Zen 2 chip
++ * span one 6C/12T CCD). Returns 0 when disabled, when `<= max_llc_groups` LLCs
++ * exist, or when `< 4` logical threads would be selected. */
++static inline unsigned ps3_select_llc_cpusets(const ps3_cpuset_desc* sets,
++                                              const uint8_t* llc_indices,
++                                              unsigned count,
++                                              unsigned max_llc_groups,
++                                              unsigned* out_distinct_llcs,
++                                              uint32_t* out_ids,
++                                              unsigned out_cap)
++{
++    if (out_distinct_llcs) *out_distinct_llcs = 0u;
++    if (!sets || !llc_indices || count == 0u) return 0u;
++    uint8_t seen_llcs[64];
++    unsigned n_llcs = 0u;
++    for (unsigned i = 0; i < count; i++) {
++        if (sets[i].parked) continue;
++        const uint8_t llc = llc_indices[i];
++        int found = 0;
++        for (unsigned k = 0; k < n_llcs; k++) {
++            if (seen_llcs[k] == llc) { found = 1; break; }
++        }
++        if (!found && n_llcs < 64u) seen_llcs[n_llcs++] = llc;
++    }
++    if (out_distinct_llcs) *out_distinct_llcs = n_llcs;
++    if (!out_ids || out_cap == 0u || max_llc_groups == 0u || n_llcs <= max_llc_groups)
++        return 0u;
++    unsigned n = 0u;
++    for (unsigned i = 0; i < count; i++) {
++        if (sets[i].parked) continue;
++        const uint8_t llc = llc_indices[i];
++        int keep = 0;
++        for (unsigned k = 0; k < max_llc_groups; k++) {
++            if (seen_llcs[k] == llc) { keep = 1; break; }
++        }
++        if (keep) {
++            if (n < out_cap) out_ids[n] = sets[i].id;
++            n++;
++        }
++    }
++    if (n < 4u || n > out_cap) return 0u;
++    return n;
++}
++
+ #ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+@@ -85,11 +135,14 @@ enum { PS3_PCORE_MAX_IDS = 256 };
+ PS3_PCORE_SHARED volatile LONG ps3_pcore_state_ = 0; /* 0=uninit, 1=initing, 2=ready */
+ PS3_PCORE_SHARED ULONG         ps3_pcore_ids_[PS3_PCORE_MAX_IDS] = { 0 };
+ PS3_PCORE_SHARED ULONG         ps3_pcore_count_ = 0;
++PS3_PCORE_SHARED LONG          ps3_llc_groups_active_ = 0;
+ 
+ typedef BOOL (WINAPI *ps3_pfn_GetSystemCpuSetInformation)(
+     PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+ typedef BOOL (WINAPI *ps3_pfn_SetThreadSelectedCpuSets)(
+     HANDLE, const ULONG*, ULONG);
++typedef HRESULT (WINAPI *ps3_pfn_SetThreadDescription)(
++    HANDLE, PCWSTR);
+ PS3_PCORE_SHARED ps3_pfn_SetThreadSelectedCpuSets ps3_pcore_set_fn_ = NULL;
+ 
+ static inline void ps3_win_pcore_init_once(void)
+@@ -123,6 +176,7 @@ static inline void ps3_win_pcore_init_once(void)
+                         ps3_cpuset_desc descs[PS3_PCORE_MAX_IDS];
+                         uint16_t groups[PS3_PCORE_MAX_IDS];
+                         uint8_t  cores[PS3_PCORE_MAX_IDS];
++                        uint8_t  llcs[PS3_PCORE_MAX_IDS];
+                         unsigned nd = 0;
+                         ULONG off = 0;
+                         while (off + sizeof(DWORD) <= need && nd < PS3_PCORE_MAX_IDS) {
+@@ -136,6 +190,7 @@ static inline void ps3_win_pcore_init_once(void)
+                                 descs[nd].smt_siblings = 0u;
+                                 groups[nd] = info->CpuSet.Group;
+                                 cores[nd]  = info->CpuSet.CoreIndex;
++                                llcs[nd]   = info->CpuSet.LastLevelCacheIndex;
+                                 nd++;
+                             }
+                             off += info->Size;
+@@ -159,9 +214,29 @@ static inline void ps3_win_pcore_init_once(void)
+                                     "of %u total for critical threads (PS3_WIN_PCORE_PREF=1)\n",
+                                     nc, nd);
+                         } else {
+-                            fprintf(stderr,
+-                                    "[win] homogeneous CPU topology (%u logical processors; P-core pinning inactive)\n",
+-                                    nd);
++                            const char* llc_env = getenv("PS3_WIN_LLC_GROUPS");
++                            const int want_llc = llc_env ? atoi(llc_env) : 0;
++                            unsigned n_llcs = 0u;
++                            unsigned n_llc_sel = ps3_select_llc_cpusets(
++                                descs, llcs, nd,
++                                want_llc > 0 ? (unsigned)want_llc : 0u,
++                                &n_llcs, chosen, PS3_PCORE_MAX_IDS);
++                            if (n_llc_sel > 0u) {
++                                for (unsigned i = 0; i < n_llc_sel; i++)
++                                    ps3_pcore_ids_[i] = (ULONG)chosen[i];
++                                ps3_pcore_count_ = (ULONG)n_llc_sel;
++                                ps3_pcore_set_fn_ = pSet;
++                                InterlockedExchange(&ps3_llc_groups_active_, 1);
++                                fprintf(stderr,
++                                        "[win] multi-LLC CPU topology (%u logical processors across %u L3 cache groups): "
++                                        "preferring %u thread(s) across %d L3 group(s) for PPU/SPURS/RSX (PS3_WIN_LLC_GROUPS=%d)\n",
++                                        nd, n_llcs, n_llc_sel, want_llc, want_llc);
++                            } else {
++                                fprintf(stderr,
++                                        "[win] homogeneous CPU topology (%u logical processors across %u L3 cache group(s); "
++                                        "P-core/LLC pinning inactive)\n",
++                                        nd, n_llcs ? n_llcs : 1u);
++                            }
+                         }
+                     }
+                     free(buf);
+@@ -180,11 +255,61 @@ static inline void ps3_win_prefer_pcores(HANDLE thread_handle)
+     if (ps3_pcore_count_ > 0u && ps3_pcore_set_fn_)
+         (void)ps3_pcore_set_fn_(thread_handle, ps3_pcore_ids_, ps3_pcore_count_);
+ }
++
++static inline int ps3_win_llc_groups_active(void)
++{
++    if (InterlockedCompareExchange(&ps3_pcore_state_, 0, 0) < 2)
++        ps3_win_pcore_init_once();
++    return InterlockedCompareExchange(&ps3_llc_groups_active_, 0, 0) != 0;
++}
++
++static inline void ps3_set_this_thread_name(const char* name)
++{
++    if (!name || !*name) return;
++    static volatile LONG s_td_init = 0;
++    static ps3_pfn_SetThreadDescription s_td_fn = NULL;
++    if (InterlockedCompareExchange(&s_td_init, 0, 0) == 0) {
++        HMODULE k32 = GetModuleHandleA("kernel32.dll");
++        ps3_pfn_SetThreadDescription fn = k32
++            ? (ps3_pfn_SetThreadDescription)(uintptr_t)GetProcAddress(k32, "SetThreadDescription")
++            : NULL;
++        s_td_fn = fn;
++        InterlockedExchange(&s_td_init, 1);
++    }
++    ps3_pfn_SetThreadDescription fn = s_td_fn;
++    if (!fn) return;
++    WCHAR wname[64];
++    int n = MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64);
++    if (n > 0) {
++        wname[63] = 0;
++        (void)fn(GetCurrentThread(), wname);
++    }
++}
+ #else
++#if defined(__linux__)
++#include <sys/prctl.h>
++#endif
+ static inline void ps3_win_prefer_pcores(void* thread_handle)
+ {
+     (void)thread_handle;
+ }
++static inline int ps3_win_llc_groups_active(void)
++{
++    return 0;
++}
++static inline void ps3_set_this_thread_name(const char* name)
++{
++#if defined(__linux__)
++    if (!name || !*name) return;
++    char short_nm[16];
++    unsigned i = 0;
++    for (; i < 15u && name[i]; i++) short_nm[i] = name[i];
++    short_nm[i] = '\0';
++    (void)prctl(PR_SET_NAME, short_nm, 0, 0, 0);
++#else
++    (void)name;
++#endif
++}
+ #endif
+ 
+ #ifdef __cplusplus
+diff --git a/include/ps3emu/rsx_offrt_select.h b/include/ps3emu/rsx_offrt_select.h
+index c7d3872c..2a63548b 100644
+--- a/include/ps3emu/rsx_offrt_select.h
++++ b/include/ps3emu/rsx_offrt_select.h
+@@ -457,6 +457,27 @@ static inline void rsx_wb_sort_slots_by_gen(int* slots,
+     }
+ }
+ 
++/* 4. NV4097_SET_TEXTURE_CONTROL0 bit 31 (`CELL_GCM_TEXTURE_ENABLE`) unit-disable
++ *    gate (`KT-3N4` `lg0410.flv` Workshop specular flicker after AC Test, #75):
++ *    When a material disables a fragment texture unit by writing `SET_TEXTURE_CONTROL0`
++ *    with bit 31 == 0 without rewriting `OFFSET`/`FORMAT`/`IMAGE_RECT` (e.g. ACV
++ *    `lg0410.flv` referencing missing `lg0610_s`), D3D12 `bind_texture` MUST clear
++ *    `cur_texs[unit].set = 0` so the draw samples the null/black fallback SRV
++ *    rather than latching the previous mesh's texture across draws.
++ *    Minimal synthetic harnesses (`rsx_harness_main`, `host_main`, `test_rsx_synth`)
++ *    never write `SET_TEXTURE_CONTROL0` (`ctrl0_set == 0`), so `ctrl0_set == 0`
++ *    remains enabled for backward compatibility. */
++static inline int rsx_tex_unit_should_bind(int ctrl0_set,
++                                           uint32_t control0,
++                                           uint32_t width,
++                                           uint32_t height,
++                                           int fmt_supported)
++{
++    if (ctrl0_set && !(control0 & 0x80000000u)) return 0;
++    if (width == 0u || height == 0u) return 0;
++    return fmt_supported ? 1 : 0;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index c4860fd7..6c439c1b 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -716,6 +716,22 @@ static void spurs_curcont_reset(struct SpursInst* si, u32 ea, u32 wid)
+ static DWORD WINAPI spurs_kernel_thread(LPVOID p);
+ static volatile uint32_t g_spurs_jq_demand_tick = 0;
+ static volatile uint32_t g_spurs_jq_demand_ea   = 0;
++volatile int             g_spurs_prof_armed     = 0;
++
++static inline uint64_t spurs_thread_cpu_us(void)
++{
++#ifdef _WIN32
++    FILETIME c, e, k, u;
++    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0ull;
++    const ULONGLONG t100ns = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) +
++                             (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);
++    return (uint64_t)(t100ns / 10ull);
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
++#endif
++}
+ 
+ void spurs_notify_jq_demand_ea(uint32_t jq_ea)
+ {
+@@ -2280,6 +2296,8 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+     struct SpursSpuArg* sa = (struct SpursSpuArg*)p;
+     struct SpursInst* si = sa->si;
+     const u32 spu_num = sa->spu_num;
++    { char tnm[32]; snprintf(tnm, sizeof tnm, "spurs_spu%u", spu_num);
++      ps3_set_this_thread_name(tnm); }
+     static volatile long s_pm_off = -1;
+     PS3_KNOB(s_pm_off, getenv("PS3_NO_SPURS_PM") ? 1 : 0);
+ 
+@@ -2308,7 +2326,7 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+       } }
+ #endif
+ 
+-    int prof = getenv("SPURS_PROF") ? 1 : 0;
++    int prof_env = getenv("SPURS_PROF") ? 1 : 0;
+     const char* bn_env = getenv("SPURS_BUSY_NOSLEEP");
+     int busy_nosleep = bn_env ? (atoi(bn_env) != 0) : (getenv("SPURS_PM_SONY_ABI") ? 1 : 0);
+     int idle_passes = 0;
+@@ -2319,13 +2337,7 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+     uint64_t prof_cnt[16] = {0};
+     uint64_t prof_jobs[16] = {0};
+     uint64_t prof_sleeps = 0;
+-    uint64_t prof_t0 = 0;
+-    if (prof) {
+-#ifndef _WIN32
+-        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-        prof_t0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-#endif
+-    }
++    uint64_t prof_t0 = prof_env ? (spurs_now_ns() / 1000ull) : 0ull;
+ 
+     uint32_t seen_jq_demand = __atomic_load_n(&g_spurs_jq_demand_tick, __ATOMIC_RELAXED);
+     uint8_t  jq_snap[CELL_SPURS_MAX_WORKLOAD][256];
+@@ -2339,6 +2351,9 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+     PS3_KNOB(s_no_jq_snap, getenv("SPURS_NO_JQ_SNAP") ? 1 : 0);
+ 
+     for (;;) {
++        const int prof = prof_env || __atomic_load_n(&g_spurs_prof_armed, __ATOMIC_RELAXED);
++        if (prof && !prof_t0) prof_t0 = spurs_now_ns() / 1000ull;
++        else if (!prof) prof_t0 = 0ull;
+         uint32_t cur_jq_demand = __atomic_load_n(&g_spurs_jq_demand_tick, __ATOMIC_ACQUIRE);
+         int jq_demanded = (cur_jq_demand != seen_jq_demand);
+         uint32_t demanded_jq_ea = 0u;
+@@ -2366,6 +2381,9 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+              spurs_now_ns() - win_idle_since_ns >= 8000000ull)) {
+             Sleep(1);
+             if (prof) prof_sleeps++;
++        } else if (idle_passes >= 64) {
++            for (int _yp = 0; _yp < 64; _yp++) YieldProcessor();
++            SwitchToThread();
+         } else if (idle_passes >= 8) {
+             for (int _yp = 0; _yp < 16; _yp++) YieldProcessor();
+             SwitchToThread();
+@@ -2523,28 +2541,20 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+ 
+             uint64_t _dt0 = 0, _ct0 = 0;
+             if (prof) {
+-#ifndef _WIN32
+-                struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-                _dt0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
+-                _ct0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-#endif
++                _dt0 = spurs_now_ns() / 1000ull;
++                _ct0 = spurs_thread_cpu_us();
+             }
+             spu_run_policy_module(pm_fn, pm_image_id, pm, sz, arg, wid, ea, spu_num);
+             unsigned agg_polls = 0, agg_work = 0, agg_jobs = 0;
+             spu_pm_last_counts(&agg_polls, &agg_work, &agg_jobs);
+             int exited_clean = spu_pm_last_exited();
+             if (prof) {
+-#ifndef _WIN32
+-                struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-                uint64_t _dt1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
+-                uint64_t _ct1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                prof_us[wid] += (_dt1 - _dt0);
+-                prof_cpu_us[wid] += (_ct1 - _ct0);
++                uint64_t _dt1 = spurs_now_ns() / 1000ull;
++                uint64_t _ct1 = spurs_thread_cpu_us();
++                if (_dt1 >= _dt0) prof_us[wid] += (_dt1 - _dt0);
++                if (_ct1 >= _ct0) prof_cpu_us[wid] += (_ct1 - _ct0);
+                 prof_cnt[wid]++;
+                 prof_jobs[wid] += agg_jobs;
+-#endif
+             }
+ 
+             spurs_curcont_release_n(si, ea, wid, 1);
+@@ -2574,10 +2584,8 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+         }
+         else if (idle_passes < 200) idle_passes++;
+ 
+-        if (prof) {
+-#ifndef _WIN32
+-            struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-            uint64_t _now = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++        if (prof && prof_t0) {
++            uint64_t _now = spurs_now_ns() / 1000ull;
+             if (_now - prof_t0 >= 2000000ull) {
+                 uint64_t tot_us = 0;
+                 for (u32 w = 0; w < 16; w++) tot_us += prof_us[w];
+@@ -2600,7 +2608,6 @@ static DWORD WINAPI spurs_spu_thread(LPVOID p)
+                 prof_sleeps = 0;
+                 prof_t0 = _now;
+             }
+-#endif
+         }
+     }
+ }
+@@ -2610,6 +2617,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+ #ifdef _WIN32
+     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }  /* let SO reach the reporter */
+ #endif
++    ps3_set_this_thread_name("spurs_kern");
+     struct SpursInst* si = (struct SpursInst*)p;
+     static volatile long s_pm_off = -1;
+     PS3_KNOB(s_pm_off, getenv("PS3_NO_SPURS_PM") ? 1 : 0);
+@@ -2630,7 +2638,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+     int shadow_primed = 0;
+     int watch = getenv("SPURS_KERN_WATCH") ? 1 : 0;
+     int changes_logged = 0;
+-    int prof = getenv("SPURS_PROF") ? 1 : 0;
++    int prof_env = getenv("SPURS_PROF") ? 1 : 0;
+     const char* bn_env = getenv("SPURS_BUSY_NOSLEEP");
+     int busy_nosleep = bn_env ? (atoi(bn_env) != 0) : (getenv("SPURS_PM_SONY_ABI") ? 1 : 0);
+     int prev_busy = 0;
+@@ -2639,15 +2647,12 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+     uint64_t prof_cnt[16] = {0};
+     uint64_t prof_jobs[16] = {0};
+     uint64_t prof_sleeps = 0;
+-    uint64_t prof_t0 = 0;
+-    if (prof) {
+-#ifndef _WIN32
+-        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-        prof_t0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-#endif
+-    }
++    uint64_t prof_t0 = prof_env ? (spurs_now_ns() / 1000ull) : 0ull;
+ 
+     for (;;) {
++        const int prof = prof_env || __atomic_load_n(&g_spurs_prof_armed, __ATOMIC_RELAXED);
++        if (prof && !prof_t0) prof_t0 = spurs_now_ns() / 1000ull;
++        else if (!prof) prof_t0 = 0ull;
+         if (busy_nosleep && prev_busy) {
+             SwitchToThread();
+         } else {
+@@ -2788,12 +2793,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 {
+                     uint64_t _dt0 = 0, _ct0 = 0;
+                     if (prof) {
+-#ifndef _WIN32
+-                        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-                        _dt0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
+-                        _ct0 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-#endif
++                        _dt0 = spurs_now_ns() / 1000ull;
++                        _ct0 = spurs_thread_cpu_us();
+                     }
+                     const uint8_t* pm = (const uint8_t*)vm_base + (uint32_t)(uintptr_t)s_workloads[wid].pm;
+                     uint32_t sz = s_workloads[wid].sizePm;
+@@ -2829,16 +2830,12 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                         }
+                     }
+                     if (prof) {
+-#ifndef _WIN32
+-                        struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-                        uint64_t _dt1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_ts);
+-                        uint64_t _ct1 = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
+-                        prof_us[wid] += (_dt1 - _dt0);
+-                        prof_cpu_us[wid] += (_ct1 - _ct0);
++                        uint64_t _dt1 = spurs_now_ns() / 1000ull;
++                        uint64_t _ct1 = spurs_thread_cpu_us();
++                        if (_dt1 >= _dt0) prof_us[wid] += (_dt1 - _dt0);
++                        if (_ct1 >= _ct0) prof_cpu_us[wid] += (_ct1 - _ct0);
+                         prof_cnt[wid]++;
+                         prof_jobs[wid] += agg_jobs;
+-#endif
+                     }
+                     spurs_curcont_release_n(si, ea, wid, maxcont);
+                     /* "Found work" heuristic: Sony libspurs_jq (image 100) polls
+@@ -2856,10 +2853,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 }
+             }
+         }
+-        if (prof) {
+-#ifndef _WIN32
+-            struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+-            uint64_t _now = (uint64_t)_ts.tv_sec * 1000000ull + (uint64_t)_ts.tv_nsec / 1000ull;
++        if (prof && prof_t0) {
++            uint64_t _now = spurs_now_ns() / 1000ull;
+             if (_now - prof_t0 >= 2000000ull) {
+                 uint64_t tot_us = 0;
+                 for (u32 w = 0; w < 16; w++) tot_us += prof_us[w];
+@@ -2880,7 +2875,6 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 prof_sleeps = 0;
+                 prof_t0 = _now;
+             }
+-#endif
+         }
+     }
+ }
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 21d9b7a9..fa1b907d 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -4740,6 +4740,8 @@ int cellGcm_replay_load(const char* file, u32** methods)
+     fclose(f);
+     for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++)   /* the restored list (s_io_pages) */
+         if (s_io_mappings[i].active) gcm_io_pages_mark(s_io_mappings[i].ea, s_io_mappings[i].size);
++    for (int i = 0; i < RSX_MAX_TEXTURES; i++)
++        if (s_state.textures[i].control0) s_state.textures[i].dirty |= RSX_TEX_CTRL0_SET;
+     s_rcap_state0 = s_state;
+     s_inited = 1;
+     s_gcm_initialized = 1;
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 99f17b3c..c8c3c929 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -278,6 +278,7 @@ static int process_texture_method(rsx_state* state, u32 method, u32 data)
+         break;
+     case 0x0C: /* TEXTURE_CONTROL0 (enable, min/max LOD, max aniso) */
+         tex->control0 = data;
++        tex->dirty |= RSX_TEX_CTRL0_SET;
+         break;
+     case 0x10: /* TEXTURE_CONTROL1 (remap) */
+         tex->control1 = data;
+@@ -295,7 +296,7 @@ static int process_texture_method(rsx_state* state, u32 method, u32 data)
+         return -1;
+     }
+ 
+-    tex->dirty = 1;
++    tex->dirty |= RSX_TEX_DIRTY;
+     state->texture_dirty = 1;
+     return 0;
+ }
+@@ -318,7 +319,7 @@ static int process_vertex_texture_method(rsx_state* state, u32 method, u32 data)
+     case 0x00: tex->offset       = data; break;
+     case 0x04: tex->format       = data; break;
+     case 0x08: tex->address      = data; break;
+-    case 0x0C: tex->control0     = data; break;
++    case 0x0C: tex->control0     = data; tex->dirty |= RSX_TEX_CTRL0_SET; break;
+     case 0x10: tex->control3     = data; break;   /* CONTROL1's slot */
+     case 0x14: tex->filter       = data; break;
+     case 0x18: tex->image_rect   = data; break;
+@@ -327,7 +328,7 @@ static int process_vertex_texture_method(rsx_state* state, u32 method, u32 data)
+         return -1;
+     }
+ 
+-    tex->dirty = 1;
++    tex->dirty |= RSX_TEX_DIRTY;
+     state->texture_dirty = 1;
+     return 0;
+ }
+@@ -340,7 +341,7 @@ static int process_texture_control3(rsx_state* state, u32 method, u32 data)
+     if (unit >= RSX_MAX_TEXTURES)
+         return -1;
+     state->textures[unit].control3 = data;
+-    state->textures[unit].dirty = 1;
++    state->textures[unit].dirty |= RSX_TEX_DIRTY;
+     state->texture_dirty = 1;
+     return 0;
+ }
+@@ -596,12 +597,12 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+                 if (state->vertex_dirty && s_backend->set_vertex_attribs)
+                     s_backend->set_vertex_attribs(s_backend->userdata, state);
+ 
+-                /* Bind dirty textures */
++                /* Bind dirty textures (preserve RSX_TEX_CTRL0_SET across flushes) */
+                 if (state->texture_dirty && s_backend->bind_texture) {
+                     for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) {
+-                        if (state->textures[i].dirty) {
++                        if (state->textures[i].dirty & RSX_TEX_DIRTY) {
+                             s_backend->bind_texture(s_backend->userdata, i, &state->textures[i]);
+-                            state->textures[i].dirty = 0;
++                            state->textures[i].dirty &= ~RSX_TEX_DIRTY;
+                         }
+                     }
+                 }
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index 632b080a..a7fedabb 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -245,6 +245,14 @@ extern "C" {
+ #define RSX_MAX_VERTEX_ATTRIBS    16
+ #define RSX_MAX_RENDER_TARGETS     4
+ 
++/* rsx_texture_state::dirty bitmask flags (kept inside `dirty` so
++ * sizeof(rsx_texture_state) and .rcap RSXS binary layout remain unchanged):
++ *   RSX_TEX_DIRTY     (0x1): register modified since last SET_BEGIN_END flush
++ *   RSX_TEX_CTRL0_SET (0x2): NV4097_SET_[VERTEX_]TEXTURE_CONTROL0 written at
++ *                            least once on this unit (bit 31 = unit enable) */
++#define RSX_TEX_DIRTY      0x1
++#define RSX_TEX_CTRL0_SET  0x2
++
+ typedef struct rsx_texture_state {
+     u32 offset;
+     u32 format;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 8f5a26c1..81665890 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -129,6 +129,9 @@ static float rsx_aspect(void)
+     return a;
+ }
+ 
++#ifndef _WIN32
++#include "ps3emu/ps3_pcore.h"
++#endif
+ #ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+@@ -9537,6 +9540,7 @@ static _Alignas(64) TcjCounter s_tcj_ctr[2];
+ static DWORD WINAPI tcj_worker(LPVOID arg)
+ {
+     extern uint8_t* vm_base;
++    ps3_set_this_thread_name("tcj_worker");
+     const int me = (int)(intptr_t)arg;
+     u32 seen = 0;
+     for (;;) {
+@@ -17561,6 +17565,7 @@ static void render_frame_exec(const AsyncRenderJob* job);
+ static DWORD WINAPI rsx_submit_thread_proc(LPVOID unused)
+ {
+     (void)unused;
++    ps3_set_this_thread_name("rsx_submit");
+     LARGE_INTEGER qpc_freq = {0};
+     QueryPerformanceFrequency(&qpc_freq);
+     int local_wb_coalesce = 0;
+@@ -25564,7 +25569,12 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+         }
+     }
+ 
+-    if (!vm_base || width == 0 || height == 0) return;
++    const int ctrl0_set = (tex->dirty & RSX_TEX_CTRL0_SET) != 0;
++    if ((ctrl0_set && !(tex->control0 & 0x80000000u)) || !vm_base || width == 0 || height == 0) {
++        if (unit < RSX_FP_UNITS) s_d3d.cur_texs[unit].set = 0;
++        if (unit == 0) s_d3d.tex_bound = 0;
++        return;
++    }
+ 
+     /* TEX_STAT=1: one line per distinct texture offset -- format, location, both
+      * resolutions and how much of each is non-zero. Answers "is this draw black
+@@ -25608,7 +25618,8 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+     /* VP path: record the latest bound texture (any supported format) so draws
+      * can carry it per-draw. Location bits (format[1:0]): 1 = LOCAL, 2 = MAIN. */
+     extern u32 cellGcmResolveLocated(int local, u32 offset);
+-    if (unit < RSX_FP_UNITS && (vp_tex_fmt_ok(base_fmt) || rsx_fmt_is_depth(base_fmt))) {
++    const int fmt_ok = (vp_tex_fmt_ok(base_fmt) || rsx_fmt_is_depth(base_fmt)) ? 1 : 0;
++    if (unit < RSX_FP_UNITS && rsx_tex_unit_should_bind(ctrl0_set, tex->control0, width, height, fmt_ok)) {
+         /* TEX_RESOLVE_AUTO=1: resolve through the page tables (local-page map
+          * then IO table) instead of trusting the format's location bits. A
+          * texture the guest built in main memory but tagged local resolves to
+@@ -25676,6 +25687,8 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+         s_d3d.cur_texs[unit].mips  = (tex->format >> 16) & 0xFFFFu;
+         s_d3d.cur_texs[unit].pitch = (format & 0x20u) ? (tex->control3 & 0xFFFFFu) : 0u;
+         s_d3d.cur_texs[unit].set = 1;
++    } else if (unit < RSX_FP_UNITS) {
++        s_d3d.cur_texs[unit].set = 0;
+     }
+     if (base_fmt == 0x81 /* B8 */) {
+         s_d3d.tex_src_offset = cellGcmResolveLocated((tex->format & 3) == 1, offset);
+diff --git a/libs/video/rsxcore/rsxc_record2.inc b/libs/video/rsxcore/rsxc_record2.inc
+index dd1dedf2..752b51c5 100644
+--- a/libs/video/rsxcore/rsxc_record2.inc
++++ b/libs/video/rsxcore/rsxc_record2.inc
+@@ -545,7 +545,11 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+         }
+     }
+ 
+-    if (!vm_base || width == 0 || height == 0) return;
++    const int ctrl0_set = (tex->dirty & RSX_TEX_CTRL0_SET) != 0;
++    if ((ctrl0_set && !(tex->control0 & 0x80000000u)) || !vm_base || width == 0 || height == 0) {
++        if (unit < RSX_FP_UNITS) s_d3d.cur_texs[unit].set = 0;
++        return;
++    }
+ 
+     /* TEX_STAT=1: one line per distinct texture offset -- format, location, both
+      * resolutions and how much of each is non-zero. Answers "is this draw black
+@@ -636,6 +640,8 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+         s_d3d.cur_texs[unit].cube  = (tex->format & 4) ? 1 : 0;
+         s_d3d.cur_texs[unit].mips  = (tex->format >> 16) & 0xFFFFu;
+         s_d3d.cur_texs[unit].set = 1;
++    } else if (unit < RSX_FP_UNITS) {
++        s_d3d.cur_texs[unit].set = 0;
+     }
+     /* (The font atlas a B8 texture was recorded as is gone with its pass:
+      * step C8a.) */
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index f3123d87..e1a41808 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -233,6 +233,20 @@ static inline uint32_t hle_read32_fast(uint32_t ea)
+     memcpy(&raw, vm_base + ea, 4);
+     return __builtin_bswap32(raw);
+ }
++static inline uint64_t hle_jq_now_ns(void)
++{
++#ifdef _WIN32
++    static LARGE_INTEGER s_freq = {0};
++    if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
++    LARGE_INTEGER c;
++    QueryPerformanceCounter(&c);
++    return (uint64_t)((double)c.QuadPart * (1000000000.0 / (double)s_freq.QuadPart));
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++#endif
++}
+ extern "C" void     ps3_indirect_call(ppu_context* ctx);
+ extern "C" uint32_t vm_read32(uint64_t a);
+ extern "C" void     vm_write32(uint64_t a, uint32_t v);
+@@ -555,6 +569,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+             static PPU_THREAD_LOCAL uint32_t    t_gen_env = ~0u;
+             static PPU_THREAD_LOCAL uint32_t    t_jq_eagain_port = 0;
+             static PPU_THREAD_LOCAL uint32_t    t_jq_eagain_run  = 0;
++            static PPU_THREAD_LOCAL uint64_t    t_jq_demand_ns   = 0;
+ 
+             const uint32_t cur_reg = __atomic_load_n(&g_hle_reg_gen, __ATOMIC_ACQUIRE);
+             const uint32_t cur_prx = prx_export_registry_count();
+@@ -570,8 +585,11 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+             if (__builtin_expect(sl->nid != nid || sl->kind == HLE_D_EMPTY, 0)) {
+                 uint32_t opd = hle_prx_resolve_lean(nid);
+                 if (opd) {
++                    ps3_nid_entry* ne = hle_nid_find(nid);
+                     sl->nid = nid; sl->kind = HLE_D_PRX; sl->leaf = 0;
+-                    sl->prx_opd = opd; sl->name = nullptr;
++                    sl->prx_opd = opd;
++                    sl->name = (ne && ne->name) ? ne->name
++                             : (nid == 0xFACB3CEDu ? "cellSpursJobQueuePort2Sync" : nullptr);
+                 } else {
+                     const int ci = hle_ctx_find(nid);
+                     if (ci >= 0) {
+@@ -623,13 +641,36 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                                 if (__builtin_expect(prof_t0 != 0ull, 0)) {
+                                     const uint64_t t1 = ppu_waits_now();
+                                     const unsigned tid = (unsigned)ctx->thread_id;
+-                                    if (g_waits_armed) ppu_waits_add(tid, 1, nid, prof_obj, nullptr, t1 - prof_t0);
+-                                    if (g_trace_armed) ppu_trace_add(tid, 1, nid, prof_obj, nullptr, prof_t0, t1);
++                                    if (g_waits_armed) ppu_waits_add(tid, 1, nid, prof_obj, sl->name, t1 - prof_t0);
++                                    if (g_trace_armed) ppu_trace_add(tid, 1, nid, prof_obj, sl->name, prof_t0, t1);
+                                 }
+                                 return;
+                             }
+                             if (avail - (int32_t)req < 0) {
+-                                if (jflags != 4u || t_jq_eagain_port != port || (t_jq_eagain_run & 63u) == 0u) {
++                                int do_demand = (jflags != 4u || t_jq_eagain_port != port || t_jq_eagain_run == 0u);
++                                if (!do_demand && (t_jq_eagain_run & 63u) == 0u) {
++                                    /* Pace repeated non-blocking Port2TrySync demand ticks by real
++                                     * wall-clock time (default 500 us, matching Linux nanosleep
++                                     * cadence). On Windows, SwitchToThread() returns in ~150 ns on
++                                     * uncontended cores of multi-CCX CPUs (#76 Ryzen 9 3900X), so
++                                     * firing every 64 EAGAIN polls blasted g_spurs_jq_demand_tick
++                                     * every ~10 us, invalidating jq_snap 100k times/s and forcing
++                                     * all 4 SPURS threads to thrash jq_ea lock-lines across CCXs. */
++                                    static int s_demand_us = -1;
++                                    PS3_KNOB(s_demand_us, ps3_env_int("PS3_JQ_DEMAND_US", 500));
++                                    if (s_demand_us <= 0) {
++                                        do_demand = 1;
++                                    } else {
++                                        const uint64_t now_ns = hle_jq_now_ns();
++                                        if (now_ns - t_jq_demand_ns >= (uint64_t)s_demand_us * 1000ull) {
++                                            t_jq_demand_ns = now_ns;
++                                            do_demand = 1;
++                                        }
++                                    }
++                                }
++                                if (do_demand) {
++                                    if (jflags == 4u && (t_jq_eagain_port != port || t_jq_eagain_run == 0u))
++                                        t_jq_demand_ns = hle_jq_now_ns();
+                                     const uint32_t jq_ea = hle_read32_fast(port + 0x20u);
+                                     spurs_notify_jq_demand_ea((jq_ea >= 0x10000u && (jq_ea & 0x7Fu) == 0u) ? jq_ea : 0u);
+                                 }
+@@ -643,9 +684,13 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                                             struct timespec _st = { 0, 20000 }; /* 20 us poll backoff */
+                                             nanosleep(&_st, nullptr);
+ #else
++                                            static int s_pauses = -1;
++                                            PS3_KNOB(s_pauses, ps3_env_int("PS3_JQ_TRYSYNC_PAUSES", 64));
++                                            for (int k = 0; k < s_pauses; k++) YieldProcessor();
+                                             SwitchToThread();
+ #endif
+                                         } else if (run >= 24u) {
++                                            for (int k = 0; k < 16; k++) YieldProcessor();
+                                             SwitchToThread();
+                                         } else if (run >= 8u) {
+                                             for (int k = 0; k < 8; k++) YieldProcessor();
+@@ -657,8 +702,8 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                                     if (__builtin_expect(prof_t0 != 0ull, 0)) {
+                                         const uint64_t t1 = ppu_waits_now();
+                                         const unsigned tid = (unsigned)ctx->thread_id;
+-                                        if (g_waits_armed) ppu_waits_add(tid, 1, nid, prof_obj, nullptr, t1 - prof_t0);
+-                                        if (g_trace_armed) ppu_trace_add(tid, 1, nid, prof_obj, nullptr, prof_t0, t1);
++                                        if (g_waits_armed) ppu_waits_add(tid, 1, nid, prof_obj, sl->name, t1 - prof_t0);
++                                        if (g_trace_armed) ppu_trace_add(tid, 1, nid, prof_obj, sl->name, prof_t0, t1);
+                                     }
+                                     return;
+                                 }
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index e0da2576..a988896e 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -112,6 +112,9 @@ int      ps3_game_module_present(void);
+ #include <stdlib.h>
+ #include <signal.h>
+ #include "ps3emu/ps3_knob.h"
++#ifndef _WIN32
++#include "ps3emu/ps3_pcore.h"
++#endif
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -654,6 +657,7 @@ extern "C" void ps3_vblank_lock_display(int n)
+ 
+ static DWORD WINAPI vblank_clock(LPVOID)
+ {
++    ps3_set_this_thread_name("vblank_clock");
+     if (uint32_t sp = sys_ppu_thread_alloc_host_stack(0x10000u)) ppu_guest_call_set_stack(sp);
+     else fprintf(stderr, "[vblank] no guest stack for the clock thread; sharing the callback stack%c", 10);
+ #ifdef _WIN32
+@@ -781,6 +785,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+         rsx_ok = (rsx_backend_init(rsx_w, rsx_h, _title) == 0);
+     }
+     fprintf(stderr, "[rsx] backend init %s\n", rsx_ok ? "OK -- window open" : "FAILED");
++    ps3_set_this_thread_name("rsx_fifo");
+ #ifdef _WIN32
+     ps3_win_prefer_pcores(GetCurrentThread());
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+@@ -2061,6 +2066,26 @@ static void prof_thread_name(DWORD tid, char* out, size_t cap)
+ static void prof_thread_name_uncached(DWORD tid, char* out, size_t cap)
+ {
+     snprintf(out, cap, "host %lu", (unsigned long)tid);
++    typedef HRESULT (WINAPI *GetThrDescFn)(HANDLE, PWSTR*);
++    static GetThrDescFn gtd = (GetThrDescFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetThreadDescription");
++    if (gtd) {
++        HANDLE hd = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
++        if (hd) {
++            PWSTR wdesc = NULL;
++            if (SUCCEEDED(gtd(hd, &wdesc)) && wdesc) {
++                char desc[48] = "";
++                if (wdesc[0])
++                    WideCharToMultiByte(CP_UTF8, 0, wdesc, -1, desc, (int)sizeof desc, NULL, NULL);
++                LocalFree(wdesc);
++                if (desc[0]) {
++                    CloseHandle(hd);
++                    snprintf(out, cap, "%s", desc);
++                    return;
++                }
++            }
++            CloseHandle(hd);
++        }
++    }
+     typedef LONG (WINAPI *NtQIT)(HANDLE, int, PVOID, ULONG, PULONG);
+     static NtQIT qit = (NtQIT)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+     HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid);
+@@ -2108,8 +2133,11 @@ static double prof_cpu_lines(FILE* f, const ProfThr* a, int na, const ProfThr* b
+     return tot / wall_ms;
+ }
+ 
++extern "C" volatile int g_spurs_prof_armed;
++
+ static DWORD WINAPI profile_thread(LPVOID)
+ {
++    ps3_set_this_thread_name("prof_sampler");
+     enum { MAXT = 512 };
+     static ProfThr first[MAXT], prev[MAXT], cur[MAXT];
+     int nfirst = 0, nprev = 0;
+@@ -2142,6 +2170,7 @@ static DWORD WINAPI profile_thread(LPVOID)
+                 g_waits_dropped = 0;
+                 w0 = ppu_waits_now();
+                 g_waits_armed = 1;
++                g_spurs_prof_armed = 1;
+                 nfirst = nprev = prof_threads(first, MAXT);
+                 memcpy(prev, first, sizeof(ProfThr) * nfirst);
+                 t0 = tlast = GetTickCount64();
+@@ -2152,6 +2181,7 @@ static DWORD WINAPI profile_thread(LPVOID)
+                 on = 1;
+             } else {
+                 g_waits_armed = 0;
++                g_spurs_prof_armed = 0;
+                 LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+                 const double win_ms = (double)(ppu_waits_now() - w0) * 1000.0 / (double)f.QuadPart;
+                 char digest[256] = "";
+@@ -2261,6 +2291,7 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
+ 
+ static DWORD WINAPI hang_watchdog(LPVOID)
+ {
++    ps3_set_this_thread_name("watchdog");
+     HMODULE self = NULL;
+     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+diff --git a/runtime/spu/spu_async_pool.c b/runtime/spu/spu_async_pool.c
+index 29557c2b..0a4af295 100644
+--- a/runtime/spu/spu_async_pool.c
++++ b/runtime/spu/spu_async_pool.c
+@@ -86,6 +86,7 @@ static plat_thread_ret PLAT_THREAD_CALL spu_async_thread(void* p)
+      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
+      * instead of killing the process silently with 0x80000001. */
+     plat_thread_stack_guarantee(SPU_ASYNC_GUARANTEE);
++    ps3_set_this_thread_name("spu_async");
+ #ifdef _WIN32
+     ps3_win_prefer_pcores(GetCurrentThread());
+ #endif
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index eb2a9320..93b711f2 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1323,18 +1323,17 @@ static int channel_is_mfc(uint32_t ch)
+  * gave it: the number to compare between builds. Ticks from spu_wrch_full,
+  * the clock is read once per 1024 calls. */
+ static SPU_THREAD_LOCAL unsigned long long t_nap_ticks;   /* QPC ticks in spu_llar_idle_wait */
++static SPU_THREAD_LOCAL unsigned long long t_nap_count;   /* monotonic per-thread nap count */
+ static void spu_rate_tick(spu_context* ctx)
+ {
+     const int s_img = spu_rate_img();
+     if (s_img < 0 || ctx->image_id != s_img) return;
+-    static SPU_THREAD_LOCAL unsigned long long wr, t0, st0, wr0, x0, ll0, nt0, pt0, lu0, ls0;
+-    static SPU_THREAD_LOCAL long nap0;
+-    extern volatile long g_spu_llar_naps;
++    static SPU_THREAD_LOCAL unsigned long long wr, t0, st0, wr0, x0, ll0, nc0, nt0, pt0, lu0, ls0;
+     if ((++wr & 1023u) != 0) return;
+     LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+     const unsigned long long now = (unsigned long long)q.QuadPart;
+     if (!t0) { t0 = now; st0 = ctx->steps; wr0 = wr; x0 = t_spu_xfers;
+-               ll0 = ctx->dbg_getllar; nap0 = g_spu_llar_naps; nt0 = t_nap_ticks;
++               ll0 = ctx->dbg_getllar; nc0 = t_nap_count; nt0 = t_nap_ticks;
+                pt0 = t_poll_ticks; lu0 = t_llu_n; ls0 = t_llu_same; return; }
+     if (now - t0 < 2ull * (unsigned long long)f.QuadPart) return;
+     const double s = (double)(now - t0) / (double)f.QuadPart;
+@@ -1346,11 +1345,11 @@ static void spu_rate_tick(spu_context* ctx)
+     fprintf(stderr, "[spu-rate] img=%d per s: steps=%.0f wrch_full=%.0f dma=%.0f getllar=%.0f"
+                     " naps=%.0f napping=%.0f%% polling=%.0f%% putllc=%.0f (same %.0f) | %.0f steps per busy ms%c",
+             s_img, steps / s, (wr - wr0) / s, (t_spu_xfers - x0) / s,
+-            (ctx->dbg_getllar - ll0) / s, (g_spu_llar_naps - nap0) / s, 100.0 * nap_s / s,
++            (ctx->dbg_getllar - ll0) / s, (double)(t_nap_count - nc0) / s, 100.0 * nap_s / s,
+             100.0 * poll_s / s, (t_llu_n - lu0) / s, (t_llu_same - ls0) / s,
+             s > nap_s ? steps / ((s - nap_s) * 1000.0) : 0.0, 10);
+     t0 = now; st0 = ctx->steps; wr0 = wr; x0 = t_spu_xfers;
+-    ll0 = ctx->dbg_getllar; nap0 = g_spu_llar_naps; nt0 = t_nap_ticks; pt0 = t_poll_ticks;
++    ll0 = ctx->dbg_getllar; nc0 = t_nap_count; nt0 = t_nap_ticks; pt0 = t_poll_ticks;
+     lu0 = t_llu_n; ls0 = t_llu_same;
+ }
+ 
+@@ -1898,6 +1897,7 @@ static void spu_llar_idle_wait(spu_context* ctx)
+     }
+     const char* wake = "predicate-already-changed";
+     g_spu_llar_naps++;
++    t_nap_count++;
+     LARGE_INTEGER nap_t0; QueryPerformanceCounter(&nap_t0);
+     /* Console trace: the nap as two marks, so a trace shows whether an SPU
+      * slept while a PPU thread waited on it. */

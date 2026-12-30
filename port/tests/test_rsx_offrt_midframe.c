@@ -318,6 +318,17 @@ static void test_issue75_workshop_mip_bake_sync_and_overlap(void)
     int order[4] = { 2, 12, 9, 5 };
     rsx_wb_sort_slots_by_gen(order, gens, 4);
     assert(order[0] == 5 && order[1] == 9 && order[2] == 2 && order[3] == 12);
+
+    /* 4. KT-3N4 (lg0410.flv missing lg0610_s) SET_TEXTURE_CONTROL0 bit-31 disable gate:
+     *    - Minimal synthetic RSX harnesses omit SET_TEXTURE_CONTROL0 (ctrl0_set == 0)
+     *      and must remain enabled.
+     *    - Once SET_TEXTURE_CONTROL0 is written (ctrl0_set == 1), bit 31 == 1 binds
+     *      and bit 31 == 0 unbinds even when stale 512x512 dims/format remain in state. */
+    assert(rsx_tex_unit_should_bind(/*ctrl0_set=*/0, /*ctrl0=*/0x00000000u, 2u, 2u, 1) == 1);
+    assert(rsx_tex_unit_should_bind(/*ctrl0_set=*/1, /*ctrl0=*/0x8003FFC0u, 512u, 512u, 1) == 1);
+    assert(rsx_tex_unit_should_bind(/*ctrl0_set=*/1, /*ctrl0=*/0x0003FFC0u, 512u, 512u, 1) == 0);
+    assert(rsx_tex_unit_should_bind(/*ctrl0_set=*/1, /*ctrl0=*/0x8003FFC0u, 0u, 512u, 1) == 0);
+    assert(rsx_tex_unit_should_bind(/*ctrl0_set=*/1, /*ctrl0=*/0x8003FFC0u, 512u, 512u, 0) == 0);
 }
 
 int main(void)
