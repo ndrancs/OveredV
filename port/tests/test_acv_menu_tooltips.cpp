@@ -115,7 +115,7 @@ int main()
         ACT_OPEN_VFS_MODS_MODAL, ACT_TOGGLE_VFS_MODS,
         ACT_TOGGLE_VFS_MOD_PACK, ACT_MOVE_VFS_MOD_PACK_UP,
         ACT_MOVE_VFS_MOD_PACK_DOWN, ACT_RESCAN_VFS_MODS,
-        ACT_VFS_MODS_SCROLL,
+        ACT_VFS_MODS_SCROLL, ACT_CYCLE_UI_LANGUAGE,
     };
     for (int a : other_actions) {
         check_tip(a, 0, false);

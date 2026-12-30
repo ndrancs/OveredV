@@ -1966,6 +1966,15 @@ int perf_overlay_from_ini(const char* s)
 bool valid_window_mode(int mode)       { return mode >= 0 && mode <= 2; }
 bool valid_window_res(int res)         { return res >= 0 && res <= 3; }
 bool valid_ui_scale(int scale)         { return scale == 90 || scale == 100 || scale == 115 || scale == 125; }
+static std::string normalize_ui_language_code(const std::string& raw)
+{
+    std::string lv = to_lower_ascii(trim_ascii(raw));
+    for (char& ch : lv) if (ch == '_') ch = '-';
+    if (lv == "zh-cn" || lv == "zh-hans" || lv == "zh-sg" || lv == "zh" || lv == "cn" || lv == "chs") {
+        return "zh-CN";
+    }
+    return "en";
+}
 bool valid_display_index(int index)    { return index >= -1 && index <= 15; }
 bool valid_shadow_scale(int scale)     { return scale == 50 || scale == 100 || scale == 200; }
 bool valid_mip_bias(int bias)          { return bias >= -100 && bias <= 100 && bias % 25 == 0; }
@@ -5288,6 +5297,8 @@ bool config_load(LauncherConfig& cfg)
         } else if (key == "ui_scale") {
             int us = 0;
             if (parse_int_strict(val.c_str(), us) && valid_ui_scale(us)) cfg.ui_scale = us;
+        } else if (key == "ui_language") {
+            cfg.ui_language = normalize_ui_language_code(val);
         } else if (key == "master_volume") {
             int mv = 0;
             if (parse_int_strict(val.c_str(), mv)) cfg.master_volume = std::clamp(mv, 0, 100);
@@ -5565,6 +5576,7 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "display_index=" << (valid_display_index(cfg.display_index) ? cfg.display_index : -1) << "\n";
     oss << "gpu_adapter=" << sanitize_single_line_device_name(cfg.gpu_adapter, 120) << "\n";
     oss << "ui_scale=" << (valid_ui_scale(cfg.ui_scale) ? cfg.ui_scale : 100) << "\n";
+    oss << "ui_language=" << normalize_ui_language_code(cfg.ui_language) << "\n";
     oss << "vsync=" << (cfg.vsync ? 1 : 0) << "\n";
     const int shadow_scale = valid_shadow_scale(cfg.shadow_scale) ? cfg.shadow_scale : 100;
     const int mip_bias     = valid_mip_bias(cfg.mip_bias) ? cfg.mip_bias : 0;
@@ -5983,6 +5995,8 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("PAD_MAP", eff_map.c_str());
         ps3_setenv("ACV_LAUNCHER_PAD_MAP", "1");
     }
+
+    ps3_setenv("OVEREDV_UI_LANG", normalize_ui_language_code(cfg.ui_language).c_str());
 
     // Sandboxed Offline / Custom-LAN VFS Mod Loader & OVERED Lockout (#57):
     // Always enforce PS3_MOD_LOCKOUT=1 and empty PS3_MOD_OVERLAY_DIRS whenever

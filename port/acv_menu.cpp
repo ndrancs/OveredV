@@ -17,6 +17,7 @@
 #include "acv_osk_logic.h"
 #include "acv_overlay_d3d12.h"
 #include "acv_cjk_font.h"
+#include "acv_i18n.h"
 #include "acv_save_backup.h"
 #include "acv_save_pvp.h"
 #include "acv_setup_engine.h"
@@ -1604,6 +1605,10 @@ void apply_live_settings_locked()
     }
     if (first || cur.discord_rpc != prev.discord_rpc) {
         acv::discord_set_enabled(cur.discord_rpc);
+    }
+    if (first || cur.ui_language != prev.ui_language) {
+        acv::i18n_set_locale_code(cur.ui_language.c_str());
+        ps3_setenv("OVEREDV_UI_LANG", acv::ui_locale_code(acv::i18n_locale()));
     }
     g_menu.reticle_style_fast.store(static_cast<int>(cur.reticle_style),
                                     std::memory_order_release);
@@ -5085,6 +5090,18 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         set_status_locked("UI Text Scale: " + std::to_string(g_menu.cfg.ui_scale) + "% (applied live)");
         break;
     }
+    case ACT_CYCLE_UI_LANGUAGE: {
+        const int dir = (param < 0) ? -1 : 1;
+        const auto cur_loc = acv::parse_ui_locale(g_menu.cfg.ui_language.c_str());
+        const auto next_loc = acv::cycle_ui_locale(cur_loc, dir);
+        g_menu.cfg.ui_language = acv::ui_locale_code(next_loc);
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(next_loc == acv::UiLocale::ZhCn
+            ? "UI Language -> 简体中文 (applied live)"
+            : "UI Language -> English (applied live)");
+        break;
+    }
     case ACT_CYCLE_MASTER_VOLUME: {
         const int dir = (param < 0) ? -1 : 1;
         int cur = std::clamp(g_menu.cfg.master_volume, 0, 100);
@@ -7391,9 +7408,14 @@ struct DrawCtx {
     {
         acv_ui_border(ui, px(x), py(y), w * s, h * s, std::max(1.0f, th * s), color(col));
     }
-    void text(float x, float y, float sc, uint32_t col, const char* txt, float max_w = 0.0f) const
+    void raw_text(float x, float y, float sc, uint32_t col, const char* txt, float max_w = 0.0f) const
     {
         acv_ui_text_clipped(ui, px(x), py(y), sc * text_scale * s, max_w * s, color(col), txt);
+    }
+    void text(float x, float y, float sc, uint32_t col, const char* txt, float max_w = 0.0f) const
+    {
+        acv_ui_text_clipped(ui, px(x), py(y), sc * text_scale * s, max_w * s, color(col),
+                            acv::i18n_ui(txt));
     }
     bool add_hit(float x, float y, float w, float h, int action, int param = 0) const
     {
@@ -7477,6 +7499,7 @@ struct DrawCtx {
     void acv_section_header(float x, float y, float w, float h, const char* title,
                             uint32_t accent = kColCyan, float text_scale = 0.86f) const
     {
+        title = acv::i18n_ui(title);
         const float mid = std::floor(h * 0.48f);
         grad(x, y, w, mid, 0x2F3946EEu, 0x182029EEu);
         grad(x, y + mid, w, h - mid, 0x0B1016EEu, 0x151D26EEu);
@@ -7553,6 +7576,7 @@ struct DrawCtx {
     void acv_sidebar_tab(float x, float y, float w, float h, const char* label,
                          bool active, int action, int param) const
     {
+        label = acv::i18n_ui(label);
         bool pad_foc = false;
         const bool hov = add_focus_hit(x, y, w, h, action, param, 0, false, &pad_foc, active);
         acv_gloss_bar(x, y, w, h, active, hov, true);
@@ -7572,6 +7596,8 @@ struct DrawCtx {
                          const char* value, int action, float gauge_frac = -1.0f,
                          uint32_t swatch_rgba = 0u) const
     {
+        label = acv::i18n_ui(label);
+        value = acv::i18n_ui(value);
         /* Full-row base hit advances (+1); left arrow / left half of value zone steps backward (-1)! */
         bool pad_foc = false;
         const bool hov = add_focus_hit(x, y, w, h, action, +1, 0, true, &pad_foc);
@@ -7647,6 +7673,7 @@ struct DrawCtx {
                     int action, int param, int style = 0, float text_scale = 1.0f,
                     int focus_group = 0) const
     {
+        label = acv::i18n_ui(label);
         /* style: 0=ACV metallic steel, 1=Primary ACV amber-orange, 2=Danger crimson, 3=Disabled */
         bool pad_foc = false;
         const bool hov = (style != 3) &&
@@ -7687,6 +7714,7 @@ struct DrawCtx {
     /* Keycap badge like ACV's [P] Button Guide / [TAB] View Mode header prompts. */
     float acv_keycap(float x, float y, const char* key, const char* desc) const
     {
+        desc = acv::i18n_ui(desc);
         const float kw = std::max(26.0f, acv_ui_text_width(key, 0.85f) + 12.0f);
         const float kh = 20.0f;
         grad(x, y, kw, kh, 0x24303CFFu, 0x0D131AFFu);
@@ -8109,6 +8137,7 @@ void draw_folder_tab(const DrawCtx &d, float x, float yb, float w, const char *l
     } else {
         d.rect(x, yb, w, 1, line);
     }
+    label = acv::i18n_ui(label);
     const float tw = acv_ui_text_width(label, .85f);
     const float tx = x + std::max(8.f, (w - tw) / 2), ty = yb - (active ? 25 : 23);
     const std::string caption = label;
@@ -8367,10 +8396,11 @@ void draw_floating_status_toast_locked(const DrawCtx& d)
     td.dy = (1.0f - alpha) * -8.0f;
     td.opacity = alpha;
 
-    const char* tag = g_menu.status_is_err ? "ALERT" : "STATUS";
+    const char* tag = acv::i18n_ui(g_menu.status_is_err ? "ALERT" : "STATUS");
+    const char* msg_tr = acv::i18n_ui(g_menu.status_msg.c_str());
     const uint32_t acc = g_menu.status_is_err ? kColDangerHover : kColCyan;
     const float tag_w = acv_ui_text_width(tag, 0.74f) + 14.0f;
-    const float msg_w = std::min(680.0f, acv_ui_text_width(g_menu.status_msg.c_str(), 0.84f));
+    const float msg_w = std::min(680.0f, acv_ui_text_width(msg_tr, 0.84f));
     const float w = std::clamp(tag_w + msg_w + 42.0f, 240.0f, 780.0f);
     const float h = 34.0f;
     const float x = (1280.0f - w) * 0.5f;
@@ -8382,10 +8412,10 @@ void draw_floating_status_toast_locked(const DrawCtx& d)
     td.rect(x + 1.0f, y + 1.0f, 3.0f, h - 2.0f, acc);
     td.rect(x + 12.0f, y + 8.0f, tag_w, 18.0f, g_menu.status_is_err ? kOlErrBg : kOlCyBg);
     td.border(x + 12.0f, y + 8.0f, tag_w, 18.0f, 1.0f, acc);
-    td.text(x + 18.0f, y + 10.0f, 0.74f, acc, tag, tag_w - 8.0f);
-    td.text(x + 22.0f + tag_w, y + 9.0f, 0.84f,
-            g_menu.status_is_err ? 0xFFA29EFFu : 0xF0F8FFFFu,
-            g_menu.status_msg.c_str(), w - tag_w - 34.0f);
+    td.raw_text(x + 18.0f, y + 10.0f, 0.74f, acc, tag, tag_w - 8.0f);
+    td.raw_text(x + 22.0f + tag_w, y + 9.0f, 0.84f,
+                g_menu.status_is_err ? 0xFFA29EFFu : 0xF0F8FFFFu,
+                msg_tr, w - tag_w - 34.0f);
 }
 
 /* Delayed floating hover tooltip: stays completely hidden until the user pauses
@@ -8399,8 +8429,12 @@ void draw_delayed_hover_tooltip_locked(const DrawCtx& d, bool in_game)
     constexpr float    kFadeMs       = 180.0f;
     if (now < g_menu.hover_tip_since_ms + kHoverDelayMs) return;
 
-    const auto tip = acv::menu_action_tooltip(g_menu.hover_tip_action, g_menu.hover_tip_param, in_game);
+    auto tip = acv::menu_action_tooltip(g_menu.hover_tip_action, g_menu.hover_tip_param, in_game);
     if (!tip.valid()) return;
+    tip.badge = acv::i18n_ui(tip.badge);
+    tip.title = acv::i18n_ui(tip.title);
+    tip.line1 = acv::i18n_ui(tip.line1);
+    tip.line2 = tip.line2 ? acv::i18n_ui(tip.line2) : "";
 
     const float raw_a = static_cast<float>(now - (g_menu.hover_tip_since_ms + kHoverDelayMs)) / kFadeMs;
     const float alpha = std::clamp(raw_a, 0.0f, 1.0f);
@@ -9131,7 +9165,7 @@ int get_profile_emblem_tex_locked(AcvUiDraw* ui, const acv::SaveProfileInfo& p)
         if (e.key == key && e.slot > 0) return e.slot;
     }
     int slot = 0;
-    if (g_menu.next_emblem_slot <= 63) {
+    if (g_menu.next_emblem_slot <= 62) {
         slot = g_menu.next_emblem_slot++;
     } else if (!g_menu.emblem_tex_cache.empty()) {
         slot = g_menu.emblem_tex_cache.front().slot;
@@ -9400,8 +9434,8 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         const float lx = px + 16.0f;
         const float rx = lx + col_w + 16.0f;
         const float r0 = top_y + 31.0f;
-        const float l_rs = 36.5f;
-        const float l_rh = 29.0f;
+        const float l_rs = 33.5f;
+        const float l_rh = 27.0f;
         const float r_rs = 33.5f;
         const float r_rh = 27.0f;
 
@@ -9449,6 +9483,9 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
                           acv::perf_overlay_label(c.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
         d.acv_setting_row(lx + 12, r0 + l_rs * 10, col_w - 24, l_rh, "UI Text Scale",
                           (std::to_string(c.ui_scale) + "%").c_str(), ACT_CYCLE_UI_SCALE);
+        d.acv_setting_row(lx + 12, r0 + l_rs * 11, col_w - 24, l_rh, "UI Language",
+                          acv::ui_locale_display_name(acv::parse_ui_locale(c.ui_language.c_str())),
+                          ACT_CYCLE_UI_LANGUAGE);
 
         d.acv_bracket_group(rx, top_y, col_w, grp_h);
         d.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "GRAPHICS QUALITY, CLARITY & AUDIO", kColCyan, 0.82f);
@@ -9596,7 +9633,7 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         const float nrs = 31.0f;
         const float nrh = 26.0f;
         auto net_btn = [&](int row, const char* lbl, const std::string& val, int act) {
-            const std::string txt = std::string(lbl) + ":  " + val;
+            const std::string txt = std::string(acv::i18n_ui(lbl)) + ":  " + acv::i18n_ui(val.c_str());
             d.acv_button(rx + 12, r0 + nrs * row, col_w - 24, nrh, txt.c_str(), act, 0, 0, 0.80f);
         };
         net_btn(0, "Independent / Offline Callsign", c.online_id, ACT_EDIT_ONLINE_ID);
@@ -9722,8 +9759,9 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
     if (msnap.valid && msnap.total_pilots > 0) {
         sub_hdr += "   //   " + std::to_string(msnap.total_pilots) + " PILOTS ONLINE";
     }
-    const float sh_w = acv_ui_text_width(sub_hdr.c_str(), 0.80f);
-    sd.text(640.0f - sh_w * 0.5f, 108.0f, 0.80f, kColCyanSoft, sub_hdr.c_str());
+    const char* sub_hdr_tr = acv::i18n_ui(sub_hdr.c_str());
+    const float sh_w = acv_ui_text_width(sub_hdr_tr, 0.80f);
+    sd.raw_text(640.0f - sh_w * 0.5f, 108.0f, 0.80f, kColCyanSoft, sub_hdr_tr);
 
     /* Compact Safe Mode indicator top-left when booted with --safe-mode */
     if (g_menu.cfg.safe_mode_active) {
@@ -9759,8 +9797,9 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         }
     }
 
-    /* Compact last-run crash pill top-right if applicable */
-    if (acv::diagnostics_last_run_crash_info().crashed) {
+    /* Compact last-run crash pill top-right if applicable + 1-click live UI Language button */
+    const bool has_crash_pill = acv::diagnostics_last_run_crash_info().crashed;
+    if (has_crash_pill) {
         sd.focus_zone = acv::kNavZoneTopBar;
         sd.grad(892, 18, 352, 34, 0x4A181AE8u, 0x240A0CE8u);
         sd.border(892, 18, 352, 34, 1.0f, kOlErr);
@@ -9768,6 +9807,12 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.text(904, 27, 0.78f, kOlFg, "! LAST RUN CRASHED", 190);
         sd.acv_button(1100, 22, 108, 26, "REPORT", ACT_REPORT_BUG, 0, 0, 0.78f);
         sd.acv_button(1214, 22, 24, 26, "X", ACT_DISMISS_CRASH, 0, 0, 0.78f);
+    }
+    {
+        sd.focus_zone = acv::kNavZoneTopBar;
+        const char* lang_pill = (acv::i18n_locale() == acv::UiLocale::ZhCn) ? "LANG: 中文" : "LANG: EN";
+        sd.acv_button(1124, has_crash_pill ? 58.0f : 22.0f, 120.0f, 28.0f,
+                      lang_pill, ACT_CYCLE_UI_LANGUAGE, +1, 0, 0.78f);
     }
 
     /* Two Centered Symmetric Hero Game Cards (ARMORED CORE V | ARMORED CORE: VERDICT DAY) */
@@ -12296,7 +12341,7 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
             ? std::string(g_menu.modal_input.size(), '*')
             : g_menu.modal_input;
         std::string disp = acv::utf8_tail_fit_ellipsis(raw + "_", 1.0f, box_w - 28.0f, acv_ui_text_width);
-        d.text(mx + 36, my + 96, 1.0f, kColText, disp.c_str(), box_w - 24.0f);
+        d.raw_text(mx + 36, my + 96, 1.0f, kColText, disp.c_str(), box_w - 24.0f);
         if (is_pw) {
             d.acv_button(mx + 24 + box_w + 8.0f, my + 82, 88.0f, 44.0f,
                          g_menu.modal_show_pass ? "HIDE" : "SHOW",
@@ -13006,8 +13051,8 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
         const float lx = px + 16.0f;
         const float rx = px + 16.0f + col_w + 16.0f;
         const float r0 = top_y + 31.0f;
-        const float l_rs = 38.0f;
-        const float l_rh = 29.5f;
+        const float l_rs = 34.8f;
+        const float l_rh = 27.5f;
         const float r_rs = 34.8f;
         const float r_rh = 27.5f;
 
@@ -13064,6 +13109,9 @@ void draw_ingame_overlay_locked(const DrawCtx& d, unsigned win_w, unsigned win_h
                            acv::perf_overlay_label(g_menu.cfg.perf_overlay), ACT_CYCLE_PERF_OVERLAY);
         pd.acv_setting_row(lx + 12, r0 + l_rs * 10, col_w - 24, l_rh, "UI Text Scale",
                            (std::to_string(g_menu.cfg.ui_scale) + "%").c_str(), ACT_CYCLE_UI_SCALE);
+        pd.acv_setting_row(lx + 12, r0 + l_rs * 11, col_w - 24, l_rh, "UI Language",
+                           acv::ui_locale_display_name(acv::parse_ui_locale(g_menu.cfg.ui_language.c_str())),
+                           ACT_CYCLE_UI_LANGUAGE);
 
         pd.acv_bracket_group(rx, top_y, col_w, grp_h);
         pd.acv_section_header(rx + 10, top_y + 6, col_w - 20, 22, "GRAPHICS QUALITY, CLARITY & AUDIO (LIVE)", kColCyan, 0.82f);
@@ -13169,7 +13217,7 @@ void draw_ingame_osk_locked(const DrawCtx& d, unsigned win_w, unsigned win_h)
     d.border(px + 24, py + 86, pw - 48, 48, 1.5f, kColCyan);
     std::string disp = acv::utf8_tail_fit_ellipsis(
         g_menu.osk.display_text_ascii() + "_", 1.0f, pw - 80.0f, acv_ui_text_width);
-    d.text(px + 38, py + 102, 1.0f, kColText, disp.c_str(), pw - 76.0f);
+    d.raw_text(px + 38, py + 102, 1.0f, kColText, disp.c_str(), pw - 76.0f);
 
     if (show_vkb) {
         /* Real gamepad-navigable virtual keyboard grid (toggleable via Controls -> On-Screen Keyboard or KEYS) */
@@ -14327,6 +14375,10 @@ extern "C" void acv_launcher_options_init(void)
     std::fflush(stderr);
 
     acv::config_init(g_menu.cfg, std::getenv("PS3_SAVEDATA_ROOT"));
+    if (const char* env_lang = std::getenv("OVEREDV_UI_LANG"); env_lang && env_lang[0]) {
+        g_menu.cfg.ui_language = acv::ui_locale_code(acv::parse_ui_locale(env_lang));
+    }
+    acv::i18n_set_locale_code(g_menu.cfg.ui_language.c_str());
     if (env_tid == overed::TitleId::Acvd) {
         acv::config_set_save_title(g_menu.cfg, true);
         g_menu.acv_carryover_cache = acv::list_acv_carryover_profiles(g_menu.cfg);
@@ -14426,6 +14478,20 @@ extern "C" void acv_launcher_options_init(void)
             g_menu.settings_tab = 4;
             g_menu.preboot_screen = PrebootScreen::Options;
             g_menu.modal = ModalKind::Maintenance;
+        } else if (std::strcmp(itab, "bookmarks") == 0) {
+            g_menu.blade = 3;
+            g_menu.settings_tab = 4;
+            g_menu.preboot_screen = PrebootScreen::Options;
+            g_menu.modal = ModalKind::ServerBookmarks;
+        } else if (std::strcmp(itab, "mods") == 0) {
+            g_menu.blade = 3;
+            g_menu.settings_tab = 4;
+            g_menu.preboot_screen = PrebootScreen::Options;
+            g_menu.modal = ModalKind::VfsMods;
+        } else if (std::strcmp(itab, "news") == 0) {
+            g_menu.preboot_screen = PrebootScreen::News;
+        } else if (std::strcmp(itab, "friends") == 0) {
+            g_menu.preboot_screen = PrebootScreen::Friends;
         } else {
             const int old = std::clamp(std::atoi(itab), 0, 4);
             if (old == 1) {

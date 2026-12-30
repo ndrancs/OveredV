@@ -262,6 +262,7 @@ enum MenuActionId : int {
     ACT_MOVE_VFS_MOD_PACK_DOWN,
     ACT_RESCAN_VFS_MODS,
     ACT_VFS_MODS_SCROLL,
+    ACT_CYCLE_UI_LANGUAGE,
 };
 
 struct MenuTooltip {
@@ -1014,6 +1015,10 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "ACTION", "SCROLL MOD PACKS",
                  "Scroll through discovered mod packs in your active title's mods/ directory.",
                  "", false, false };
+    case ACT_CYCLE_UI_LANGUAGE:
+        return { "LIVE", "UI LANGUAGE",
+                 "Switches Overed Hub, Setup Wizard, tooltips, and in-game overlay language live.",
+                 "INI keys, CLI flags, and diagnostic logs remain locale-invariant English.", false, false };
     default:
         return {};
     }

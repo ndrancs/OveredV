@@ -237,6 +237,7 @@ struct LauncherConfig {
     int         display_index = -1;      // -1=Auto (primary), 0..15=specific monitor
     std::string gpu_adapter;             // "" = Auto (discrete default), else DXGI/Vulkan adapter name/index
     int         ui_scale = 100;          // 90, 100, 115, 125 percent Hub/Overlay UI scale
+    std::string ui_language = "en";      // "en" or "zh-CN" (host UI & overlay localization; INI/logs stay English)
     int         vsync = 1;               // 0=Off, 1=On
     int         graphics_preset = 3;     // 0=Steam Deck, 1=Balanced, 2=High, 3=Custom (config_init picks Deck/Balanced)
     int         shadow_scale = 100;      // shadow atlas resolution percent: 50, 100, 200

@@ -135,7 +135,9 @@ jobs:
           /tmp/test_overed_title
           clang++ $FLAGS -pthread port/tests/test_acv_utf8_cjk.cpp port/acv_cjk_font.cpp -o /tmp/test_acv_utf8_cjk
           /tmp/test_acv_utf8_cjk
-          clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp port/acv_cjk_font.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
+          clang++ $FLAGS -pthread port/tests/test_acv_i18n.cpp port/acv_i18n.cpp port/acv_cjk_font.cpp port/acv_config.cpp -o /tmp/test_acv_i18n
+          /tmp/test_acv_i18n
+          clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp port/acv_cjk_font.cpp port/acv_i18n.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
           /tmp/overedv-setup --help >/dev/null
 
       - name: Run Python test suites
@@ -322,6 +324,8 @@ jobs:
           Run-Checked .\test_overed_title.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_utf8_cjk.cpp", "port/acv_cjk_font.cpp", "/Fe:test_acv_utf8_cjk.exe"))
           Run-Checked .\test_acv_utf8_cjk.exe @()
+          Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_i18n.cpp", "port/acv_i18n.cpp", "port/acv_cjk_font.cpp", "port/acv_config.cpp", "/Fe:test_acv_i18n.exe"))
+          Run-Checked .\test_acv_i18n.exe @()
 
       - name: Build and run Win32 native geometry runner unit tests (clang-cl)
         run: |

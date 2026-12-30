@@ -58,6 +58,7 @@
 
 #include "acv_font.h"
 #include "acv_cjk_font.h"
+#include "acv_i18n.h"
 #include "acv_config.h"
 #include "acv_maintenance.h"
 #include "acv_update_archive.h"
@@ -343,9 +344,10 @@ public:
         return (static_cast<float>(g_acv_font_adv16[idx]) / 16.0f) * scale;
     }
 
-    float measure(const char* text, float scale) const
+    float measure(const char* text, float scale, bool raw = false) const
     {
         if (!text || scale <= 0.0f) return 0.0f;
+        if (!raw) text = acv::i18n_ui(text);
         float w = 0.0f;
         const char* p = text;
         while (*p) {
@@ -359,33 +361,34 @@ public:
      * and respecting CJK Kinsoku break rules (#47). */
     std::vector<std::string> wrap(const std::string& text, float scale, float max_w) const
     {
+        const std::string loc(acv::i18n_ui(text.c_str()));
         return acv::utf8_wrap_lines(
-            text, scale, max_w,
-            [this](const char* s, float sc) { return this->measure(s, sc); });
+            loc, scale, max_w,
+            [this](const char* s, float sc) { return this->measure(s, sc, true); });
     }
 
     /* Draw single line, gently scaling down at most to 82% then truncating cleanly on UTF-8 boundary with "...". */
     void draw_clipped(float x, float y, float scale, uint32_t rgba, const std::string& text, float max_w) const
     {
         if (text.empty()) return;
-        std::string flat = text;
+        std::string flat(acv::i18n_ui(text.c_str()));
         for (char& c : flat) {
             if (c == '\n' || c == '\r' || c == '\t') c = ' ';
         }
-        const float mw = measure(flat.c_str(), scale);
+        const float mw = measure(flat.c_str(), scale, true);
         if (max_w <= 0.0f || mw <= max_w) {
-            draw(x, y, scale, rgba, flat.c_str());
+            draw(x, y, scale, rgba, flat.c_str(), 0.0f, true);
             return;
         }
         const float min_scale = scale * 0.82f;
-        if (measure(flat.c_str(), min_scale) <= max_w) {
-            draw(x, y, scale, rgba, flat.c_str(), max_w);
+        if (measure(flat.c_str(), min_scale, true) <= max_w) {
+            draw(x, y, scale, rgba, flat.c_str(), max_w, true);
             return;
         }
         const std::string trimmed = acv::utf8_clip_ellipsis(
             flat, min_scale, max_w,
-            [this](const char* s, float sc) { return this->measure(s, sc); });
-        draw(x, y, min_scale, rgba, trimmed.c_str());
+            [this](const char* s, float sc) { return this->measure(s, sc, true); });
+        draw(x, y, min_scale, rgba, trimmed.c_str(), 0.0f, true);
     }
 
     void sync_cjk_tex() const
@@ -429,12 +432,14 @@ public:
         cjk_uploaded_ver_ = ver;
     }
 
-    void draw(float x, float y, float scale, uint32_t rgba, const char* text, float max_w = 0.0f) const
+    void draw(float x, float y, float scale, uint32_t rgba, const char* text,
+              float max_w = 0.0f, bool raw = false) const
     {
         if (!tex_ || !text || !*text) return;
+        if (!raw) text = acv::i18n_ui(text);
         float eff_scale = scale;
         if (max_w > 0.0f) {
-            const float mw = measure(text, scale);
+            const float mw = measure(text, scale, true);
             if (mw > max_w && mw > 1.0f) {
                 eff_scale = scale * (max_w / mw);
             }
@@ -573,8 +578,65 @@ enum ActionId {
     ACT_OPEN_LOG,
     ACT_SCROLL_UP,
     ACT_SCROLL_DOWN,
+    ACT_TOGGLE_UI_LANG,
     ACT_QUIT,
 };
+
+static void load_setup_ui_language(const std::string& data_dir)
+{
+    if (const char* env_l = std::getenv("OVEREDV_UI_LANG"); env_l && env_l[0]) {
+        acv::i18n_set_locale_code(env_l);
+        return;
+    }
+    if (data_dir.empty()) return;
+    std::error_code ec;
+    const auto ini_p = acv::setup::u8_path(data_dir) / "gamedata" / "acv_launcher.ini";
+    if (!std::filesystem::is_regular_file(ini_p, ec)) return;
+    std::ifstream in(ini_p);
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = acv::maint::detail::trim_ws(line.substr(0, eq));
+        if (k == "ui_language") {
+            std::string v = acv::maint::detail::trim_ws(line.substr(eq + 1));
+            acv::i18n_set_locale_code(v.c_str());
+            break;
+        }
+    }
+}
+
+static void save_setup_ui_language(const std::string& data_dir, acv::UiLocale loc)
+{
+    const char* code = acv::ui_locale_code(loc);
+    SDL_setenv("OVEREDV_UI_LANG", code, 1);
+    if (data_dir.empty()) return;
+    std::error_code ec;
+    const auto gd_dir = acv::setup::u8_path(data_dir) / "gamedata";
+    std::filesystem::create_directories(gd_dir, ec);
+    const auto ini_p = gd_dir / "acv_launcher.ini";
+    std::vector<std::string> lines;
+    bool updated = false;
+    if (std::filesystem::is_regular_file(ini_p, ec)) {
+        std::ifstream in(ini_p);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const auto eq = line.find('=');
+            if (eq != std::string::npos && acv::maint::detail::trim_ws(line.substr(0, eq)) == "ui_language") {
+                lines.push_back(std::string("ui_language=") + code);
+                updated = true;
+            } else {
+                lines.push_back(std::move(line));
+            }
+        }
+    }
+    if (!updated) {
+        lines.push_back(std::string("ui_language=") + code);
+    }
+    std::ofstream out(ini_p, std::ios::binary | std::ios::trunc);
+    for (const auto& l : lines) out << l << "\n";
+}
 
 void draw_section_header(SDL_Renderer* r, const SdfFont& font, int x, int y, int w, int h,
                          const char* title, uint32_t accent, float text_scale = 0.88f)
@@ -688,12 +750,14 @@ void render_frame(SDL_Renderer* r, const SdfFont& font, SetupApp& app,
     font.draw(100, 66, 0.84f, kColTextDim,
               "Armored Core V (BLUS30516) & Verdict Day (BLUS31194)  |  Clean-room local build");
     {
-        const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f);
+        const float vw = font.measure(OVEREDV_VERSION_STR, 0.88f, true);
         const int pw = static_cast<int>(std::ceil(vw)) + 20;
         const int px = kWinW - 40 - pw;
         fill_rect(r, px, 43, pw, 26, 0x070B10FFu);
         draw_border(r, px, 43, pw, 26, kColCyanDim);
-        font.draw(static_cast<float>(px + 10), 49.0f, 0.88f, kColCyan, OVEREDV_VERSION_STR);
+        font.draw(static_cast<float>(px + 10), 49.0f, 0.88f, kColCyan, OVEREDV_VERSION_STR, 0.0f, true);
+        const char* lang_lbl = (acv::i18n_locale() == acv::UiLocale::ZhCn) ? "LANG: 中文" : "LANG: EN";
+        add_button(px - 116, 43, 108, 26, lang_lbl, ACT_TOGGLE_UI_LANG, 0, true);
     }
 
     std::lock_guard<std::mutex> lk(app.mtx);
@@ -2319,6 +2383,7 @@ int main(int argc, char** argv)
 #endif
 
     acv::maint::SingleInstanceGuard setup_guard;
+    load_setup_ui_language(app.data_dir);
     if (screenshot_path.empty()) {
         std::string gerr;
         if (!setup_guard.acquire(app.data_dir, &gerr)) {
@@ -2595,6 +2660,10 @@ int main(int argc, char** argv)
         } else if (act == ACT_SCROLL_DOWN) {
             std::lock_guard<std::mutex> lk(app.mtx);
             app.error_scroll = std::clamp(app.error_scroll + 4, 0, app.error_max_scroll);
+        } else if (act == ACT_TOGGLE_UI_LANG) {
+            const auto next_loc = acv::cycle_ui_locale(acv::i18n_locale(), +1);
+            acv::i18n_set_locale(next_loc);
+            save_setup_ui_language(app.data_dir, next_loc);
         } else if (act == ACT_LAUNCH) {
             exit_code = kExitLaunch;
             running = false;

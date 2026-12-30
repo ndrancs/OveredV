@@ -24,6 +24,17 @@ firmware.
 - **Upstream:** Natural Earth (`https://www.naturalearthdata.com/`).
 - **License:** Public Domain (CC0 equivalent).
 
+### stb_truetype v1.26 (MIT OR Public Domain / Unlicense)
+- **Used in:** `port/stb_truetype.h` & `port/acv_cjk_font.cpp` (on-demand CJK &
+  extended-Unicode glyph rasterizer on Linux / SteamOS and custom font files).
+- **Upstream:** `stb` by Sean Barrett (`https://github.com/nothings/stb`).
+- **License:** Dual MIT License OR Public Domain (Unlicense).
+
+### Community Localization & Contributions
+- **Simplified Chinese (`zh-CN`) UI Localization & Dynamic CJK Atlas Prototype:**
+  Contributed by `@killstar5555` (`OveredV#29`), adapted into `port/acv_i18n_table.inc`,
+  `port/acv_i18n.{h,cpp}`, and `port/acv_cjk_font.{h,cpp}` under the repository license.
+
 <details>
 <summary>SIL Open Font License Version 1.1 (Full Text)</summary>
 

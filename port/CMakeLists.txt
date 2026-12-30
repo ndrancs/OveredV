@@ -236,6 +236,7 @@ set(OVERED_CORE_SOURCES
     acv_save_backup.cpp
     acv_share_codes.cpp
     acv_cjk_font.cpp
+    acv_i18n.cpp
     acv_overlay_d3d12.c
     acv_ac_preview_d3d12.c
 )
@@ -546,7 +547,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
     find_package(SDL2 QUIET)
     if(SDL2_FOUND)
         if(WIN32)
-            add_executable(overedv-setup WIN32 overedv_setup_gui.cpp acv_cjk_font.cpp)
+            add_executable(overedv-setup WIN32 overedv_setup_gui.cpp acv_cjk_font.cpp acv_i18n.cpp)
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
                 target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/overedv.manifest")
             endif()
@@ -554,7 +555,7 @@ if(OVEREDV_SPLIT OR NOT WIN32)
                 target_sources(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
             endif()
         else()
-            add_executable(overedv-setup overedv_setup_gui.cpp acv_cjk_font.cpp)
+            add_executable(overedv-setup overedv_setup_gui.cpp acv_cjk_font.cpp acv_i18n.cpp)
         endif()
         target_include_directories(overedv-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_compile_definitions(overedv-setup PRIVATE "OVEREDV_VERSION_STR=\"v${PROJECT_VERSION}-beta\"")
