@@ -255,6 +255,13 @@ enum MenuActionId : int {
     ACT_DELETE_SERVER_BOOKMARK,
     ACT_REFRESH_SERVER_BOOKMARKS,
     ACT_SERVER_BOOKMARKS_SCROLL,
+    ACT_OPEN_VFS_MODS_MODAL,
+    ACT_TOGGLE_VFS_MODS,
+    ACT_TOGGLE_VFS_MOD_PACK,
+    ACT_MOVE_VFS_MOD_PACK_UP,
+    ACT_MOVE_VFS_MOD_PACK_DOWN,
+    ACT_RESCAN_VFS_MODS,
+    ACT_VFS_MODS_SCROLL,
 };
 
 struct MenuTooltip {
@@ -978,6 +985,34 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
     case ACT_SERVER_BOOKMARKS_SCROLL:
         return { "ACTION", "SCROLL SERVER BOOKMARKS",
                  "Scroll through your saved self-hosted community server bookmarks.",
+                 "", false, false };
+    case ACT_OPEN_VFS_MODS_MODAL:
+        return { "MODS", "SANDBOXED VFS MOD LOADER",
+                 "Manage layered mods/<pack>/ asset and regulation overrides without touching base game files.",
+                 "Automatically unmounted and locked out whenever connected to OVERED or Public Relay.", false, false };
+    case ACT_TOGGLE_VFS_MODS:
+        return { "NEXT LAUNCH", "TOGGLE SANDBOXED VFS MOD LOADER",
+                 "Mounts enabled mods/<pack>/ folders read-only in Offline and Custom/LAN modes.",
+                 "Hard-disabled on OVERED matchmaking & World Mode to protect competitive parity.", false, false };
+    case ACT_TOGGLE_VFS_MOD_PACK:
+        return { "NEXT LAUNCH", "TOGGLE MOD PACK",
+                 "Enables or disables this mod pack in your layered Offline / Custom-LAN load order.",
+                 "Base PS3_GAME and 01.03/01.02 update files remain unmodified on disk.", false, false };
+    case ACT_MOVE_VFS_MOD_PACK_UP:
+        return { "PRIORITY", "RAISE MOD PACK PRIORITY",
+                 "Moves this enabled mod pack higher in the VFS overlay stack (#1 wins conflicts).",
+                 "", false, false };
+    case ACT_MOVE_VFS_MOD_PACK_DOWN:
+        return { "PRIORITY", "LOWER MOD PACK PRIORITY",
+                 "Moves this enabled mod pack lower in the VFS overlay stack.",
+                 "", false, false };
+    case ACT_RESCAN_VFS_MODS:
+        return { "ACTION", "RESCAN MODS FOLDER",
+                 "Scans your active title's mods/ folder for newly added or updated mod packs.",
+                 "", false, false };
+    case ACT_VFS_MODS_SCROLL:
+        return { "ACTION", "SCROLL MOD PACKS",
+                 "Scroll through discovered mod packs in your active title's mods/ directory.",
                  "", false, false };
     default:
         return {};

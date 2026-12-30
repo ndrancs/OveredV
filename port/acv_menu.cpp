@@ -217,6 +217,7 @@ enum class ModalKind {
     AcvdAlphaPreview,
     ServerBookmarks,
     NewServerBookmark,
+    VfsMods,
 };
 
 struct HitRect {
@@ -350,6 +351,9 @@ struct MenuState {
     bool        server_bookmarks_return_after_save = false;
     int         server_bookmarks_scroll = 0;
     std::map<std::string, acv::ServerLiveStatus> server_live_cache;
+    int         vfs_mods_scroll = 0;
+    bool        vfs_mods_cache_valid = false;
+    std::vector<acv::ModPackInfo> vfs_mods_cache;
 
     /* F12 Screenshot Corner Toast (works both hidden in-game and in Hub) */
     std::mutex  shot_toast_mtx;
@@ -1546,6 +1550,19 @@ void apply_live_settings_locked()
         acv::camera_set_online_locked(online_lock);
         acv::visual_clarity_set_online_locked(online_lock);
     }
+    const bool mods_ok = acv::are_vfs_mods_permitted(cur);
+    if (!mods_ok) {
+        ps3_setenv("PS3_MOD_LOCKOUT", "1");
+        ps3_setenv("PS3_MOD_OVERLAY_DIRS", "");
+    } else if (g_menu.mode == Mode::PrebootMenu) {
+        ps3_setenv("PS3_MOD_LOCKOUT", "0");
+        std::string joined_mods;
+        for (const auto& d : acv::resolve_active_mod_overlay_dirs(cur)) {
+            if (!joined_mods.empty()) joined_mods.push_back('|');
+            joined_mods += d;
+        }
+        ps3_setenv("PS3_MOD_OVERLAY_DIRS", joined_mods.c_str());
+    }
     const int target_fps = (acv::fps_is_online_locked() && acv::effective_target_fps(cur) > 90)
                          ? 90 : acv::effective_target_fps(cur);
     const int prev_target_fps = (acv::fps_is_online_locked() && acv::effective_target_fps(prev) > 90)
@@ -2630,6 +2647,7 @@ void commit_modal_locked()
     case ModalKind::Maintenance:
     case ModalKind::AcvdAlphaPreview:
     case ModalKind::ServerBookmarks:
+    case ModalKind::VfsMods:
         g_menu.modal = ModalKind::None;
         break;
     case ModalKind::DisplayRevertConfirm:
@@ -4079,6 +4097,82 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_SERVER_BOOKMARKS_SCROLL: {
         const int max_s = std::max(0, static_cast<int>(g_menu.cfg.custom_server_bookmarks.size()) - 4);
         g_menu.server_bookmarks_scroll = std::clamp(g_menu.server_bookmarks_scroll + param, 0, max_s);
+        break;
+    }
+    case ACT_OPEN_VFS_MODS_MODAL: {
+        const bool want_vd = (g_menu.selected_title == overed::TitleId::Acvd);
+        if (g_menu.cfg.save_title_is_acvd != want_vd) {
+            acv::config_set_save_title(g_menu.cfg, want_vd);
+        }
+        capture_modal_return_locked();
+        g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+        g_menu.vfs_mods_cache_valid = true;
+        g_menu.vfs_mods_scroll = 0;
+        g_menu.modal = ModalKind::VfsMods;
+        g_menu.modal_anim_t = 0.0f;
+        g_menu.modal_err.clear();
+        g_menu.hits.clear();
+        g_menu.focus_items.clear();
+        g_menu.nav.reset(g_menu.nav.pad_focus_active());
+        g_menu.nav.focus_target(ACT_TOGGLE_VFS_MODS, 0);
+        break;
+    }
+    case ACT_RESCAN_VFS_MODS:
+        g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+        g_menu.vfs_mods_cache_valid = true;
+        set_status_locked("Rescanned mods folder (" + std::to_string(g_menu.vfs_mods_cache.size()) + " pack(s) found)");
+        break;
+    case ACT_TOGGLE_VFS_MODS:
+        g_menu.cfg.vfs_mods_enabled = !g_menu.cfg.vfs_mods_enabled;
+        apply_live_settings_locked();
+        save_config_locked();
+        set_status_locked(g_menu.cfg.vfs_mods_enabled
+            ? "Sandboxed VFS Mod Loader enabled for Offline & Custom/LAN (automatically locked out on OVERED)"
+            : "Sandboxed VFS Mod Loader disabled");
+        break;
+    case ACT_TOGGLE_VFS_MOD_PACK: {
+        if (!g_menu.vfs_mods_cache_valid) {
+            g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+            g_menu.vfs_mods_cache_valid = true;
+        }
+        if (param < 0 || param >= static_cast<int>(g_menu.vfs_mods_cache.size())) break;
+        const auto target_pack = g_menu.vfs_mods_cache[static_cast<size_t>(param)];
+        if (acv::set_mod_pack_enabled(g_menu.cfg, target_pack.id, !target_pack.enabled)) {
+            if (!target_pack.enabled && !g_menu.cfg.vfs_mods_enabled) {
+                g_menu.cfg.vfs_mods_enabled = true;
+            }
+            g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked((!target_pack.enabled ? "Enabled mod pack '" : "Disabled mod pack '") +
+                              target_pack.display_name + "'");
+        }
+        break;
+    }
+    case ACT_MOVE_VFS_MOD_PACK_UP:
+    case ACT_MOVE_VFS_MOD_PACK_DOWN: {
+        if (!g_menu.vfs_mods_cache_valid) {
+            g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+            g_menu.vfs_mods_cache_valid = true;
+        }
+        if (param < 0 || param >= static_cast<int>(g_menu.vfs_mods_cache.size())) break;
+        const auto target_pack = g_menu.vfs_mods_cache[static_cast<size_t>(param)];
+        const int delta = (action == ACT_MOVE_VFS_MOD_PACK_UP) ? -1 : +1;
+        if (acv::move_mod_pack_priority(g_menu.cfg, target_pack.id, delta)) {
+            g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+            apply_live_settings_locked();
+            save_config_locked();
+            set_status_locked("Updated load priority for '" + target_pack.display_name + "'");
+        }
+        break;
+    }
+    case ACT_VFS_MODS_SCROLL: {
+        if (!g_menu.vfs_mods_cache_valid) {
+            g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+            g_menu.vfs_mods_cache_valid = true;
+        }
+        const int max_s = std::max(0, static_cast<int>(g_menu.vfs_mods_cache.size()) - 4);
+        g_menu.vfs_mods_scroll = std::clamp(g_menu.vfs_mods_scroll + param, 0, max_s);
         break;
     }
     case ACT_SAVE_SERVER_BOOKMARK: {
@@ -5693,9 +5787,14 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_OPEN_FOLDER:
     {
         const auto paths = acv::resolve_active_paths(g_menu.cfg);
+        const std::string mods_dir = acv::active_mods_root_dir(g_menu.cfg);
+        if (param == 4 && !mods_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(acv::setup::u8_path(mods_dir), ec);
+        }
         const std::string dirs[] = {paths.config_dir, paths.savedata_dir, paths.data_dir,
-                                    paths.shader_cache_dir};
-        const std::string dir = dirs[std::clamp(param, 0, 3)];
+                                    paths.shader_cache_dir, mods_dir};
+        const std::string dir = dirs[std::clamp(param, 0, 4)];
         acv::OpenFolderResult result;
         {
             ScopedMutexUnlock unlock(g_menu.mtx);
@@ -9467,12 +9566,17 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
             d.text(lx + 22, ty, 0.68f, tcol, row_l1.c_str(), col_w - 40.0f);
         }
 
-        d.acv_button(lx + 12, top_y + grp_h - 134.0f, (col_w - 32.0f) * 0.56f, 30.0f,
-                     "HEALTH & MAINTENANCE...",
-                     ACT_OPEN_MAINTENANCE_MODAL, 0, 1, 0.78f, 18);
-        d.acv_button(lx + 20 + (col_w - 32.0f) * 0.56f, top_y + grp_h - 134.0f, (col_w - 32.0f) * 0.44f, 30.0f,
-                     "EXPORT SUPPORT .ZIP",
-                     ACT_EXPORT_SUPPORT_ZIP, 0, 0, 0.76f, 18);
+        d.acv_button(lx + 12, top_y + grp_h - 134.0f, 188.0f, 30.0f,
+                     "HEALTH & MAINT...",
+                     ACT_OPEN_MAINTENANCE_MODAL, 0, 1, 0.76f, 18);
+        d.acv_button(lx + 208.0f, top_y + grp_h - 134.0f, 176.0f, 30.0f,
+                     c.vfs_mods_enabled
+                         ? (acv::are_vfs_mods_permitted(c) ? "MODS (ON)..." : "MODS (LOCKED)...")
+                         : "MODS (OFFLINE)...",
+                     ACT_OPEN_VFS_MODS_MODAL, 0, (c.vfs_mods_enabled && acv::are_vfs_mods_permitted(c)) ? 1 : 0, 0.74f, 18);
+        d.acv_button(lx + 392.0f, top_y + grp_h - 134.0f, 140.0f, 30.0f,
+                     "SUPPORT .ZIP",
+                     ACT_EXPORT_SUPPORT_ZIP, 0, 0, 0.74f, 18);
         d.acv_button(lx + 12, top_y + grp_h - 98.0f, col_w - 24, 30.0f,
                      "RE-RUN SETUP / INSTALL WIZARD (ISO, UPDATE, RPCS3, FIRMWARE)",
                      ACT_RUN_SETUP_WIZARD, 0, 1, 0.78f, 19);
@@ -11749,6 +11853,131 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
                      ACT_REFRESH_SERVER_BOOKMARKS, 0, 1, 0.78f, 20);
         d.acv_button(gx + 406.0f, fy, 224.0f, 36.0f, "EDIT ENDPOINT IN OPTIONS",
                      ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::Options), 0, 0.76f, 20);
+        d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
+        return;
+    }
+    if (g_menu.modal == ModalKind::VfsMods)
+    {
+        if (!g_menu.vfs_mods_cache_valid) {
+            g_menu.vfs_mods_cache = acv::list_ordered_mod_packs(g_menu.cfg);
+            g_menu.vfs_mods_cache_valid = true;
+        }
+        const float mw = 880.0f, mh = 548.0f;
+        const float mx = (1280.0f - mw) * 0.5f;
+        const float my = (720.0f - mh) * 0.5f;
+        d.add_hit(mx, my, mw, mh, ACT_NONE, 0);
+        d.grad(mx, my, mw, mh, 0x131E2AF8u, 0x070B11FAu);
+        d.acv_chamfer_frame(mx, my, mw, mh, 14.0f, kColCyan);
+        d.acv_section_header(mx + 20.0f, my + 14.0f, mw - 40.0f, 32.0f,
+                             "SANDBOXED VFS MOD LOADER  //  OFFLINE & CUSTOM / LAN",
+                             kColTitleOrange, 0.92f);
+
+        const float gx = mx + 20.0f, gw = mw - 40.0f;
+        const bool permitted = acv::are_vfs_mods_permitted(g_menu.cfg);
+        const auto active_dirs = acv::resolve_active_mod_overlay_dirs(g_menu.cfg);
+        const std::string mods_root = acv::active_mods_root_dir(g_menu.cfg);
+
+        const float cy = my + 54.0f, ch = 76.0f;
+        d.rect(gx, cy, gw, ch, 0x0A141EE8u);
+        d.border(gx, cy, gw, ch, 1.0f, 0x3A5870FFu);
+        d.rect(gx + 1.0f, cy + 1.0f, 4.0f, ch - 2.0f,
+               !permitted ? kColTitleOrange : (!active_dirs.empty() ? kOlOk : kColCyan));
+
+        const std::string title_tag = g_menu.cfg.save_title_is_acvd ? "ACVD" : "ACV";
+        const std::string hdr_ln = "ACTIVE TITLE MOD ROOT (" + title_tag + "):  " +
+                                   (mods_root.empty() ? std::string("(gamedata not configured)") : mods_root);
+        d.text(gx + 14.0f, cy + 8.0f, 0.76f, 0xF4FAFFFFu, hdr_ln.c_str(), gw - 236.0f);
+
+        std::string lock_ln;
+        uint32_t lock_col = kColCyanSoft;
+        if (!permitted) {
+            lock_ln = "COMPETITIVE LOCKOUT ACTIVE: Connected to OVERED / Public Relay (all local mod mounts disabled).";
+            lock_col = kColTitleOrange;
+        } else if (!g_menu.cfg.vfs_mods_enabled) {
+            lock_ln = "STATUS: VFS Mod Loader is OFF. Base PS3_GAME & official 01.03/01.02 update files run unmodified.";
+            lock_col = kOlMuted;
+        } else {
+            lock_ln = "STATUS: " + std::to_string(active_dirs.size()) +
+                      " mod pack(s) armed for Offline / Custom-LAN VFS overlay (read-only; saves & EBOOT isolated).";
+            lock_col = !active_dirs.empty() ? kOlOk : kColCyanSoft;
+        }
+        d.text(gx + 14.0f, cy + 31.0f, 0.72f, lock_col, lock_ln.c_str(), gw - 236.0f);
+        d.text(gx + 14.0f, cy + 51.0f, 0.70f, kOlMuted,
+               "Layout: mods/<pack_name>/USRDIR/... (higher packs override lower packs; base files are never modified).",
+               gw - 236.0f);
+        d.acv_button(gx + gw - 214.0f, cy + 16.0f, 200.0f, 44.0f,
+                     g_menu.cfg.vfs_mods_enabled ? "LOADER: ON" : "LOADER: OFF",
+                     ACT_TOGGLE_VFS_MODS, 0, g_menu.cfg.vfs_mods_enabled ? 1 : 0, 0.80f, 10);
+
+        const float ly = cy + ch + 10.0f, lh = 318.0f;
+        d.rect(gx, ly, gw, lh, 0x05090EE8u);
+        d.border(gx, ly, gw, lh, 1.0f, 0x263A4CFFu);
+        const int total = static_cast<int>(g_menu.vfs_mods_cache.size());
+        const int vis = 4;
+        const int max_s = std::max(0, total - vis);
+        g_menu.vfs_mods_scroll = std::clamp(g_menu.vfs_mods_scroll, 0, max_s);
+
+        if (total == 0) {
+            d.text(gx + 18.0f, ly + 24.0f, 0.88f, kOlMuted,
+                   "No mod packs found in your active title's mods/ folder.", gw - 36.0f);
+            d.text(gx + 18.0f, ly + 52.0f, 0.78f, kColTextDim,
+                   "Click 'OPEN MODS FOLDER' below and place each mod inside its own subfolder:", gw - 36.0f);
+            d.text(gx + 18.0f, ly + 76.0f, 0.78f, kColCyanSoft,
+                   "  mods/<pack_name>/USRDIR/bind/patch.bnd   or   mods/<pack_name>/USRDIR/regulation.bnd", gw - 36.0f);
+            d.text(gx + 18.0f, ly + 104.0f, 0.74f, kColTextDim,
+                   "Optional: add mods/<pack_name>/mod.ini with 'name=My Pack Name' for a custom display label.", gw - 36.0f);
+        } else {
+            int enabled_rank = 0;
+            for (int i = 0; i < g_menu.vfs_mods_scroll && i < total; ++i) {
+                if (g_menu.vfs_mods_cache[static_cast<size_t>(i)].enabled) ++enabled_rank;
+            }
+            for (int r = 0; r < vis && (g_menu.vfs_mods_scroll + r) < total; ++r) {
+                const int idx = g_menu.vfs_mods_scroll + r;
+                const auto& mp = g_menu.vfs_mods_cache[static_cast<size_t>(idx)];
+                if (mp.enabled) ++enabled_rank;
+                const bool active_now = mp.enabled && g_menu.cfg.vfs_mods_enabled && permitted;
+                const float ry = ly + 8.0f + static_cast<float>(r) * 76.0f;
+                const uint32_t strip_c = active_now ? kOlOk : (mp.enabled ? kColTitleOrange : kOlMuted);
+
+                d.rect(gx + 10.0f, ry, gw - 20.0f, 68.0f, mp.enabled ? 0x111E2AEAu : 0x0B131CE8u);
+                d.border(gx + 10.0f, ry, gw - 20.0f, 68.0f, 1.0f, mp.enabled ? 0x3D6480FFu : 0x243848FFu);
+                d.rect(gx + 11.0f, ry + 1.0f, 4.0f, 66.0f, strip_c);
+
+                std::string t_ln = mp.enabled ? ("#" + std::to_string(enabled_rank) + "  " + mp.display_name)
+                                              : mp.display_name;
+                if (active_now) t_ln += "   [MOUNTED NEXT LAUNCH]";
+                else if (mp.enabled && !permitted) t_ln += "   [LOCKED ONLINE]";
+                else if (mp.enabled) t_ln += "   [ENABLED]";
+                d.text(gx + 22.0f, ry + 6.0f, 0.86f, active_now ? kOlOk : 0xF4FAFFFFu, t_ln.c_str(), gw - 290.0f);
+
+                std::string meta_ln = "Folder: mods/" + mp.id + "   |   Asset files: " + std::to_string(mp.file_count);
+                if (mp.has_regulation) meta_ln += "   |   Overrides Regulation / Params";
+                d.text(gx + 22.0f, ry + 28.0f, 0.72f, mp.has_regulation ? kColTitleOrange : kColCyanSoft,
+                       meta_ln.c_str(), gw - 290.0f);
+                d.text(gx + 22.0f, ry + 47.0f, 0.70f, kOlMuted,
+                       "Read-only USRDIR overlay (symlinks, savedata & executables blocked).", gw - 290.0f);
+
+                if (mp.enabled) {
+                    d.acv_button(gx + gw - 266.0f, ry + 15.0f, 52.0f, 38.0f, "UP",
+                                 ACT_MOVE_VFS_MOD_PACK_UP, idx, 0, 0.74f, 12 + r);
+                    d.acv_button(gx + gw - 208.0f, ry + 15.0f, 52.0f, 38.0f, "DN",
+                                 ACT_MOVE_VFS_MOD_PACK_DOWN, idx, 0, 0.74f, 12 + r);
+                }
+                d.acv_button(gx + gw - 148.0f, ry + 15.0f, 130.0f, 38.0f,
+                             mp.enabled ? "DISABLE" : "ENABLE",
+                             ACT_TOGGLE_VFS_MOD_PACK, idx, mp.enabled ? 0 : 1, 0.80f, 12 + r);
+            }
+        }
+
+        d.text(gx, ly + lh + 6.0f, 0.74f, kOlMuted,
+               "OVERED guarantee: switching to OVERED or Public Relay unmounts all local mods and enforces server regulations.",
+               gw);
+
+        const float fy = my + mh - 50.0f;
+        d.acv_button(gx,          fy, 78.0f,  36.0f, "PREV", ACT_VFS_MODS_SCROLL, -vis, 0, 0.78f, 20);
+        d.acv_button(gx + 84.0f,  fy, 78.0f,  36.0f, "NEXT", ACT_VFS_MODS_SCROLL, +vis, 0, 0.78f, 20);
+        d.acv_button(gx + 172.0f, fy, 196.0f, 36.0f, "RESCAN MODS", ACT_RESCAN_VFS_MODS, 0, 0, 0.78f, 20);
+        d.acv_button(gx + 378.0f, fy, 224.0f, 36.0f, "OPEN MODS FOLDER", ACT_OPEN_FOLDER, 4, 1, 0.78f, 20);
         d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
         return;
     }

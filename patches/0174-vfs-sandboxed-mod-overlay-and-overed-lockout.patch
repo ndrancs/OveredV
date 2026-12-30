@@ -1,0 +1,409 @@
+diff --git a/include/ps3emu/vfs_mod_overlay.h b/include/ps3emu/vfs_mod_overlay.h
+new file mode 100644
+index 00000000..f7320ae9
+--- /dev/null
++++ b/include/ps3emu/vfs_mod_overlay.h
+@@ -0,0 +1,301 @@
++#pragma once
++/*
++ * ps3recomp - Sandboxed Offline/LAN VFS Mod Overlay & OVERED Competitive Lockout (#57)
++ *
++ * Allows layered read-only `mods/<pack>/` loose, BND, and regulation overrides
++ * for Offline and Custom/LAN play without modifying the user's base PS3_GAME
++ * dump or 01.03/01.02 update files, while strictly refusing:
++ *   - Any mount when connected to official OVERED / overed.link servers or when
++ *     PS3_MOD_LOCKOUT=1 is set (even if PS3_MOD_OVERLAY_DIRS was set externally)
++ *   - Any non-USRDIR path (savedata, /dev_hdd0/home, /dev_hdd1, /dev_flash)
++ *   - Executable modules (EBOOT.BIN, *.self, *.sprx, *.prx)
++ *   - Symlinks or Windows reparse points anywhere inside a mod pack
++ *   - Write / create / truncate / unlink operations (callers invoke only on
++ *     read-only open and stat)
++ *
++ * Header-only, C99 and C++20 compatible.
++ */
++
++#include "ps3emu/vfs_path.h"
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  include <windows.h>
++#endif
++
++static inline char ps3_vfs_ascii_lower(char c)
++{
++    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
++}
++
++static inline int ps3_vfs_host_is_official_overed(const char* spec)
++{
++    if (!spec || !*spec) return 0;
++    const char* s = spec;
++    while (*s == ' ' || *s == '\t') s++;
++    const char* scheme = strstr(s, "://");
++    if (scheme) s = scheme + 3;
++    const char* end = s;
++    while (*end && *end != ':' && *end != '/' && *end != '?' && *end != ' ' && *end != '\t')
++        end++;
++    while (end > s && end[-1] == '.') end--;
++    size_t len = (size_t)(end - s);
++    if (len < 11 || len >= 256) return 0;
++    char host[256];
++    for (size_t i = 0; i < len; i++) host[i] = ps3_vfs_ascii_lower(s[i]);
++    host[len] = '\0';
++    if (strcmp(host, "overed.link") == 0) return 1;
++    if (len > 12 && strcmp(host + (len - 12), ".overed.link") == 0) return 1;
++    return 0;
++}
++
++/* Defense-in-depth runtime lockout: returns 1 whenever OVERED / overed.link
++ * online endpoints or PS3_MOD_LOCKOUT=1 are active in the process environment. */
++static inline int ps3_vfs_mod_lockout_active(void)
++{
++    const char* lock = getenv("PS3_MOD_LOCKOUT");
++    if (lock && (lock[0] == '1' || ps3_vfs_ascii_lower(lock[0]) == 't'))
++        return 1;
++    static const char* const net_vars[] = {
++        "RPCN_HOST", "RPCN_SERVER", "ACV_WORLD_SERVER", "PSNR_SERVER"
++    };
++    for (size_t i = 0; i < sizeof(net_vars) / sizeof(net_vars[0]); i++) {
++        const char* v = getenv(net_vars[i]);
++        if (ps3_vfs_host_is_official_overed(v)) return 1;
++    }
++    return 0;
++}
++
++static inline int ps3_vfs_str_ends_with_ci(const char* s, const char* suffix)
++{
++    size_t sl = strlen(s), fl = strlen(suffix);
++    if (sl < fl) return 0;
++    const char* tail = s + (sl - fl);
++    for (size_t i = 0; i < fl; i++) {
++        if (ps3_vfs_ascii_lower(tail[i]) != ps3_vfs_ascii_lower(suffix[i])) return 0;
++    }
++    return 1;
++}
++
++static inline int ps3_vfs_is_blocked_mod_target(const char* rel)
++{
++    if (!rel || !*rel) return 1;
++    const char* base = strrchr(rel, '/');
++    base = base ? (base + 1) : rel;
++    if (!*base) return 1;
++    char low[64];
++    size_t bl = strlen(base);
++    if (bl < sizeof(low)) {
++        for (size_t i = 0; i < bl; i++) low[i] = ps3_vfs_ascii_lower(base[i]);
++        low[bl] = '\0';
++        if (strcmp(low, "eboot.bin") == 0 || strcmp(low, "param.sfo") == 0)
++            return 1;
++    }
++    if (ps3_vfs_str_ends_with_ci(base, ".self") ||
++        ps3_vfs_str_ends_with_ci(base, ".sprx") ||
++        ps3_vfs_str_ends_with_ci(base, ".prx") ||
++        ps3_vfs_str_ends_with_ci(base, ".elf") ||
++        ps3_vfs_str_ends_with_ci(base, ".dll") ||
++        ps3_vfs_str_ends_with_ci(base, ".so") ||
++        ps3_vfs_str_ends_with_ci(base, ".exe")) {
++        return 1;
++    }
++    return 0;
++}
++
++/* Extract the USRDIR-relative asset path from a guest PS3 path.
++ * Returns 1 and writes e.g. "bind/patch.bnd" or "regulation.bnd" on match,
++ * or 0 for savedata, syscache, firmware, directories, or unsafe paths. */
++static inline int ps3_vfs_extract_usrdir_rel(const char* guest_path, char* rel_out, size_t cap)
++{
++    char clean[1024];
++    if (!guest_path || !rel_out || cap < 2) return 0;
++    if (!ps3_vfs_clean_path(guest_path, clean, sizeof(clean))) return 0;
++    size_t clen = strlen(clean);
++    if (clen == 0 || clean[clen - 1] == '/') return 0;
++
++    const char* rel = NULL;
++    if (strncmp(clean, "/dev_bdvd/PS3_GAME/USRDIR/", 26) == 0) {
++        rel = clean + 26;
++    } else if (strncmp(clean, "/PS3_GAME/USRDIR/", 17) == 0) {
++        rel = clean + 17;
++    } else if (strncmp(clean, "/USRDIR/", 8) == 0) {
++        rel = clean + 8;
++    } else if (strncmp(clean, "/app_home/USRDIR/", 17) == 0) {
++        rel = clean + 17;
++    } else if (strncmp(clean, "/app_home/", 10) == 0) {
++        rel = clean + 10;
++    } else if (strncmp(clean, "/dev_hdd0/game/", 15) == 0) {
++        /* Match /dev_hdd0/game/<TITLE_ID>/USRDIR/<rel> strictly; never /dev_hdd0/home/... */
++        const char* tid = clean + 15;
++        const char* slash = strchr(tid, '/');
++        if (slash && slash > tid && strncmp(slash, "/USRDIR/", 8) == 0) {
++            rel = slash + 8;
++        }
++    }
++
++    if (!rel || !*rel) return 0;
++    if (ps3_vfs_is_blocked_mod_target(rel)) return 0;
++    size_t rlen = strlen(rel);
++    if (rlen + 1 > cap) return 0;
++    memcpy(rel_out, rel, rlen + 1);
++    return 1;
++}
++
++static inline int ps3_vfs_path_is_symlink_or_missing(const char* p, int* out_is_dir, int* out_is_reg)
++{
++    if (out_is_dir) *out_is_dir = 0;
++    if (out_is_reg) *out_is_reg = 0;
++#ifdef _WIN32
++    DWORD attr = GetFileAttributesA(p);
++    if (attr == INVALID_FILE_ATTRIBUTES) return 1;
++    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 1;
++    if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
++        if (out_is_dir) *out_is_dir = 1;
++    } else {
++        if (out_is_reg) *out_is_reg = 1;
++    }
++    return 0;
++#else
++    struct stat st;
++    if (lstat(p, &st) != 0) return 1;
++    if (S_ISLNK(st.st_mode)) return 1;
++    if (S_ISDIR(st.st_mode)) {
++        if (out_is_dir) *out_is_dir = 1;
++    } else if (S_ISREG(st.st_mode)) {
++        if (out_is_reg) *out_is_reg = 1;
++    }
++    return 0;
++#endif
++}
++
++/* Verify pack_root and every nested component of [sub_prefix/]rel exist without
++ * any symlink / reparse-point traversal, and that the target is a regular file. */
++static inline int ps3_vfs_safe_regular_mod_file(const char* pack_root,
++                                                const char* sub_prefix,
++                                                const char* rel,
++                                                char* out_host,
++                                                size_t cap)
++{
++    if (!pack_root || !*pack_root || !rel || !*rel || !out_host || cap < 4) return 0;
++    char buf[1024];
++    size_t plen = strlen(pack_root);
++    while (plen > 1 && (pack_root[plen - 1] == '/' || pack_root[plen - 1] == '\\'))
++        plen--;
++    if (plen == 0 || plen + 2 >= sizeof(buf)) return 0;
++    memcpy(buf, pack_root, plen);
++    buf[plen] = '\0';
++
++    int is_dir = 0, is_reg = 0;
++    if (ps3_vfs_path_is_symlink_or_missing(buf, &is_dir, &is_reg) || !is_dir)
++        return 0;
++
++    char tail[1024];
++    int tn = (sub_prefix && *sub_prefix)
++                 ? snprintf(tail, sizeof(tail), "%s/%s", sub_prefix, rel)
++                 : snprintf(tail, sizeof(tail), "%s", rel);
++    if (tn <= 0 || (size_t)tn >= sizeof(tail)) return 0;
++
++    const char* cur = tail;
++    size_t cur_len = plen;
++    while (*cur) {
++        while (*cur == '/') cur++;
++        if (!*cur) break;
++        const char* next = strchr(cur, '/');
++        size_t clen = next ? (size_t)(next - cur) : strlen(cur);
++        if (cur_len + 1 + clen >= sizeof(buf)) return 0;
++        buf[cur_len] = '/';
++        memcpy(buf + cur_len + 1, cur, clen);
++        cur_len += 1 + clen;
++        buf[cur_len] = '\0';
++
++        int d = 0, r = 0;
++        if (ps3_vfs_path_is_symlink_or_missing(buf, &d, &r))
++            return 0;
++        if (next) {
++            if (!d) return 0;
++            cur = next + 1;
++        } else {
++            if (!r) return 0;
++            cur += clen;
++        }
++    }
++
++    if (cur_len + 1 > cap) return 0;
++    for (size_t i = 0; i <= cur_len; i++) {
++#ifdef _WIN32
++        out_host[i] = (buf[i] == '/') ? '\\' : buf[i];
++#else
++        out_host[i] = (buf[i] == '\\') ? '/' : buf[i];
++#endif
++    }
++    return 1;
++}
++
++static inline int ps3_vfs_is_mod_list_sep(const char* p, const char* seg_start)
++{
++    if (*p == '|' || *p == '\n' || *p == '\r') return 1;
++#ifdef _WIN32
++    (void)seg_start;
++    if (*p == ';') return 1;
++#else
++    if (*p == ':' || *p == ';') {
++        /* Preserve Windows-style "C:/..." drive prefix if ever passed in cross-tests. */
++        if (*p == ':' && p == seg_start + 1 &&
++            ((*seg_start >= 'A' && *seg_start <= 'Z') || (*seg_start >= 'a' && *seg_start <= 'z')) &&
++            (p[1] == '/' || p[1] == '\\')) {
++            return 0;
++        }
++        return 1;
++    }
++#endif
++    return 0;
++}
++
++/* Resolve a read-only guest USRDIR asset path against active mod packs in
++ * PS3_MOD_OVERLAY_DIRS. Returns 1 and overwrites out_host[0..cap) on hit, or 0
++ * to fall back to the unmodified update/disc VFS path. */
++static inline int ps3_vfs_resolve_mod_overlay(const char* guest_path, char* out_host, size_t cap)
++{
++    if (ps3_vfs_mod_lockout_active()) return 0;
++    const char* dirs = getenv("PS3_MOD_OVERLAY_DIRS");
++    if (!dirs || !*dirs) return 0;
++
++    char rel[1024];
++    if (!ps3_vfs_extract_usrdir_rel(guest_path, rel, sizeof(rel))) return 0;
++
++    const char* p = dirs;
++    int packs_checked = 0;
++    while (*p && packs_checked < 64) {
++        while (*p && (*p == '|' || *p == ';' || *p == '\n' || *p == '\r'
++#ifndef _WIN32
++                      || *p == ':'
++#endif
++                      )) {
++            p++;
++        }
++        if (!*p) break;
++        const char* start = p;
++        while (*p && !ps3_vfs_is_mod_list_sep(p, start)) p++;
++        size_t len = (size_t)(p - start);
++        if (len > 0 && len < 960) {
++            char pack[960];
++            memcpy(pack, start, len);
++            pack[len] = '\0';
++            packs_checked++;
++            if (ps3_vfs_safe_regular_mod_file(pack, "USRDIR", rel, out_host, cap) ||
++                ps3_vfs_safe_regular_mod_file(pack, "PS3_GAME/USRDIR", rel, out_host, cap) ||
++                ps3_vfs_safe_regular_mod_file(pack, "", rel, out_host, cap)) {
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
+diff --git a/libs/filesystem/cellFs.c b/libs/filesystem/cellFs.c
+index 8844cef2..4ef6a1a2 100644
+--- a/libs/filesystem/cellFs.c
++++ b/libs/filesystem/cellFs.c
+@@ -9,6 +9,7 @@
+ #include "../../runtime/platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
+ #include "ps3emu/endian.h"
+ #include "ps3emu/vfs_path.h"
++#include "ps3emu/vfs_mod_overlay.h"
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -428,6 +429,10 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
+         printf("[cellFs] Open: no path mapping for '%s'\n", gpath(path));
+         return (s32)CELL_ENOENT;
+     }
++    if ((flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY &&
++        !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND))) {
++        (void)ps3_vfs_resolve_mod_overlay(gpath(path), host_path, sizeof(host_path));
++    }
+ 
+     /* If creating, ensure parent directories exist */
+     if (flags & CELL_FS_O_CREAT) {
+@@ -629,6 +634,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
+     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
++    (void)ps3_vfs_resolve_mod_overlay(gpath(path), host_path, sizeof(host_path));
+ 
+     HOST_STAT_T hst;
+     if (HOST_STAT(host_path, &hst) != 0) {
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index cc214af1..c66deecc 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -16,6 +16,7 @@
+ #include "ps3emu/ppu_lift.h"   /* ppu_context */
+ #include "ps3emu/ps3_knob.h"
+ #include "ps3emu/vfs_path.h"
++#include "ps3emu/vfs_mod_overlay.h"
+ #include "../../libs/filesystem/edat.h"
+ #include "ps3emu/nid.h"      /* ps3_compute_nid */
+ #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
+@@ -275,6 +276,11 @@ static void cellFsOpen(ppu_context* ctx)
+     if (flags & CELL_FS_O_TRUNC)  oflags |= O_TRUNC;
+     if (flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
+ 
++    /* Sandboxed read-only Offline/LAN VFS mod overlay (#57; hard-disabled on OVERED). */
++    if (acc == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND))) {
++        (void)ps3_vfs_resolve_mod_overlay(gpath, hpath, sizeof hpath);
++    }
++
+     /* A bare device root ("/dev_bdvd") resolves to a DIRECTORY, and open() on a
+      * directory fails on Windows. Real cellFsOpen answers EISDIR there, and a
+      * title reads that as "the medium is mounted" -- YDKJ probes the disc this
+@@ -378,6 +384,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+     host_path(hpath, sizeof hpath, gpath);
++    (void)ps3_vfs_resolve_mod_overlay(gpath, hpath, sizeof hpath);
+ 
+     /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
+      * into a cache file and that is opened in its place. This used to be a
+@@ -689,6 +696,7 @@ static void cellFsStat(ppu_context* ctx)
+     if (g_fs_stat_hook) g_fs_stat_hook(gpath);
+     uint32_t sb = (uint32_t)ctx->gpr[4];
+     host_path(hpath, sizeof hpath, gpath);
++    (void)ps3_vfs_resolve_mod_overlay(gpath, hpath, sizeof hpath);
+     HOST_STAT_T st;
+     if (fs_hidden(gpath) || HOST_STAT(hpath, &st) != 0) {
+         if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+index 4c294176..d32a7259 100644
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -6,6 +6,7 @@
+ #include "../../libs/filesystem/edat.h"
+ #include "../memory/vm.h"
+ #include "ps3emu/vfs_path.h"
++#include "ps3emu/vfs_mod_overlay.h"
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -305,6 +306,10 @@ int64_t sys_fs_open(ppu_context* ctx)
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+     char host_path[1024];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
++    if ((flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY &&
++        !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND))) {
++        (void)ps3_vfs_resolve_mod_overlay(ps3_path, host_path, sizeof(host_path));
++    }
+ 
+     { extern char* getenv(const char*); if (getenv("FLOW_TITLEOPEN") && ps3_path && strstr(ps3_path, "Titles")) {
+         size_t _l = strlen(ps3_path);
+@@ -707,6 +712,7 @@ int64_t sys_fs_stat(ppu_context* ctx)
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+     char host_path[1024];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
++    (void)ps3_vfs_resolve_mod_overlay(ps3_path, host_path, sizeof(host_path));
+ 
+     struct stat st;
+ #ifdef _WIN32

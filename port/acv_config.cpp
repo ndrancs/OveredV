@@ -2419,7 +2419,7 @@ CompetitiveMemberAttestation build_competitive_attestation(
     ca.fov_offset = static_cast<int8_t>(std::clamp(effective_fov_offset(cfg), -128, 127));
     ca.scan_tint = static_cast<uint8_t>(std::clamp(effective_scan_tint(cfg), 0, 3));
     ca.reticle_visible = effective_reticle_opacity(cfg) > 0;
-    ca.modded_or_devtools = modded_or_devtools;
+    ca.modded_or_devtools = modded_or_devtools || are_vfs_mods_active(cfg);
     if (reg_sha1) std::memcpy(ca.regulation_sha1, reg_sha1, 20);
     return ca;
 }
@@ -2451,6 +2451,247 @@ bool decode_competitive_attestation(const uint8_t* data, size_t len, Competitive
     out.reticle_visible = (vf & 0x10u) != 0;
     out.modded_or_devtools = (vf & 0x20u) != 0;
     std::memcpy(out.regulation_sha1, data + 8, 20);
+    return true;
+}
+
+bool is_valid_mod_pack_slug(const std::string& slug)
+{
+    if (slug.empty() || slug.size() > 64) return false;
+    if (slug.front() == '.' || slug.front() == ' ' || slug.back() == '.' || slug.back() == ' ')
+        return false;
+    for (unsigned char c : slug) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ' ';
+        if (!ok) return false;
+    }
+    if (slug.find("..") != std::string::npos) return false;
+    std::string stem = slug;
+    const auto dot = stem.find('.');
+    if (dot != std::string::npos) stem.resize(dot);
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    const std::string up = [&] {
+        std::string r = stem;
+        for (char& ch : r) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - ('a' - 'A'));
+        return r;
+    }();
+    if (up == "CON" || up == "PRN" || up == "AUX" || up == "NUL") return false;
+    if (up.size() == 4 && (up.rfind("COM", 0) == 0 || up.rfind("LPT", 0) == 0) &&
+        up[3] >= '0' && up[3] <= '9') {
+        return false;
+    }
+    return true;
+}
+
+static std::vector<std::string> parse_mod_pack_list_str(const std::string& raw)
+{
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < raw.size() && out.size() < 32) {
+        size_t end = raw.find_first_of(",|", pos);
+        std::string tok = trim_ascii(raw.substr(pos, end == std::string::npos ? std::string::npos : (end - pos)));
+        if (is_valid_mod_pack_slug(tok) &&
+            std::find(out.begin(), out.end(), tok) == out.end()) {
+            out.push_back(tok);
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    return out;
+}
+
+static std::string format_mod_pack_list_str(const std::vector<std::string>& packs)
+{
+    std::string out;
+    size_t count = 0;
+    std::vector<std::string> seen;
+    for (const auto& p : packs) {
+        if (count >= 32) break;
+        const std::string clean = trim_ascii(p);
+        if (!is_valid_mod_pack_slug(clean)) continue;
+        if (std::find(seen.begin(), seen.end(), clean) != seen.end()) continue;
+        seen.push_back(clean);
+        if (!out.empty()) out.push_back(',');
+        out += clean;
+        ++count;
+    }
+    return out;
+}
+
+std::string active_mods_root_dir(const LauncherConfig& cfg)
+{
+    if (cfg.gamedata_root.empty()) return "";
+    const fs::path gd = u8_to_path(cfg.gamedata_root);
+    const std::string leaf = to_lower_ascii(path_to_u8(gd.filename()));
+    if (leaf == "gamedata" && !gd.parent_path().empty()) {
+        return path_to_u8(gd.parent_path() / "mods");
+    }
+    return path_to_u8(gd / "mods");
+}
+
+bool are_vfs_mods_permitted(const LauncherConfig& cfg)
+{
+    if (cfg.online_without_psnr) return false;
+    if (is_competitive_online(cfg)) return false;
+    const ActiveServerEndpoint ep = active_server_endpoint(cfg);
+    if (ep.mode == NetMode::Offline) return true;
+    if (ep.mode == NetMode::Custom) {
+        if (is_official_overed_host(ep.host)) return false;
+        if (cfg.world_mode && is_official_overed_host(cfg.world_server_host)) return false;
+        return true;
+    }
+    /* Official OVERED (RPCN + World Mode) and public INDEPENDENT lobbies always lock out local mods. */
+    return false;
+}
+
+std::vector<ModPackInfo> scan_mod_packs(const LauncherConfig& cfg)
+{
+    std::vector<ModPackInfo> out;
+    const std::string root_str = active_mods_root_dir(cfg);
+    if (root_str.empty()) return out;
+    const fs::path root = u8_to_path(root_str);
+    std::error_code ec;
+    const fs::file_status root_st = fs::symlink_status(root, ec);
+    if (ec || fs::is_symlink(root_st) || !fs::is_directory(root_st)) return out;
+
+    const auto& enabled_list = cfg.save_title_is_acvd ? cfg.enabled_mods_acvd : cfg.enabled_mods_acv;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code st_ec;
+        const fs::file_status st = it->symlink_status(st_ec);
+        if (st_ec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+        const std::string id = path_to_u8(it->path().filename());
+        if (!is_valid_mod_pack_slug(id)) continue;
+
+        ModPackInfo info;
+        info.id = id;
+        info.display_name = id;
+        info.path = path_to_u8(it->path());
+        info.enabled = std::find(enabled_list.begin(), enabled_list.end(), id) != enabled_list.end();
+
+        const fs::path mod_ini = it->path() / "mod.ini";
+        std::error_code ini_ec;
+        const fs::file_status ini_st = fs::symlink_status(mod_ini, ini_ec);
+        if (!ini_ec && !fs::is_symlink(ini_st) && fs::is_regular_file(ini_st)) {
+            std::ifstream f(mod_ini);
+            std::string line;
+            while (std::getline(f, line)) {
+                line = trim_ascii(line);
+                if (line.rfind("name=", 0) == 0) {
+                    const std::string nm = sanitize_single_line_device_name(trim_ascii(line.substr(5)), 48);
+                    if (!nm.empty()) info.display_name = nm;
+                    break;
+                }
+            }
+        }
+
+        std::error_code walk_ec;
+        for (fs::recursive_directory_iterator rit(it->path(), walk_ec), rend;
+             !walk_ec && rit != rend; rit.increment(walk_ec)) {
+            std::error_code entry_ec;
+            const fs::file_status est = rit->symlink_status(entry_ec);
+            if (entry_ec || fs::is_symlink(est)) {
+                rit.disable_recursion_pending();
+                continue;
+            }
+            if (!fs::is_regular_file(est)) continue;
+            const std::string fn = to_lower_ascii(path_to_u8(rit->path().filename()));
+            if (fn == "mod.ini" || fn == "eboot.bin" || fn == "param.sfo") continue;
+            ++info.file_count;
+            if (fn == "regulation.bnd" || fn == "patch.bnd" || fn == "acvparts.bin") {
+                info.has_regulation = true;
+            }
+        }
+        out.push_back(std::move(info));
+    }
+    std::sort(out.begin(), out.end(), [](const ModPackInfo& a, const ModPackInfo& b) {
+        return to_lower_ascii(a.id) < to_lower_ascii(b.id);
+    });
+    return out;
+}
+
+std::vector<std::string> resolve_active_mod_overlay_dirs(const LauncherConfig& cfg)
+{
+    std::vector<std::string> dirs;
+    if (!cfg.vfs_mods_enabled || !are_vfs_mods_permitted(cfg)) return dirs;
+    const std::string root_str = active_mods_root_dir(cfg);
+    if (root_str.empty()) return dirs;
+    const fs::path root = u8_to_path(root_str);
+    std::error_code ec;
+    const fs::file_status root_st = fs::symlink_status(root, ec);
+    if (ec || fs::is_symlink(root_st) || !fs::is_directory(root_st)) return dirs;
+
+    const auto& enabled_list = cfg.save_title_is_acvd ? cfg.enabled_mods_acvd : cfg.enabled_mods_acv;
+    std::vector<std::string> seen;
+    for (const auto& raw_id : enabled_list) {
+        if (dirs.size() >= 32) break;
+        const std::string id = trim_ascii(raw_id);
+        if (!is_valid_mod_pack_slug(id)) continue;
+        if (std::find(seen.begin(), seen.end(), id) != seen.end()) continue;
+        const fs::path pack_p = root / u8_to_path(id);
+        std::error_code pec;
+        const fs::file_status pst = fs::symlink_status(pack_p, pec);
+        if (pec || fs::is_symlink(pst) || !fs::is_directory(pst)) continue;
+        seen.push_back(id);
+        dirs.push_back(path_to_u8(pack_p));
+    }
+    return dirs;
+}
+
+bool are_vfs_mods_active(const LauncherConfig& cfg)
+{
+    return !resolve_active_mod_overlay_dirs(cfg).empty();
+}
+
+std::vector<ModPackInfo> list_ordered_mod_packs(const LauncherConfig& cfg)
+{
+    const auto scanned = scan_mod_packs(cfg);
+    std::vector<ModPackInfo> ordered;
+    ordered.reserve(scanned.size());
+    const auto& enabled_list = cfg.save_title_is_acvd ? cfg.enabled_mods_acvd : cfg.enabled_mods_acv;
+    for (const auto& id : enabled_list) {
+        const std::string clean = trim_ascii(id);
+        for (const auto& m : scanned) {
+            if (m.id == clean) {
+                ordered.push_back(m);
+                break;
+            }
+        }
+    }
+    for (const auto& m : scanned) {
+        const bool already = std::any_of(ordered.begin(), ordered.end(),
+                                         [&](const ModPackInfo& o) { return o.id == m.id; });
+        if (!already) ordered.push_back(m);
+    }
+    return ordered;
+}
+
+bool set_mod_pack_enabled(LauncherConfig& cfg, const std::string& pack_id, bool enabled)
+{
+    const std::string clean = trim_ascii(pack_id);
+    if (!is_valid_mod_pack_slug(clean)) return false;
+    auto& list = cfg.save_title_is_acvd ? cfg.enabled_mods_acvd : cfg.enabled_mods_acv;
+    const auto it = std::find(list.begin(), list.end(), clean);
+    if (enabled) {
+        if (it == list.end()) {
+            if (list.size() >= 32) return false;
+            list.push_back(clean);
+        }
+    } else if (it != list.end()) {
+        list.erase(it);
+    }
+    return true;
+}
+
+bool move_mod_pack_priority(LauncherConfig& cfg, const std::string& pack_id, int delta)
+{
+    if (delta == 0) return false;
+    const std::string clean = trim_ascii(pack_id);
+    auto& list = cfg.save_title_is_acvd ? cfg.enabled_mods_acvd : cfg.enabled_mods_acv;
+    const auto it = std::find(list.begin(), list.end(), clean);
+    if (it == list.end()) return false;
+    const int idx = static_cast<int>(std::distance(list.begin(), it));
+    const int dst = std::clamp(idx + (delta < 0 ? -1 : 1), 0, static_cast<int>(list.size()) - 1);
+    if (dst == idx) return false;
+    std::swap(list[static_cast<size_t>(idx)], list[static_cast<size_t>(dst)]);
     return true;
 }
 
@@ -5103,6 +5344,12 @@ bool config_load(LauncherConfig& cfg)
             cfg.discord_rpc = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "share_map_region") {
             cfg.share_map_region = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "vfs_mods_enabled") {
+            cfg.vfs_mods_enabled = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "enabled_mods_acv") {
+            cfg.enabled_mods_acv = parse_mod_pack_list_str(val);
+        } else if (key == "enabled_mods_acvd") {
+            cfg.enabled_mods_acvd = parse_mod_pack_list_str(val);
         } else if (key == "kbm_enabled") {
             cfg.kbm_enabled = (val == "1" || to_lower_ascii(val) == "true");
         } else if (key == "kbm_preset") {
@@ -5359,6 +5606,11 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "detail_level=" << dl_str << "\n";
     oss << "discord_rpc=" << (cfg.discord_rpc ? 1 : 0) << "\n";
     oss << "share_map_region=" << (cfg.share_map_region ? 1 : 0) << "\n";
+    oss << "vfs_mods_enabled=" << (cfg.vfs_mods_enabled ? 1 : 0) << "\n";
+    const std::string mods_acv_csv = format_mod_pack_list_str(cfg.enabled_mods_acv);
+    if (!mods_acv_csv.empty()) oss << "enabled_mods_acv=" << mods_acv_csv << "\n";
+    const std::string mods_acvd_csv = format_mod_pack_list_str(cfg.enabled_mods_acvd);
+    if (!mods_acvd_csv.empty()) oss << "enabled_mods_acvd=" << mods_acvd_csv << "\n";
     oss << "kbm_enabled=" << (cfg.kbm_enabled ? 1 : 0) << "\n";
     const bool has_schemes = !cfg.control_schemes.empty();
     const ControlScheme& active_sc = active_control_scheme_const(cfg);
@@ -5732,6 +5984,23 @@ void config_apply_env(const LauncherConfig& cfg)
         ps3_setenv("ACV_LAUNCHER_PAD_MAP", "1");
     }
 
+    // Sandboxed Offline / Custom-LAN VFS Mod Loader & OVERED Lockout (#57):
+    // Always enforce PS3_MOD_LOCKOUT=1 and empty PS3_MOD_OVERLAY_DIRS whenever
+    // connected to OVERED, INDEPENDENT, or a competitive-locked session.
+    {
+        const bool mods_ok = are_vfs_mods_permitted(cfg);
+        ps3_setenv("PS3_MOD_LOCKOUT", mods_ok ? "0" : "1");
+        std::string joined_mods;
+        if (mods_ok) {
+            const auto dirs = resolve_active_mod_overlay_dirs(cfg);
+            for (const auto& d : dirs) {
+                if (!joined_mods.empty()) joined_mods.push_back('|');
+                joined_mods += d;
+            }
+        }
+        ps3_setenv("PS3_MOD_OVERLAY_DIRS", joined_mods.c_str());
+    }
+
     // In Steam Deck Gaming Mode (Gamescope / SteamGamepadUI), Steam's Desktop Layout
     // lizard-mode (which double-fires gamepad buttons as Esc/LMB/RMB) is inactive, so
     // enable PAD_KEYBOARD_WITH_PAD=1 by default when KB+M is enabled unless overridden.
@@ -5854,9 +6123,16 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
         << " | Menus=" << (cfg.mouse_menus ? "ON" : "OFF")
         << " | OverlayPad=" << overlay_pad_shortcut_label(cfg.overlay_pad_shortcut)
         << " | Glyphs=" << glyph_lbl << "\n";
+    const auto active_mods = resolve_active_mod_overlay_dirs(cfg);
+    const char* mods_tag = !active_mods.empty() ? "ACTIVE"
+                         : (cfg.vfs_mods_enabled && !are_vfs_mods_permitted(cfg)) ? "LOCKED_ONLINE"
+                         : "OFF";
     oss << "Online: Mode=" << ep.mode_tag
         << " | WorldMode=" << (world_armed ? "ON" : "OFF")
-        << " | SaveSlot=" << save_tag << "\n";
+        << " | SaveSlot=" << save_tag
+        << " | Mods=" << mods_tag;
+    if (!active_mods.empty()) oss << "(" << active_mods.size() << ")";
+    oss << "\n";
     return oss.str();
 }
 

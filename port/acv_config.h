@@ -265,6 +265,9 @@ struct LauncherConfig {
     int         detail_level = 0;        // 0=Vanilla, 1=High (LOD0 + 1.5x CSM), 2=Max (LOD0 + 2.0x CSM)
     bool        discord_rpc = true;      // optional local Discord IPC Rich Presence (silent no-op if absent)
     bool        share_map_region = true; // opt-in coarse regional dot on live server tactical map
+    bool        vfs_mods_enabled = false; // opt-in sandboxed VFS mods/ loader (Offline & Custom/LAN only; locked out on OVERED)
+    std::vector<std::string> enabled_mods_acv;  // ordered ACV mod pack directory names under <data_dir>/mods/
+    std::vector<std::string> enabled_mods_acvd; // ordered ACVD mod pack directory names under <data_dir>/acvd/mods/
     bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
     bool        competitive_rules_locked = false; // runtime-only: active server/room competitive ruleset lock
     uint8_t     competitive_fps_mask = 0; // runtime-only: 0=any online tier (30/60/90), else OVCP bitmask (0x01=30,0x02=60,0x04=90)
@@ -527,6 +530,26 @@ CompetitiveMemberAttestation build_competitive_attestation(
     const LauncherConfig& cfg, const uint8_t reg_sha1[20] = nullptr, bool modded_or_devtools = false);
 void encode_competitive_attestation(const CompetitiveMemberAttestation& ca, uint8_t out_blob[kCompetitiveWireBlobLen]);
 bool decode_competitive_attestation(const uint8_t* data, size_t len, CompetitiveMemberAttestation& out);
+
+// Sandboxed Offline / Custom-LAN VFS Mod Loader & OVERED Competitive Lockout (#57).
+struct ModPackInfo {
+    std::string id;            // validated directory slug under active_mods_root_dir(cfg)
+    std::string display_name;  // human label (from optional mod.ini name= or id)
+    std::string path;          // resolved host directory path
+    uint32_t    file_count = 0;
+    bool        has_regulation = false; // true if pack overrides regulation.bnd / patch.bnd / acvparts.bin
+    bool        enabled = false;
+};
+
+bool is_valid_mod_pack_slug(const std::string& slug);
+std::string active_mods_root_dir(const LauncherConfig& cfg);
+bool are_vfs_mods_permitted(const LauncherConfig& cfg);
+std::vector<ModPackInfo> scan_mod_packs(const LauncherConfig& cfg);
+std::vector<ModPackInfo> list_ordered_mod_packs(const LauncherConfig& cfg);
+bool set_mod_pack_enabled(LauncherConfig& cfg, const std::string& pack_id, bool enabled);
+bool move_mod_pack_priority(LauncherConfig& cfg, const std::string& pack_id, int delta);
+std::vector<std::string> resolve_active_mod_overlay_dirs(const LauncherConfig& cfg);
+bool are_vfs_mods_active(const LauncherConfig& cfg);
 
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
 // Loads acv_launcher.ini if present and scans save profiles.
