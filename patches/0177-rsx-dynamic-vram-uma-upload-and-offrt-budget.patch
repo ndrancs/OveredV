@@ -1,0 +1,2529 @@
+diff --git a/include/ps3emu/rsx_vram_budget.h b/include/ps3emu/rsx_vram_budget.h
+new file mode 100644
+index 00000000..24d7acb3
+--- /dev/null
++++ b/include/ps3emu/rsx_vram_budget.h
+@@ -0,0 +1,285 @@
++/*
++ * ps3recomp - Adaptive RSX D3D12 / vkd3d VRAM & UMA Memory Budget Policy
++ *
++ * Pure C99 / C++20 header-only budgeting helpers for:
++ *   - Dynamic upload-ring initial & maximum sizing across Steam Deck UMA /
++ *     <= 6 GB adapters, 8 GB discrete GPUs, and 10 GB+ discrete GPUs.
++ *   - Per-parity texture-staging burst growth and post-load steady-state decay.
++ *   - 64 KB-aligned D3D12 DEFAULT-heap TEXTURE2D committed byte estimation.
++ *   - Byte-budgeted OffRT recycle pooling and stale transient OffRT trimming
++ *     across high-scale (1440p / 4K RSX_SCALE=200..300) scene transitions.
++ */
++#ifndef PS3EMU_RSX_VRAM_BUDGET_H
++#define PS3EMU_RSX_VRAM_BUDGET_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum rsx_vram_tier_t {
++    RSX_VRAM_TIER_UMA_LOW = 0, /* Steam Deck 16 GB shared-RAM UMA or <= 6 GiB VRAM */
++    RSX_VRAM_TIER_8GB     = 1, /* 8 GiB discrete GPUs (or unknown adapter fallback) */
++    RSX_VRAM_TIER_HIGH    = 2  /* > 9.5 GiB discrete GPUs (10/12/16/24 GiB+)        */
++} rsx_vram_tier_t;
++
++typedef struct rsx_vram_budget {
++    int      tier;
++    int      is_uma;
++    int      scale_pct;
++    uint64_t adapter_vram_bytes;
++
++    /* Initial & ceiling capacities per parity slot (x2 or x3 when async). */
++    uint32_t legacy_vb_init_verts;
++    uint32_t vp_vb_init_verts;
++    uint32_t vp_vb_max_verts;
++    uint32_t vp_cb_init_draws;
++    uint32_t vp_fpcb_init_draws;
++    uint32_t vp_ib_init_indices;
++    uint32_t vf_init_mb;
++    uint32_t vf_max_mb;
++
++    /* Per-parity texture staging ring (burst during load, decay when idle). */
++    uint32_t tex_stage_init_mb;
++    uint32_t tex_stage_steady_mb;
++    uint32_t tex_stage_max_mb;
++    uint32_t tex_stage_decay_frames;
++
++    /* DEFAULT-heap OffRT recycle pool & live transient OffRT soft ceiling. */
++    uint64_t offrt_pool_max_bytes;
++    uint64_t offrt_live_soft_budget_bytes;
++} rsx_vram_budget;
++
++static inline const char* rsx_vram_tier_name(int tier)
++{
++    switch (tier) {
++    case RSX_VRAM_TIER_UMA_LOW: return "uma_low";
++    case RSX_VRAM_TIER_8GB:     return "8gb_discrete";
++    case RSX_VRAM_TIER_HIGH:    return "high_discrete";
++    default:                    return "unknown";
++    }
++}
++
++static inline int rsx_vram_classify_tier(uint64_t dedicated_vram_bytes, int is_uma)
++{
++    const uint64_t gib = 1024ull * 1024ull * 1024ull;
++    if (is_uma) return RSX_VRAM_TIER_UMA_LOW;
++    if (dedicated_vram_bytes > 0ull && dedicated_vram_bytes <= 6ull * gib + (512ull << 20))
++        return RSX_VRAM_TIER_UMA_LOW;
++    if (dedicated_vram_bytes > 9ull * gib + (512ull << 20))
++        return RSX_VRAM_TIER_HIGH;
++    return RSX_VRAM_TIER_8GB;
++}
++
++static inline void rsx_vram_compute_budget(uint64_t dedicated_vram_bytes,
++                                           int is_uma,
++                                           int scale_pct,
++                                           rsx_vram_budget* out)
++{
++    if (!out) return;
++    const uint64_t mib = 1024ull * 1024ull;
++    if (scale_pct < 50) scale_pct = 100;
++    const int tier = rsx_vram_classify_tier(dedicated_vram_bytes, is_uma);
++
++    out->tier               = tier;
++    out->is_uma             = is_uma ? 1 : 0;
++    out->scale_pct          = scale_pct;
++    out->adapter_vram_bytes = dedicated_vram_bytes;
++
++    /* Fixed-function / cellDbgFont legacy VB: 32K verts (1.125 MB/parity) vs 393K (13.5 MB/parity). */
++    out->legacy_vb_init_verts = 32768u;
++    /* Indexed strip IB: 0 MB until first indexed draw, then 128K indices (0.5 MB/parity). */
++    out->vp_ib_init_indices   = 131072u;
++    out->tex_stage_decay_frames = 180u;
++
++    if (tier == RSX_VRAM_TIER_UMA_LOW) {
++        out->vp_vb_init_verts    = 65536u;   /* 16 MB/parity (48 MB x3 vs 288 MB) */
++        out->vp_vb_max_verts     = 524288u;
++        out->vp_cb_init_draws    = 2048u;    /* 16.5 MB/parity (49.5 MB x3 vs 396 MB) */
++        out->vp_fpcb_init_draws  = 2048u;    /* 5.0 MB/parity (15.0 MB x3 vs 120 MB) */
++        out->vf_init_mb          = 16u;      /* 16 MB/parity (48 MB x3 vs 192 MB) */
++        out->vf_max_mb           = 256u;
++        out->tex_stage_init_mb   = 8u;
++        out->tex_stage_steady_mb = 16u;
++        out->tex_stage_max_mb    = 128u;
++        if (scale_pct <= 100) {
++            out->offrt_pool_max_bytes         = 96ull * mib;
++            out->offrt_live_soft_budget_bytes = 384ull * mib;
++        } else if (scale_pct <= 200) {
++            out->offrt_pool_max_bytes         = 128ull * mib;
++            out->offrt_live_soft_budget_bytes = 640ull * mib;
++        } else {
++            out->offrt_pool_max_bytes         = 128ull * mib;
++            out->offrt_live_soft_budget_bytes = 896ull * mib;
++        }
++    } else if (tier == RSX_VRAM_TIER_8GB) {
++        out->vp_vb_init_verts    = 65536u;   /* 16 MB/parity (48 MB x3 vs 288 MB) */
++        out->vp_vb_max_verts     = 1048576u;
++        out->vp_cb_init_draws    = 2048u;    /* 16.5 MB/parity (49.5 MB x3 vs 396 MB) */
++        out->vp_fpcb_init_draws  = 2048u;    /* 5.0 MB/parity (15.0 MB x3 vs 120 MB) */
++        out->vf_init_mb          = 16u;      /* 16 MB/parity (48 MB x3 vs 192 MB) */
++        out->vf_max_mb           = 512u;
++        out->tex_stage_init_mb   = 8u;
++        out->tex_stage_steady_mb = 24u;
++        out->tex_stage_max_mb    = 256u;
++        if (scale_pct <= 100) {
++            out->offrt_pool_max_bytes         = 128ull * mib;
++            out->offrt_live_soft_budget_bytes = 512ull * mib;
++        } else if (scale_pct <= 200) {
++            out->offrt_pool_max_bytes         = 256ull * mib;
++            out->offrt_live_soft_budget_bytes = 1024ull * mib;
++        } else {
++            out->offrt_pool_max_bytes         = 256ull * mib;
++            out->offrt_live_soft_budget_bytes = 1536ull * mib;
++        }
++    } else {
++        out->vp_vb_init_verts    = 131072u;  /* 32 MB/parity (96 MB x3 vs 288 MB) */
++        out->vp_vb_max_verts     = 2097152u;
++        out->vp_cb_init_draws    = 4096u;    /* 33 MB/parity (99 MB x3 vs 396 MB) */
++        out->vp_fpcb_init_draws  = 4096u;    /* 10 MB/parity (30 MB x3 vs 120 MB) */
++        out->vf_init_mb          = 32u;      /* 32 MB/parity (96 MB x3 vs 192 MB) */
++        out->vf_max_mb           = 1024u;
++        out->tex_stage_init_mb   = 16u;
++        out->tex_stage_steady_mb = 48u;
++        out->tex_stage_max_mb    = 512u;
++        if (scale_pct <= 100) {
++            out->offrt_pool_max_bytes         = 256ull * mib;
++            out->offrt_live_soft_budget_bytes = 1024ull * mib;
++        } else if (scale_pct <= 200) {
++            out->offrt_pool_max_bytes         = 512ull * mib;
++            out->offrt_live_soft_budget_bytes = 2048ull * mib;
++        } else {
++            out->offrt_pool_max_bytes         = 768ull * mib;
++            out->offrt_live_soft_budget_bytes = 3072ull * mib;
++        }
++    }
++}
++
++/* Estimate committed D3D12 DEFAULT-heap bytes for a 2D RT / depth / texture
++ * resource (256B row pitch sanity + 64 KiB D3D12 resource alignment). */
++static inline uint32_t rsx_vram_dxgi_bpp(uint32_t dxgi_fmt)
++{
++    switch (dxgi_fmt) {
++    case 2u:  /* DXGI_FORMAT_R32G32B32A32_FLOAT */
++        return 16u;
++    case 10u: /* DXGI_FORMAT_R16G16B16A16_FLOAT */
++    case 11u: /* DXGI_FORMAT_R16G16B16A16_UNORM */
++    case 20u: /* DXGI_FORMAT_D32_FLOAT_S8X24_UINT */
++        return 8u;
++    case 49u: /* DXGI_FORMAT_R8G8_UNORM */
++    case 56u: /* DXGI_FORMAT_R16_UNORM */
++    case 54u: /* DXGI_FORMAT_R16_FLOAT */
++    case 85u: /* DXGI_FORMAT_B5G6R5_UNORM */
++    case 86u: /* DXGI_FORMAT_B5G5R5A1_UNORM */
++        return 2u;
++    case 61u: /* DXGI_FORMAT_R8_UNORM */
++        return 1u;
++    default:  /* RGBA8 (28), BGRA8 (87), R32F (41), R24G8 (44), D24S8 (45), etc. */
++        return 4u;
++    }
++}
++
++static inline uint64_t rsx_vram_est_tex2d_bytes(uint32_t w, uint32_t h, uint32_t dxgi_fmt)
++{
++    if (!w || !h) return 0ull;
++    /* Block-compressed BC1/BC2/BC3 (DXGI 70..78) */
++    if (dxgi_fmt >= 70u && dxgi_fmt <= 72u) {
++        const uint64_t bw = ((uint64_t)w + 3ull) >> 2;
++        const uint64_t bh = ((uint64_t)h + 3ull) >> 2;
++        const uint64_t raw = bw * bh * 8ull;
++        return (raw + 65535ull) & ~65535ull;
++    }
++    if (dxgi_fmt >= 73u && dxgi_fmt <= 78u) {
++        const uint64_t bw = ((uint64_t)w + 3ull) >> 2;
++        const uint64_t bh = ((uint64_t)h + 3ull) >> 2;
++        const uint64_t raw = bw * bh * 16ull;
++        return (raw + 65535ull) & ~65535ull;
++    }
++    const uint64_t bpp = (uint64_t)rsx_vram_dxgi_bpp(dxgi_fmt);
++    const uint64_t pitch = ((uint64_t)w * bpp + 255ull) & ~255ull;
++    const uint64_t raw = pitch * (uint64_t)h;
++    return (raw + 65535ull) & ~65535ull;
++}
++
++/* True for power-of-two <= 1024x1024 surfaces (baked emblems, thumbnails,
++ * cubemap faces, mip scratch). Non-pow2 targets (1280x720, 640x360, etc.) are
++ * camera/post-process buffers redrawn every active scene frame. */
++static inline int rsx_vram_is_pow2_bake_dim(uint32_t w, uint32_t h)
++{
++    return (w >= 16u && w <= 1024u && (w & (w - 1u)) == 0u &&
++            h >= 16u && h <= 1024u && (h & (h - 1u)) == 0u) ? 1 : 0;
++}
++
++/* Adaptive per-parity texture-staging ring sizing:
++ *   - Grows immediately by powers of two to cover `used_bytes + 25%` up to `max_bytes`.
++ *   - Decays back down to `steady_bytes` after `decay_frames` consecutive low-usage
++ *     parity resets (`used_bytes * 2 <= steady_bytes`), reclaiming 128-512 MB burst
++ *     buffers after level/sortie loading completes without any mid-frame GPU stall. */
++static inline uint64_t rsx_vram_tex_stage_next_cap(uint64_t cur_cap,
++                                                   uint64_t used_bytes,
++                                                   uint64_t init_bytes,
++                                                   uint64_t steady_bytes,
++                                                   uint64_t max_bytes,
++                                                   uint32_t decay_threshold,
++                                                   uint32_t* io_quiet_frames)
++{
++    const uint64_t one_mb = 1024ull * 1024ull;
++    if (init_bytes < one_mb) init_bytes = one_mb;
++    if (steady_bytes < init_bytes) steady_bytes = init_bytes;
++    if (max_bytes < steady_bytes) max_bytes = steady_bytes;
++
++    uint64_t cap = cur_cap ? cur_cap : init_bytes;
++    if (cap < one_mb) cap = one_mb;
++
++    const uint64_t want = used_bytes + (used_bytes >> 2);
++    if (want > cap) {
++        while (cap < want && cap < max_bytes) {
++            cap <<= 1;
++            if (cap > max_bytes) cap = max_bytes;
++        }
++        if (io_quiet_frames) *io_quiet_frames = 0u;
++        return cap;
++    }
++
++    if (cap > steady_bytes) {
++        if (used_bytes * 2ull <= steady_bytes) {
++            uint32_t q = io_quiet_frames ? (*io_quiet_frames + 1u) : 1u;
++            if (io_quiet_frames) *io_quiet_frames = q;
++            if (decay_threshold > 0u && q >= decay_threshold) {
++                if (io_quiet_frames) *io_quiet_frames = 0u;
++                return steady_bytes;
++            }
++        } else if (io_quiet_frames) {
++            *io_quiet_frames = 0u;
++        }
++    } else if (io_quiet_frames) {
++        *io_quiet_frames = 0u;
++    }
++    return cap;
++}
++
++/* Compute initial total upload-ring bytes across `parity_slots` for telemetry. */
++static inline uint64_t rsx_vram_initial_upload_bytes(const rsx_vram_budget* b,
++                                                     uint32_t parity_slots,
++                                                     uint32_t legacy_vert_stride,
++                                                     uint32_t vp_vert_stride,
++                                                     uint32_t vp_cb_stride,
++                                                     uint32_t vp_fpcb_stride)
++{
++    if (!b || !parity_slots) return 0ull;
++    const uint64_t p = (uint64_t)parity_slots;
++    const uint64_t leg = (uint64_t)b->legacy_vb_init_verts * (uint64_t)legacy_vert_stride * p;
++    const uint64_t vvb = (uint64_t)b->vp_vb_init_verts * (uint64_t)vp_vert_stride * p;
++    const uint64_t vcb = (uint64_t)b->vp_cb_init_draws * (uint64_t)vp_cb_stride * p;
++    const uint64_t fcb = (uint64_t)b->vp_fpcb_init_draws * (uint64_t)vp_fpcb_stride * p;
++    const uint64_t vfb = ((uint64_t)b->vf_init_mb << 20) * p + 16ull;
++    return leg + vvb + vcb + fcb + vfb;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3EMU_RSX_VRAM_BUDGET_H */
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 81665890..a7a7e02a 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -35,6 +35,7 @@ static int knob_present(void)   { static int v = -1; PS3_KNOB(v, ps3_env_int("RS
+ #include "rsx_d3d12_backend.h"
+ #include "ps3emu/rsx_psprite.h"
+ #include "ps3emu/rsx_offrt_select.h"
++#include "ps3emu/rsx_vram_budget.h"
+ #include "rsx_primitives.h"
+ #include "rsx_vertex_fetch.h"
+ #include "rsx_texture_layout.h"
+@@ -385,6 +386,10 @@ typedef struct {
+     u64                   color_write_gen; /* monotonic seq of last GPU color write/clear (c2d sync) */
+     u64                   sampled_scene_frame; /* last frame_count when sampled by a display/non-pow2 scene draw */
+     u64                   sampled_present_seq; /* last presented-frame seq when sampled by scene/cubemap */
++    u64                   last_active_frame;   /* last frame_count rendered, blitted, or sampled */
++    u64                   last_active_present; /* last present_seq rendered, blitted, or sampled */
++    u64                   est_bytes;           /* estimated committed DEFAULT-heap bytes */
++    u32                   open_cmd_serial;     /* s_rf_serial when open cmd_list referenced res */
+     uint8_t               is_nv3089_tex;   /* 1 when populated by NV3089 GPU blit (e.g. baked emblem) */
+     uint8_t               is_cube_face;    /* 1 when synced into a dynamic TextureCube face/mip */
+ } OffRT;
+@@ -419,6 +424,28 @@ typedef struct {
+  * resource's address can come back for a new one: the stamp tells them apart
+  * without spuriously invalidating caches on every new allocation. */
+ static u32 s_res_gen = 1;
++static rsx_vram_budget s_vram_budget;
++static u64             s_adapter_vram_bytes = 0;
++static int             s_adapter_is_uma = 0;
++static volatile LONG   s_in_render_frame_exec = 0;
++static u64             s_vram_reclaim_cnt = 0;
++static u64             s_vram_trim_cnt = 0;
++static u64             s_vram_oom_spills = 0;
++static u64             s_vram_oom_fails = 0;
++
++static void vram_budget_refresh(void)
++{
++    u64 vram_bytes = s_adapter_vram_bytes;
++    int is_uma = s_adapter_is_uma;
++    const int env_mb = ps3_env_int("RSX_VRAM_BUDGET_MB", 0);
++    if (env_mb > 0) vram_bytes = (u64)env_mb << 20;
++    const int env_uma = ps3_env_int("RSX_VRAM_FORCE_UMA", -1);
++    if (env_uma == 0 || env_uma == 1) is_uma = env_uma;
++    rsx_vram_compute_budget(vram_bytes, is_uma, (int)rsx_scale_pct(), &s_vram_budget);
++}
++
++static int d3d_reclaim_default_vram(int aggressive);
++
+ static HRESULT d3d_create_committed_sysram(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp,
+                                            D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC* rd,
+                                            D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
+@@ -447,9 +474,17 @@ static HRESULT d3d_create_committed(ID3D12Device* dev, const D3D12_HEAP_PROPERTI
+         if (SUCCEEDED(shr)) return shr;
+     }
+     HRESULT hr = dev->lpVtbl->CreateCommittedResource(dev, hp, hf, rd, st, cv, riid, out);
++    if (hr == E_OUTOFMEMORY && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT &&
++        InterlockedCompareExchange(&s_in_render_frame_exec, 0, 0) != 0) {
++        if (d3d_reclaim_default_vram(0))
++            hr = dev->lpVtbl->CreateCommittedResource(dev, hp, hf, rd, st, cv, riid, out);
++        if (hr == E_OUTOFMEMORY && d3d_reclaim_default_vram(1))
++            hr = dev->lpVtbl->CreateCommittedResource(dev, hp, hf, rd, st, cv, riid, out);
++    }
+     if (hr == E_OUTOFMEMORY && hp && hp->Type != D3D12_HEAP_TYPE_CUSTOM) {
+         HRESULT shr = d3d_create_committed_sysram(dev, hp, hf, rd, st, cv, riid, out);
+         if (SUCCEEDED(shr)) {
++            s_vram_oom_spills++;
+             static int s_oom_spills = 0;
+             if (s_oom_spills < 8 && ++s_oom_spills)
+                 fprintf(stderr, "[D3D12] VRAM full (E_OUTOFMEMORY): spilled resource (%llux%u fmt=%u) to L0 system memory\n",
+@@ -458,6 +493,7 @@ static HRESULT d3d_create_committed(ID3D12Device* dev, const D3D12_HEAP_PROPERTI
+             return shr;
+         }
+     }
++    if (hr == E_OUTOFMEMORY) s_vram_oom_fails++;
+     return hr;
+ }
+ 
+@@ -836,11 +872,356 @@ static u64 s_req_verts = 0, s_req_draws = 0, s_drop_draws = 0;
+ static u32 s_vp_cap = MAX_VERTICES;
+ static u64 s_vp_want = 0;   /* vertices this frame's VP draws asked for */
+ /* VP index buffer capacity, in indices per parity half, and what this frame's
+- * indexed uploads asked for. 0 until the first frame end creates it. */
++ * indexed uploads asked for. */
+ static u32 s_vp_icap = 0;
+ static u32 s_vf_cap = 0;    /* bytes per parity half of vf_buf */
+ static u32 s_vf_off = 0;    /* bytes used in this frame's half */
+ static u64 s_vf_short = 0;  /* bytes this frame's fetch draws found no room for (vf_grow) */
++
++/* Per-parity adaptive upload rings (#54): each parity slot owns independent
++ * UPLOAD buffers so FIFO can grow an idle parity (or grow in-place mid-batch
++ * after vpj_sync) without draining async Submit or introducing mid-frame GPU
++ * fence stalls. Active FIFO mirrors (s_vp_cap, s_vp_icap, s_vf_cap, s_vb_cap,
++ * s_d3d.vp_vb_mapped, etc.) track s_d3d.vp_parity; Submit indexes s_rf_parity. */
++static ID3D12Resource* s_leg_vb_res[VP_PARITY_MAX];
++static void*           s_leg_vb_map[VP_PARITY_MAX];
++static u32             s_leg_vb_cap[VP_PARITY_MAX];
++static u32             s_vb_cap = 32768u;
++static u64             s_vb_want = 0;
++static u64             s_vb_high_water = 0;
++
++static ID3D12Resource* s_vp_vb_res[VP_PARITY_MAX];
++static void*           s_vp_vb_map[VP_PARITY_MAX];
++static u32             s_vp_vb_cap[VP_PARITY_MAX];
++static u64             s_vp_vb_high_water = 0;
++
++static ID3D12Resource* s_vp_ib_res[VP_PARITY_MAX];
++static void*           s_vp_ib_map[VP_PARITY_MAX];
++static u32             s_vp_ib_cap[VP_PARITY_MAX];
++static u64             s_vp_ib_high_water = 0;
++
++static ID3D12Resource* s_vp_cb_res[VP_PARITY_MAX];
++static void*           s_vp_cb_map[VP_PARITY_MAX];
++static u32             s_vp_cb_cap[VP_PARITY_MAX];
++static u32             s_vp_cb_high_water = 0;
++
++static ID3D12Resource* s_vp_fpcb_res[VP_PARITY_MAX];
++static void*           s_vp_fpcb_map[VP_PARITY_MAX];
++static u32             s_vp_fpcb_cap[VP_PARITY_MAX];
++static u32             s_vp_fpcb_high_water = 0;
++
++static ID3D12Resource* s_vf_res[VP_PARITY_MAX];
++static void*           s_vf_map[VP_PARITY_MAX];
++static u32             s_vf_cap_par[VP_PARITY_MAX];
++static u64             s_vf_high_water = 0;
++
++static void fifo_sync_parity_ring_mirrors(int par)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    s_d3d.vertex_buffer  = s_leg_vb_res[par];
++    s_d3d.vb_mapped      = s_leg_vb_map[par];
++    s_vb_cap             = s_leg_vb_cap[par];
++    if (s_d3d.vertex_buffer) {
++        s_d3d.vb_view.BufferLocation = s_d3d.vertex_buffer->lpVtbl->GetGPUVirtualAddress(s_d3d.vertex_buffer);
++        s_d3d.vb_view.StrideInBytes  = VERTEX_STRIDE;
++        s_d3d.vb_view.SizeInBytes    = s_vb_cap * VERTEX_STRIDE;
++    }
++    s_d3d.vp_vb          = s_vp_vb_res[par];
++    s_d3d.vp_vb_mapped   = s_vp_vb_map[par];
++    s_vp_cap             = s_vp_vb_cap[par];
++    s_d3d.vp_ib          = s_vp_ib_res[par];
++    s_d3d.vp_ib_mapped   = s_vp_ib_map[par];
++    s_vp_icap            = s_vp_ib_cap[par];
++    s_d3d.vp_cb          = s_vp_cb_res[par];
++    s_d3d.vp_cb_mapped   = s_vp_cb_map[par];
++    s_d3d.vp_fpcb        = s_vp_fpcb_res[par];
++    s_d3d.vp_fpcb_mapped = s_vp_fpcb_map[par];
++    s_d3d.vf_buf         = s_vf_res[par];
++    s_d3d.vf_mapped      = s_vf_map[par];
++    s_vf_cap             = s_vf_cap_par[par];
++}
++
++static ID3D12Resource* d3d_upload_buf_create(u64 bytes, void** out_map)
++{
++    if (!s_d3d.device || !bytes || !out_map) return NULL;
++    *out_map = NULL;
++    D3D12_HEAP_PROPERTIES hp = {0};
++    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
++    D3D12_RESOURCE_DESC bd = {0};
++    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    bd.Width = bytes;
++    bd.Height = 1;
++    bd.DepthOrArraySize = 1;
++    bd.MipLevels = 1;
++    bd.SampleDesc.Count = 1;
++    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    ID3D12Resource* nb = NULL;
++    void* mp = NULL;
++    D3D12_RANGE nr = {0, 0};
++    if (FAILED(d3d_create_committed(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &bd,
++                                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++                                    &IID_ID3D12Resource, (void**)&nb)) ||
++        FAILED(nb->lpVtbl->Map(nb, 0, &nr, &mp)) || !mp) {
++        if (nb) nb->lpVtbl->Release(nb);
++        return NULL;
++    }
++    *out_map = mp;
++    return nb;
++}
++
++static int leg_vb_ensure_parity(int par, u64 want_verts, u32 copy_bytes)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    if (want_verts > MAX_VERTICES) want_verts = MAX_VERTICES;
++    if (s_leg_vb_res[par] && s_leg_vb_map[par] && s_leg_vb_cap[par] >= want_verts)
++        return 1;
++    u64 cap = s_leg_vb_cap[par] ? s_leg_vb_cap[par]
++                                : (s_vram_budget.legacy_vb_init_verts ? s_vram_budget.legacy_vb_init_verts : 32768u);
++    while (cap < want_verts && cap < MAX_VERTICES) {
++        cap *= 2u;
++        if (cap > MAX_VERTICES) cap = MAX_VERTICES;
++    }
++    void* mp = NULL;
++    ID3D12Resource* nb = d3d_upload_buf_create(cap * (u64)VERTEX_STRIDE, &mp);
++    if (!nb) return s_leg_vb_res[par] != NULL;
++    if (copy_bytes > 0 && s_leg_vb_map[par]) {
++        const u64 old_bytes = (u64)s_leg_vb_cap[par] * VERTEX_STRIDE;
++        const size_t cb = (copy_bytes <= old_bytes) ? (size_t)copy_bytes : (size_t)old_bytes;
++        memcpy(mp, s_leg_vb_map[par], cb);
++    }
++    if (s_leg_vb_res[par]) {
++        s_leg_vb_res[par]->lpVtbl->Unmap(s_leg_vb_res[par], 0, NULL);
++        s_leg_vb_res[par]->lpVtbl->Release(s_leg_vb_res[par]);
++    }
++    s_leg_vb_res[par] = nb;
++    s_leg_vb_map[par] = mp;
++    s_leg_vb_cap[par] = (u32)cap;
++    if (cap > s_vb_high_water) s_vb_high_water = cap;
++    if (par == s_d3d.vp_parity) fifo_sync_parity_ring_mirrors(par);
++    return 1;
++}
++
++static int vp_vb_ensure_parity(int par, u64 want_verts, u32 copy_bytes, int log_grow)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    static u64 s_max_lim = 0;
++    if (!s_max_lim) {
++        const char* e = getenv("VP_VB_MAX_VERTS");
++        s_max_lim = e ? strtoull(e, NULL, 0)
++                      : (u64)(s_vram_budget.vp_vb_max_verts ? s_vram_budget.vp_vb_max_verts : (1u << 20));
++        if (s_max_lim < 65536ull) s_max_lim = 65536ull;
++        if (s_max_lim > (8ull << 20)) s_max_lim = (8ull << 20);
++    }
++    if (want_verts > s_max_lim) want_verts = s_max_lim;
++    if (s_vp_vb_res[par] && s_vp_vb_map[par] && s_vp_vb_cap[par] >= want_verts)
++        return 1;
++    u64 cap = s_vp_vb_cap[par] ? s_vp_vb_cap[par]
++                               : (s_vram_budget.vp_vb_init_verts ? s_vram_budget.vp_vb_init_verts : 65536u);
++    while (cap < want_verts && cap < s_max_lim) {
++        cap *= 2u;
++        if (cap > s_max_lim) cap = s_max_lim;
++    }
++    if (s_vp_vb_res[par] && cap <= s_vp_vb_cap[par]) return 1;
++    if (copy_bytes > 0) vpj_sync();
++    void* mp = NULL;
++    const u64 bytes = cap * 256ull;
++    ID3D12Resource* nb = d3d_upload_buf_create(bytes, &mp);
++    if (!nb) {
++        fprintf(stderr, "[VPVB] parity %d grow to %llu verts failed; staying at %u%c",
++                par, (unsigned long long)cap, s_vp_vb_cap[par], 10);
++        return s_vp_vb_res[par] != NULL;
++    }
++    if (copy_bytes > 0 && s_vp_vb_map[par]) {
++        const u64 old_bytes = (u64)s_vp_vb_cap[par] * 256ull;
++        const size_t cb = (copy_bytes <= old_bytes) ? (size_t)copy_bytes : (size_t)old_bytes;
++        memcpy(mp, s_vp_vb_map[par], cb);
++    }
++    const int was_grow = (s_vp_vb_res[par] != NULL);
++    if (s_vp_vb_res[par]) {
++        s_vp_vb_res[par]->lpVtbl->Unmap(s_vp_vb_res[par], 0, NULL);
++        s_vp_vb_res[par]->lpVtbl->Release(s_vp_vb_res[par]);
++    }
++    s_vp_vb_res[par] = nb;
++    s_vp_vb_map[par] = mp;
++    s_vp_vb_cap[par] = (u32)cap;
++    if (cap > s_vp_vb_high_water) s_vp_vb_high_water = cap;
++    if (par == s_d3d.vp_parity) fifo_sync_parity_ring_mirrors(par);
++    if (was_grow && log_grow) {
++        fprintf(stderr, "[VPVB] parity %d grown to %u verts (%llu MB/parity)%c",
++                par, (unsigned)cap, (unsigned long long)(bytes >> 20), 10);
++    }
++    return 1;
++}
++
++static int vp_ib_ensure_parity(int par, u64 want_indices, int log_grow)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    const u64 limit = 32ull << 20; /* 128 MB/parity max */
++    if (want_indices > limit) want_indices = limit;
++    if (s_vp_ib_res[par] && s_vp_ib_map[par] && s_vp_ib_cap[par] >= want_indices)
++        return 1;
++    u64 cap = s_vp_ib_cap[par] ? s_vp_ib_cap[par]
++                               : (s_vram_budget.vp_ib_init_indices ? s_vram_budget.vp_ib_init_indices : 131072u);
++    while (cap < want_indices && cap < limit) {
++        cap *= 2u;
++        if (cap > limit) cap = limit;
++    }
++    if (s_vp_ib_res[par] && cap <= s_vp_ib_cap[par]) return 1;
++    void* mp = NULL;
++    const u64 bytes = cap * 4ull;
++    ID3D12Resource* nb = d3d_upload_buf_create(bytes, &mp);
++    if (!nb) return s_vp_ib_res[par] != NULL;
++    const int was_grow = (s_vp_ib_res[par] != NULL);
++    if (s_vp_ib_res[par]) {
++        s_vp_ib_res[par]->lpVtbl->Unmap(s_vp_ib_res[par], 0, NULL);
++        s_vp_ib_res[par]->lpVtbl->Release(s_vp_ib_res[par]);
++    }
++    s_vp_ib_res[par] = nb;
++    s_vp_ib_map[par] = mp;
++    s_vp_ib_cap[par] = (u32)cap;
++    if (cap > s_vp_ib_high_water) s_vp_ib_high_water = cap;
++    if (par == s_d3d.vp_parity) fifo_sync_parity_ring_mirrors(par);
++    if (was_grow && log_grow) {
++        fprintf(stderr, "[VPIB] parity %d grown to %u indices (%llu KB/parity)%c",
++                par, (unsigned)cap, (unsigned long long)(bytes >> 10), 10);
++    }
++    return 1;
++}
++
++static int vp_cb_ensure_parity(int par, u32 need_slots)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    if (need_slots > MAX_DRAWS) need_slots = MAX_DRAWS;
++    if (s_vp_cb_res[par] && s_vp_cb_map[par] && s_vp_cb_cap[par] >= need_slots)
++        return 1;
++    u32 cap = s_vp_cb_cap[par] ? s_vp_cb_cap[par]
++                               : (s_vram_budget.vp_cb_init_draws ? s_vram_budget.vp_cb_init_draws : 2048u);
++    if (cap < 256u) cap = 256u;
++    while (cap < need_slots && cap < MAX_DRAWS) {
++        cap *= 2u;
++        if (cap > MAX_DRAWS) cap = MAX_DRAWS;
++    }
++    void* mp = NULL;
++    const u64 bytes = (u64)cap * VP_CB_STRIDE;
++    ID3D12Resource* nb = d3d_upload_buf_create(bytes, &mp);
++    if (!nb) return s_vp_cb_res[par] != NULL;
++    if (s_vp_cb_map[par] && s_vp_cb_cap[par] > 0)
++        memcpy(mp, s_vp_cb_map[par], (size_t)s_vp_cb_cap[par] * VP_CB_STRIDE);
++    const int was_grow = (s_vp_cb_res[par] != NULL);
++    if (s_vp_cb_res[par]) {
++        s_vp_cb_res[par]->lpVtbl->Unmap(s_vp_cb_res[par], 0, NULL);
++        s_vp_cb_res[par]->lpVtbl->Release(s_vp_cb_res[par]);
++    }
++    s_vp_cb_res[par] = nb;
++    s_vp_cb_map[par] = mp;
++    s_vp_cb_cap[par] = cap;
++    if (cap > s_vp_cb_high_water) s_vp_cb_high_water = cap;
++    if (par == s_d3d.vp_parity) fifo_sync_parity_ring_mirrors(par);
++    if (was_grow) {
++        fprintf(stderr, "[VPCB] parity %d grown to %u draws (%llu MB/parity)%c",
++                par, (unsigned)cap, (unsigned long long)(bytes >> 20), 10);
++    }
++    return 1;
++}
++
++static int vp_fpcb_ensure_parity(int par, u32 need_slots)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    if (need_slots > MAX_DRAWS) need_slots = MAX_DRAWS;
++    if (s_vp_fpcb_res[par] && s_vp_fpcb_map[par] && s_vp_fpcb_cap[par] >= need_slots)
++        return 1;
++    u32 cap = s_vp_fpcb_cap[par] ? s_vp_fpcb_cap[par]
++                                 : (s_vram_budget.vp_fpcb_init_draws ? s_vram_budget.vp_fpcb_init_draws : 2048u);
++    if (cap < 256u) cap = 256u;
++    while (cap < need_slots && cap < MAX_DRAWS) {
++        cap *= 2u;
++        if (cap > MAX_DRAWS) cap = MAX_DRAWS;
++    }
++    void* mp = NULL;
++    const u64 bytes = (u64)cap * VP_FPCB_STRIDE;
++    ID3D12Resource* nb = d3d_upload_buf_create(bytes, &mp);
++    if (!nb) return s_vp_fpcb_res[par] != NULL;
++    if (s_vp_fpcb_map[par] && s_vp_fpcb_cap[par] > 0)
++        memcpy(mp, s_vp_fpcb_map[par], (size_t)s_vp_fpcb_cap[par] * VP_FPCB_STRIDE);
++    if (s_vp_fpcb_res[par]) {
++        s_vp_fpcb_res[par]->lpVtbl->Unmap(s_vp_fpcb_res[par], 0, NULL);
++        s_vp_fpcb_res[par]->lpVtbl->Release(s_vp_fpcb_res[par]);
++    }
++    s_vp_fpcb_res[par] = nb;
++    s_vp_fpcb_map[par] = mp;
++    s_vp_fpcb_cap[par] = cap;
++    if (cap > s_vp_fpcb_high_water) s_vp_fpcb_high_water = cap;
++    if (par == s_d3d.vp_parity) fifo_sync_parity_ring_mirrors(par);
++    return 1;
++}
++
++static int vf_ensure_parity(int par, u64 want_bytes, int log_grow)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    const u64 max_mb = s_vram_budget.vf_max_mb ? (u64)s_vram_budget.vf_max_mb : 512ull;
++    const u64 limit = max_mb << 20;
++    if (want_bytes > limit) want_bytes = limit;
++    if (s_vf_res[par] && s_vf_map[par] && (u64)s_vf_cap_par[par] >= want_bytes)
++        return 1;
++    u64 cap = s_vf_cap_par[par] ? (u64)s_vf_cap_par[par]
++                                : ((u64)(s_vram_budget.vf_init_mb ? s_vram_budget.vf_init_mb : 16u) << 20);
++    while (cap < want_bytes && cap < limit) {
++        cap *= 2u;
++        if (cap > limit) cap = limit;
++    }
++    if (s_vf_res[par] && cap <= (u64)s_vf_cap_par[par]) return 1;
++    void* mp = NULL;
++    /* +16B tail guard so ByteAddressBuffer.Load4() at end of ring never reads OOB. */
++    ID3D12Resource* nb = d3d_upload_buf_create(cap + 16ull, &mp);
++    if (!nb) return s_vf_res[par] != NULL;
++    const int was_grow = (s_vf_res[par] != NULL);
++    if (s_vf_res[par]) {
++        s_vf_res[par]->lpVtbl->Unmap(s_vf_res[par], 0, NULL);
++        s_vf_res[par]->lpVtbl->Release(s_vf_res[par]);
++    }
++    s_vf_res[par] = nb;
++    s_vf_map[par] = mp;
++    s_vf_cap_par[par] = (u32)cap;
++    if (cap > s_vf_high_water) s_vf_high_water = cap;
++    if (par == s_d3d.vp_parity) fifo_sync_parity_ring_mirrors(par);
++    if (was_grow && log_grow) {
++        fprintf(stderr, "[VF] parity %d fetch ring grown to %u MB/parity%c",
++                par, (unsigned)(cap >> 20), 10);
++    }
++    return 1;
++}
++
++static void fifo_apply_parity_high_water(int par)
++{
++    par = (int)((u32)par % VP_PARITY_MAX);
++    if (s_vb_high_water > s_leg_vb_cap[par] && s_leg_vb_res[par])
++        (void)leg_vb_ensure_parity(par, s_vb_high_water, 0);
++    if (s_vp_vb_high_water > s_vp_vb_cap[par] && s_vp_vb_res[par])
++        (void)vp_vb_ensure_parity(par, s_vp_vb_high_water, 0, 1);
++    if (s_vp_ib_high_water > s_vp_ib_cap[par] && s_vp_ib_res[par])
++        (void)vp_ib_ensure_parity(par, s_vp_ib_high_water, 1);
++    if (s_vp_cb_high_water > s_vp_cb_cap[par] && s_vp_cb_res[par])
++        (void)vp_cb_ensure_parity(par, s_vp_cb_high_water);
++    if (s_vp_fpcb_high_water > s_vp_fpcb_cap[par] && s_vp_fpcb_res[par])
++        (void)vp_fpcb_ensure_parity(par, s_vp_fpcb_high_water);
++    if (s_vf_high_water > s_vf_cap_par[par] && s_vf_res[par])
++        (void)vf_ensure_parity(par, s_vf_high_water, 1);
++    fifo_sync_parity_ring_mirrors(par);
++}
++
++static u64 vram_committed_upload_ring_bytes(void)
++{
++    u64 total = 0;
++    for (u32 p = 0; p < s_vp_slots && p < VP_PARITY_MAX; p++) {
++        if (s_leg_vb_res[p])  total += (u64)s_leg_vb_cap[p] * VERTEX_STRIDE;
++        if (s_vp_vb_res[p])   total += (u64)s_vp_vb_cap[p] * 256ull;
++        if (s_vp_ib_res[p])   total += (u64)s_vp_ib_cap[p] * 4ull;
++        if (s_vp_cb_res[p])   total += (u64)s_vp_cb_cap[p] * VP_CB_STRIDE;
++        if (s_vp_fpcb_res[p]) total += (u64)s_vp_fpcb_cap[p] * VP_FPCB_STRIDE;
++        if (s_vf_res[p])      total += (u64)s_vf_cap_par[p] + 16ull;
++    }
++    return total;
++}
+ /* The last GPU-fetch descriptor (upload_strip_vp_fetch). */
+ static struct {
+     int valid; u32 epoch, fdesc, end, nsp;
+@@ -3768,6 +4149,7 @@ static int init_d3d12(u32 width, u32 height)
+                                 D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
+                                 (void**)&s_d3d.device))) {
+                             snprintf(s_dxgi_gpu_active, sizeof(s_dxgi_gpu_active), "%s", nm);
++                            s_adapter_vram_bytes = (u64)ad.DedicatedVideoMemory;
+                             printf("[D3D12] adapter (RSX_GPU_ADAPTER): %ls (VRAM %llu MB)\n", ad.Description,
+                                    (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+                         } else if (!exact && want_idx < 0 && !partial_adapter && dxgi_ascii_icontains(nm, want_gpu)) {
+@@ -3788,6 +4170,7 @@ static int init_d3d12(u32 width, u32 height)
+                         D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
+                         (void**)&s_d3d.device))) {
+                     snprintf(s_dxgi_gpu_active, sizeof(s_dxgi_gpu_active), "%s", partial_nm);
++                    s_adapter_vram_bytes = (u64)partial_desc.DedicatedVideoMemory;
+                     printf("[D3D12] adapter (RSX_GPU_ADAPTER): %ls (VRAM %llu MB)\n", partial_desc.Description,
+                            (unsigned long long)(partial_desc.DedicatedVideoMemory >> 20));
+                 }
+@@ -3811,6 +4194,7 @@ static int init_d3d12(u32 width, u32 height)
+ #ifdef _WIN32
+                         dxgi_desc_to_utf8(ad.Description, s_dxgi_gpu_active, (int)sizeof(s_dxgi_gpu_active));
+ #endif
++                        s_adapter_vram_bytes = (u64)ad.DedicatedVideoMemory;
+                         printf("[D3D12] adapter: %ls (VRAM %llu MB)\n", ad.Description,
+                                (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+                         adapter->lpVtbl->Release(adapter);
+@@ -3833,6 +4217,20 @@ static int init_d3d12(u32 width, u32 height)
+         }
+         printf("[D3D12] Device created on default adapter (feature level 11.0)\n");
+     }
++    s_adapter_is_uma = 0;
++#if !defined(_WIN32) && defined(PS3RECOMP_RSX_D3D12_VKD3D)
++    if (!s_adapter_vram_bytes)
++        s_adapter_vram_bytes = (u64)rsx_vkd3d_dedicated_vram_bytes();
++    s_adapter_is_uma = rsx_vkd3d_is_uma_adapter();
++#endif
++    {
++        D3D12_FEATURE_DATA_ARCHITECTURE arch = {0};
++        if (SUCCEEDED(s_d3d.device->lpVtbl->CheckFeatureSupport(
++                s_d3d.device, D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))) && arch.UMA) {
++            s_adapter_is_uma = 1;
++        }
++    }
++    vram_budget_refresh();
+ 
+     /* Create command queue */
+     D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
+@@ -4289,35 +4687,18 @@ static int init_d3d12(u32 width, u32 height)
+     }
+ 
+     /* ---------------------------------------------------------------
+-     * Create dynamic vertex buffer (upload heap, 4MB)
++     * Create dynamic legacy vertex buffer (per-parity adaptive upload rings)
+      * ---------------------------------------------------------------*/
+     {
+-        D3D12_HEAP_PROPERTIES heap_props = {0};
+-        heap_props.Type = D3D12_HEAP_TYPE_UPLOAD;
+-
+-        D3D12_RESOURCE_DESC buf_desc = {0};
+-        buf_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+-        buf_desc.Width = (u64)MAX_VERTICES * VERTEX_STRIDE * (u64)s_vp_slots;   /* xN vp_parity */
+-        buf_desc.Height = 1;
+-        buf_desc.DepthOrArraySize = 1;
+-        buf_desc.MipLevels = 1;
+-        buf_desc.SampleDesc.Count = 1;
+-        buf_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-
+-        hr = d3d_create_committed(
+-            s_d3d.device, &heap_props, D3D12_HEAP_FLAG_NONE,
+-            &buf_desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-            &IID_ID3D12Resource, (void**)&s_d3d.vertex_buffer);
+-        if (SUCCEEDED(hr)) {
+-            D3D12_RANGE read_range = {0, 0};
+-            s_d3d.vertex_buffer->lpVtbl->Map(
+-                s_d3d.vertex_buffer, 0, &read_range, &s_d3d.vb_mapped);
+-            s_d3d.vb_view.BufferLocation =
+-                s_d3d.vertex_buffer->lpVtbl->GetGPUVirtualAddress(s_d3d.vertex_buffer);
+-            s_d3d.vb_view.StrideInBytes = VERTEX_STRIDE;
+-            s_d3d.vb_view.SizeInBytes = MAX_VERTICES * VERTEX_STRIDE;
+-            printf("[D3D12] Vertex buffer created (%u KB)\n",
+-                   (MAX_VERTICES * VERTEX_STRIDE) / 1024);
++        const u32 init_leg_v = s_vram_budget.legacy_vb_init_verts ? s_vram_budget.legacy_vb_init_verts : 32768u;
++        int ok = 1;
++        for (u32 _p = 0; _p < s_vp_slots; _p++) {
++            if (!leg_vb_ensure_parity((int)_p, init_leg_v, 0)) ok = 0;
++        }
++        fifo_sync_parity_ring_mirrors(s_d3d.vp_parity);
++        if (ok && s_d3d.vertex_buffer) {
++            printf("[D3D12] Vertex buffer created (%u KB/parity, x%u parity)\n",
++                   (s_vb_cap * VERTEX_STRIDE) / 1024, s_vp_slots);
+         }
+     }
+ 
+@@ -4399,81 +4780,62 @@ static int init_d3d12(u32 width, u32 height)
+             sig->lpVtbl->Release(sig);
+         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
+ 
+-        /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
+-        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+-        D3D12_RESOURCE_DESC bd = {0};
+-        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+-        bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+-        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-        D3D12_RANGE nr = {0,0};
+-
+-        /* RSX_VP_BUFFERS=0: none of the four per-frame buffers below (about
+-         * 1.2 GB of upload memory at the defaults), for a process that runs no
+-         * game and draws only its overlay, such as a title's setup screens
+-         * while a compile beside them needs the memory. Only a frame with
+-         * guest draws uses them: a game started this way skips render_frame's
+-         * vertex-program pass, so it draws none of its geometry. */
++        /* Per-parity adaptive upload rings (#54): size initial allocations from
++         * detected adapter VRAM / UMA tier and grow individual idle parities on
++         * demand without mid-frame GPU fence stalls. */
+         if (!ps3_env_int("RSX_VP_BUFFERS", 1)) {
+             fprintf(stderr, "[VPVB] no vertex-program buffers (RSX_VP_BUFFERS=0)%c", 10);
+             goto vp_buffers_done;
+         }
+ 
+-        /* VP_VB_VERTS=<n>: start the buffer at n vertices rather than
+-         * MAX_VERTICES, for a title known to need more (it grows on demand,
+-         * but the growth costs a frame; see vp_vb_grow). */
+-        { u64 v = (u64)ps3_env_int("VP_VB_VERTS", 0);
+-          if (v > MAX_VERTICES && v <= (64ull << 20)) s_vp_cap = (u32)v; }
+-        bd.Width = (u64)s_vp_cap * 256 * (u64)s_vp_slots;  /* generic VP vertex: 16 float4 slots,
+-                                          * parity-buffered so a new frame's upload
+-                                          * never overwrites vertices the in-flight
+-                                          * GPU frame is still reading (x3 when
+-                                          * RSX_ASYNC_RENDER=1, x2 otherwise). */
+-        /* Failure here leaves vp_vb_mapped NULL and every VP draw silently
+-         * declines to upload -- the scene just does not render, with no error
+-         * anywhere. Report the size too: this buffer is
+-         * MAX_VERTICES * 256 * s_vp_slots bytes and grows fast. */
+-        fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x%u parity)%c",
+-                (unsigned long long)(bd.Width >> 20), (unsigned)s_vp_cap, s_vp_slots, 10);
+-        if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
+-            s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
+-        else
+-            fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
+-
+-        bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * (u64)s_vp_slots;   /* per-draw constant slots, xN parity */
+-        /* A failure here is silent and catastrophic: vp_record_cb returns early,
+-         * every draw loses its constants, and the whole scene transforms by
+-         * zeros -- indistinguishable from a broken vertex program. Say so. */
+-        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%d draws, x%u parity)%c",
+-                (unsigned long long)(bd.Width >> 20), MAX_DRAWS, s_vp_slots, 10);
+-        if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.vp_cb)))
+-            s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
+-
+-        bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * (u64)s_vp_slots;  /* per-draw FP slots (b1), xN parity */
+-        if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb)))
+-            s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+-
+-        /* GPU vertex fetch ring: each fetch draw's guest vertex bytes and
+-         * attribute records, parity-buffered like vp_vb. VP_FETCH_RING_MB
+-         * (read once, default 64) per slot to start with; a draw that does not
+-         * fit takes the CPU path, and the ring grows at the frame's end
+-         * (vf_grow). */
+-        { int mb = ps3_env_int("VP_FETCH_RING_MB", 64);
+-          if (mb < 4) mb = 4; if (mb > 1024) mb = 1024;
+-          s_vf_cap = (u32)mb << 20;
+-          /* +16 bytes tail guard so unaligned ByteAddressBuffer Load(al + 4) at
+-           * the end of the final parity slot never reads past the D3D12 buffer. */
+-          bd.Width = (u64)s_vf_cap * (u64)s_vp_slots + 16ull;
+-          if (SUCCEEDED(d3d_create_committed(s_d3d.device, &hp,
+-                  D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                  &IID_ID3D12Resource, (void**)&s_d3d.vf_buf)))
+-              s_d3d.vf_buf->lpVtbl->Map(s_d3d.vf_buf, 0, &nr, &s_d3d.vf_mapped);
+-          else s_vf_cap = 0; }
++        {
++            u64 init_vp_v = s_vram_budget.vp_vb_init_verts ? s_vram_budget.vp_vb_init_verts : 65536u;
++            u64 env_v = (u64)ps3_env_int("VP_VB_VERTS", 0);
++            if (env_v > 0 && env_v <= (64ull << 20)) init_vp_v = env_v;
++            const u32 init_cb_d = s_vram_budget.vp_cb_init_draws ? s_vram_budget.vp_cb_init_draws : 2048u;
++            const u32 init_fpcb_d = s_vram_budget.vp_fpcb_init_draws ? s_vram_budget.vp_fpcb_init_draws : 2048u;
++            const u32 init_ib_i = s_vram_budget.vp_ib_init_indices ? s_vram_budget.vp_ib_init_indices : 131072u;
++            int init_vf_mb = ps3_env_int("VP_FETCH_RING_MB",
++                                         (int)(s_vram_budget.vf_init_mb ? s_vram_budget.vf_init_mb : 16u));
++            if (init_vf_mb < 4) init_vf_mb = 4;
++            if (init_vf_mb > 1024) init_vf_mb = 1024;
++
++            for (u32 _p = 0; _p < s_vp_slots; _p++) {
++                if (!vp_vb_ensure_parity((int)_p, init_vp_v, 0, 0))
++                    fprintf(stderr, "[VPVB] ALLOCATION FAILED on parity %u%c", _p, 10);
++                (void)vp_ib_ensure_parity((int)_p, init_ib_i, 0);
++                (void)vp_cb_ensure_parity((int)_p, init_cb_d);
++                (void)vp_fpcb_ensure_parity((int)_p, init_fpcb_d);
++                (void)vf_ensure_parity((int)_p, (u64)init_vf_mb << 20, 0);
++            }
++            fifo_sync_parity_ring_mirrors(s_d3d.vp_parity);
++            fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts/parity, x%u parity, adaptive)%c",
++                    (unsigned long long)((init_vp_v * 256ull * s_vp_slots) >> 20),
++                    (unsigned)init_vp_v, s_vp_slots, 10);
++            fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%u draws/parity, x%u parity, adaptive up to %d)%c",
++                    (unsigned long long)(((u64)init_cb_d * VP_CB_STRIDE * s_vp_slots) >> 20),
++                    (unsigned)init_cb_d, s_vp_slots, MAX_DRAWS, 10);
++            fprintf(stderr, "[VPIB] index buffer: %u indices/parity (%llu KB total, x%u parity, adaptive)%c",
++                    (unsigned)init_ib_i,
++                    (unsigned long long)(((u64)init_ib_i * 4ull * s_vp_slots) >> 10),
++                    s_vp_slots, 10);
++            fprintf(stderr,
++                    "[VRAM-BUDGET] init tier=%s vram=%lluMB uma=%d scale=%u%% upload_rings=%lluMB "
++                    "(vpvb=%u vcb=%u fpcb=%u vf=%dMB legvb=%u) offrt_pool_max=%lluMB offrt_soft_max=%lluMB%c",
++                    rsx_vram_tier_name(s_vram_budget.tier),
++                    (unsigned long long)(s_vram_budget.adapter_vram_bytes >> 20),
++                    s_vram_budget.is_uma,
++                    rsx_scale_pct(),
++                    (unsigned long long)(vram_committed_upload_ring_bytes() >> 20),
++                    (unsigned)s_vp_cap,
++                    (unsigned)s_vp_cb_cap[0],
++                    (unsigned)s_vp_fpcb_cap[0],
++                    init_vf_mb,
++                    (unsigned)s_vb_cap,
++                    (unsigned long long)(s_vram_budget.offrt_pool_max_bytes >> 20),
++                    (unsigned long long)(s_vram_budget.offrt_live_soft_budget_bytes >> 20),
++                    10);
++        }
+ 
+     vp_buffers_done:
+         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
+@@ -5280,15 +5642,16 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+          * for the largest non-zero slot so a mis-placed MVP is obvious. Records
+          * live at slot==draw-index; parity is post-^1 here (capture is after the
+          * frame's vp_parity flip), so read the other half. */
+-        if (s_d3d.vp_cb_mapped) {
++        if (s_vp_cb_map[s_rf_parity]) {
+             u32 par = (u32)s_rf_parity;
+             fprintf(mf, "--- vp constants (first offscreen geometry draws) ---\n");
+             int shown = 0;
+-            for (u32 d = 0; d < ndraws && d < MAX_DRAWS && shown < 4; d++) {
++            for (u32 d = 0; d < ndraws && d < s_vp_cb_cap[par] && shown < 4; d++) {
+                 const D3D12DrawRecord* r = &s_rf_draws[d];
+                 if (r->is_clear || !r->rt_off) continue;
+-                const float* c = (const float*)((const char*)s_d3d.vp_cb_mapped
+-                    + ((u64)par * MAX_DRAWS + d) * VP_CB_STRIDE);
++                const u32 cslot = (r->vcb_slot < s_vp_cb_cap[par]) ? r->vcb_slot : d;
++                const float* c = (const float*)((const char*)s_vp_cb_map[par]
++                    + (u64)cslot * VP_CB_STRIDE);
+                 int last_nz = -1; float maxabs = 0.0f;
+                 for (int i = 0; i < RSX_MAX_VERTEX_CONSTANTS * 4; i++) {
+                     float a = c[i] < 0 ? -c[i] : c[i];
+@@ -9645,6 +10008,7 @@ static u32 tcj_sum(int i, u32 off, u32 nb)
+ static ID3D12Resource* s_ts_buf[VP_PARITY_MAX];
+ static u8*             s_ts_map[VP_PARITY_MAX];
+ static u64             s_ts_cap[VP_PARITY_MAX], s_ts_off[VP_PARITY_MAX];
++static u32             s_ts_quiet[VP_PARITY_MAX];
+ static ID3D12Resource* tex_stage_create(u64 bytes, u8** map)
+ {
+     D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+@@ -9685,34 +10049,41 @@ static void tex_stage_frame(int par)
+     par = (int)((u32)par % VP_PARITY_MAX);
+     const u64 used = s_ts_off[par];
+     s_ts_off[par] = 0;
+-    static u64 limit = 0;
+-    if (!limit) {
+-        int max_mb = ps3_env_int("TEX_STAGE_MAX_MB", 512);
+-        if (max_mb < 1) max_mb = 1;
+-        limit = (u64)max_mb << 20;
+-    }
+-    u64 cap = s_ts_cap[par];
+-    if (!cap) {
+-        int init_mb = ps3_env_int("TEX_STAGE_MB", 16);
+-        if (init_mb < 1) init_mb = 1;
+-        cap = (u64)init_mb << 20;
+-    }
+-    if (cap < (1ull << 20)) cap = (1ull << 20);
+-    while (cap < used + used / 4 && cap < limit) cap *= 2;
+-    if (cap > limit) cap = limit;
+-    if (s_ts_buf[par] && cap <= s_ts_cap[par]) return;
++    int init_mb = ps3_env_int("TEX_STAGE_MB",
++                              (int)(s_vram_budget.tex_stage_init_mb ? s_vram_budget.tex_stage_init_mb : 8u));
++    if (init_mb < 1) init_mb = 1;
++    int steady_mb = (int)(s_vram_budget.tex_stage_steady_mb ? s_vram_budget.tex_stage_steady_mb : 24u);
++    if (steady_mb < init_mb) steady_mb = init_mb;
++    int max_mb = ps3_env_int("TEX_STAGE_MAX_MB",
++                             (int)(s_vram_budget.tex_stage_max_mb ? s_vram_budget.tex_stage_max_mb : 256u));
++    if (max_mb < steady_mb) max_mb = steady_mb;
++
++    const u64 cap = rsx_vram_tex_stage_next_cap(
++        s_ts_cap[par], used,
++        (u64)init_mb << 20,
++        (u64)steady_mb << 20,
++        (u64)max_mb << 20,
++        s_vram_budget.tex_stage_decay_frames ? s_vram_budget.tex_stage_decay_frames : 180u,
++        &s_ts_quiet[par]);
++    if (s_ts_buf[par] && cap == s_ts_cap[par]) return;
+     u8* mp = NULL;
+     ID3D12Resource* r = tex_stage_create(cap, &mp);
+     if (!r) {
+         static int warned = 0;
+         if (!warned++) fprintf(stderr, "[TEXSTAGE] no %llu MB staging buffer; staying at %llu MB%c",
+                                (unsigned long long)(cap >> 20), (unsigned long long)(s_ts_cap[par] >> 20), 10);
+-        limit = s_ts_cap[par] ? s_ts_cap[par] : (1ull << 20);
+         return;
+     }
+     if (s_ts_buf[par]) {
+-        fprintf(stderr, "[TEXSTAGE] parity %d staged %llu MB of textures: buffer grown to %llu MB%c",
+-                par, (unsigned long long)(used >> 20), (unsigned long long)(cap >> 20), 10);
++        const u64 prev_mb = s_ts_cap[par] >> 20;
++        const u64 next_mb = cap >> 20;
++        if (next_mb > prev_mb) {
++            fprintf(stderr, "[TEXSTAGE] parity %d staged %llu MB of textures: buffer grown to %llu MB%c",
++                    par, (unsigned long long)(used >> 20), (unsigned long long)next_mb, 10);
++        } else {
++            fprintf(stderr, "[TEXSTAGE] parity %d post-burst idle decay: %llu MB -> %llu MB%c",
++                    par, (unsigned long long)prev_mb, (unsigned long long)next_mb, 10);
++        }
+         off_rt_defer_release_ex(s_ts_buf[par], 0);
+     }
+     s_ts_buf[par] = r; s_ts_map[par] = mp; s_ts_cap[par] = cap;
+@@ -9779,9 +10150,17 @@ static int tex_pool_get(int k, ID3D12Heap** heap, u64* off, int* reused)
+         hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+         hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;   /* any heap tier */
+         ID3D12Heap* nh = NULL;
+-        if (FAILED(s_d3d.device->lpVtbl->CreateHeap(s_d3d.device, &hd, &IID_ID3D12Heap,
+-                                                    (void**)&nh)))
++        HRESULT hhr = s_d3d.device->lpVtbl->CreateHeap(s_d3d.device, &hd, &IID_ID3D12Heap, (void**)&nh);
++        if (hhr == E_OUTOFMEMORY && InterlockedCompareExchange(&s_in_render_frame_exec, 0, 0) != 0) {
++            if (d3d_reclaim_default_vram(0))
++                hhr = s_d3d.device->lpVtbl->CreateHeap(s_d3d.device, &hd, &IID_ID3D12Heap, (void**)&nh);
++            if (hhr == E_OUTOFMEMORY && d3d_reclaim_default_vram(1))
++                hhr = s_d3d.device->lpVtbl->CreateHeap(s_d3d.device, &hd, &IID_ID3D12Heap, (void**)&nh);
++        }
++        if (FAILED(hhr)) {
++            if (hhr == E_OUTOFMEMORY) s_vram_oom_fails++;
+             return 0;
++        }
+         if (s_tp_heaps_n == s_tp_heaps_cap) {
+             const int nc = s_tp_heaps_cap ? s_tp_heaps_cap * 2 : 8;
+             ID3D12Heap** hl = (ID3D12Heap**)realloc(s_tp_heaps, (size_t)nc * sizeof *hl);
+@@ -11388,29 +11767,29 @@ static u64 rsx_tex_tpg_span(u32 w, u32 h, u32 fmt, u32 pitch, int cube, u32 mips
+  * patching, performing copy-on-write if dr shares its fpcb_slot with another draw. */
+ static float* vp_fpcb_writable_slot(D3D12DrawRecord* dr, u32* cow_cursor)
+ {
+-    if (!s_d3d.vp_fpcb_mapped || !dr || dr->cb_slot >= MAX_DRAWS) return NULL;
++    const int par = (int)((u32)s_rf_parity % VP_PARITY_MAX);
++    const u32 fcap = s_vp_fpcb_cap[par];
++    if (!s_vp_fpcb_map[par] || !dr || dr->cb_slot >= fcap) return NULL;
+     const u16 pi = dr->fpcb_pool_idx;
+-    if (pi != 0xFFFFu && s_fpcb_pool[s_rf_parity] && pi < s_fpcb_pool_n[s_rf_parity]) {
+-        const FpcbPoolEntry* e = &s_fpcb_pool[s_rf_parity][pi];
++    if (pi != 0xFFFFu && s_fpcb_pool[par] && pi < s_fpcb_pool_n[par]) {
++        const FpcbPoolEntry* e = &s_fpcb_pool[par][pi];
+         if (dr->fpcb_slot != dr->cb_slot || e->refcount > 1u) {
+             u32 dst_slot = dr->cb_slot;
+             if (dr->fpcb_slot == dr->cb_slot) {
+-                if (cow_cursor && *cow_cursor < MAX_DRAWS)
++                if (cow_cursor && *cow_cursor < fcap)
+                     dst_slot = (*cow_cursor)++;
+                 else
+                     return NULL; /* pool exhausted: never mutate shared slot in place */
+             }
+-            float* dst = (float*)((char*)s_d3d.vp_fpcb_mapped
+-                + ((u64)s_rf_parity * MAX_DRAWS + dst_slot) * VP_FPCB_STRIDE);
++            float* dst = (float*)((char*)s_vp_fpcb_map[par] + (u64)dst_slot * VP_FPCB_STRIDE);
+             memcpy(dst, e->data, sizeof(float) * (size_t)e->nfloats);
+             dr->fpcb_slot = dst_slot;
+             dr->fpcb_pool_idx = 0xFFFFu;
+             return dst;
+         }
+     }
+-    const u32 use_slot = (dr->fpcb_slot < MAX_DRAWS) ? dr->fpcb_slot : dr->cb_slot;
+-    return (float*)((char*)s_d3d.vp_fpcb_mapped
+-        + ((u64)s_rf_parity * MAX_DRAWS + use_slot) * VP_FPCB_STRIDE);
++    const u32 use_slot = (dr->fpcb_slot < fcap) ? dr->fpcb_slot : dr->cb_slot;
++    return (float*)((char*)s_vp_fpcb_map[par] + (u64)use_slot * VP_FPCB_STRIDE);
+ }
+ 
+ /* Returns the vp_cb slot the draw binds (its vcb_slot). Also fills dr->fpcb_slot,
+@@ -11425,13 +11804,14 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+         dr->fp_meta_valid = 0;
+         dr->fp_code_hash = 0;
+     }
+-    if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return slot;
++    const int fifo_par = (int)((u32)s_d3d.vp_parity % VP_PARITY_MAX);
++    if (!st || slot >= MAX_DRAWS || !vp_cb_ensure_parity(fifo_par, slot + 1u)) return slot;
+     rsx_d3d12_draw_info cb_info;
+     int has_vp_ov = 0;
+     cb_info.vp_ov_count = 0;
+     /* FP texcoord scale (b1): 1/size for UNnormalized textures (fmt bit
+      * 0x40 -- wave samples everything in texel space), 1.0 otherwise. */
+-    if (s_d3d.vp_fpcb_mapped) {
++    if (vp_fpcb_ensure_parity(fifo_par, slot + 1u) && s_vp_fpcb_map[fifo_par]) {
+         float fpcb_local[(FPCB_K + FPCB_KMAX) * 4];
+         for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
+             float sx = 1.0f, sy = 1.0f;
+@@ -11605,8 +11985,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+               }
+           } }
+         if (!fpcb_reused) {
+-            float* ts = (float*)((char*)s_d3d.vp_fpcb_mapped
+-                + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_FPCB_STRIDE);
++            float* ts = (float*)((char*)s_vp_fpcb_map[fifo_par] + (u64)slot * VP_FPCB_STRIDE);
+             memcpy(ts, fpcb_local, sizeof(float) * (size_t)nfloats);
+         }
+     }
+@@ -11662,8 +12041,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+           memcpy(s_vcb_psprite, psprite_cur, sizeof psprite_cur);
+           s_vcb_vs = vs_idx; s_vcb_full = !vcb_sparse;
+       } }
+-    char* dst = (char*)s_d3d.vp_cb_mapped
+-        + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;
++    char* dst = (char*)s_vp_cb_map[fifo_par] + (u64)slot * VP_CB_STRIDE;
+     if (vcb_sparse) {
+         for (u8 k = 0; k < vcb_vse->c_span_n; k++) {
+             const u32 lo = vcb_vse->c_lo[k];
+@@ -12234,7 +12612,7 @@ static void off_rt_release_deferred(void)
+     s_tp_grave_n = tp_keep;
+ }
+ 
+-static int off_rt_defer_release_ex(ID3D12Resource* res, int was_srv)
++static int off_rt_defer_release_at_fence(ID3D12Resource* res, int was_srv, u64 fence_val)
+ {
+     if (!res) return 1;
+     if (s_rt_grave_n == s_rt_grave_cap) {
+@@ -12249,12 +12627,17 @@ static int off_rt_defer_release_ex(ID3D12Resource* res, int was_srv)
+         s_rt_grave = g; s_rt_grave_cap = nc;
+     }
+     s_rt_grave[s_rt_grave_n].res = res;
+-    s_rt_grave[s_rt_grave_n].fence = s_rf_cmd_open ? 0ull : s_d3d.fence_seq;
++    s_rt_grave[s_rt_grave_n].fence = fence_val;
+     s_rt_grave[s_rt_grave_n].was_srv = was_srv ? 1 : 0;
+     s_rt_grave_n++;
+     return 1;
+ }
+ 
++static int off_rt_defer_release_ex(ID3D12Resource* res, int was_srv)
++{
++    return off_rt_defer_release_at_fence(res, was_srv, s_rf_cmd_open ? 0ull : s_d3d.fence_seq);
++}
++
+ static void off_rt_defer_release(ID3D12Resource* res)
+ {
+     off_rt_defer_release_ex(res, 1);
+@@ -12277,35 +12660,64 @@ typedef struct {
+     ID3D12Resource*       res;
+     u32                   hw, hh, dxgi;
+     D3D12_RESOURCE_STATES st;
++    u64                   bytes;
++    u64                   last_fence;
+ } OffRtPoolEntry;
+ #define OFF_RT_POOL_CAP 48
+ static OffRtPoolEntry s_off_rt_pool[OFF_RT_POOL_CAP];
+ static int s_off_rt_pool_n = 0;
++static u64 s_off_rt_pool_bytes = 0;
+ 
+-static void off_rt_pool_put(ID3D12Resource* res, u32 hw, u32 hh, u32 dxgi,
+-                            D3D12_RESOURCE_STATES st)
++static void off_rt_pool_put_ex(ID3D12Resource* res, u32 hw, u32 hh, u32 dxgi,
++                               D3D12_RESOURCE_STATES st, u64 last_fence)
+ {
+     if (!res) return;
+     if (!hw || !hh || !dxgi) {
+-        off_rt_defer_release_ex(res, 1);
++        off_rt_defer_release_at_fence(res, 1, last_fence);
+         return;
+     }
+-    if (s_off_rt_pool_n == OFF_RT_POOL_CAP) {
+-        off_rt_defer_release_ex(s_off_rt_pool[0].res, 1);
++    const u64 eb = rsx_vram_est_tex2d_bytes(hw, hh, dxgi);
++    const u64 max_bytes = s_vram_budget.offrt_pool_max_bytes
++                              ? s_vram_budget.offrt_pool_max_bytes
++                              : (256ull << 20);
++    if (eb > max_bytes) {
++        off_rt_defer_release_at_fence(res, 1, last_fence);
++        off_rt_release_deferred();
++        return;
++    }
++    int evicted = 0;
++    while (s_off_rt_pool_n > 0 &&
++           (s_off_rt_pool_n >= OFF_RT_POOL_CAP || s_off_rt_pool_bytes + eb > max_bytes)) {
++        off_rt_defer_release_at_fence(s_off_rt_pool[0].res, 1, s_off_rt_pool[0].last_fence);
++        if (s_off_rt_pool_bytes >= s_off_rt_pool[0].bytes)
++            s_off_rt_pool_bytes -= s_off_rt_pool[0].bytes;
++        else
++            s_off_rt_pool_bytes = 0;
+         memmove(&s_off_rt_pool[0], &s_off_rt_pool[1],
+-                (size_t)(OFF_RT_POOL_CAP - 1) * sizeof(s_off_rt_pool[0]));
+-        s_off_rt_pool_n = OFF_RT_POOL_CAP - 1;
+-    }
+-    s_off_rt_pool[s_off_rt_pool_n].res  = res;
+-    s_off_rt_pool[s_off_rt_pool_n].hw   = hw;
+-    s_off_rt_pool[s_off_rt_pool_n].hh   = hh;
+-    s_off_rt_pool[s_off_rt_pool_n].dxgi = dxgi;
+-    s_off_rt_pool[s_off_rt_pool_n].st   = st;
++                (size_t)(s_off_rt_pool_n - 1) * sizeof(s_off_rt_pool[0]));
++        s_off_rt_pool_n--;
++        evicted = 1;
++    }
++    if (evicted) off_rt_release_deferred();
++    s_off_rt_pool[s_off_rt_pool_n].res        = res;
++    s_off_rt_pool[s_off_rt_pool_n].hw         = hw;
++    s_off_rt_pool[s_off_rt_pool_n].hh         = hh;
++    s_off_rt_pool[s_off_rt_pool_n].dxgi       = dxgi;
++    s_off_rt_pool[s_off_rt_pool_n].st         = st;
++    s_off_rt_pool[s_off_rt_pool_n].bytes      = eb;
++    s_off_rt_pool[s_off_rt_pool_n].last_fence = last_fence;
++    s_off_rt_pool_bytes += eb;
+     s_off_rt_pool_n++;
+     /* Invalidate descriptor memo entries referencing this ID3D12Resource* before reuse. */
+     s_res_gen++;
+ }
+ 
++static void off_rt_pool_put(ID3D12Resource* res, u32 hw, u32 hh, u32 dxgi,
++                            D3D12_RESOURCE_STATES st)
++{
++    off_rt_pool_put_ex(res, hw, hh, dxgi, st, s_d3d.fence_seq);
++}
++
+ static ID3D12Resource* off_rt_pool_take(u32 hw, u32 hh, u32 dxgi,
+                                         D3D12_RESOURCE_STATES* out_st)
+ {
+@@ -12315,6 +12727,10 @@ static ID3D12Resource* off_rt_pool_take(u32 hw, u32 hh, u32 dxgi,
+             s_off_rt_pool[i].dxgi == dxgi) {
+             ID3D12Resource* res = s_off_rt_pool[i].res;
+             if (out_st) *out_st = s_off_rt_pool[i].st;
++            if (s_off_rt_pool_bytes >= s_off_rt_pool[i].bytes)
++                s_off_rt_pool_bytes -= s_off_rt_pool[i].bytes;
++            else
++                s_off_rt_pool_bytes = 0;
+             if (i != s_off_rt_pool_n - 1)
+                 s_off_rt_pool[i] = s_off_rt_pool[s_off_rt_pool_n - 1];
+             s_off_rt_pool_n--;
+@@ -12328,11 +12744,12 @@ static void off_rt_pool_flush(void)
+ {
+     for (int i = 0; i < s_off_rt_pool_n; i++) {
+         if (s_off_rt_pool[i].res) {
+-            off_rt_defer_release_ex(s_off_rt_pool[i].res, 1);
++            off_rt_defer_release_at_fence(s_off_rt_pool[i].res, 1, s_off_rt_pool[i].last_fence);
+             s_off_rt_pool[i].res = NULL;
+         }
+     }
+     s_off_rt_pool_n = 0;
++    s_off_rt_pool_bytes = 0;
+ }
+ 
+ /* 64-bit Bloom filter over live OffRT guest offsets: fast-rejects regular
+@@ -12452,6 +12869,9 @@ typedef struct {
+     u64 c2d_synced_gen;  /* last OffRT color_write_gen synced into this depth buffer (or depth clear/write seq) */
+     u64 c2d_checked_gen; /* last global s_c2d_rgba8_write_gen where c2d_find_src_rt returned -1 */
+     u32 gaddr, glen, gsum;
++    u64 last_active_frame;
++    u64 est_bytes;
++    u32 open_cmd_serial;
+     uint8_t gsum_ok;
+     uint8_t guest_overwritten; /* 1 = guest CPU/DMA or newer OffRT overwrote [gaddr, +glen) since last depth write */
+ } ZetaRT;
+@@ -12574,6 +12994,8 @@ static int zeta_find_for_tex_d2c(u32 off, u32 w, u32 h)
+ static void zeta_transition(int slot, D3D12_RESOURCE_STATES to)
+ {
+     ZetaRT* z = &s_zeta[slot];
++    z->open_cmd_serial = s_rf_serial;
++    z->last_active_frame = s_d3d.frame_count;
+     if (z->st == to) return;
+     D3D12_RESOURCE_BARRIER br = {0};
+     br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -12672,10 +13094,14 @@ static int zeta_get(u32 off, u32 w, u32 h, int depth_only)
+             zeta_bloom_rebuild();
+         } else if (slot >= 0) {
+             s_zeta[slot].used = 1;
++            s_zeta[slot].last_active_frame = s_d3d.frame_count;
++            s_zeta[slot].open_cmd_serial = s_rf_serial;
+             return slot;
+         }
+     } else if (slot >= 0) {
+         s_zeta[slot].used = 1;
++        s_zeta[slot].last_active_frame = s_d3d.frame_count;
++        s_zeta[slot].open_cmd_serial = s_rf_serial;
+         return slot;
+     }
+     if (slot < 0) {
+@@ -12714,6 +13140,9 @@ static int zeta_get(u32 off, u32 w, u32 h, int depth_only)
+         return -1;
+     z->off = off; z->w = w; z->h = h; z->used = 1;
+     z->hw = (u32)td.Width; z->hh = td.Height;
++    z->est_bytes = rsx_vram_est_tex2d_bytes(z->hw, z->hh, 45u);
++    z->last_active_frame = s_d3d.frame_count;
++    z->open_cmd_serial = s_rf_serial;
+     z->st = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+     z->c2d_synced_gen = ++s_c2d_seq;
+     z->c2d_checked_gen = 0;
+@@ -12753,13 +13182,29 @@ static int off_rt_get_dma(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 gdma)
+     int slot = off_rt_find_exact_dma(off, w, h, want_fmt, gdma);
+     if (slot >= 0) {
+         s_d3d.off_rt[slot].used = 1;
++        s_d3d.off_rt[slot].last_active_frame = s_d3d.frame_count;
++        s_d3d.off_rt[slot].last_active_present = s_d3d.present_seq ? s_d3d.present_seq : 1ull;
++        s_d3d.off_rt[slot].open_cmd_serial = s_rf_serial;
+         return slot;
+     } else {
+         for (int i = 0; i < MAX_OFF_RTS; i++)
+             if (!s_d3d.off_rt[i].res) { slot = i; break; }
+-        if (slot < 0) {   /* evict an entry not used this frame */
+-            for (int i = 0; i < MAX_OFF_RTS; i++)
+-                if (!s_d3d.off_rt[i].used) { slot = i; break; }
++        if (slot < 0) {   /* evict the stalest entry not used or sampled this frame */
++            u64 best_age_frame = UINT64_MAX;
++            for (int i = 0; i < MAX_OFF_RTS; i++) {
++                const OffRT* cand = &s_d3d.off_rt[i];
++                if (cand->used || cand->open_cmd_serial == s_rf_serial ||
++                    cand->last_active_frame == s_d3d.frame_count)
++                    continue;
++                if (cand->last_active_frame < best_age_frame) {
++                    best_age_frame = cand->last_active_frame;
++                    slot = i;
++                }
++            }
++            if (slot < 0) {
++                for (int i = 0; i < MAX_OFF_RTS; i++)
++                    if (!s_d3d.off_rt[i].used) { slot = i; break; }
++            }
+             if (slot < 0) {
+                 /* Every target is in use this frame: the draws into this one
+                  * are dropped, and whatever samples it reads nothing. */
+@@ -12775,15 +13220,17 @@ static int off_rt_get_dma(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 gdma)
+               if (n < 20 && ++n) fprintf(stderr, "[RT] evicted 0x%X (%ux%u) for 0x%X (%ux%u)%c",
+                                     s_d3d.off_rt[slot].off, s_d3d.off_rt[slot].w,
+                                     s_d3d.off_rt[slot].h, off, w, h, 10); }
+-            /* Recycle when not sampled earlier in this same batch; otherwise fence-retire. */
+-            if (s_d3d.off_rt[slot].sampled_scene_frame != s_d3d.frame_count) {
+-                off_rt_pool_put(s_d3d.off_rt[slot].res, s_d3d.off_rt[slot].hw,
+-                                s_d3d.off_rt[slot].hh, s_d3d.off_rt[slot].dxgi,
+-                                s_d3d.off_rt[slot].st);
++            /* Recycle when not touched by open cmd_list; otherwise fence-retire. */
++            if (s_d3d.off_rt[slot].sampled_scene_frame != s_d3d.frame_count &&
++                s_d3d.off_rt[slot].open_cmd_serial != s_rf_serial) {
++                off_rt_pool_put_ex(s_d3d.off_rt[slot].res, s_d3d.off_rt[slot].hw,
++                                   s_d3d.off_rt[slot].hh, s_d3d.off_rt[slot].dxgi,
++                                   s_d3d.off_rt[slot].st, s_d3d.fence_seq);
+             } else {
+                 off_rt_defer_release_ex(s_d3d.off_rt[slot].res, 1);
+             }
+             s_d3d.off_rt[slot].res = NULL;
++            s_d3d.off_rt[slot].est_bytes = 0;
+             off_rt_defer_release_ex(s_d3d.off_rt[slot].up,  0); s_d3d.off_rt[slot].up = NULL;
+             lw_invalidate_rt_slot(slot);
+         }
+@@ -12823,6 +13270,10 @@ static int off_rt_get_dma(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 gdma)
+             return -1;
+     }
+     r->off = off; r->w = w; r->h = h; r->hw = hw; r->hh = hh; r->dxgi = (u32)want_fmt;
++    r->est_bytes = rsx_vram_est_tex2d_bytes(hw, hh, (u32)want_fmt);
++    r->last_active_frame = s_d3d.frame_count;
++    r->last_active_present = s_d3d.present_seq ? s_d3d.present_seq : 1ull;
++    r->open_cmd_serial = s_rf_serial;
+     s_off_rt_bloom |= off_rt_bloom_bit(off);
+     r->gdxgi = (u32)gfmt;
+     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
+@@ -14900,119 +15351,154 @@ static void guest_fb_present(u32 fi)
+  * ones fit. The old buffer may still be read by the frame in flight, so it is
+  * released with the deferred RT resources. VP_VB_MAX_VERTS caps the growth
+  * (default 2M vertices = 1 GB of upload heap at 256 bytes x 2 parities). */
+-/* Growing creates and maps a new upload buffer of hundreds of MB on the render
+- * thread: 100-400 ms for Demon's Souls's level, one frame, whose overflowing
+- * draws are dropped as well. A title that needs more starts bigger
+- * (VP_VB_VERTS). */
+-static void vp_vb_grow(u64 want)
+-{
+-    static u64 limit = 0;
+-    if (!limit) { const char* e = getenv("VP_VB_MAX_VERTS");
+-                  limit = e ? strtoull(e, NULL, 0) : (2ull << 20);
+-                  if (limit < s_vp_cap) limit = s_vp_cap; }
+-    u64 cap = s_vp_cap;
+-    while (cap < want + want / 8 && cap < limit) cap *= 2;
+-    if (cap > limit) cap = limit;
+-    if (cap <= s_vp_cap) {
+-        static int warned = 0;
+-        if (!warned++) fprintf(stderr, "[VPVB] a frame needs %llu vertices; the buffer stays at"
+-                               " %u (VP_VB_MAX_VERTS); later draws are dropped%c",
+-                               (unsigned long long)want, s_vp_cap, 10);
+-        return;
++/* Adaptive OffRT / ZetaRT live-byte accounting, soft-budget stale trimming, and
++ * 2-stage emergency DEFAULT-heap VRAM reclamation (#54). */
++static u64 off_rt_live_bytes(u32* out_count)
++{
++    u64 bytes = 0;
++    u32 cnt = 0;
++    for (int i = 0; i < MAX_OFF_RTS; i++) {
++        const OffRT* r = &s_d3d.off_rt[i];
++        if (!r->res) continue;
++        cnt++;
++        bytes += r->est_bytes ? r->est_bytes : rsx_vram_est_tex2d_bytes(r->hw, r->hh, r->dxgi);
++        if (r->snap) bytes += rsx_vram_est_tex2d_bytes(r->snap_w, r->snap_h, r->snap_dxgi);
++        if (r->down) bytes += rsx_vram_est_tex2d_bytes(r->down_w, r->down_h, r->down_dxgi);
+     }
+-    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+-    D3D12_RESOURCE_DESC bd = {0};
+-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+-    bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+-    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-    bd.Width = cap * 256 * (u64)s_vp_slots;          /* VP_VERT_STRIDE, parity slots */
+-    ID3D12Resource* nb = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
+-    if (FAILED(d3d_create_committed(s_d3d.device, &hp,
+-            D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-            &IID_ID3D12Resource, (void**)&nb)) ||
+-        FAILED(nb->lpVtbl->Map(nb, 0, &nr, &mp)) || !mp) {
+-        if (nb) nb->lpVtbl->Release(nb);
+-        fprintf(stderr, "[VPVB] growing to %llu vertices failed; staying at %u%c",
+-                (unsigned long long)cap, s_vp_cap, 10);
+-        limit = s_vp_cap;
+-        return;
++    if (out_count) *out_count = cnt;
++    return bytes;
++}
++
++static u64 zeta_live_bytes(u32* out_count)
++{
++    u64 bytes = 0;
++    u32 cnt = 0;
++    for (int i = 0; i < MAX_ZETA; i++) {
++        const ZetaRT* z = &s_zeta[i];
++        if (!z->res) continue;
++        cnt++;
++        bytes += z->est_bytes ? z->est_bytes : rsx_vram_est_tex2d_bytes(z->hw, z->hh, 45u);
+     }
+-    off_rt_defer_release_ex(s_d3d.vp_vb, 0);
+-    s_d3d.vp_vb = nb; s_d3d.vp_vb_mapped = mp; s_vp_cap = (u32)cap;
+-    fprintf(stderr, "[VPVB] a frame asked for %llu vertices: buffer grown to %u (%llu MB)%c",
+-            (unsigned long long)want, s_vp_cap, (unsigned long long)(bd.Width >> 20), 10);
++    if (out_count) *out_count = cnt;
++    return bytes;
+ }
+ 
+-/* The VP index buffer (indexed strip uploads, upload_strip_vp_indexed): u32
+- * indices, two parity halves like vp_vb. Created at the first frame end and
+- * grown there as vp_vb is; until it exists, or once a frame fills it, the
+- * uploads expand to unindexed lists instead. */
+-static void vp_ib_grow(u64 want)
++static void off_rt_evict_slot_at_fence(int slot, u64 fence_val)
+ {
+-    const u64 limit = 64ull << 20;          /* 512 MB of upload heap */
+-    u64 cap = s_vp_icap ? s_vp_icap : (1u << 20);
+-    while (cap < want + want / 8 && cap < limit) cap *= 2;
+-    if (cap > limit) cap = limit;
+-    if (s_d3d.vp_ib && cap <= s_vp_icap) return;
+-    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+-    D3D12_RESOURCE_DESC bd = {0};
+-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+-    bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+-    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-    bd.Width = cap * 4 * (u64)s_vp_slots;
+-    ID3D12Resource* nb = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
+-    if (FAILED(d3d_create_committed(s_d3d.device, &hp,
+-            D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-            &IID_ID3D12Resource, (void**)&nb)) ||
+-        FAILED(nb->lpVtbl->Map(nb, 0, &nr, &mp)) || !mp) {
+-        if (nb) nb->lpVtbl->Release(nb);
+-        static int said = 0;
+-        if (!said++) fprintf(stderr, "[VPIB] index buffer of %llu indices failed%c",
+-                             (unsigned long long)cap, 10);
+-        return;
++    OffRT* r = &s_d3d.off_rt[slot];
++    if (!r->res) return;
++    off_rt_defer_release_at_fence(r->res,  1, fence_val); r->res  = NULL;
++    off_rt_defer_release_at_fence(r->up,   0, fence_val); r->up   = NULL;
++    off_rt_defer_release_at_fence(r->snap, 1, fence_val); r->snap = NULL;
++    off_rt_defer_release_at_fence(r->down, 1, fence_val); r->down = NULL;
++    r->est_bytes = 0;
++    r->used = 0;
++    r->gsum_ok = 0;
++    r->gsum_valid_serial = 0;
++    r->sampled_scene_frame = 0;
++    r->sampled_present_seq = 0;
++    r->is_cube_face = 0;
++    lw_invalidate_rt_slot(slot);
++}
++
++/* Post-present soft-budget trim: evicts transient previous-scene OffRTs (e.g.
++ * 4K Workshop HDR/DOF/bloom surfaces after transitioning into a 4K Sortie) once
++ * untouched for >= 90 presented frames while preserving persistent pow2 bakes,
++ * cubemap faces, and HOST_BUFFER surfaces. */
++static void off_rt_trim_stale_to_budget(void)
++{
++    const u64 soft_max = s_vram_budget.offrt_live_soft_budget_bytes;
++    if (!soft_max) return;
++    u64 live = off_rt_live_bytes(NULL);
++    if (live <= soft_max) return;
++    const u64 cur_pseq = s_d3d.present_seq ? s_d3d.present_seq : 1ull;
++    int any = 0;
++    while (live > soft_max) {
++        int best = -1;
++        u64 oldest_pseq = UINT64_MAX;
++        for (int i = 0; i < MAX_OFF_RTS; i++) {
++            const OffRT* r = &s_d3d.off_rt[i];
++            if (!r->res || r->used) continue;
++            if (r->is_cube_face || r->is_nv3089_tex) continue;
++            if (r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER) continue;
++            if (!r->gsum_ok && rsx_vram_is_pow2_bake_dim(r->w, r->h)) continue;
++            if (cur_pseq <= r->last_active_present + 90ull) continue;
++            if (r->last_active_present < oldest_pseq) {
++                oldest_pseq = r->last_active_present;
++                best = i;
++            }
++        }
++        if (best < 0) break;
++        const u64 eb = s_d3d.off_rt[best].est_bytes
++                           ? s_d3d.off_rt[best].est_bytes
++                           : rsx_vram_est_tex2d_bytes(s_d3d.off_rt[best].hw,
++                                                      s_d3d.off_rt[best].hh,
++                                                      s_d3d.off_rt[best].dxgi);
++        off_rt_evict_slot_at_fence(best, s_d3d.fence_seq);
++        live = (live > eb) ? (live - eb) : 0;
++        s_vram_trim_cnt++;
++        any = 1;
+     }
+-    if (s_d3d.vp_ib) off_rt_defer_release_ex(s_d3d.vp_ib, 0);
+-    s_d3d.vp_ib = nb; s_d3d.vp_ib_mapped = mp; s_vp_icap = (u32)cap;
+-    fprintf(stderr, "[VPIB] index buffer: %u indices (%llu MB)%c",
+-            s_vp_icap, (unsigned long long)(bd.Width >> 20), 10);
+-}
+-
+-/* Grow the GPU fetch ring (vf_buf) to hold a frame of `want` bytes, with
+- * headroom, as vp_vb grows. A strip that does not fit takes the CPU path,
+- * which writes 256 bytes a vertex: on Demon's Souls' dragon bridge in 1-2 a
+- * frame asks for up to ~120 MB of ring, and with the ring at its 64 MB the
+- * CPU path wrote ~2 million vertices a frame and held the frame rate at ~77
+- * (issue #288). The old ring may still be read by the frame in flight, so it
+- * is released with the deferred RT resources. At most 1024 MB a half, as
+- * VP_FETCH_RING_MB. */
+-static void vf_grow(u64 want)
+-{
+-    static u64 limit = 1024ull << 20;
+-    u64 cap = s_vf_cap;
+-    while (cap < want + want / 8 && cap < limit) cap *= 2;
+-    if (cap > limit) cap = limit;
+-    if (cap <= s_vf_cap) return;
+-    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+-    D3D12_RESOURCE_DESC bd = {0};
+-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
+-    bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+-    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-    bd.Width = cap * (u64)s_vp_slots + 16ull;        /* parity slots + 16B tail guard */
+-    ID3D12Resource* nb = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
+-    if (FAILED(d3d_create_committed(s_d3d.device, &hp,
+-            D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-            &IID_ID3D12Resource, (void**)&nb)) ||
+-        FAILED(nb->lpVtbl->Map(nb, 0, &nr, &mp)) || !mp) {
+-        if (nb) nb->lpVtbl->Release(nb);
+-        fprintf(stderr, "[VF] growing the fetch ring to %llu MB a half failed; staying at %u MB%c",
+-                (unsigned long long)(cap >> 20), s_vf_cap >> 20, 10);
+-        limit = s_vf_cap;
+-        return;
++    if (any) {
++        off_rt_bloom_rebuild();
++        off_rt_publish();
++        off_rt_release_deferred();
++    }
++}
++
++/* Emergency DEFAULT-heap VRAM reclamation on E_OUTOFMEMORY (Submit thread only):
++ *   aggressive == 0: flush idle OffRT recycle pool + reap already-completed fences (0 GPU wait).
++ *   aggressive == 1: evict inactive OffRT/ZetaRT untouched by the open cmd_list,
++ *                    drain already-submitted GPU queue work, and reap graveyards. */
++static int d3d_reclaim_default_vram(int aggressive)
++{
++    int freed_any = 0;
++    if (s_off_rt_pool_n > 0) {
++        off_rt_pool_flush();
++        freed_any = 1;
++    }
++    const int grave_before = s_rt_grave_n + s_tp_grave_n;
++    off_rt_release_deferred();
++    if (s_rt_grave_n + s_tp_grave_n < grave_before) freed_any = 1;
++
++    if (aggressive) {
++        int dropped_rt = 0, dropped_z = 0;
++        for (int i = 0; i < MAX_OFF_RTS; i++) {
++            OffRT* r = &s_d3d.off_rt[i];
++            if (!r->res || r->used) continue;
++            if (r->open_cmd_serial == s_rf_serial || r->last_active_frame == s_d3d.frame_count)
++                continue;
++            if (r->is_cube_face || r->is_nv3089_tex) continue;
++            if (r->gdma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER && !r->gsum_ok) continue;
++            off_rt_evict_slot_at_fence(i, s_d3d.fence_seq);
++            dropped_rt = 1;
++        }
++        for (int i = 0; i < MAX_ZETA; i++) {
++            ZetaRT* z = &s_zeta[i];
++            if (!z->res || z->used) continue;
++            if (z->open_cmd_serial == s_rf_serial || z->last_active_frame == s_d3d.frame_count)
++                continue;
++            off_rt_defer_release_at_fence(z->res, 1, s_d3d.fence_seq);
++            z->res = NULL;
++            z->est_bytes = 0;
++            z->c2d_synced_gen = 0;
++            z->c2d_checked_gen = 0;
++            lw_invalidate_zeta_slot(i);
++            dropped_z = 1;
++        }
++        if (dropped_rt) {
++            off_rt_bloom_rebuild();
++            off_rt_publish();
++        }
++        if (dropped_z) zeta_bloom_rebuild();
++        if (s_rt_grave_n > 0 || s_tp_grave_n > 0 || dropped_rt || dropped_z) {
++            (void)ensure_gpu_drained_this_batch();
++            off_rt_release_deferred();
++            freed_any = 1;
++        }
+     }
+-    off_rt_defer_release_ex(s_d3d.vf_buf, 0);
+-    s_d3d.vf_buf = nb; s_d3d.vf_mapped = mp; s_vf_cap = (u32)cap;
+-    fprintf(stderr, "[VF] a frame asked for %llu MB of the fetch ring: grown to %u MB a half%c",
+-            (unsigned long long)(want >> 20), s_vf_cap >> 20, 10);
++    if (freed_any) s_vram_reclaim_cnt++;
++    return freed_any;
+ }
+ 
+ /* -------------------------------------------------------------------------
+@@ -15571,17 +16057,16 @@ static void drawprint_write(const char* path, const char* hdr)
+         u32 vsh = (dr->vs_idx >= 0 && dr->vs_idx < s_d3d.vp_vs_n) ? s_d3d.vp_vs[dr->vs_idx].hash : 0;
+         /* Every 4th vertex: the upload heap is write-combined, slow to read. */
+         u32 vb = 0;
+-        if (s_d3d.vp_vb_mapped) {
+-            const u8* v0 = (const u8*)s_d3d.vp_vb_mapped
+-                + (u64)par * s_vp_cap * 256u /* VP_VERT_STRIDE */ + dr->vb_byte_offset;
++        if (s_vp_vb_map[par]) {
++            const u8* v0 = (const u8*)s_vp_vb_map[par] + dr->vb_byte_offset;
+             vb = 2166136261u;
+             for (u32 k = 0; k < dr->vertex_count; k += 4)
+                 vb = (vb ^ dp_hash(v0 + (u64)k * 256u, 256u)) * 16777619u;
+         }
+-        u32 cb = (s_d3d.vp_cb_mapped && dr->vcb_slot < MAX_DRAWS) ? dp_hash((const char*)s_d3d.vp_cb_mapped
+-                     + ((u64)par * MAX_DRAWS + dr->vcb_slot) * VP_CB_STRIDE, VP_CB_STRIDE) : 0;
+-        u32 fcb = (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS) ? dp_hash((const char*)s_d3d.vp_fpcb_mapped
+-                     + ((u64)par * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE,
++        u32 cb = (s_vp_cb_map[par] && dr->vcb_slot < s_vp_cb_cap[par]) ? dp_hash((const char*)s_vp_cb_map[par]
++                     + (u64)dr->vcb_slot * VP_CB_STRIDE, VP_CB_STRIDE) : 0;
++        u32 fcb = (s_vp_fpcb_map[par] && dr->cb_slot < s_vp_fpcb_cap[par]) ? dp_hash((const char*)s_vp_fpcb_map[par]
++                     + (u64)dr->cb_slot * VP_FPCB_STRIDE,
+                      (size_t)(FPCB_K + s_fpk_n[par][dr->cb_slot]) * 16u) : 0;
+         fprintf(f, "d%u fp=%X vs=%08X n=%u bk=%X dep=%X cull=%X cm=%X rt=%X z=%X d2c=%X vb=%08X cb=%08X fcb=%08X",
+                 d, dr->fp_addr, vsh, dr->vertex_count, dr->blend_key, dr->depth, dr->cull,
+@@ -15608,9 +16093,9 @@ static void drawprint_write(const char* path, const char* hdr)
+         }
+         /* RSX_DRAWPRINT_K=1: the inline FP constants and texture scales too. */
+         { static int pk = -1; PS3_KNOB(pk, ps3_env_int("RSX_DRAWPRINT_K", 0));
+-          if (pk && s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS) {
+-              const float* c = (const float*)((const char*)s_d3d.vp_fpcb_mapped
+-                  + ((u64)par * MAX_DRAWS + dr->cb_slot) * VP_FPCB_STRIDE);
++          if (pk && s_vp_fpcb_map[par] && dr->cb_slot < s_vp_fpcb_cap[par]) {
++              const float* c = (const float*)((const char*)s_vp_fpcb_map[par]
++                  + (u64)dr->cb_slot * VP_FPCB_STRIDE);
+               fprintf(f, " at=(%g,%g,%g)", c[FPCB_ALPHA*4], c[FPCB_ALPHA*4+1], c[FPCB_ALPHA*4+2]);
+               for (int u = 0; u < 16; u++)
+                   if (c[u*4] != 1.0f || c[u*4+1] != 1.0f) fprintf(f, " ts%d=(%g,%g)", u, c[u*4], c[u*4+1]);
+@@ -15929,6 +16414,7 @@ static void rsx_scale_apply(void)
+     if (want == rsx_scale_pct()) return;
+     ensure_gpu_drained_this_batch();
+     s_scale_pct = want;
++    vram_budget_refresh();
+     printf("[D3D12] RSX_SCALE: render targets at %u%%%c", want, 10);
+     off_rt_pool_flush();
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+@@ -15937,6 +16423,7 @@ static void rsx_scale_apply(void)
+         off_rt_defer_release_ex(r->up,   0); r->up = NULL;
+         off_rt_defer_release_ex(r->snap, 1); r->snap = NULL;
+         off_rt_defer_release_ex(r->down, 1); r->down = NULL;
++        r->est_bytes = 0;
+         r->gsum_ok = 0; r->gsum_valid_serial = 0; r->used = 0; r->color_write_gen = 0;
+     }
+     for (int i = 0; i < MAX_ZETA; i++) {
+@@ -17849,6 +18336,7 @@ static int rsx_clear_rect_for_surface(const D3D12DrawRecord* dr,
+ 
+ static void render_frame_exec(const AsyncRenderJob* job)
+ {
++    InterlockedExchange(&s_in_render_frame_exec, 1);
+     s_rf_draws = s_d3d.draws_buf[job->parity];
+     s_rf_draw_count = job->draw_count;
+     s_rf_parity = job->parity;
+@@ -17968,6 +18456,7 @@ static void render_frame_exec(const AsyncRenderJob* job)
+     if (FAILED(s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi])) ||
+         FAILED(s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL))) {
+         check_device("frame cmd reset");
++        InterlockedExchange(&s_in_render_frame_exec, 0);
+         return;
+     }
+     s_rf_cmd_open = 1;
+@@ -18238,6 +18727,9 @@ rtt_dump_done:;
+             if (ss >= 0) {
+                 OffRT* sr = &s_d3d.off_rt[ss];
+                 sr->used = 1;
++                sr->last_active_frame = s_d3d.frame_count;
++                sr->last_active_present = s_d3d.present_seq ? s_d3d.present_seq : 1ull;
++                sr->open_cmd_serial = s_rf_serial;
+                 const u32 dst_gfmt = (sr->gfmt & 0xFFu) ? ((sr->gfmt & 0xFFu) | 0x100u) : 0x105u;
+                 const int want_host = (dr->rt_dma[0] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+                 const u32 src_g_dxgi = sr->gdxgi ? sr->gdxgi : (u32)sr->dxgi;
+@@ -18616,7 +19108,7 @@ rtt_dump_done:;
+                     dr->tex_z[_u] = zs;
+                     dr->tex_z_mask |= (u16)(1u << _u);
+                     dr->d2c_mask |= 1u << _u;
+-                    if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
++                    if (s_vp_fpcb_map[s_rf_parity] && dr->cb_slot < s_vp_fpcb_cap[s_rf_parity] &&
+                         dr->tex[_u].w && dr->tex[_u].h &&
+                         (s_zeta[zs].w != dr->tex[_u].w || s_zeta[zs].h != dr->tex[_u].h) &&
+                         (s_zeta[zs].h == dr->tex[_u].h ||
+@@ -18642,7 +19134,7 @@ rtt_dump_done:;
+                 if (zs >= 0) {
+                     dr->tex_z[_u] = zs;
+                     dr->tex_z_mask |= (u16)(1u << _u);
+-                    if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
++                    if (s_vp_fpcb_map[s_rf_parity] && dr->cb_slot < s_vp_fpcb_cap[s_rf_parity] &&
+                         dr->tex[_u].w && dr->tex[_u].h &&
+                         (s_zeta[zs].w != dr->tex[_u].w || s_zeta[zs].h != dr->tex[_u].h) &&
+                         (s_zeta[zs].h == dr->tex[_u].h ||
+@@ -18738,6 +19230,9 @@ rtt_dump_done:;
+                     dr->tex_rt[_u] = rt;
+                     dr->tex_rt_mask |= (u16)(1u << _u);
+                     OffRT* _ort = &s_d3d.off_rt[rt];
++                    _ort->last_active_frame = s_d3d.frame_count;
++                    _ort->last_active_present = s_d3d.present_seq ? s_d3d.present_seq : 1ull;
++                    _ort->open_cmd_serial = s_rf_serial;
+                     {
+                         const int _dst_pow2 = (dr->rt_off != 0 &&
+                             dr->rt_w >= 32u && dr->rt_w <= 1024u && (dr->rt_w & (dr->rt_w - 1u)) == 0u &&
+@@ -18752,7 +19247,7 @@ rtt_dump_done:;
+                                 s_d3d.present_seq ? s_d3d.present_seq : 1ull;
+                         }
+                     }
+-                    if (s_d3d.vp_fpcb_mapped && dr->cb_slot < MAX_DRAWS &&
++                    if (s_vp_fpcb_map[s_rf_parity] && dr->cb_slot < s_vp_fpcb_cap[s_rf_parity] &&
+                         dr->tex[_u].w && dr->tex[_u].h &&
+                         (_ort->w != dr->tex[_u].w || _ort->h != dr->tex[_u].h) &&
+                         (_ort->h == dr->tex[_u].h ||
+@@ -18970,10 +19465,13 @@ rtt_dump_done:;
+     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &scissor);
+ 
+     /* Bind pipeline state and push MVP if any legacy (non-VP) draws were recorded. */
+-    if (s_d3d.pipeline_ready && s_rf_vb_offset > 0 && s_rf_draw_count > 0) {
++    if (s_d3d.pipeline_ready && s_rf_vb_offset > 0 && s_rf_draw_count > 0 &&
++        s_leg_vb_res[s_rf_parity]) {
+         s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.root_signature);
+-        D3D12_VERTEX_BUFFER_VIEW lvb = s_d3d.vb_view;
+-        lvb.BufferLocation += (u64)s_rf_parity * MAX_VERTICES * VERTEX_STRIDE;
++        D3D12_VERTEX_BUFFER_VIEW lvb = {0};
++        lvb.BufferLocation = s_leg_vb_res[s_rf_parity]->lpVtbl->GetGPUVirtualAddress(s_leg_vb_res[s_rf_parity]);
++        lvb.StrideInBytes  = VERTEX_STRIDE;
++        lvb.SizeInBytes    = s_leg_vb_cap[s_rf_parity] * VERTEX_STRIDE;
+         s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &lvb);
+ 
+         /* Make the atlas SRV heap current and bind its table (t0) for textured
+@@ -19007,9 +19505,9 @@ rtt_dump_done:;
+                             "[%.2f %.2f %.2f %.2f][%.2f %.2f %.2f %.2f]\n",
+                     mvp[0],mvp[1],mvp[2],mvp[3], mvp[4],mvp[5],mvp[6],mvp[7],
+                     mvp[8],mvp[9],mvp[10],mvp[11], mvp[12],mvp[13],mvp[14],mvp[15]);
+-            if (s_d3d.vb_mapped) {
++            if (s_leg_vb_map[s_rf_parity]) {
+                 /* host vertex = 9 floats (pos3 + col4 + uv2), VERTEX_STRIDE=36 */
+-                const float* bv = (const float*)s_d3d.vb_mapped;
++                const float* bv = (const float*)s_leg_vb_map[s_rf_parity];
+                 for (int k = 0; k < 3; k++) {
+                     const float* v = bv + k * 9;
+                     fprintf(stderr, "[D3D12-DBG]  hostvert[%d] pos=(%.3f,%.3f,%.3f) col=(%.2f,%.2f,%.2f,%.2f)\n",
+@@ -19091,13 +19589,23 @@ rtt_dump_done:;
+                     (void*)vpso, (void*)s_d3d.vp_root_sig); } }
+         /* (No vertex buffer or vertex constants: RSX_VP_BUFFERS=0, or their
+          * allocation failed. The pass is skipped rather than faulting.) */
+-        if (any && vpso && s_d3d.vp_vb && s_d3d.vp_cb) {
++        ID3D12Resource* const rf_vp_vb   = s_vp_vb_res[s_rf_parity];
++        ID3D12Resource* const rf_vp_ib   = s_vp_ib_res[s_rf_parity];
++        ID3D12Resource* const rf_vp_cb   = s_vp_cb_res[s_rf_parity];
++        ID3D12Resource* const rf_vp_fpcb = s_vp_fpcb_res[s_rf_parity];
++        ID3D12Resource* const rf_vf_buf  = s_vf_res[s_rf_parity];
++        const u32 rf_vp_vb_cap   = s_vp_vb_cap[s_rf_parity];
++        const u32 rf_vp_ib_cap   = s_vp_ib_cap[s_rf_parity];
++        const u32 rf_vp_cb_cap   = s_vp_cb_cap[s_rf_parity];
++        const u32 rf_vp_fpcb_cap = s_vp_fpcb_cap[s_rf_parity];
++        const u32 rf_vf_cap      = s_vf_cap_par[s_rf_parity];
++        if (any && vpso && rf_vp_vb && rf_vp_cb) {
+             s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
+             s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, vpso);
+             s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+             s_vp_topo_mode = 0;
+             s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
+-                s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb));
++                rf_vp_cb->lpVtbl->GetGPUVirtualAddress(rf_vp_cb));
+             ID3D12DescriptorHeap* heaps[] = { s_d3d.srv_heap, s_d3d.samp_heap };
+             s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, heaps);
+             vp_bind_sampler_table(NULL);
+@@ -19105,34 +19613,29 @@ rtt_dump_done:;
+             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh);
+             s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+             D3D12_VERTEX_BUFFER_VIEW vbv;
+-            vbv.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
+-                               + (u64)s_rf_parity * s_vp_cap * 256;
+-            vbv.SizeInBytes    = s_vp_cap * 256;
++            vbv.BufferLocation = rf_vp_vb->lpVtbl->GetGPUVirtualAddress(rf_vp_vb);
++            vbv.SizeInBytes    = rf_vp_vb_cap * 256;
+             vbv.StrideInBytes  = 256;   /* 16 float4 attrib slots */
+             s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &vbv);
+-            if (s_d3d.vp_ib) {
++            if (rf_vp_ib) {
+                 D3D12_INDEX_BUFFER_VIEW ibv;
+-                ibv.BufferLocation = s_d3d.vp_ib->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_ib)
+-                                   + (u64)s_rf_parity * s_vp_icap * 4;
+-                ibv.SizeInBytes    = s_vp_icap * 4;
++                ibv.BufferLocation = rf_vp_ib->lpVtbl->GetGPUVirtualAddress(rf_vp_ib);
++                ibv.SizeInBytes    = rf_vp_ib_cap * 4;
+                 ibv.Format         = DXGI_FORMAT_R32_UINT;
+                 s_d3d.cmd_list->lpVtbl->IASetIndexBuffer(s_d3d.cmd_list, &ibv);
+             }
+-            if (s_d3d.vf_buf)
++            if (rf_vf_buf)
+                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootShaderResourceView(s_d3d.cmd_list, 4,
+-                    s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+-                    + (u64)s_rf_parity * s_vf_cap);
++                    rf_vf_buf->lpVtbl->GetGPUVirtualAddress(rf_vf_buf));
+             D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
+             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh_base);
+             D3D12_GPU_DESCRIPTOR_HANDLE samp_gh_base = {0};
+             if (s_d3d.samp_heap)
+                 s_d3d.samp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &samp_gh_base);
+             const D3D12_GPU_VIRTUAL_ADDRESS vp_cb_gpu =
+-                s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
+-                + (u64)s_rf_parity * MAX_DRAWS * VP_CB_STRIDE;
+-            const D3D12_GPU_VIRTUAL_ADDRESS vp_fpcb_gpu = s_d3d.vp_fpcb
+-                ? (s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
+-                   + (u64)s_rf_parity * MAX_DRAWS * VP_FPCB_STRIDE)
++                rf_vp_cb->lpVtbl->GetGPUVirtualAddress(rf_vp_cb);
++            const D3D12_GPU_VIRTUAL_ADDRESS vp_fpcb_gpu = rf_vp_fpcb
++                ? rf_vp_fpcb->lpVtbl->GetGPUVirtualAddress(rf_vp_fpcb)
+                 : 0;
+             static int state_dedup = -1;
+             PS3_KNOB(state_dedup, ps3_env_int("RSX_STATE_DEDUP", 1));
+@@ -19229,10 +19732,9 @@ rtt_dump_done:;
+                     if (aa_run_rt(aa_t)) {
+                         ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+                         cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.vp_root_sig);
+-                        if (s_d3d.vf_buf)
++                        if (rf_vf_buf)
+                             cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, 4,
+-                                s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+-                                + (u64)s_rf_parity * s_vf_cap);
++                                rf_vf_buf->lpVtbl->GetGPUVirtualAddress(rf_vf_buf));
+                         cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                         s_vp_topo_mode = 0;
+                         D3D12_CPU_DESCRIPTOR_HANDLE rh[4];
+@@ -19296,15 +19798,13 @@ rtt_dump_done:;
+                                             s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(
+                                                 s_d3d.cmd_list, s_d3d.vp_root_sig);
+                                             s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(
+-                                                s_d3d.cmd_list, 0,
+-                                                s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb));
++                                                s_d3d.cmd_list, 0, vp_cb_gpu);
+                                             s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(
+                                                 s_d3d.cmd_list, 1, gh_base);
+-                                            if (s_d3d.vf_buf)
++                                            if (rf_vf_buf)
+                                                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootShaderResourceView(
+                                                     s_d3d.cmd_list, 4,
+-                                                    s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+-                                                    + (u64)s_rf_parity * s_vf_cap);
++                                                    rf_vf_buf->lpVtbl->GetGPUVirtualAddress(rf_vf_buf));
+                                             cur_rt = -2;
+                                             cur_z = -2;
+                                             cur_pso = NULL;
+@@ -19413,10 +19913,9 @@ rtt_dump_done:;
+                     if (c2d_sync_if_needed(wz)) {
+                         ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+                         cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.vp_root_sig);
+-                        if (s_d3d.vf_buf)
++                        if (rf_vf_buf)
+                             cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, 4,
+-                                s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+-                                + (u64)s_rf_parity * s_vf_cap);
++                                rf_vf_buf->lpVtbl->GetGPUVirtualAddress(rf_vf_buf));
+                         cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                         s_vp_topo_mode = 0;
+                         cur_rt = -2;
+@@ -19448,10 +19947,9 @@ rtt_dump_done:;
+                         ID3D12DescriptorHeap* heaps[2] = { s_d3d.srv_heap, s_d3d.samp_heap };
+                         cl->lpVtbl->SetDescriptorHeaps(cl, s_d3d.samp_heap ? 2 : 1, heaps);
+                         cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.vp_root_sig);
+-                        if (s_d3d.vf_buf)
++                        if (rf_vf_buf)
+                             cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, 4,
+-                                s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf)
+-                                + (u64)s_rf_parity * s_vf_cap);
++                                rf_vf_buf->lpVtbl->GetGPUVirtualAddress(rf_vf_buf));
+                         cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                         s_vp_topo_mode = 0;
+                         cur_rt = -2;
+@@ -19544,9 +20042,8 @@ rtt_dump_done:;
+                         s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(
+                             s_d3d.cmd_list, off_rt_rtv(want), mag, 0, NULL);
+                     }
+-                    if (vp_tt && want >= 0 && s_d3d.vp_vb_mapped) {
+-                        float* vtx = (float*)((char*)s_d3d.vp_vb_mapped
+-                            + (u64)s_rf_parity * s_vp_cap * 256u
++                    if (vp_tt && want >= 0 && s_vp_vb_map[s_rf_parity] && rf_vp_vb_cap >= 1004u) {
++                        float* vtx = (float*)((char*)s_vp_vb_map[s_rf_parity]
+                             + (u64)1000 * 256u);
+                         static const float tri[3][4] = {
+                             {-2.0f, -2.0f, 0.0f, 1.0f},
+@@ -19925,13 +20422,15 @@ rtt_dump_done:;
+                     if (_vp_prof) s_rf_vp[2] += perf_now() - _t0;
+                 }
+                 /* Per-draw constants: this draw's vp_cb + deduplicated FP texscale/const slots. */
+-                if (!state_dedup || dr->vcb_slot != cur_vcb_slot) {
+-                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
+-                        vp_cb_gpu + (u64)dr->vcb_slot * VP_CB_STRIDE);
+-                    cur_vcb_slot = dr->vcb_slot;
+-                }
+-                { const u32 fslot = (dr->fpcb_slot < MAX_DRAWS) ? dr->fpcb_slot : dr->cb_slot;
+-                  if (s_d3d.vp_fpcb && (!state_dedup || fslot != cur_fpcb_slot)) {
++                { const u32 vslot = (dr->vcb_slot < rf_vp_cb_cap) ? dr->vcb_slot : 0u;
++                  if (!state_dedup || vslot != cur_vcb_slot) {
++                      s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
++                          vp_cb_gpu + (u64)vslot * VP_CB_STRIDE);
++                      cur_vcb_slot = vslot;
++                  } }
++                { u32 fslot = (dr->fpcb_slot < rf_vp_fpcb_cap) ? dr->fpcb_slot : dr->cb_slot;
++                  if (fslot >= rf_vp_fpcb_cap) fslot = 0u;
++                  if (rf_vp_fpcb && (!state_dedup || fslot != cur_fpcb_slot)) {
+                       s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 2,
+                           vp_fpcb_gpu + (u64)fslot * VP_FPCB_STRIDE);
+                       cur_fpcb_slot = fslot;
+@@ -19965,7 +20464,7 @@ rtt_dump_done:;
+                           D3D12_QUERY_TYPE_OCCLUSION, (UINT)zq);
+                   }
+                 if (dr->fetch) {
+-                    const u32 flimit = s_d3d.vf_buf ? s_vf_cap : 0u;
++                    const u32 flimit = rf_vf_buf ? rf_vf_cap : 0u;
+                     if (!state_dedup || !cur_fdesc_valid || dr->fdesc != cur_fdesc || flimit != cur_flimit) {
+                         const u32 vf_consts[2] = { dr->fdesc, flimit };
+                         s_d3d.cmd_list->lpVtbl->SetGraphicsRoot32BitConstants(s_d3d.cmd_list, 5,
+@@ -20406,6 +20905,7 @@ skip_dump_consider: ;
+         s_rf_cmd_open = 0;
+         grave_stamp_pending(s_d3d.fence_seq);
+         check_device("frame cmd close");
++        InterlockedExchange(&s_in_render_frame_exec, 0);
+         return;
+     }
+     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
+@@ -20695,6 +21195,34 @@ skip_dump_consider: ;
+     s_d3d.frame_count++;
+     if (s_rf_present) {
+         s_d3d.present_seq++;
++        off_rt_trim_stale_to_budget();
++        static int s_vstats = -1;
++        PS3_KNOB(s_vstats, ps3_env_int("RSX_VRAM_STATS", 0));
++        if (s_vstats && (s_d3d.present_seq % 120ull) == 0ull) {
++            u32 rt_cnt = 0, z_cnt = 0;
++            const u64 rt_b = off_rt_live_bytes(&rt_cnt);
++            const u64 z_b  = zeta_live_bytes(&z_cnt);
++            u64 ts_b = 0;
++            for (u32 _p = 0; _p < s_vp_slots && _p < VP_PARITY_MAX; _p++)
++                ts_b += s_ts_cap[_p];
++            const u64 tp_b = (u64)s_tp_heaps_n * TEX_POOL_CHUNK;
++            fprintf(stderr,
++                    "[VRAM-BUDGET] stats scale=%u%% upload_rings=%lluMB tex_stage=%lluMB "
++                    "offrt_live=%lluMB(%u) offrt_pool=%lluMB(%d) zeta=%lluMB(%u) tex_pool=%lluMB(%d) "
++                    "reclaims=%llu trims=%llu oom_spills=%llu oom_fails=%llu%c",
++                    rsx_scale_pct(),
++                    (unsigned long long)(vram_committed_upload_ring_bytes() >> 20),
++                    (unsigned long long)(ts_b >> 20),
++                    (unsigned long long)(rt_b >> 20), rt_cnt,
++                    (unsigned long long)(s_off_rt_pool_bytes >> 20), s_off_rt_pool_n,
++                    (unsigned long long)(z_b >> 20), z_cnt,
++                    (unsigned long long)(tp_b >> 20), s_tp_heaps_n,
++                    (unsigned long long)s_vram_reclaim_cnt,
++                    (unsigned long long)s_vram_trim_cnt,
++                    (unsigned long long)s_vram_oom_spills,
++                    (unsigned long long)s_vram_oom_fails,
++                    10);
++        }
+     }
+     rsx_lw_on_batch_end(&s_lw, s_rf_present);
+ 
+@@ -20754,6 +21282,7 @@ skip_dump_consider: ;
+             s_tt0 = tnow;
+         }
+     }
++    InterlockedExchange(&s_in_render_frame_exec, 0);
+ }
+ 
+ static int render_frame_submit(int wb_sync, u32 wb_lbl_off, u32 wb_lbl_val)
+@@ -20860,12 +21389,20 @@ static int render_frame_submit(int wb_sync, u32 wb_lbl_off, u32 wb_lbl_val)
+         job.wb_can_preempt = can_preempt;
+     }
+ 
++    const u64 vb_want  = s_vb_want;
+     const u64 vp_want  = s_vp_want;
+     const u64 vp_iwant = s_vp_iwant;
+     const u64 vf_want  = (u64)s_vf_off + s_vf_short;
+-    const int need_grow = (vp_want > s_vp_cap) ||
+-                          (!s_d3d.vp_ib || vp_iwant > s_vp_icap) ||
+-                          (s_d3d.vf_buf && vf_want > s_vf_cap);
++    if (vb_want > s_vb_high_water) s_vb_high_water = vb_want + (vb_want >> 3);
++    if (vp_want > s_vp_vb_high_water) s_vp_vb_high_water = vp_want + (vp_want >> 3);
++    if (vp_iwant > s_vp_ib_high_water) s_vp_ib_high_water = vp_iwant + (vp_iwant >> 3);
++    if (vf_want > s_vf_high_water) s_vf_high_water = vf_want + (vf_want >> 3);
++    if (job.draw_count > 0 && s_vp_fpcb_res[job.parity]) {
++        u32 cow_need = job.draw_count + 256u;
++        if (cow_need > MAX_DRAWS) cow_need = MAX_DRAWS;
++        (void)vp_fpcb_ensure_parity(job.parity, cow_need);
++    }
++    const int need_grow = 0; /* Per-parity rings grow on idle parities without GPU fence stalls (#54). */
+ 
+     /* Advance FIFO-side state to a free parity slot (skipping any parity slot
+      * currently queued or executing on Submit) so preemptible wb_sync bakes can
+@@ -20902,12 +21439,14 @@ static int render_frame_submit(int wb_sync, u32 wb_lbl_off, u32 wb_lbl_val)
+     const int batch_has_host_rt = s_batch_has_host_rt;
+     s_batch_has_host_rt = 0;
+     s_d3d.vp_parity    = next_parity;
++    fifo_apply_parity_high_water(s_d3d.vp_parity);
+     s_fifo_rt_snap_n[s_d3d.vp_parity] = 0;
+     s_d3d.draws        = s_d3d.draws_buf[s_d3d.vp_parity];
+     s_d3d.draw_count   = 0;
+     s_label_sync_cursor = 0;
+     s_label_sync_found  = 0;
+     s_d3d.vb_offset    = 0;
++    s_vb_want          = 0;
+     s_batch_has_nofp   = 0;
+     s_d3d.vp_vb_offset = 0;
+     s_d3d.vp_ib_offset = 0;
+@@ -21006,12 +21545,6 @@ static int render_frame_submit(int wb_sync, u32 wb_lbl_off, u32 wb_lbl_val)
+         }
+     }
+     render_frame_exec(&job);
+-    if (need_grow) {
+-        wait_for_gpu();
+-        if (vp_want > s_vp_cap) vp_vb_grow(vp_want);
+-        if (!s_d3d.vp_ib || vp_iwant > s_vp_icap) vp_ib_grow(vp_iwant);
+-        if (s_d3d.vf_buf && vf_want > s_vf_cap) vf_grow(vf_want);
+-    }
+     AcquireSRWLockExclusive(&s_sub_lk);
+     s_sub_owner = 0;
+     InterlockedExchange(&s_sub_busy, (s_sub_q_cnt > 0) ? 1 : 0);
+@@ -21627,6 +22160,7 @@ static void hbq_reset_fifo_batch(void)
+     s_label_sync_cursor = 0;
+     s_label_sync_found  = 0;
+     s_d3d.vb_offset    = 0;
++    s_vb_want          = 0;
+     s_batch_has_nofp   = 0;
+     s_d3d.vp_vb_offset = 0;
+     s_d3d.vp_ib_offset = 0;
+@@ -21646,16 +22180,17 @@ static int hbq_try_exec_1draw(void)
+ {
+     extern uint8_t* vm_base;
+     extern u32 cellGcmResolveLocated(int local, u32 offset);
++    const int hpar = (int)((u32)s_d3d.vp_parity % VP_PARITY_MAX);
+     if (!rsx_hbq_on() || !vm_base || !s_d3d.vp_ready || !s_d3d.vp_root_sig ||
+-        !s_d3d.vp_vb || !s_d3d.vp_cb || !s_d3d.vp_fpcb)
++        !s_vp_vb_res[hpar] || !s_vp_cb_res[hpar] || !s_vp_fpcb_res[hpar])
+         return 0;
+     if (s_d3d.draw_count != 1u || s_d3d.vb_offset != 0 || s_batch_has_nofp ||
+         s_d3d.dump_frames_left > 0 || s_sc_dump_pending || !write_color_on() ||
+         late_on() || s_dp_left > 0 ||
+         s_zq_nev || s_zq_cur_has_report || s_zq_lbl_cur_n || s_zq_await_lbl)
+         return 0;
+-    if ((s_vp_want > s_vp_cap) || (!s_d3d.vp_ib || s_vp_iwant > s_vp_icap) ||
+-        (s_d3d.vf_buf && ((u64)s_vf_off + s_vf_short) > s_vf_cap))
++    if ((s_vp_want > s_vp_vb_cap[hpar]) || (s_vp_iwant > s_vp_ib_cap[hpar]) ||
++        (s_vf_res[hpar] && ((u64)s_vf_off + s_vf_short) > s_vf_cap_par[hpar]))
+         return 0;
+     if (rsx_submit_has_wb() ||
+         InterlockedCompareExchange(&s_wb_has_host, 0, 0) != 0 ||
+@@ -22050,19 +22585,20 @@ static int hbq_try_exec_1draw(void)
+     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+ 
+     D3D12_VERTEX_BUFFER_VIEW vbv;
+-    vbv.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
+-                       + (u64)par * s_vp_cap * 256ull;
+-    vbv.SizeInBytes    = s_vp_cap * 256u;
++    vbv.BufferLocation = s_vp_vb_res[par]->lpVtbl->GetGPUVirtualAddress(s_vp_vb_res[par]);
++    vbv.SizeInBytes    = s_vp_vb_cap[par] * 256u;
+     vbv.StrideInBytes  = 256u;
+     cl->lpVtbl->IASetVertexBuffers(cl, 0, 1, &vbv);
+ 
++    const u32 vslot = (dr->vcb_slot < s_vp_cb_cap[par]) ? dr->vcb_slot : 0u;
+     const D3D12_GPU_VIRTUAL_ADDRESS vp_cb_gpu =
+-        s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
+-        + ((u64)par * MAX_DRAWS + (u64)dr->vcb_slot) * VP_CB_STRIDE;
+-    const u32 fslot = (dr->fpcb_slot < MAX_DRAWS) ? dr->fpcb_slot : dr->cb_slot;
++        s_vp_cb_res[par]->lpVtbl->GetGPUVirtualAddress(s_vp_cb_res[par])
++        + (u64)vslot * VP_CB_STRIDE;
++    u32 fslot = (dr->fpcb_slot < s_vp_fpcb_cap[par]) ? dr->fpcb_slot : dr->cb_slot;
++    if (fslot >= s_vp_fpcb_cap[par]) fslot = 0u;
+     const D3D12_GPU_VIRTUAL_ADDRESS vp_fpcb_gpu =
+-        s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
+-        + ((u64)par * MAX_DRAWS + (u64)fslot) * VP_FPCB_STRIDE;
++        s_vp_fpcb_res[par]->lpVtbl->GetGPUVirtualAddress(s_vp_fpcb_res[par])
++        + (u64)fslot * VP_FPCB_STRIDE;
+ 
+     D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu0, samp_gpu0;
+     s_hbq.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_hbq.srv_heap, &srv_gpu0);
+@@ -22072,9 +22608,9 @@ static int hbq_try_exec_1draw(void)
+     cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, srv_gpu0);
+     cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 2, vp_fpcb_gpu);
+     cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 3, samp_gpu0);
+-    if (s_d3d.vf_buf) {
++    if (s_vf_res[par]) {
+         cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, 4,
+-            s_d3d.vf_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.vf_buf) + (u64)par * s_vf_cap);
++            s_vf_res[par]->lpVtbl->GetGPUVirtualAddress(s_vf_res[par]));
+     }
+ 
+     cl->lpVtbl->DrawInstanced(cl, dr->vertex_count, 1, dr->vb_byte_offset / 256u, 0);
+@@ -22301,12 +22837,7 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+         s_d3d.dump_frames_left <= 0 && !s_sc_dump_pending &&
+         write_color_on() && write_color_defer() && !late_on() && s_dp_left <= 0 &&
+         !s_zq_nev && !s_zq_cur_has_report && !s_zq_lbl_cur_n && !s_zq_await_lbl) {
+-        const u64 vp_want  = s_vp_want;
+-        const u64 vp_iwant = s_vp_iwant;
+-        const u64 vf_want  = (u64)s_vf_off + s_vf_short;
+-        const int need_grow = (vp_want > s_vp_cap) ||
+-                              (!s_d3d.vp_ib || vp_iwant > s_vp_icap) ||
+-                              (s_d3d.vf_buf && vf_want > s_vf_cap);
++        const int need_grow = 0;
+         int has_display = 0;
+         if (!need_grow && !is_zq_lbl) {
+             for (u32 i = 0; i < n_draws; i++) {
+@@ -22816,9 +23347,15 @@ static void read_rsx_vertex(const rsx_state* state, u32 vindex, BasicVertex* out
+  * actually written (clamped to the remaining per-frame buffer). */
+ static u32 upload_vertices_from_rsx(u32 first, u32 count)
+ {
+-    BasicVertex* verts = (BasicVertex*)((u8*)s_d3d.vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VERTEX_STRIDE + s_d3d.vb_offset);
+-    u32 max_verts = (MAX_VERTICES * VERTEX_STRIDE - s_d3d.vb_offset) / sizeof(BasicVertex);
++    const int par = (int)((u32)s_d3d.vp_parity % VP_PARITY_MAX);
++    const u32 cur_used = s_d3d.vb_offset / (u32)sizeof(BasicVertex);
++    s_vb_want += count;
++    if ((u64)cur_used + count > s_leg_vb_cap[par])
++        (void)leg_vb_ensure_parity(par, (u64)cur_used + count, s_d3d.vb_offset);
++    if (!s_leg_vb_map[par] || s_d3d.vb_offset >= s_leg_vb_cap[par] * VERTEX_STRIDE)
++        return 0;
++    BasicVertex* verts = (BasicVertex*)((u8*)s_leg_vb_map[par] + s_d3d.vb_offset);
++    u32 max_verts = (s_leg_vb_cap[par] * VERTEX_STRIDE - s_d3d.vb_offset) / sizeof(BasicVertex);
+     if (count > max_verts) count = max_verts;
+     const rsx_state* state = s_d3d.current_rsx_state;
+     for (u32 i = 0; i < count; i++)
+@@ -22834,11 +23371,17 @@ static u32 upload_vertices_from_rsx(u32 first, u32 count)
+ static u32 upload_quads_from_rsx(u32 first, u32 count)
+ {
+     const rsx_state* state = s_d3d.current_rsx_state;
++    const int par = (int)((u32)s_d3d.vp_parity % VP_PARITY_MAX);
+     u32 quads = count / 4;
+-    u32 max_verts = (MAX_VERTICES * VERTEX_STRIDE - s_d3d.vb_offset) / sizeof(BasicVertex);
++    const u32 cur_used = s_d3d.vb_offset / (u32)sizeof(BasicVertex);
++    s_vb_want += (u64)quads * 6ull;
++    if ((u64)cur_used + (u64)quads * 6ull > s_leg_vb_cap[par])
++        (void)leg_vb_ensure_parity(par, (u64)cur_used + (u64)quads * 6ull, s_d3d.vb_offset);
++    if (!s_leg_vb_map[par] || s_d3d.vb_offset >= s_leg_vb_cap[par] * VERTEX_STRIDE)
++        return 0;
++    u32 max_verts = (s_leg_vb_cap[par] * VERTEX_STRIDE - s_d3d.vb_offset) / sizeof(BasicVertex);
+     if (quads * 6 > max_verts) quads = max_verts / 6;
+-    BasicVertex* verts = (BasicVertex*)((u8*)s_d3d.vb_mapped
+-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VERTEX_STRIDE + s_d3d.vb_offset);
++    BasicVertex* verts = (BasicVertex*)((u8*)s_leg_vb_map[par] + s_d3d.vb_offset);
+     u32 o = 0;
+     for (u32 q = 0; q < quads; q++) {
+         BasicVertex c[4];
+@@ -23554,11 +24097,13 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
+     u32 quads = count / 4;
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + (u64)quads * 6ull > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + (u64)quads * 6ull, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     s_vp_want += (u64)quads * 6;
+     if (quads * 6 > maxv) quads = maxv / 6;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     u32 o = 0;
+     for (u32 q = 0; q < quads; q++) {
+         VPSlot c[4][16];
+@@ -23590,14 +24135,16 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + count > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + count, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     if (count > maxv) { s_drop_draws++;
+         { static int _n = 0; if (getenv("VBFULL") && _n < 12 && ++_n)
+             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
+                     state->shader_program, count, maxv, 10); }
+         count = maxv - (maxv % 3); }
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     { double _tv = perf_on() ? perf_now() : 0.0;
+       for (u32 k = 0; k < count; k++)
+           read_vp_vertex(state, first + k, &out[k*16]);
+@@ -23640,11 +24187,13 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
+     vp_plan_begin(state);
+     if (count < 3) return 0;
+     u32 tris = count - 2;
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + (u64)tris * 3ull > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + (u64)tris * 3ull, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     s_vp_want += (u64)tris * 3;
+     if (tris * 3 > maxv) tris = maxv / 3;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     u32 o = 0;
+     for (u32 t = 0; t < tris; t++) {
+         u32 i0 = fan ? 0 : t;
+@@ -23674,12 +24223,14 @@ static u32 upload_lines_vp(const rsx_state* state, u32 primitive, u32 first, u32
+     u32 segs = (primitive == RSX_PRIMITIVE_LINES) ? (count / 2)
+              : (primitive == RSX_PRIMITIVE_LINE_LOOP) ? count
+              : (count - 1);
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + (u64)segs * 2ull > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + (u64)segs * 2ull, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     s_vp_want += (u64)segs * 2;
+     if (segs * 2 > maxv) segs = maxv / 2;
+     if (segs == 0) return 0;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     u32 o = 0;
+     for (u32 s = 0; s < segs; s++) {
+         u32 i0, i1;
+@@ -23762,12 +24313,14 @@ static u32 upload_points_vp(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled || count == 0) return 0;
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + count > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + count, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     s_vp_want += count;
+     if (count > maxv) count = maxv;
+     if (count == 0) return 0;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     for (u32 i = 0; i < count; i++)
+         read_vp_vertex_c(state, first + i, &out[i * 16]);
+     dbg_vtx_dump(state, out, first, count);
+@@ -23782,12 +24335,14 @@ static u32 upload_points_vp_indexed(const rsx_state* state, u32 first, u32 count
+     if (!state->vertex_attribs[0].enabled || count == 0) return 0;
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + count > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + count, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     s_vp_want += count;
+     if (count > maxv) count = maxv;
+     if (count == 0) return 0;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     for (u32 i = 0; i < count; i++) {
+         u32 idx = read_guest_index(state, first + i);
+         read_vp_vertex_c(state, idx, &out[i * 16]);
+@@ -23804,10 +24359,12 @@ static u32 upload_lines_vp_indexed(const rsx_state* state, u32 primitive, u32 fi
+     if (count < 2) return 0;
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + (u64)count * 2ull > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + (u64)count * 2ull, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     if (maxv < 2) return 0;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     GuestIdx g = guest_index_open(state);
+     const int has_rst = state->restart_index_enable ? 1 : 0;
+     const u32 rst_idx = state->restart_index;
+@@ -23865,11 +24422,13 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
+     u32 quads = count / 4;
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + (u64)quads * 6ull > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + (u64)quads * 6ull, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     s_vp_want += (u64)quads * 6;
+     if (quads * 6 > maxv) quads = maxv / 6;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     u32 o = 0;
+     for (u32 q = 0; q < quads; q++) {
+         VPSlot c[4][16];
+@@ -23909,13 +24468,15 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
++    const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++    if ((u64)cur_v + count > s_vp_cap)
++        (void)vp_vb_ensure_parity(s_d3d.vp_parity, (u64)cur_v + count, s_d3d.vp_vb_offset, 1);
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+     u32 n = 0, tri[3] = {0, 0, 0};
+     if (s_tri_carry.valid && s_tri_carry.epoch == state->begin_epoch) {
+         n = s_tri_carry.n; tri[0] = s_tri_carry.tri[0]; tri[1] = s_tri_carry.tri[1];
+     }
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     { double _tv = perf_on() ? perf_now() : 0.0;
+       if (!state->restart_index_enable && n == 0 && (count % 3u) == 0) {
+           if (count > maxv) { s_drop_draws++;
+@@ -24177,9 +24738,12 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
+           while ((t.QuadPart - t0.QuadPart) * 1000000000LL / fq < slow); } }
+     vp_attrs_dbg(state);
+     vp_plan_begin(state);
++    { const u32 cur_v = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
++      const u64 est_v = (u64)cur_v + (u64)count * 3ull;
++      if (est_v > s_vp_cap)
++          (void)vp_vb_ensure_parity(s_d3d.vp_parity, est_v, s_d3d.vp_vb_offset, 1); }
+     u32 maxv = (s_vp_cap * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+-        + (u64)s_d3d.vp_parity * s_vp_cap * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
++    VPSlot* out = (VPSlot*)((u8*)s_vp_vb_map[s_d3d.vp_parity] + s_d3d.vp_vb_offset);
+     /* Expand to a triangle list, one index at a time:
+      *  - Strip triangles alternate winding; every odd one is emitted with its
+      *    first two vertices swapped (as the non-indexed path does), or culling
+@@ -24216,8 +24780,8 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
+     PS3_KNOB(indexed, ps3_env_int("VP_INDEXED", 1));
+     /* Room for the most indices the strip can make, or the list path. */
+     const int want_ix = indexed && s_vp_fast;
+-    if (want_ix && s_d3d.vp_ib_mapped && s_vp_icap - s_d3d.vp_ib_offset >= (u64)count * 3) {
+-        u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * s_vp_icap + s_d3d.vp_ib_offset;
++    if (want_ix && s_vp_ib_map[s_d3d.vp_parity] && s_vp_icap - s_d3d.vp_ib_offset >= (u64)count * 3) {
++        u32* ib = (u32*)s_vp_ib_map[s_d3d.vp_parity] + s_d3d.vp_ib_offset;
+         const u32 iroom = s_vp_icap - s_d3d.vp_ib_offset;
+         const u32 icap = iroom - iroom % 3;
+         u32 ni = 0, nmiss = 0;
+@@ -24730,7 +25294,7 @@ static int upload_vp_fetch(const rsx_state* state, u32 primitive, u32 first, u32
+                s_strip_carry.epoch == state->begin_epoch && s_strip_carry.next == first) {
+         m = s_strip_carry.m; p0 = s_strip_carry.p0; p1 = s_strip_carry.p1;
+     }
+-    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * s_vp_icap + s_d3d.vp_ib_offset;
++    u32* ib = (u32*)s_vp_ib_map[s_d3d.vp_parity] + s_d3d.vp_ib_offset;
+     u32 ni = 0, lo = 0xFFFFFFFFu, hi = 0;
+     static int nat = -1;
+     PS3_KNOB(nat, ps3_env_int("VF_NATIVE_STRIP", 1));
+@@ -24808,7 +25372,7 @@ static int upload_vp_fetch(const rsx_state* state, u32 primitive, u32 first, u32
+                 const u32 j = s_fx.nsp - 1;
+                 const u32 g1 = (ng1 + 3u) & ~3u, add = g1 - s_fx.g1[j];
+                 if ((u64)s_vf_off + add <= s_vf_cap) {
+-                    vf_copy((u8*)s_d3d.vf_mapped + (u64)s_d3d.vp_parity * s_vf_cap + s_vf_off,
++                    vf_copy((u8*)s_vf_map[s_d3d.vp_parity] + s_vf_off,
+                             s_fx.g1[j], add);
+                     s_vf_off += add; s_fx.end = s_vf_off; s_fx.g1[j] = g1;
+                     vfo_grow(j, g1);
+@@ -24836,7 +25400,7 @@ static int upload_vp_fetch(const rsx_state* state, u32 primitive, u32 first, u32
+              * checking s_vf_off + total > s_vf_cap so reused spans do not
+              * cause spurious ring-capacity fallbacks to the slow CPU path. */
+             const u32 fdesc = (s_vf_off + 15u) & ~15u;
+-            u8* base = (u8*)s_d3d.vf_mapped + (u64)s_d3d.vp_parity * s_vf_cap;
++            u8* base = (u8*)s_vf_map[s_d3d.vp_parity];
+             const int once = vfo_on();
+             u32 sp_g0[16], sp_g1[16], sp_r0[16], sp_e[16];
+             int sp_dup[16];
+@@ -25934,6 +26498,7 @@ void rsx_d3d12_backend_shutdown(void)
+         s_ts_map[_p] = NULL;
+         s_ts_cap[_p] = 0;
+         s_ts_off[_p] = 0;
++        s_ts_quiet[_p] = 0;
+     }
+     memset(s_c2d_used_fence, 0, sizeof s_c2d_used_fence);
+     if (!zq_safe_release && s_d3d.device &&
+@@ -25972,10 +26537,28 @@ void rsx_d3d12_backend_shutdown(void)
+     if (s_wbg.buf)  { s_wbg.buf->lpVtbl->Release(s_wbg.buf);   s_wbg.buf = NULL; }
+     if (s_wbg.heap) { s_wbg.heap->lpVtbl->Release(s_wbg.heap); s_wbg.heap = NULL; }
+     s_wbg.state = -1;
+-    if (s_d3d.vertex_buffer) {
+-        s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
+-        s_d3d.vertex_buffer->lpVtbl->Release(s_d3d.vertex_buffer);
+-    }
++    for (int _p = 0; _p < VP_PARITY_MAX; _p++) {
++        if (s_leg_vb_res[_p])  { s_leg_vb_res[_p]->lpVtbl->Unmap(s_leg_vb_res[_p], 0, NULL);   s_leg_vb_res[_p]->lpVtbl->Release(s_leg_vb_res[_p]);   s_leg_vb_res[_p] = NULL; }
++        if (s_vp_vb_res[_p])   { s_vp_vb_res[_p]->lpVtbl->Unmap(s_vp_vb_res[_p], 0, NULL);     s_vp_vb_res[_p]->lpVtbl->Release(s_vp_vb_res[_p]);     s_vp_vb_res[_p] = NULL; }
++        if (s_vp_ib_res[_p])   { s_vp_ib_res[_p]->lpVtbl->Unmap(s_vp_ib_res[_p], 0, NULL);     s_vp_ib_res[_p]->lpVtbl->Release(s_vp_ib_res[_p]);     s_vp_ib_res[_p] = NULL; }
++        if (s_vp_cb_res[_p])   { s_vp_cb_res[_p]->lpVtbl->Unmap(s_vp_cb_res[_p], 0, NULL);     s_vp_cb_res[_p]->lpVtbl->Release(s_vp_cb_res[_p]);     s_vp_cb_res[_p] = NULL; }
++        if (s_vp_fpcb_res[_p]) { s_vp_fpcb_res[_p]->lpVtbl->Unmap(s_vp_fpcb_res[_p], 0, NULL); s_vp_fpcb_res[_p]->lpVtbl->Release(s_vp_fpcb_res[_p]); s_vp_fpcb_res[_p] = NULL; }
++        if (s_vf_res[_p])      { s_vf_res[_p]->lpVtbl->Unmap(s_vf_res[_p], 0, NULL);           s_vf_res[_p]->lpVtbl->Release(s_vf_res[_p]);           s_vf_res[_p] = NULL; }
++        s_leg_vb_map[_p] = NULL;  s_leg_vb_cap[_p] = 0;
++        s_vp_vb_map[_p] = NULL;   s_vp_vb_cap[_p] = 0;
++        s_vp_ib_map[_p] = NULL;   s_vp_ib_cap[_p] = 0;
++        s_vp_cb_map[_p] = NULL;   s_vp_cb_cap[_p] = 0;
++        s_vp_fpcb_map[_p] = NULL; s_vp_fpcb_cap[_p] = 0;
++        s_vf_map[_p] = NULL;      s_vf_cap_par[_p] = 0;
++    }
++    s_d3d.vertex_buffer = NULL; s_d3d.vb_mapped = NULL;
++    s_d3d.vp_vb = NULL;         s_d3d.vp_vb_mapped = NULL;
++    s_d3d.vp_ib = NULL;         s_d3d.vp_ib_mapped = NULL;
++    s_d3d.vp_cb = NULL;         s_d3d.vp_cb_mapped = NULL;
++    s_d3d.vp_fpcb = NULL;       s_d3d.vp_fpcb_mapped = NULL;
++    s_d3d.vf_buf = NULL;        s_d3d.vf_mapped = NULL;
++    s_vb_high_water = s_vp_vb_high_water = s_vp_ib_high_water = s_vf_high_water = 0;
++    s_vp_cb_high_water = s_vp_fpcb_high_water = 0;
+     if (s_d3d.pipeline_state)        s_d3d.pipeline_state->lpVtbl->Release(s_d3d.pipeline_state);
+     if (s_d3d.pipeline_state_lines)  s_d3d.pipeline_state_lines->lpVtbl->Release(s_d3d.pipeline_state_lines);
+     if (s_d3d.pipeline_state_points) s_d3d.pipeline_state_points->lpVtbl->Release(s_d3d.pipeline_state_points);
+@@ -25995,16 +26578,6 @@ void rsx_d3d12_backend_shutdown(void)
+     }
+     if (s_d3d.rtv_heap) s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap);
+     if (s_d3d.swap_rtv_heap) s_d3d.swap_rtv_heap->lpVtbl->Release(s_d3d.swap_rtv_heap);
+-    if (s_d3d.vp_cb) {
+-        if (s_d3d.vp_cb_mapped) { s_d3d.vp_cb->lpVtbl->Unmap(s_d3d.vp_cb, 0, NULL); s_d3d.vp_cb_mapped = NULL; }
+-        s_d3d.vp_cb->lpVtbl->Release(s_d3d.vp_cb);
+-        s_d3d.vp_cb = NULL;
+-    }
+-    if (s_d3d.vp_fpcb) {
+-        if (s_d3d.vp_fpcb_mapped) { s_d3d.vp_fpcb->lpVtbl->Unmap(s_d3d.vp_fpcb, 0, NULL); s_d3d.vp_fpcb_mapped = NULL; }
+-        s_d3d.vp_fpcb->lpVtbl->Release(s_d3d.vp_fpcb);
+-        s_d3d.vp_fpcb = NULL;
+-    }
+     if (s_d3d.srv_heap) {
+         s_d3d.srv_heap->lpVtbl->Release(s_d3d.srv_heap);
+         s_d3d.srv_heap = NULL;
+diff --git a/libs/video/rsx_vkd3d_dxgi.c b/libs/video/rsx_vkd3d_dxgi.c
+index 09ee33e1..b531efe8 100644
+--- a/libs/video/rsx_vkd3d_dxgi.c
++++ b/libs/video/rsx_vkd3d_dxgi.c
+@@ -60,9 +60,11 @@ static struct {
+ } vk;
+ 
+ #define VKD3D_GPU_MAX 16
+-static char s_vk_gpu_names[VKD3D_GPU_MAX][128];
+-static int  s_vk_gpu_count = 0;
+-static char s_vk_gpu_active[128] = "";
++static char     s_vk_gpu_names[VKD3D_GPU_MAX][128];
++static int      s_vk_gpu_count = 0;
++static char     s_vk_gpu_active[128] = "";
++static uint64_t s_vk_dedicated_vram_bytes = 0;
++static int      s_vk_is_uma = 0;
+ 
+ static int vkd3d_ascii_ieq(const char* a, const char* b)
+ {
+@@ -199,6 +201,14 @@ int rsx_vkd3d_active_gpu(char* buf, int cap)
+     snprintf(buf, (size_t)cap, "%s", s_vk_gpu_active);
+     return (int)strlen(buf);
+ }
++unsigned long long rsx_vkd3d_dedicated_vram_bytes(void)
++{
++    return (unsigned long long)s_vk_dedicated_vram_bytes;
++}
++int rsx_vkd3d_is_uma_adapter(void)
++{
++    return s_vk_is_uma;
++}
+ 
+ static HRESULT signal_event(HANDLE event)
+ {
+@@ -258,6 +268,21 @@ HRESULT rsx_vkd3d_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFI
+     VkPhysicalDeviceProperties pp;
+     vk.GetPhysicalDeviceProperties(vk.phys, &pp);
+     snprintf(s_vk_gpu_active, sizeof s_vk_gpu_active, "%s", pp.deviceName);
++    s_vk_dedicated_vram_bytes = 0;
++    s_vk_is_uma = (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 1 : 0;
++    if (vk.GetPhysicalDeviceMemoryProperties) {
++        VkPhysicalDeviceMemoryProperties mp;
++        memset(&mp, 0, sizeof mp);
++        vk.GetPhysicalDeviceMemoryProperties(vk.phys, &mp);
++        uint64_t dev_local = 0;
++        for (uint32_t h = 0; h < mp.memoryHeapCount; h++) {
++            if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++                dev_local += (uint64_t)mp.memoryHeaps[h].size;
++        }
++        s_vk_dedicated_vram_bytes = dev_local;
++        if (mp.memoryHeapCount == 1 && pp.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
++            s_vk_is_uma = 1;
++    }
+     s_vk_gpu_count = 0;
+     if (vk.EnumeratePhysicalDevices) {
+         uint32_t cnt = 0;
+@@ -280,8 +305,10 @@ HRESULT rsx_vkd3d_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFI
+         snprintf(s_vk_gpu_names[0], 128, "%s", s_vk_gpu_active);
+         s_vk_gpu_count = 1;
+     }
+-    LOG("%s (Vulkan %u.%u.%u)\n", pp.deviceName, VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion),
+-        VK_VERSION_PATCH(pp.apiVersion));
++    LOG("%s (Vulkan %u.%u.%u, VRAM %llu MB%s)\n", pp.deviceName,
++        VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion),
++        (unsigned long long)(s_vk_dedicated_vram_bytes >> 20),
++        s_vk_is_uma ? ", UMA" : "");
+     hr = d->lpVtbl->QueryInterface(d, iid, device);
+     d->lpVtbl->Release(d);
+     return hr;
+diff --git a/libs/video/rsx_vkd3d_host.h b/libs/video/rsx_vkd3d_host.h
+index 1039c406..03f2b959 100644
+--- a/libs/video/rsx_vkd3d_host.h
++++ b/libs/video/rsx_vkd3d_host.h
+@@ -176,6 +176,8 @@ HRESULT CreateDXGIFactory1(REFIID iid, void** factory);
+ int     rsx_vkd3d_gpu_count(void);
+ int     rsx_vkd3d_gpu_name(int index, char* buf, int cap);
+ int     rsx_vkd3d_active_gpu(char* buf, int cap);
++unsigned long long rsx_vkd3d_dedicated_vram_bytes(void);
++int                rsx_vkd3d_is_uma_adapter(void);
+ 
+ #ifdef __cplusplus
+ }

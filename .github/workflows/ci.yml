@@ -205,6 +205,8 @@ jobs:
           /tmp/test_rsx_clear_rect
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include port/tests/test_rsx_offrt_midframe.c -o /tmp/test_rsx_offrt_midframe
           /tmp/test_rsx_offrt_midframe
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include port/tests/test_rsx_vram_budget.c -o /tmp/test_rsx_vram_budget
+          /tmp/test_rsx_vram_budget
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_acv_rpcn.c ps3recomp/libs/network/rpcn/rpcn.c -o /tmp/test_acv_rpcn
           /tmp/test_acv_rpcn
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_np_rpcn_lan.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_np_rpcn_lan
@@ -401,6 +403,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_rsx_offrt_midframe failed" }
           .\test_rsx_offrt_midframe.exe
           if ($LASTEXITCODE -ne 0) { throw "test_rsx_offrt_midframe failed" }
+          & $clangCl /W3 /WX /O1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include port/tests/test_rsx_vram_budget.c /Fe:test_rsx_vram_budget.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_rsx_vram_budget failed" }
+          .\test_rsx_vram_budget.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_rsx_vram_budget failed" }
           & $clangCl /W3 /WX /O2 /clang:-msse4.1 /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include /Ips3recomp/runtime/spu port/tests/test_acv_hooks.c port/acv_spu_hooks.c port/acv_edge_hooks.c /Fe:test_acv_hooks.exe
           if ($LASTEXITCODE -ne 0) { throw "clang-cl compile test_acv_hooks failed" }
           .\test_acv_hooks.exe
