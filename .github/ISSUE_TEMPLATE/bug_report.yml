@@ -25,8 +25,8 @@ body:
     id: version
     attributes:
       label: OveredV Version
-      description: Exact release tag or git commit you downloaded (check the launcher title bar or `overedv.log`, e.g. `v0.9.13-beta`)
-      placeholder: "e.g. v0.9.13-beta"
+      description: Exact release tag or git commit you downloaded (check the launcher title bar or `overedv.log`, e.g. `v0.9.14-beta`)
+      placeholder: "e.g. v0.9.14-beta"
     validations:
       required: true
 

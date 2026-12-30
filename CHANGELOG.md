@@ -3,6 +3,30 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.14-beta] - 2026-12-30
+
+### EN / `zh-CN` UI Localization (`#29`, `#47`–`#49`), 8 GB / Steam Deck Dynamic VRAM Budgeting (`#54`), Modding / UNAC / Telemetry Tools (`#57`–`#59`), Dual-Audio VFS (`#63`, `#66`) & Candidate RSX / Win32 SPURS Fixes (`#75`, `#76`)
+- **Launcher, Setup & Overlay Localization — Dynamic Unicode/CJK Font Atlas & Live EN / `zh-CN` Hot-Swap (`#29`, `#47`, `#48`, `#49`, `port/acv_font.*`, `port/acv_i18n.*`, `port/acv_i18n_table.inc`, `port/acv_menu.cpp`, `port/overedv_setup_gui.cpp`):**
+  - Replaced the fixed 95-glyph ASCII font sheet with an on-demand `2048x1024` dynamic Unicode/CJK font atlas (`acv::utf8_next`, CJK line-break wrapping, automatic system CJK TTF/TTC fallback across Linux/SteamOS and Windows) across both the D3D12 Overed Hub/in-game overlay and SDL2 first-run Setup Wizard.
+  - Added a key-addressed `1,939`-entry localization table with `Auto (OS Locale)`, `English`, and `简体中文` (`zh-CN`) live hot-swapping across all Hub tabs, 4-page in-game overlay, tooltips, and Setup Wizard, while keeping `overedv.log` and `Report a Bug` diagnostic exports strictly English-canonical.
+- **Dynamic 8 GB VRAM / Steam Deck UMA Upload-Ring & `OffRT` Pool Budgeting (`#54`, `patches/0177`, `ps3emu/rsx_vram_budget.h`, `rsx_d3d12_backend.c`):**
+  - Replaced eager fixed `3 x 512 MB` (`1,536 MB`) startup D3D12 `UPLOAD` ring allocation with adapter-aware 3-tier budgeting (`UMA / <= 6 GB`, `8 GB`, `>= 12 GB` via `IDXGIAdapter3::QueryVideoMemoryInfo` + `D3D12_FEATURE_DATA_ARCHITECTURE` UMA detection, overridable via `PS3_VRAM_BUDGET_MB`) and lazy 4-segment ring growth (`240 MB` initial upload rings on 8 GB GPUs / `192 MB` on Steam Deck UMA, `-84.2%` at boot; `-1.95 GB` host RSS at 4K internal resolution).
+  - Added automatic stale `OffRT` pool reclamation (`rsx_offrt_choose_victim`) with soft/hard byte caps and live `vram_rt_mb` / `vram_ring_mb` / `vram_evict` metrics in the **`F11`** profiler and `overedv.log`.
+- **Candidate D3D12 Disabled Texture-Unit Unbind (`#75`) & Windows `Port2TrySync` SPURS Demand Pacing (`#76`, `patches/0175`):**
+  - Unbinds disabled RSX fragment sampler slots (`!(tex_ctl & (1u << 31))`) to `s_null_srv_slot` in `rsx_d3d12_backend.c` and resets FP decompiler per-unit cube/shadow/rect sampler tracking when a stage disables a previously active unit (`KT-3N4` Workshop candidate fix, Refs `#75`).
+  - Added Win32 `Port2TrySync` demand pacing (`PS3_JQ_DEMAND_US`, default `500 us` on Windows), opt-in multi-CCD worker pinning (`PS3_WIN_LLC_GROUPS=2`), `[SPURS-PROF]` periodic queue/contention counters (`PS3_SPURS_PROF=1`), and OS thread naming + **`F11`** active thread telemetry for multi-CCD Ryzen diagnostics (Refs `#76`).
+- **Sandboxed Offline/LAN VFS Mod Loader (`#57`), `OVUC1-` UNAC AI Chip Share Codes (`#58`) & `OVRP` v1 Sortie Telemetry Codec (`#59`, `patches/0174`, `port/acv_vfs_mods.*`, `port/acv_save_tools.*`, `port/acv_replay.*`, `docs/REPLAY_ARCHITECTURE.md`):**
+  - Added deterministic priority-ordered `<title_dir>/mods/<pack>/` VFS loose-file overriding (`PS3_MOD_ROOTS`) for `OFFLINE` and `CUSTOM / LAN` sessions, hard-locked disabled with `[VFS-MOD] ONLINE_LOCKOUT` whenever launching `OVERED` or `INDEPENDENT`.
+  - Added `OVUC1-` UNAC AI chip share-code export/import and `AI00x.DAT` slot validation (`acv_save_cli export-unac` / `import-unac`, plus Workshop share-code support) for *Armored Core: Verdict Day*.
+  - Added clean-room `OVRP` v1 (`.ovrep`) sortie header/input-frame/state-digest recording (`PS3_SORTIE_TELEMETRY_OUT` — offline/non-competitive only) and simulation determinism architecture documentation.
+- **Multi-SKU Descriptor Catalog (`#63`), Independent Voice/Subtitle VFS Selector (`#66`) & Xbox 360 Asset Parity Audit Tool (`#60`, `patches/0176`, `port/overed_sku.h`, `port/acv_voice_sub_vfs.*`, `scripts/dev/x360_parity.py`, `docs/X360_ASSET_PARITY.md`):**
+  - Added a 12-SKU PS3 disc/PSN catalog (`port/overed_sku.h`) with per-SKU `PARAM.SFO` / update validator (`--list-skus`, `--validate-sku`), an independent in-game Voice (`Original` / `English` / `Japanese`) & Subtitle (`Original` / `English` / `Japanese` / `French` / `German` / `Italian` / `Spanish`) VFS router across registered multi-region dumps, and a standalone clean-room Xbox 360 XGD/XEX2/BHD5/BHF3 unpacker & PS3 asset parity tool.
+- **Competitive Room Ruleset Codec (`#50`), Crossplay Conformance CI (`#53`), Per-Title Versioning (`#42`) & Support Matrix (`#38`):**
+  - Added `OVCP` / `OVCA` v1 competitive room ruleset attribute codecs & agreed FPS tier lock (`30` / `60` / `90 FPS`), a standalone OveredV ↔ RPCS3 wire & World conformance test suite (`port/tests/test_crossplay_wire_conformance.c`), per-title Hub/log version headers (`ACV v0.9.14-beta [BETA]` / `ACVD v0.9.14-alpha [ALPHA]`), and [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.13-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.13-beta] - 2026-12-30
 
 ### Workshop Painted-AC Mipmap Decal Writeback Fix (`#75`) & Community Server Bookmarks / Live Status Browser (`#52`)
