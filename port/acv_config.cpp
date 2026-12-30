@@ -1692,6 +1692,10 @@ bool validate_world_pubkey_path(const std::string& path, std::string* err)
             return false;
         }
     }
+    if (to_lower_ascii(trim_ascii(path)).rfind("builtin:", 0) == 0) {
+        if (err) *err = "Reserved builtin: key identifier is not allowed for custom servers";
+        return false;
+    }
     return true;
 }
 
@@ -4392,9 +4396,233 @@ std::string effective_pad_map_for_config(const LauncherConfig& cfg)
     return sanitize_pad_map(s.pad_map);
 }
 
+static constexpr size_t kMaxCustomServerBookmarks = 16;
+
+static bool is_valid_server_bookmark_slug(const std::string& s)
+{
+    if (s.empty() || s.size() > 32) return false;
+    const std::string low = to_lower_ascii(s);
+    if (low == "overed" || low == "official" || low == "launcher" || low.rfind("builtin:", 0) == 0)
+        return false;
+    for (char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool validate_server_bookmark_name(const std::string& name, std::string* err)
+{
+    const std::string t = trim_ascii(name);
+    if (t.empty()) {
+        if (err) *err = "Bookmark name cannot be empty.";
+        return false;
+    }
+    if (t.size() > 28) {
+        if (err) *err = "Bookmark name must be 28 characters or fewer.";
+        return false;
+    }
+    for (unsigned char c : t) {
+        if (c < 0x20u || c > 0x7Eu || c == '=' || c == '[' || c == ']' || c == '\\' || c == '/') {
+            if (err) *err = "Use printable ASCII without = [ ] / \\.";
+            return false;
+        }
+    }
+    return true;
+}
+
+int find_server_bookmark_index(const LauncherConfig& cfg, const std::string& id)
+{
+    if (id.empty()) return -1;
+    const std::string want = to_lower_ascii(id);
+    for (size_t i = 0; i < cfg.custom_server_bookmarks.size(); ++i) {
+        if (to_lower_ascii(cfg.custom_server_bookmarks[i].id) == want) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+static bool bookmark_matches_active_custom_fields(const LauncherConfig& cfg,
+                                                  const CustomServerBookmark& bm)
+{
+    return to_lower_ascii(bm.host) == to_lower_ascii(cfg.custom_server_host) &&
+           bm.port == cfg.custom_server_port &&
+           bm.proto == cfg.custom_server_proto &&
+           bm.insecure_tls == cfg.custom_insecure_tls &&
+           bm.status_port == cfg.custom_status_port &&
+           bm.world_mode == cfg.world_mode &&
+           to_lower_ascii(bm.world_host) == to_lower_ascii(cfg.world_server_host) &&
+           bm.world_port == cfg.world_server_port &&
+           bm.world_pubkey_path == cfg.world_pubkey_path;
+}
+
+int active_server_bookmark_index(const LauncherConfig& cfg)
+{
+    const int idx = find_server_bookmark_index(cfg, cfg.active_custom_bookmark);
+    if (idx >= 0 &&
+        bookmark_matches_active_custom_fields(cfg, cfg.custom_server_bookmarks[static_cast<size_t>(idx)])) {
+        return idx;
+    }
+    for (size_t i = 0; i < cfg.custom_server_bookmarks.size(); ++i) {
+        if (bookmark_matches_active_custom_fields(cfg, cfg.custom_server_bookmarks[i])) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+static std::string make_unique_server_bookmark_slug(const LauncherConfig& cfg,
+                                                    const std::string& display_name)
+{
+    std::string base;
+    for (char ch : display_name) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            base.push_back(ch);
+        } else if (ch >= 'A' && ch <= 'Z') {
+            base.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if ((ch == ' ' || ch == '.' || ch == ':') && !base.empty() && base.back() != '_') {
+            base.push_back('_');
+        }
+        if (base.size() >= 24) break;
+    }
+    while (!base.empty() && (base.back() == '_' || base.back() == '-')) base.pop_back();
+    if (base.empty() || !is_valid_server_bookmark_slug(base)) base = "server";
+    if (find_server_bookmark_index(cfg, base) < 0) return base;
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand = base.substr(0, 24) + "_" + std::to_string(n);
+        if (is_valid_server_bookmark_slug(cand) && find_server_bookmark_index(cfg, cand) < 0) {
+            return cand;
+        }
+    }
+    return "custom_server";
+}
+
+bool server_bookmark_save_current(LauncherConfig& cfg, const std::string& name,
+                                  std::string* out_id, std::string* err)
+{
+    if (out_id) out_id->clear();
+    const std::string trimmed = trim_ascii(name);
+    if (!validate_server_bookmark_name(trimmed, err)) return false;
+    if (!validate_server_host(cfg.custom_server_host, err)) return false;
+    if (cfg.custom_server_port < 1 || cfg.custom_server_port > 65535) {
+        if (err) *err = "Custom server port must be 1..65535.";
+        return false;
+    }
+    if (cfg.custom_status_port < 0 || cfg.custom_status_port > 65535) {
+        if (err) *err = "Custom status port must be 0..65535.";
+        return false;
+    }
+    const std::string eff_world_host = cfg.world_server_host.empty()
+        ? cfg.custom_server_host : cfg.world_server_host;
+    if (!validate_server_host(eff_world_host, err)) return false;
+    if (cfg.world_server_port < 1 || cfg.world_server_port > 65535) {
+        if (err) *err = "World Gate port must be 1..65535.";
+        return false;
+    }
+    if (!validate_world_pubkey_path(cfg.world_pubkey_path, err)) return false;
+    if (is_official_overed_host(cfg.custom_server_host)) {
+        if (err) *err = "Official overed.link servers already have dedicated launcher cards.";
+        return false;
+    }
+
+    int existing_idx = -1;
+    for (size_t i = 0; i < cfg.custom_server_bookmarks.size(); ++i) {
+        if (to_lower_ascii(cfg.custom_server_bookmarks[i].name) == to_lower_ascii(trimmed)) {
+            existing_idx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (existing_idx < 0 && cfg.custom_server_bookmarks.size() >= kMaxCustomServerBookmarks) {
+        if (err) *err = "Maximum of 16 custom server bookmarks reached.";
+        return false;
+    }
+
+    CustomServerBookmark bm{};
+    bm.id = (existing_idx >= 0)
+        ? cfg.custom_server_bookmarks[static_cast<size_t>(existing_idx)].id
+        : make_unique_server_bookmark_slug(cfg, trimmed);
+    bm.name              = trimmed;
+    bm.host              = cfg.custom_server_host;
+    bm.port              = cfg.custom_server_port;
+    bm.proto             = cfg.custom_server_proto;
+    bm.insecure_tls      = cfg.custom_insecure_tls;
+    bm.status_port       = cfg.custom_status_port;
+    bm.world_mode        = cfg.world_mode;
+    bm.world_host        = eff_world_host;
+    bm.world_port        = cfg.world_server_port;
+    bm.world_pubkey_path = cfg.world_pubkey_path;
+
+    if (existing_idx >= 0) {
+        cfg.custom_server_bookmarks[static_cast<size_t>(existing_idx)] = bm;
+    } else {
+        cfg.custom_server_bookmarks.push_back(bm);
+    }
+    cfg.active_custom_bookmark = bm.id;
+    if (out_id) *out_id = bm.id;
+    return true;
+}
+
+bool server_bookmark_select(LauncherConfig& cfg, const std::string& id, std::string* err)
+{
+    const int idx = find_server_bookmark_index(cfg, id);
+    if (idx < 0) {
+        if (err) *err = "Server bookmark not found.";
+        return false;
+    }
+    const CustomServerBookmark& bm = cfg.custom_server_bookmarks[static_cast<size_t>(idx)];
+    if (!validate_server_host(bm.host, err)) return false;
+    if (!validate_world_pubkey_path(bm.world_pubkey_path, err)) return false;
+
+    if (cfg.servers.empty()) init_default_servers(cfg);
+    cfg.active_server_idx      = static_cast<int>(NetMode::Custom);
+    cfg.online_without_psnr    = false;
+    cfg.custom_server_host     = bm.host;
+    cfg.custom_server_port     = (bm.port >= 1 && bm.port <= 65535)
+        ? bm.port : (bm.proto == ServerProtocol::Rpcn ? 31313 : 36100);
+    cfg.custom_server_proto    = bm.proto;
+    cfg.custom_insecure_tls    = is_official_overed_host(bm.host) ? false : bm.insecure_tls;
+    cfg.custom_status_port     = (bm.status_port >= 0 && bm.status_port <= 65535) ? bm.status_port : 0;
+    cfg.world_mode             = bm.world_mode && !bm.world_pubkey_path.empty();
+    cfg.world_server_host      = validate_server_host(bm.world_host) ? bm.world_host : bm.host;
+    cfg.world_server_port      = (bm.world_port >= 1 && bm.world_port <= 65535) ? bm.world_port : 50017;
+    /* Strict RSA public-key isolation: always overwrite (or clear) world_pubkey_path. */
+    cfg.world_pubkey_path      = bm.world_pubkey_path;
+    cfg.active_custom_bookmark = bm.id;
+    sync_custom_server_preset(cfg);
+
+    /* Strict RPCN session host isolation: never inherit verified status across distinct hosts. */
+    if (to_lower_ascii(cfg.rpcn_cred_host) != to_lower_ascii(bm.host)) {
+        cfg.rpcn_verified = false;
+    }
+    if (cfg.world_mode) {
+        (void)auto_select_world_profile_for_account(cfg);
+    }
+    return true;
+}
+
+bool server_bookmark_delete(LauncherConfig& cfg, const std::string& id, std::string* err)
+{
+    const int idx = find_server_bookmark_index(cfg, id);
+    if (idx < 0) {
+        if (err) *err = "Server bookmark not found.";
+        return false;
+    }
+    const bool was_active =
+        (to_lower_ascii(cfg.active_custom_bookmark) ==
+         to_lower_ascii(cfg.custom_server_bookmarks[static_cast<size_t>(idx)].id));
+    cfg.custom_server_bookmarks.erase(cfg.custom_server_bookmarks.begin() + idx);
+    if (was_active) {
+        cfg.active_custom_bookmark.clear();
+    }
+    return true;
+}
+
 bool config_load(LauncherConfig& cfg)
 {
     control_schemes_init_builtins(cfg);
+    cfg.custom_server_bookmarks.clear();
     load_rpcn_account_file(cfg);
 
     std::ifstream in(u8_to_path(cfg.ini_path));
@@ -4414,6 +4642,7 @@ bool config_load(LauncherConfig& cfg)
     int raw_server_idx = -1;
     std::string section = "launcher";
     int cur_scheme_idx = -1;
+    int cur_bookmark_idx = -1;
     std::string line;
     while (std::getline(in, line)) {
         std::string t = trim_ascii(line);
@@ -4423,6 +4652,7 @@ bool config_load(LauncherConfig& cfg)
             if (rb != std::string::npos && rb > 1) {
                 section = trim_ascii(t.substr(1, rb - 1));
                 cur_scheme_idx = -1;
+                cur_bookmark_idx = -1;
                 if (section.rfind("scheme.", 0) == 0) {
                     const std::string sid = section.substr(7);
                     if (is_valid_control_scheme_slug(sid)) {
@@ -4436,6 +4666,20 @@ bool config_load(LauncherConfig& cfg)
                             ns.builtin = false;
                             cfg.control_schemes.push_back(ns);
                             cur_scheme_idx = static_cast<int>(cfg.control_schemes.size()) - 1;
+                        }
+                    }
+                } else if (section.rfind("server_bookmark.", 0) == 0) {
+                    const std::string bid = section.substr(16);
+                    if (is_valid_server_bookmark_slug(bid)) {
+                        int existing = find_server_bookmark_index(cfg, bid);
+                        if (existing >= 0) {
+                            cur_bookmark_idx = existing;
+                        } else if (cfg.custom_server_bookmarks.size() < kMaxCustomServerBookmarks) {
+                            CustomServerBookmark nb{};
+                            nb.id = bid;
+                            nb.name = bid;
+                            cfg.custom_server_bookmarks.push_back(nb);
+                            cur_bookmark_idx = static_cast<int>(cfg.custom_server_bookmarks.size()) - 1;
                         }
                     }
                 }
@@ -4458,6 +4702,38 @@ bool config_load(LauncherConfig& cfg)
                     sc.pad_keys_overrides = sanitize_pad_keys_custom(val);
                 } else if (key == "pad_map") {
                     sc.pad_map = sanitize_pad_map(val);
+                }
+            }
+            continue;
+        }
+        if (section.rfind("server_bookmark.", 0) == 0) {
+            if (cur_bookmark_idx >= 0 && cur_bookmark_idx < static_cast<int>(cfg.custom_server_bookmarks.size())) {
+                auto& bm = cfg.custom_server_bookmarks[static_cast<size_t>(cur_bookmark_idx)];
+                if (key == "name") {
+                    if (validate_server_bookmark_name(val)) bm.name = trim_ascii(val);
+                } else if (key == "host") {
+                    if (validate_server_host(val) && !is_official_overed_host(val)) bm.host = val;
+                } else if (key == "port") {
+                    int p = 0;
+                    if (parse_port_strict(val, 1, 65535, p)) bm.port = p;
+                } else if (key == "proto") {
+                    const std::string lv = to_lower_ascii(val);
+                    bm.proto = (lv == "rpcn" || lv == "0") ? ServerProtocol::Rpcn : ServerProtocol::Psnr;
+                } else if (key == "insecure_tls") {
+                    bm.insecure_tls = (val == "1" || to_lower_ascii(val) == "true");
+                } else if (key == "status_port") {
+                    int sp = 0;
+                    if (val == "0") bm.status_port = 0;
+                    else if (parse_port_strict(val, 1, 65535, sp)) bm.status_port = sp;
+                } else if (key == "world_mode") {
+                    bm.world_mode = (val == "1" || to_lower_ascii(val) == "true");
+                } else if (key == "world_host") {
+                    if (validate_server_host(val)) bm.world_host = val;
+                } else if (key == "world_port") {
+                    int wp = 0;
+                    if (parse_port_strict(val, 1, 65535, wp)) bm.world_port = wp;
+                } else if (key == "world_pubkey_path") {
+                    if (validate_world_pubkey_path(val)) bm.world_pubkey_path = val;
                 }
             }
             continue;
@@ -4526,6 +4802,12 @@ bool config_load(LauncherConfig& cfg)
             cfg.custom_server_proto = (lv == "rpcn" || lv == "0") ? ServerProtocol::Rpcn : ServerProtocol::Psnr;
         } else if (key == "custom_insecure_tls") {
             cfg.custom_insecure_tls = (val == "1" || to_lower_ascii(val) == "true");
+        } else if (key == "custom_status_port") {
+            int sp = 0;
+            if (val == "0") cfg.custom_status_port = 0;
+            else if (parse_port_strict(val, 1, 65535, sp)) cfg.custom_status_port = sp;
+        } else if (key == "active_custom_bookmark") {
+            if (val.empty() || is_valid_server_bookmark_slug(val)) cfg.active_custom_bookmark = val;
         } else if (key == "local_server_host") {
             if (validate_server_host(val)) legacy_local_host = val;
         } else if (key == "local_server_port") {
@@ -4877,6 +5159,12 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
     oss << "custom_server_port=" << cfg.custom_server_port << "\n";
     oss << "custom_server_proto=" << (cfg.custom_server_proto == ServerProtocol::Rpcn ? "rpcn" : "psnr") << "\n";
     oss << "custom_insecure_tls=" << (cfg.custom_insecure_tls ? 1 : 0) << "\n";
+    if (cfg.custom_status_port > 0 && cfg.custom_status_port <= 65535) {
+        oss << "custom_status_port=" << cfg.custom_status_port << "\n";
+    }
+    if (!cfg.active_custom_bookmark.empty() && is_valid_server_bookmark_slug(cfg.active_custom_bookmark)) {
+        oss << "active_custom_bookmark=" << cfg.active_custom_bookmark << "\n";
+    }
     oss << "p2p_port=" << cfg.p2p_port << "\n";
     oss << "world_mode=" << (cfg.world_mode ? 1 : 0) << "\n";
     oss << "world_server_host=" << cfg.world_server_host << "\n";
@@ -5020,6 +5308,29 @@ bool config_save(const LauncherConfig& cfg, std::string* err)
         if (!pk_clean.empty()) oss << "pad_keys=" << pk_clean << "\n";
         const std::string pm_clean = sanitize_pad_map(sc.pad_map);
         if (!pm_clean.empty()) oss << "pad_map=" << pm_clean << "\n";
+    }
+    for (const auto& bm : cfg.custom_server_bookmarks) {
+        if (!is_valid_server_bookmark_slug(bm.id) || !validate_server_host(bm.host) ||
+            is_official_overed_host(bm.host)) {
+            continue;
+        }
+        oss << "\n[server_bookmark." << bm.id << "]\n";
+        oss << "name=" << (validate_server_bookmark_name(bm.name) ? bm.name : bm.id) << "\n";
+        oss << "host=" << bm.host << "\n";
+        oss << "port=" << ((bm.port >= 1 && bm.port <= 65535) ? bm.port : 36100) << "\n";
+        oss << "proto=" << (bm.proto == ServerProtocol::Rpcn ? "rpcn" : "psnr") << "\n";
+        oss << "insecure_tls=" << (bm.insecure_tls ? 1 : 0) << "\n";
+        if (bm.status_port > 0 && bm.status_port <= 65535) {
+            oss << "status_port=" << bm.status_port << "\n";
+        }
+        oss << "world_mode=" << (bm.world_mode ? 1 : 0) << "\n";
+        if (validate_server_host(bm.world_host)) {
+            oss << "world_host=" << bm.world_host << "\n";
+        }
+        oss << "world_port=" << ((bm.world_port >= 1 && bm.world_port <= 65535) ? bm.world_port : 50017) << "\n";
+        if (!bm.world_pubkey_path.empty() && validate_world_pubkey_path(bm.world_pubkey_path)) {
+            oss << "world_pubkey_path=" << bm.world_pubkey_path << "\n";
+        }
     }
     if (!write_file_atomic(cfg.ini_path, oss.str(), err)) return false;
     return save_rpcn_account_file(cfg, err);

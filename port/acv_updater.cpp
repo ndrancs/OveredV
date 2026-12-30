@@ -204,8 +204,107 @@ class Json {
         whitespace();
         return pos_ == text_.size();
     }
+    bool world_status(ServerLiveStatus& st) {
+        if (!take('{'))
+            return false;
+        std::set<std::string> seen;
+        bool got_enabled = false, got_online = false, got_fallback_pilots = false;
+        bool enabled_val = false;
+        int online_val = 0, fallback_val = 0;
+        std::string notice_title;
+        if (!take('}')) {
+            for (;;) {
+                std::string k;
+                if (!string(k) || !take(':') || !seen.insert(k).second)
+                    return false;
+                if (k == "enabled") {
+                    if (!boolean(enabled_val))
+                        return false;
+                    got_enabled = true;
+                } else if (k == "online_pilots") {
+                    if (!nonneg_int(online_val))
+                        return false;
+                    got_online = true;
+                } else if (k == "total_pilots" || k == "active_sessions") {
+                    int v = 0;
+                    if (!nonneg_int(v))
+                        return false;
+                    if (!got_fallback_pilots || k == "total_pilots") {
+                        fallback_val = v;
+                        got_fallback_pilots = true;
+                    }
+                } else if (k == "announcement") {
+                    whitespace();
+                    if (pos_ < text_.size() && text_[pos_] == '{') {
+                        take('{');
+                        std::set<std::string> akeys;
+                        if (!take('}')) {
+                            for (;;) {
+                                std::string ak;
+                                if (!string(ak) || !take(':') || !akeys.insert(ak).second)
+                                    return false;
+                                if (ak == "title") {
+                                    if (!string(notice_title))
+                                        return false;
+                                } else if (!value(2)) {
+                                    return false;
+                                }
+                                if (take('}'))
+                                    break;
+                                if (!take(','))
+                                    return false;
+                            }
+                        }
+                    } else if (!value(1)) {
+                        return false;
+                    }
+                } else if (!value(1)) {
+                    return false;
+                }
+                if (take('}'))
+                    break;
+                if (!take(','))
+                    return false;
+            }
+        }
+        whitespace();
+        if (pos_ != text_.size())
+            return false;
+        if (!got_enabled && !got_online && !got_fallback_pilots)
+            return false;
+        if (got_enabled) {
+            st.world_known = true;
+            st.world_available = enabled_val;
+        }
+        if (got_online || got_fallback_pilots) {
+            st.pilot_count_known = true;
+            st.online_pilots = got_online ? online_val : fallback_val;
+        }
+        if (!notice_title.empty())
+            st.announcement_title = std::move(notice_title);
+        return true;
+    }
 
   private:
+    bool nonneg_int(int& out) {
+        whitespace();
+        if (pos_ >= text_.size() || !digit(text_[pos_]))
+            return false;
+        const std::size_t start = pos_;
+        long long acc = 0;
+        while (pos_ < text_.size() && digit(text_[pos_])) {
+            acc = acc * 10 + (text_[pos_] - '0');
+            if (acc > 100000000LL)
+                return false;
+            ++pos_;
+        }
+        if ((pos_ - start) > 1 && text_[start] == '0')
+            return false;
+        if (pos_ < text_.size() && (text_[pos_] == '.' || text_[pos_] == 'e' || text_[pos_] == 'E'))
+            return false;
+        out = static_cast<int>(acc);
+        return true;
+    }
     bool boolean(bool& b) {
         whitespace();
         for (auto v : {std::string_view("true"), std::string_view("false")})
@@ -2410,4 +2509,486 @@ NetSelfTestResult net_self_test_overedlink(const std::string& raw_host,
                   " | Relay: " + res.udp_detail;
     return res;
 }
+
+bool parse_overedlink_world_status_json(const std::string& json, ServerLiveStatus& io_status)
+{
+    if (json.empty() || json.size() > max_response)
+        return false;
+    ServerLiveStatus parsed = io_status;
+    if (!Json(json).world_status(parsed))
+        return false;
+    parsed.api_ok = true;
+    io_status = std::move(parsed);
+    return true;
+}
+
+namespace {
+
+bool is_clean_probe_host(const std::string& host)
+{
+    if (host.empty() || host.size() > 253u) return false;
+    if (host.front() == '.' || host.front() == '-' || host.back() == '-') return false;
+    for (char c : host) {
+        if (!alpha(c) && !digit(c) && c != '.' && c != '-') return false;
+    }
+    return true;
+}
+
+bool is_loopback_probe_host(const std::string& raw)
+{
+    std::string h = raw;
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    for (char& c : h) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return h == "localhost" || h == "127.0.0.1" || h.rfind("127.", 0) == 0;
+}
+
+bool tcp_connect_probe_ms(const std::string& host, int port, int timeout_ms, int& out_ms)
+{
+    out_ms = -1;
+    if (port <= 0 || port > 65535 || !is_clean_probe_host(host)) return false;
+    const auto t0 = Clock::now();
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* ai = nullptr;
+    const std::string pstr = std::to_string(port);
+    if (getaddrinfo(host.c_str(), pstr.c_str(), &hints, &ai) != 0 || !ai) return false;
+    bool ok = false;
+    for (struct addrinfo* cur = ai; cur && !ok; cur = cur->ai_next) {
+#ifdef _WIN32
+        SOCKET s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int rc = connect(s, cur->ai_addr, static_cast<int>(cur->ai_addrlen));
+        if (rc == 0) {
+            ok = true;
+        } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{ timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
+            if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+                int so_err = 0;
+                int elen = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &elen) == 0 && so_err == 0) {
+                    ok = true;
+                }
+            }
+        }
+        closesocket(s);
+#else
+        int s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+        if (s < 0) continue;
+        int fl = fcntl(s, F_GETFL, 0);
+        if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+        int rc = connect(s, cur->ai_addr, cur->ai_addrlen);
+        if (rc == 0) {
+            ok = true;
+        } else if (errno == EINPROGRESS) {
+            struct pollfd pfd{};
+            pfd.fd = s;
+            pfd.events = POLLOUT;
+            if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLOUT)) {
+                int so_err = 0;
+                socklen_t elen = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0) {
+                    ok = true;
+                }
+            }
+        }
+        close(s);
+#endif
+    }
+    freeaddrinfo(ai);
+    if (ok) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        out_ms = std::max(0, static_cast<int>(ms));
+    }
+    return ok;
+}
+
+// Direct non-blocking socket HTTP/1.1 GET for loopback / LAN self-hosted OveredLink status ports.
+bool http_plain_get_body(const std::string& host, int port, const std::string& path,
+                         int timeout_ms, std::string& out_body, int* out_ms = nullptr)
+{
+    out_body.clear();
+    if (out_ms) *out_ms = -1;
+    if (port <= 0 || port > 65535 || !is_clean_probe_host(host) || path.empty() || path[0] != '/')
+        return false;
+    const auto t0 = Clock::now();
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* ai = nullptr;
+    const std::string pstr = std::to_string(port);
+    if (getaddrinfo(host.c_str(), pstr.c_str(), &hints, &ai) != 0 || !ai) return false;
+
+    std::string raw_resp;
+    bool connected = false;
+    for (struct addrinfo* cur = ai; cur && !connected; cur = cur->ai_next) {
+#ifdef _WIN32
+        SOCKET s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int rc = connect(s, cur->ai_addr, static_cast<int>(cur->ai_addrlen));
+        if (rc == 0) {
+            connected = true;
+        } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{ timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
+            if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+                int so_err = 0, elen = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &elen) == 0 && so_err == 0)
+                    connected = true;
+            }
+        }
+        if (connected) {
+            if (out_ms) {
+                *out_ms = std::max(0, static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()));
+            }
+            const std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host + ":" + pstr +
+                                    "\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+            std::size_t sent = 0;
+            const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+            while (sent < req.size() && Clock::now() < deadline) {
+                int n = send(s, req.data() + sent, static_cast<int>(req.size() - sent), 0);
+                if (n > 0) sent += static_cast<std::size_t>(n);
+                else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                    fd_set wf; FD_ZERO(&wf); FD_SET(s, &wf);
+                    timeval tv{0, 50000};
+                    select(0, nullptr, &wf, nullptr, &tv);
+                } else break;
+            }
+            char buf[4096];
+            while (sent == req.size() && Clock::now() < deadline && raw_resp.size() < max_response) {
+                fd_set rf; FD_ZERO(&rf); FD_SET(s, &rf);
+                timeval tv{0, 100000};
+                int sr = select(0, &rf, nullptr, nullptr, &tv);
+                if (sr > 0) {
+                    int n = recv(s, buf, sizeof(buf), 0);
+                    if (n > 0) raw_resp.append(buf, static_cast<std::size_t>(n));
+                    else if (n == 0) break;
+                    else if (WSAGetLastError() != WSAEWOULDBLOCK) break;
+                } else if (sr < 0) break;
+            }
+        }
+        closesocket(s);
+#else
+        int s = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+        if (s < 0) continue;
+        int fl = fcntl(s, F_GETFL, 0);
+        if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+        int rc = connect(s, cur->ai_addr, cur->ai_addrlen);
+        if (rc == 0) {
+            connected = true;
+        } else if (errno == EINPROGRESS) {
+            struct pollfd pfd{ s, POLLOUT, 0 };
+            if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLOUT)) {
+                int so_err = 0; socklen_t elen = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0)
+                    connected = true;
+            }
+        }
+        if (connected) {
+            if (out_ms) {
+                *out_ms = std::max(0, static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()));
+            }
+            const std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host + ":" + pstr +
+                                    "\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+            std::size_t sent = 0;
+            const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+            while (sent < req.size() && Clock::now() < deadline) {
+                ssize_t n = send(s, req.data() + sent, req.size() - sent,
+#ifdef MSG_NOSIGNAL
+                                 MSG_NOSIGNAL
+#else
+                                 0
+#endif
+                );
+                if (n > 0) sent += static_cast<std::size_t>(n);
+                else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                    struct pollfd pfd{ s, POLLOUT, 0 };
+                    poll(&pfd, 1, 50);
+                } else break;
+            }
+            char buf[4096];
+            while (sent == req.size() && Clock::now() < deadline && raw_resp.size() < max_response) {
+                struct pollfd pfd{ s, POLLIN, 0 };
+                int pr = poll(&pfd, 1, 100);
+                if (pr > 0) {
+                    ssize_t n = recv(s, buf, sizeof(buf), 0);
+                    if (n > 0) raw_resp.append(buf, static_cast<std::size_t>(n));
+                    else if (n == 0) break;
+                    else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+                } else if (pr < 0 && errno != EINTR) break;
+            }
+        }
+        close(s);
+#endif
+    }
+    freeaddrinfo(ai);
+    if (raw_resp.empty()) return false;
+    const auto hdr_end = raw_resp.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) return false;
+    const std::string_view status_line(raw_resp.data(), raw_resp.find("\r\n"));
+    if (status_line.find(" 200") == std::string_view::npos) return false;
+    std::string body = raw_resp.substr(hdr_end + 4);
+    /* Handle simple Transfer-Encoding: chunked if a reverse proxy chunks small JSON. */
+    const std::string_view headers(raw_resp.data(), hdr_end);
+    if (headers.find("chunked") != std::string_view::npos ||
+        headers.find("Chunked") != std::string_view::npos) {
+        std::string unchunked;
+        std::size_t p = 0;
+        while (p < body.size()) {
+            const auto crlf = body.find("\r\n", p);
+            if (crlf == std::string::npos) break;
+            std::size_t csz = 0;
+            bool hex_ok = (crlf > p);
+            for (std::size_t k = p; k < crlf && hex_ok; ++k) {
+                const char c = body[k];
+                if (c == ';') break;
+                unsigned v = 0;
+                if (digit(c)) v = static_cast<unsigned>(c - '0');
+                else if (c >= 'a' && c <= 'f') v = static_cast<unsigned>(c - 'a') + 10u;
+                else if (c >= 'A' && c <= 'F') v = static_cast<unsigned>(c - 'A') + 10u;
+                else { hex_ok = false; break; }
+                csz = (csz << 4u) + v;
+                if (csz > max_response) { hex_ok = false; break; }
+            }
+            if (!hex_ok) break;
+            p = crlf + 2;
+            if (csz == 0) { body = std::move(unchunked); break; }
+            if (p + csz > body.size()) break;
+            unchunked.append(body, p, csz);
+            p += csz;
+            if (p + 2 <= body.size() && body[p] == '\r' && body[p + 1] == '\n') p += 2;
+        }
+    }
+    out_body = std::move(body);
+    return !out_body.empty();
+}
+
+bool https_get_status_body(const std::string& host, int port, const std::string& path,
+                           bool insecure_tls, std::string& out_body, int* out_ms = nullptr)
+{
+    out_body.clear();
+    if (out_ms) *out_ms = -1;
+    if (!is_clean_probe_host(host) || port <= 0 || port > 65535 || path.empty() || path[0] != '/')
+        return false;
+    const auto t0 = Clock::now();
+#ifdef _WIN32
+    HINTERNET raw = WinHttpOpen(L"OveredV-StatusBrowser", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!raw) raw = WinHttpOpen(L"OveredV-StatusBrowser", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    InternetHandle sess(raw);
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, host.c_str(), -1, nullptr, 0);
+    int plen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (!sess.handle || wlen <= 1 || plen <= 1) return false;
+    std::wstring whost(static_cast<size_t>(wlen - 1), L'\0');
+    std::wstring wpath(static_cast<size_t>(plen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, host.c_str(), -1, whost.data(), wlen);
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), plen);
+    WinHttpSetTimeouts(sess.handle, 2000, 2000, 2000, 2500);
+    DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(sess.handle, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
+    InternetHandle conn(WinHttpConnect(sess.handle, whost.c_str(), static_cast<INTERNET_PORT>(port), 0));
+    if (!conn.handle) return false;
+    InternetHandle req(WinHttpOpenRequest(conn.handle, L"GET", wpath.c_str(), nullptr,
+                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                          WINHTTP_FLAG_SECURE));
+    if (!req.handle) return false;
+    if (insecure_tls) {
+        DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                    SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+        WinHttpSetOption(req.handle, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
+    }
+    if (!WinHttpSendRequest(req.handle, L"Accept: application/json\r\n", static_cast<DWORD>(-1L),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.handle, nullptr)) {
+        return false;
+    }
+    DWORD status_code = 0, sz = sizeof(status_code);
+    if (!WinHttpQueryHeaders(req.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &sz, WINHTTP_NO_HEADER_INDEX) ||
+        status_code != 200u) {
+        return false;
+    }
+    if (out_ms) {
+        *out_ms = std::max(0, static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()));
+    }
+    std::array<char, 4096> buf{};
+    for (;;) {
+        DWORD rd = 0;
+        if (!WinHttpReadData(req.handle, buf.data(), static_cast<DWORD>(buf.size()), &rd)) return false;
+        if (rd == 0) return !out_body.empty();
+        if (rd > max_response - out_body.size()) return false;
+        out_body.append(buf.data(), rd);
+    }
+#else
+    const std::string url = "https://" + host + (port == 443 ? "" : (":" + std::to_string(port))) + path;
+    if (!safe_url(url)) return false;
+    HostEnvironment environment;
+    int pfd[2];
+    if (!make_pipe(pfd)) return false;
+    const int null_fd = private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        if (null_fd >= 0) {
+            redirect_fd(null_fd, STDIN_FILENO);
+            redirect_fd(null_fd, STDERR_FILENO);
+            if (null_fd > STDERR_FILENO) close(null_fd);
+        }
+        redirect_fd(pfd[1], STDOUT_FILENO);
+        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
+        for (int fd = 3; fd < 1024; ++fd) close(fd);
+        environ = environment.pointers.data();
+        if (insecure_tls) {
+            const char* args[] = {
+                "curl", "-q", "-fsS", "-k", "--proto", "=https", "--tlsv1.2",
+                "--connect-timeout", "2", "--max-time", "3",
+                "-H", "Accept: application/json", url.c_str(), nullptr
+            };
+            execvp(args[0], const_cast<char* const*>(args));
+        } else {
+            const char* args[] = {
+                "curl", "-q", "-fsS", "--proto", "=https", "--tlsv1.2",
+                "--connect-timeout", "2", "--max-time", "3",
+                "-H", "Accept: application/json", url.c_str(), nullptr
+            };
+            execvp(args[0], const_cast<char* const*>(args));
+        }
+        _exit(127);
+    }
+    close(pfd[1]);
+    if (null_fd >= 0) close(null_fd);
+    if (pid <= 0) { close(pfd[0]); return false; }
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = read(pfd[0], buf, sizeof(buf))) > 0) {
+        if (static_cast<std::size_t>(n) > max_response - out_body.size()) {
+            out_body.clear();
+            break;
+        }
+        out_body.append(buf, static_cast<std::size_t>(n));
+    }
+    close(pfd[0]);
+    int st = 0;
+    wait_child(pid, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || out_body.empty()) {
+        out_body.clear();
+        return false;
+    }
+    if (out_ms) {
+        *out_ms = std::max(0, static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()));
+    }
+    return true;
+#endif
+}
+
+} // namespace
+
+ServerLiveStatus probe_custom_server_status(const std::string& raw_host,
+                                            int game_port,
+                                            const std::string& raw_world_host,
+                                            int world_port,
+                                            int status_port,
+                                            bool allow_insecure_or_http,
+                                            const char* title_slug)
+{
+    ServerLiveStatus st;
+    st.checked = true;
+    auto trim = [](std::string s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        return s;
+    };
+    const std::string host = trim(raw_host);
+    const std::string api_host = is_clean_probe_host(trim(raw_world_host)) ? trim(raw_world_host) : host;
+    if (!is_clean_probe_host(host)) {
+        st.summary = "Invalid server hostname";
+        return st;
+    }
+    const std::string tslug = (title_slug && std::strcmp(title_slug, "acvd") == 0) ? "acvd" : "acv";
+    const std::string status_path = "/api/world/status?title=" + tslug;
+    const bool allow_plain_http = allow_insecure_or_http || is_loopback_probe_host(api_host);
+
+#ifdef _WIN32
+    WSADATA wsa{};
+    const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif
+
+    // 1. Live TCP ping to primary game port (or world_port fallback if primary is UDP-only PSNR)
+    int tcp_ms = -1;
+    if (game_port >= 1 && game_port <= 65535 && tcp_connect_probe_ms(host, game_port, 1800, tcp_ms)) {
+        st.tcp_ok = true;
+        st.ping_ms = tcp_ms;
+    } else if (world_port >= 1 && world_port <= 65535 && tcp_connect_probe_ms(api_host, world_port, 1500, tcp_ms)) {
+        st.ping_ms = tcp_ms;
+    }
+
+    // 2. Live OveredLink /api/world/status probe (online pilot count + World Mode availability)
+    std::string body;
+    int api_ms = -1;
+    if (status_port >= 1 && status_port <= 65535) {
+        if (allow_plain_http && http_plain_get_body(api_host, status_port, status_path, 2000, body, &api_ms)) {
+            parse_overedlink_world_status_json(body, st);
+        }
+        if (!st.api_ok && https_get_status_body(api_host, status_port, status_path, allow_insecure_or_http, body, &api_ms)) {
+            parse_overedlink_world_status_json(body, st);
+        }
+    } else {
+        if (https_get_status_body(api_host, 443, status_path, allow_insecure_or_http, body, &api_ms)) {
+            parse_overedlink_world_status_json(body, st);
+        }
+        if (!st.api_ok && allow_plain_http) {
+            if (http_plain_get_body(api_host, 8080, status_path, 1500, body, &api_ms)) {
+                parse_overedlink_world_status_json(body, st);
+            } else if (world_port >= 1 && world_port <= 65535 &&
+                       http_plain_get_body(api_host, world_port, status_path, 1500, body, &api_ms)) {
+                parse_overedlink_world_status_json(body, st);
+            }
+        }
+    }
+
+    if (st.ping_ms < 0 && api_ms >= 0) {
+        st.ping_ms = api_ms;
+    }
+    st.reachable = st.tcp_ok || st.api_ok || st.ping_ms >= 0;
+
+#ifdef _WIN32
+    if (wsa_ok) WSACleanup();
+#endif
+
+    if (!st.reachable) {
+        st.summary = "OFFLINE / UNREACHABLE";
+        return st;
+    }
+    std::string sum = (st.ping_ms >= 0) ? (std::to_string(st.ping_ms) + " ms") : std::string("ONLINE");
+    if (st.pilot_count_known) {
+        sum += "  |  " + std::to_string(st.online_pilots) +
+               (st.online_pilots == 1 ? " Pilot" : " Pilots");
+    } else {
+        sum += "  |  Pilots: N/A";
+    }
+    if (st.world_known) {
+        sum += st.world_available ? "  |  World: ONLINE" : "  |  World: OFF";
+    } else {
+        sum += "  |  World: N/A";
+    }
+    st.summary = std::move(sum);
+    return st;
+}
+
 } // namespace acv

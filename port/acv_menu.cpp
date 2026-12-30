@@ -215,6 +215,8 @@ enum class ModalKind {
     Maintenance,
     DisplayRevertConfirm,
     AcvdAlphaPreview,
+    ServerBookmarks,
+    NewServerBookmark,
 };
 
 struct HitRect {
@@ -341,6 +343,13 @@ struct MenuState {
     bool        net_test_ran = false;
     bool        net_test_ok = false;
     std::string net_test_summary;
+
+    /* Async Community Server Bookmarks Live Status Browser worker (Task #52) */
+    std::thread server_probe_thread;
+    bool        server_probe_busy = false;
+    bool        server_bookmarks_return_after_save = false;
+    int         server_bookmarks_scroll = 0;
+    std::map<std::string, acv::ServerLiveStatus> server_live_cache;
 
     /* F12 Screenshot Corner Toast (works both hidden in-game and in Hub) */
     std::mutex  shot_toast_mtx;
@@ -1950,6 +1959,67 @@ void start_net_self_test_locked()
     });
 }
 
+void start_server_bookmarks_probe_locked()
+{
+    if (g_menu.server_probe_busy || ps3_no_user_input()) return;
+    if (g_menu.server_probe_thread.joinable()) {
+        std::thread old_t = std::move(g_menu.server_probe_thread);
+        g_menu.mtx.unlock();
+        old_t.join();
+        g_menu.mtx.lock();
+    }
+    struct ProbeTarget {
+        std::string key;
+        std::string host;
+        int         port = 36100;
+        std::string world_host;
+        int         world_port = 50017;
+        int         status_port = 0;
+        bool        insecure_tls = false;
+    };
+    std::vector<ProbeTarget> targets;
+    targets.push_back(ProbeTarget{
+        "__current__",
+        g_menu.cfg.custom_server_host,
+        g_menu.cfg.custom_server_port,
+        g_menu.cfg.world_server_host,
+        g_menu.cfg.world_server_port,
+        g_menu.cfg.custom_status_port,
+        g_menu.cfg.custom_insecure_tls
+    });
+    for (const auto& bm : g_menu.cfg.custom_server_bookmarks) {
+        targets.push_back(ProbeTarget{
+            bm.id,
+            bm.host,
+            bm.port,
+            bm.world_host,
+            bm.world_port,
+            bm.status_port,
+            bm.insecure_tls
+        });
+    }
+    const char* title_slug = (g_menu.selected_title == overed::TitleId::Acvd) ? "acvd" : "acv";
+    const std::string tslug(title_slug);
+    g_menu.server_probe_busy = true;
+    g_menu.server_probe_thread = std::thread([targets = std::move(targets), tslug]() {
+        for (const auto& tgt : targets) {
+            auto st = acv::probe_custom_server_status(
+                tgt.host, tgt.port, tgt.world_host, tgt.world_port,
+                tgt.status_port, tgt.insecure_tls, tslug.c_str());
+            {
+                std::lock_guard<std::mutex> lk(g_menu.mtx);
+                g_menu.server_live_cache[tgt.key] = std::move(st);
+            }
+            rsx_d3d12_overlay_wake();
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_menu.mtx);
+            g_menu.server_probe_busy = false;
+        }
+        rsx_d3d12_overlay_wake();
+    });
+}
+
 void on_f12_screenshot_pixels(void* user, const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t stride)
 {
     auto* data_dir_ptr = static_cast<std::string*>(user);
@@ -2002,8 +2072,10 @@ void close_modal_locked()
         revert_display_change_locked();
     }
     const bool return_auth = (g_menu.modal != ModalKind::RpcnAuth && g_menu.modal_return_to_auth);
+    const bool return_bms = (g_menu.modal == ModalKind::NewServerBookmark && g_menu.server_bookmarks_return_after_save);
     g_menu.modal_return_to_auth = false;
-    g_menu.modal = return_auth ? ModalKind::RpcnAuth : ModalKind::None;
+    g_menu.server_bookmarks_return_after_save = false;
+    g_menu.modal = return_auth ? ModalKind::RpcnAuth : (return_bms ? ModalKind::ServerBookmarks : ModalKind::None);
     g_menu.rebind_action_idx = -1;
     scrub_string(g_menu.modal_input);
     g_menu.modal_err.clear();
@@ -2546,6 +2618,7 @@ void commit_modal_locked()
     case ModalKind::BackupsRestore:
     case ModalKind::Maintenance:
     case ModalKind::AcvdAlphaPreview:
+    case ModalKind::ServerBookmarks:
         g_menu.modal = ModalKind::None;
         break;
     case ModalKind::DisplayRevertConfirm:
@@ -2636,6 +2709,26 @@ void commit_modal_locked()
                 : "Default profile cleared (backup saved to backups/)");
             g_menu.modal = ModalKind::None;
             g_menu.modal_err.clear();
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    }
+    case ModalKind::NewServerBookmark: {
+        std::string saved_id;
+        if (acv::server_bookmark_save_current(g_menu.cfg, g_menu.modal_input, &saved_id, &err)) {
+            const int bidx = acv::find_server_bookmark_index(g_menu.cfg, saved_id);
+            const std::string saved_name =
+                (bidx >= 0 && bidx < static_cast<int>(g_menu.cfg.custom_server_bookmarks.size()))
+                    ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(bidx)].name
+                    : saved_id;
+            save_config_locked();
+            set_status_locked("Saved community server bookmark '" + saved_name + "'");
+            const bool reopen = g_menu.server_bookmarks_return_after_save;
+            g_menu.server_bookmarks_return_after_save = false;
+            g_menu.modal = reopen ? ModalKind::ServerBookmarks : ModalKind::None;
+            g_menu.modal_err.clear();
+            start_server_bookmarks_probe_locked();
         } else {
             g_menu.modal_err = err;
         }
@@ -3326,6 +3419,10 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
             break;
         }
         if (target != g_menu.preboot_screen) {
+            if (g_menu.modal == ModalKind::ServerBookmarks) {
+                g_menu.modal = ModalKind::None;
+                if (target == PrebootScreen::Options) g_menu.settings_tab = 4; /* System / Network tab */
+            }
             const bool going_back = (target == PrebootScreen::GameHub) ||
                                     (target == PrebootScreen::PlaySelect &&
                                      g_menu.preboot_screen != PrebootScreen::GameHub);
@@ -3953,6 +4050,80 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     case ACT_NET_SELF_TEST:
         start_net_self_test_locked();
         break;
+    case ACT_OPEN_SERVER_BOOKMARKS:
+        capture_modal_return_locked();
+        g_menu.modal = ModalKind::ServerBookmarks;
+        g_menu.modal_anim_t = 0.0f;
+        g_menu.modal_err.clear();
+        g_menu.hits.clear();
+        g_menu.focus_items.clear();
+        g_menu.nav.reset(g_menu.nav.pad_focus_active());
+        g_menu.nav.focus_target(ACT_REFRESH_SERVER_BOOKMARKS, 0);
+        start_server_bookmarks_probe_locked();
+        break;
+    case ACT_REFRESH_SERVER_BOOKMARKS:
+        start_server_bookmarks_probe_locked();
+        set_status_locked("Probing saved community servers (ping, online pilots & World Mode)...");
+        break;
+    case ACT_SERVER_BOOKMARKS_SCROLL: {
+        const int max_s = std::max(0, static_cast<int>(g_menu.cfg.custom_server_bookmarks.size()) - 4);
+        g_menu.server_bookmarks_scroll = std::clamp(g_menu.server_bookmarks_scroll + param, 0, max_s);
+        break;
+    }
+    case ACT_SAVE_SERVER_BOOKMARK: {
+        const bool from_browser = (g_menu.modal == ModalKind::ServerBookmarks);
+        const int abm = acv::active_server_bookmark_index(g_menu.cfg);
+        const std::string def_name = (abm >= 0 && abm < static_cast<int>(g_menu.cfg.custom_server_bookmarks.size()))
+            ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].name
+            : g_menu.cfg.custom_server_host;
+        open_text_modal_locked(ModalKind::NewServerBookmark, def_name.substr(0, 28));
+        g_menu.server_bookmarks_return_after_save = from_browser;
+        break;
+    }
+    case ACT_SELECT_SERVER_BOOKMARK: {
+        if (param < 0 || param >= static_cast<int>(g_menu.cfg.custom_server_bookmarks.size())) break;
+        const std::string bid = g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(param)].id;
+        const std::string bname = g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(param)].name;
+        std::string err;
+        if (acv::server_bookmark_select(g_menu.cfg, bid, &err)) {
+            g_menu.indep_net_choice = 2; /* NET: CUSTOM / LAN */
+            if (!g_menu.rpcn_auth_busy && !g_menu.cfg.rpcn_verified) {
+                g_menu.rpcn_auth_ok = false;
+                g_menu.rpcn_auth_err = false;
+                g_menu.rpcn_auth_msg.clear();
+            }
+            apply_live_settings_locked();
+            save_config_locked();
+            const auto it = g_menu.server_live_cache.find(bid);
+            if (it != g_menu.server_live_cache.end()) {
+                g_menu.server_live_cache["__current__"] = it->second;
+            } else {
+                start_server_bookmarks_probe_locked();
+            }
+            set_status_locked("Switched to server '" + bname + "' (" +
+                              g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port) + ")");
+        } else {
+            g_menu.modal_err = err;
+            set_status_locked(err.empty() ? "Could not switch server bookmark" : err, true);
+        }
+        break;
+    }
+    case ACT_DELETE_SERVER_BOOKMARK: {
+        if (param < 0 || param >= static_cast<int>(g_menu.cfg.custom_server_bookmarks.size())) break;
+        const std::string bid = g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(param)].id;
+        const std::string bname = g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(param)].name;
+        std::string err;
+        if (acv::server_bookmark_delete(g_menu.cfg, bid, &err)) {
+            g_menu.server_live_cache.erase(bid);
+            const int max_s = std::max(0, static_cast<int>(g_menu.cfg.custom_server_bookmarks.size()) - 4);
+            g_menu.server_bookmarks_scroll = std::clamp(g_menu.server_bookmarks_scroll, 0, max_s);
+            save_config_locked();
+            set_status_locked("Deleted server bookmark '" + bname + "'");
+        } else {
+            g_menu.modal_err = err;
+        }
+        break;
+    }
     case ACT_DISPLAY_REVERT_KEEP:
         g_menu.disp_revert_active = false;
         g_menu.disp_revert_deadline_ms = 0;
@@ -4109,9 +4280,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
         const auto paths = acv::resolve_active_paths(g_menu.cfg);
         const int idx = acv::active_profile_index(g_menu.cfg);
         const std::string pilot = idx >= 0 ? g_menu.cfg.profiles[static_cast<size_t>(idx)].pilot_name : "";
-        const std::vector<std::string> redact{
+        std::vector<std::string> redact{
             g_menu.cfg.rpcn_username, g_menu.cfg.rpcn_email, g_menu.cfg.online_id,
             g_menu.cfg.custom_server_host, g_menu.cfg.world_server_host, pilot};
+        for (const auto& bm : g_menu.cfg.custom_server_bookmarks) {
+            if (!bm.host.empty()) redact.push_back(bm.host);
+            if (!bm.world_host.empty()) redact.push_back(bm.world_host);
+        }
         std::string summary = acv::build_bug_report_summary(g_menu.cfg, OVEREDV_VERSION_STR);
         const auto crash = acv::diagnostics_last_run_crash_info();
         if (crash.crashed) {
@@ -4206,11 +4381,14 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
                              : (g_menu.indep_net_choice == 2) ? acv::NetMode::Custom
                                                               : acv::NetMode::Independent;
         apply_play_mode_locked(m);
+        if (m == acv::NetMode::Custom) {
+            start_server_bookmarks_probe_locked();
+        }
         set_status_locked(g_menu.indep_net_choice == 0
                               ? "Independent Mode: Official Relay (IP-masked, no login)"
                           : g_menu.indep_net_choice == 1
                               ? "Independent Mode: Offline Solo (zero network traffic)"
-                              : "Independent Mode: Custom / LAN Server (configure in Options -> System)");
+                              : "Independent Mode: Custom / LAN Server (click SERVERS to browse or switch)");
         break;
     }
     case ACT_RPCN_LOGOUT: {
@@ -5435,9 +5613,13 @@ void execute_action_locked(int action, int param, int* osk_finish_req = nullptr,
     {
         const int idx = acv::active_profile_index(g_menu.cfg);
         const std::string pilot = idx >= 0 ? g_menu.cfg.profiles[static_cast<size_t>(idx)].pilot_name : "";
-        const std::vector<std::string> redact{
+        std::vector<std::string> redact{
             g_menu.cfg.rpcn_username, g_menu.cfg.rpcn_email, g_menu.cfg.online_id,
             g_menu.cfg.custom_server_host, g_menu.cfg.world_server_host, pilot};
+        for (const auto& bm : g_menu.cfg.custom_server_bookmarks) {
+            if (!bm.host.empty()) redact.push_back(bm.host);
+            if (!bm.world_host.empty()) redact.push_back(bm.world_host);
+        }
         std::string summary = acv::build_bug_report_summary(g_menu.cfg, OVEREDV_VERSION_STR);
         const auto crash = acv::diagnostics_last_run_crash_info();
         if (crash.crashed)
@@ -9310,13 +9492,17 @@ void draw_preboot_options_locked(const DrawCtx& d, float px, float pw, float top
         net_btn(6, "Custom World Host", c.world_server_host, ACT_EDIT_WORLD_HOST);
         net_btn(7, "Custom World Port", std::to_string(c.world_server_port), ACT_EDIT_WORLD_PORT);
         net_btn(8, "Custom World PublicKey.pem", c.world_pubkey_path.empty() ? "(required for Custom World)" : c.world_pubkey_path, ACT_EDIT_WORLD_PUBKEY);
-        const float ntest_y = r0 + nrs * 9 + 6.0f;
-        d.acv_button(rx + 12, ntest_y, col_w - 24, 30.0f,
-                     g_menu.net_test_busy ? "TESTING OVEREDLINK CONNECTION..." : "TEST OVEREDLINK CONNECTION (TLS / RPCN / UDP)",
-                     ACT_NET_SELF_TEST, 0, 1, 0.78f, 22);
+        const float ntest_y = r0 + nrs * 9 + 4.0f;
+        const float half_nw = (col_w - 30.0f) * 0.5f;
+        d.acv_button(rx + 12, ntest_y, half_nw + 28.0f, 28.0f,
+                     "SERVER BOOKMARKS & LIVE BROWSER...",
+                     ACT_OPEN_SERVER_BOOKMARKS, 0, 1, 0.74f, 22);
+        d.acv_button(rx + 18 + half_nw + 28.0f, ntest_y, half_nw - 28.0f, 28.0f,
+                     g_menu.net_test_busy ? "TESTING..." : "SELF-TEST",
+                     ACT_NET_SELF_TEST, 0, 0, 0.74f, 22);
         if (g_menu.net_test_ran && !g_menu.net_test_summary.empty()) {
             const uint32_t ncol = g_menu.net_test_busy ? kColCyanSoft : (g_menu.net_test_ok ? kOlOk : kOlErr);
-            d.text(rx + 14, ntest_y + 34.0f, 0.72f, ncol, g_menu.net_test_summary.c_str(), col_w - 28.0f);
+            d.text(rx + 14, ntest_y + 31.0f, 0.70f, ncol, g_menu.net_test_summary.c_str(), col_w - 28.0f);
         }
         draw_update_pill(d, rx + 12, top_y + grp_h - 42.0f, col_w - 24, 32.0f);
     }
@@ -9396,16 +9582,16 @@ void draw_preboot_news_locked(const DrawCtx& d, float px, float pw, float top_y,
     d.acv_bracket_group(rx, top_y, rw, grp_h);
     d.acv_section_header(rx + 10, top_y + 6, rw - 20, 22, "OVEREDV " OVEREDV_VERSION_STR "  //  PATCH NOTES", kColCyan, 0.80f);
     static const char* const kNotes[] = {
-        "- Fixed ACVD Overed Weapon Workshop arm & activation DoF glow (#34)",
+        "- Fixed Workshop painted-AC mipmap decal corruption on zoom (#75)",
+        "- Added Community Server Bookmarks & Live Status Browser (#52)",
+        "- Guarded WorldRayCastPair async teardown & auto-staged flashMP3 (#70)",
+        "- Fixed Windows combat frame-pacing & multi-CCD label contention (#71)",
+        "- Added transactional in-process DEFLATE self-updater & Health UI (#40/#46)",
+        "- Fixed AltiVec vsubsws >256-particle close-range sky triangles (#21)",
+        "- Fixed ACVD 256-slot OffRT & OW Workshop/Sortie yellow glow (#34)",
         "- Enlarged ACV/ACVD DLStaticHeap 4 MB -> 32 MB for long sessions (#27)",
-        "- Fixed ACV dynamic-res 1024x720 horizontal stretch & double HUD (#28/#32)",
-        "- Restored OW Giga Missile direct/proximity AC hit 35m fireball (#25)",
-        "- Enforced EdgeGeom FIFO ring order across SPURS workers (spu_schema=6, #21)",
         "- 90 FPS Online (3x physics/netcode + OveredLink 90Hz) & 120 FPS Offline",
         "- Startup & background PSO/Shader Precompilation + Rebuild Shader Cache",
-        "- Fixed Story 00 tank-destruction [LBL-SYNC] stalls & water flicker in Max",
-        "- Hardened Windows 120Hz SPURS pacing, 1MB P2P Winsock & D3D12 queue locks",
-        "- Cleaned up Frame Rate & Combat Pass Budget menus with online safety locks",
     };
     float ny = top_y + 42.0f;
     for (const char* line : kNotes) {
@@ -10201,12 +10387,14 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
             sd.rect(xR + 1, cy + 1, col_w - 2, 2.5f, vd_ice);
             sd.acv_corner_ticks(xR, cy, col_w, ch, 9.0f, 0x4CE2FFCCu);
 
-            sd.text(xR + 14.0f, cy + 15.0f, 0.78f, kOlMuted, "INDEPENDENT / OFFLINE SAVES", 236.0f);
+            sd.text(xR + 14.0f, cy + 15.0f, 0.76f, kOlMuted, "INDEPENDENT / OFFLINE", 184.0f);
             const char* net_lbl = (g_menu.indep_net_choice == 0) ? "NET: RELAY"
                                 : (g_menu.indep_net_choice == 1) ? "NET: OFFLINE"
-                                                                 : "NET: CUSTOM / LAN";
-            sd.acv_button(xR + col_w - 196.0f, cy + 10.0f, 182.0f, 26.0f, net_lbl,
-                          ACT_CYCLE_INDEP_NET, +1, 0, 0.78f, 14);
+                                                                 : "NET: CUSTOM";
+            sd.acv_button(xR + col_w - 246.0f, cy + 10.0f, 138.0f, 26.0f, net_lbl,
+                          ACT_CYCLE_INDEP_NET, +1, 0, 0.74f, 14);
+            sd.acv_button(xR + col_w - 102.0f, cy + 10.0f, 88.0f, 26.0f, "SERVERS",
+                          ACT_OPEN_SERVER_BOOKMARKS, 0, g_menu.indep_net_choice == 2 ? 1 : 0, 0.74f, 14);
 
             const float vx = xR + 12.0f, vy = cy + 44.0f, vw = col_w - 24.0f, vh = 312.0f;
             sd.rect(vx, vy, vw, vh, 0x060A0FD0u);
@@ -10314,8 +10502,21 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         const char* vd_mode_str = (g_menu.indep_net_choice == 0) ? "INDEPENDENT RELAY"
                                 : (g_menu.indep_net_choice == 1) ? "OFFLINE"
                                                                  : "CUSTOM / LAN";
+        std::string vd_custom_live;
+        if (g_menu.indep_net_choice == 2) {
+            const int abm = acv::active_server_bookmark_index(g_menu.cfg);
+            const std::string key = (abm >= 0) ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].id
+                                               : std::string("__current__");
+            const auto lit = g_menu.server_live_cache.find(key);
+            if (abm >= 0) vd_custom_live += " [" + g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].name + "]";
+            if (lit != g_menu.server_live_cache.end() && lit->second.checked) {
+                vd_custom_live += " (" + lit->second.summary + ")";
+            } else if (g_menu.server_probe_busy) {
+                vd_custom_live += " (probing...)";
+            }
+        }
         const std::string vd_pill = "ACVD  |  VERDICT WAR, FREE BATTLE OR " + std::string(vd_mode_str) +
-                                    "  |  SAVE: " + active_prof_label;
+                                    vd_custom_live + "  |  SAVE: " + active_prof_label;
         const float pw = acv_ui_text_width(vd_pill.c_str(), 0.76f);
         sd.text(pill_x + std::max(12.0f, (pill_w - pw) * 0.5f), bot_y + 15.0f, 0.76f, 0xFFB85CFFu, vd_pill.c_str(), pill_w - 24.0f);
         sd.acv_button(1044.0f, bot_y, 200.0f, bot_h, "BUG REPORT", ACT_REPORT_BUG, 0, 0, 0.90f, 30);
@@ -10543,12 +10744,14 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         sd.rect(xR + 1, cy + 1, col_w - 2, 2.5f, kColCyan);
         sd.acv_corner_ticks(xR, cy, col_w, ch, 9.0f, 0x54D4F7CCu);
 
-        sd.text(xR + 14.0f, cy + 15.0f, 0.78f, kOlMuted, "INDEPENDENT SAVES (NO LOGIN)", 236.0f);
+        sd.text(xR + 14.0f, cy + 15.0f, 0.76f, kOlMuted, "INDEPENDENT (NO LOGIN)", 184.0f);
         const char* net_lbl = (g_menu.indep_net_choice == 0) ? "NET: RELAY"
                             : (g_menu.indep_net_choice == 1) ? "NET: OFFLINE"
-                                                             : "NET: CUSTOM / LAN";
-        sd.acv_button(xR + col_w - 196.0f, cy + 10.0f, 182.0f, 26.0f, net_lbl,
-                      ACT_CYCLE_INDEP_NET, +1, 0, 0.78f, 14);
+                                                             : "NET: CUSTOM";
+        sd.acv_button(xR + col_w - 246.0f, cy + 10.0f, 138.0f, 26.0f, net_lbl,
+                      ACT_CYCLE_INDEP_NET, +1, 0, 0.74f, 14);
+        sd.acv_button(xR + col_w - 102.0f, cy + 10.0f, 88.0f, 26.0f, "SERVERS",
+                      ACT_OPEN_SERVER_BOOKMARKS, 0, g_menu.indep_net_choice == 2 ? 1 : 0, 0.74f, 14);
 
         const float vx = xR + 12.0f, vy = cy + 44.0f, vw = col_w - 24.0f, vh = 312.0f;
         sd.rect(vx, vy, vw, vh, 0x060A0FD0u);
@@ -10671,10 +10874,27 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
         sd.rect(px, py, pw, ph, 0x070C12E8u);
         sd.border(px, py, pw, ph, 1.0f, pcol);
         sd.rect(px + 1.0f, py + 1.0f, 4.0f, ph - 2.0f, pcol);
-        const float sw = acv_ui_text_width(plan.summary_pill.c_str(), 0.78f);
+        std::string pill_txt = plan.summary_pill;
+        if (plan.intent == acv::LaunchIntent::Independent && g_menu.indep_net_choice == 2) {
+            const int abm = acv::active_server_bookmark_index(g_menu.cfg);
+            const std::string key = (abm >= 0) ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].id
+                                               : std::string("__current__");
+            if (abm >= 0) {
+                pill_txt += " [" + g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(abm)].name + "]";
+            } else {
+                pill_txt += " [" + g_menu.cfg.custom_server_host + ":" + std::to_string(g_menu.cfg.custom_server_port) + "]";
+            }
+            const auto lit = g_menu.server_live_cache.find(key);
+            if (lit != g_menu.server_live_cache.end() && lit->second.checked) {
+                pill_txt += "  -  " + lit->second.summary;
+            } else if (g_menu.server_probe_busy) {
+                pill_txt += "  -  probing server...";
+            }
+        }
+        const float sw = acv_ui_text_width(pill_txt.c_str(), 0.78f);
         const float stx = px + std::max(14.0f, (pw - std::min(sw, pw - 24.0f)) * 0.5f);
         sd.text(stx, py + 11.0f, 0.78f, plan.ready ? 0xEEF6FCFFu : kColTitleOrange,
-                plan.summary_pill.c_str(), pw - 24.0f);
+                pill_txt.c_str(), pw - 24.0f);
     }
 
     /* Clean Bottom Action Bar */
@@ -11363,6 +11583,134 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
                      ACT_MODAL_CANCEL, 0, 1, 0.88f, 10);
         return;
     }
+    if (g_menu.modal == ModalKind::ServerBookmarks)
+    {
+        const float mw = 880.0f, mh = 548.0f;
+        const float mx = (1280.0f - mw) * 0.5f;
+        const float my = (720.0f - mh) * 0.5f;
+        d.add_hit(mx, my, mw, mh, ACT_NONE, 0);
+        d.grad(mx, my, mw, mh, 0x131E2AF8u, 0x070B11FAu);
+        d.acv_chamfer_frame(mx, my, mw, mh, 14.0f, kColCyan);
+        d.acv_section_header(mx + 20.0f, my + 14.0f, mw - 40.0f, 32.0f,
+                             "COMMUNITY SERVER BOOKMARKS  //  LIVE STATUS BROWSER",
+                             kColTitleOrange, 0.92f);
+
+        const float gx = mx + 20.0f, gw = mw - 40.0f;
+        const int active_bm = acv::active_server_bookmark_index(g_menu.cfg);
+
+        /* Active Custom / LAN Server card + 1-click Save Bookmark */
+        const float cy = my + 54.0f, ch = 76.0f;
+        d.rect(gx, cy, gw, ch, 0x0A141EE8u);
+        d.border(gx, cy, gw, ch, 1.0f, 0x3A5870FFu);
+        d.rect(gx + 1.0f, cy + 1.0f, 4.0f, ch - 2.0f, kColTitleOrange);
+        const std::string cur_proto = acv::server_protocol_label(g_menu.cfg.custom_server_proto);
+        std::string cur_hdr = "CURRENT CUSTOM / LAN ENDPOINT:  " + g_menu.cfg.custom_server_host + ":" +
+                              std::to_string(g_menu.cfg.custom_server_port) + "  [" + cur_proto + "]";
+        if (active_bm >= 0 && active_bm < static_cast<int>(g_menu.cfg.custom_server_bookmarks.size())) {
+            cur_hdr += "   //   PROFILE: " + g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(active_bm)].name;
+        }
+        d.text(gx + 14.0f, cy + 8.0f, 0.78f, 0xF4FAFFFFu, cur_hdr.c_str(), gw - 236.0f);
+
+        std::string cur_w = "World Gate: " + g_menu.cfg.world_server_host + ":" +
+                            std::to_string(g_menu.cfg.world_server_port) +
+                            (g_menu.cfg.world_pubkey_path.empty() ? "  [No RSA Key Pinned]" : "  [RSA Key Pinned]");
+        d.text(gx + 14.0f, cy + 30.0f, 0.72f, kColCyanSoft, cur_w.c_str(), gw - 236.0f);
+
+        const std::string cur_key = (active_bm >= 0)
+            ? g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(active_bm)].id
+            : std::string("__current__");
+        const auto cur_it = g_menu.server_live_cache.find(cur_key);
+        std::string cur_live = g_menu.server_probe_busy ? "Probing live ping, pilots & World status..."
+                                                        : "Click REFRESH STATUS to probe live server telemetry.";
+        uint32_t cur_lcol = kOlMuted;
+        if (cur_it != g_menu.server_live_cache.end() && cur_it->second.checked) {
+            cur_live = "LIVE:  " + cur_it->second.summary;
+            if (!cur_it->second.announcement_title.empty()) {
+                cur_live += "  |  Notice: " + cur_it->second.announcement_title;
+            }
+            cur_lcol = cur_it->second.reachable ? kOlOk : kOlErr;
+        }
+        d.text(gx + 14.0f, cy + 51.0f, 0.74f, cur_lcol, cur_live.c_str(), gw - 236.0f);
+        d.acv_button(gx + gw - 214.0f, cy + 16.0f, 200.0f, 44.0f,
+                     active_bm >= 0 ? "UPDATE BOOKMARK..." : "+ SAVE BOOKMARK...",
+                     ACT_SAVE_SERVER_BOOKMARK, 0, 1, 0.78f, 10);
+
+        /* Scrollable Saved Bookmarks Browser (4 rows visible) */
+        const float ly = cy + ch + 10.0f, lh = 318.0f;
+        d.rect(gx, ly, gw, lh, 0x05090EE8u);
+        d.border(gx, ly, gw, lh, 1.0f, 0x263A4CFFu);
+        const int total = static_cast<int>(g_menu.cfg.custom_server_bookmarks.size());
+        const int vis = 4;
+        const int max_s = std::max(0, total - vis);
+        g_menu.server_bookmarks_scroll = std::clamp(g_menu.server_bookmarks_scroll, 0, max_s);
+
+        if (total == 0) {
+            d.text(gx + 18.0f, ly + 24.0f, 0.88f, kOlMuted,
+                   "No saved community server bookmarks yet.", gw - 36.0f);
+            d.text(gx + 18.0f, ly + 52.0f, 0.78f, kColTextDim,
+                   "Configure your server's host, port, protocol, and optional World PublicKey.pem in", gw - 36.0f);
+            d.text(gx + 18.0f, ly + 74.0f, 0.78f, kColTextDim,
+                   "Options -> System, then click '+ SAVE BOOKMARK...' above for instant 1-click switching.", gw - 36.0f);
+        } else {
+            for (int r = 0; r < vis && (g_menu.server_bookmarks_scroll + r) < total; ++r) {
+                const int idx = g_menu.server_bookmarks_scroll + r;
+                const auto& bm = g_menu.cfg.custom_server_bookmarks[static_cast<size_t>(idx)];
+                const bool is_act = (idx == active_bm);
+                const float ry = ly + 8.0f + static_cast<float>(r) * 76.0f;
+                const auto st_it = g_menu.server_live_cache.find(bm.id);
+                const bool has_st = (st_it != g_menu.server_live_cache.end() && st_it->second.checked);
+                const uint32_t strip_c = is_act ? kColTitleOrange
+                                       : (has_st ? (st_it->second.reachable ? kOlOk : kOlErr) : kColCyan);
+
+                d.rect(gx + 10.0f, ry, gw - 20.0f, 68.0f, is_act ? 0x13202EEAu : 0x0C151FE8u);
+                d.border(gx + 10.0f, ry, gw - 20.0f, 68.0f, 1.0f, is_act ? kColTitleOrange : 0x2C4458FFu);
+                d.rect(gx + 11.0f, ry + 1.0f, 4.0f, 66.0f, strip_c);
+
+                const std::string title_ln = bm.name + (is_act ? "   [ACTIVE]" : "");
+                d.text(gx + 22.0f, ry + 6.0f, 0.88f, is_act ? kColTitleOrange : 0xF4FAFFFFu,
+                       title_ln.c_str(), gw - 256.0f);
+
+                std::string ep_ln = std::string(bm.proto == acv::ServerProtocol::Rpcn ? "RPCN " : "PSNR ") +
+                                    bm.host + ":" + std::to_string(bm.port) +
+                                    "  |  World: " + bm.world_host + ":" + std::to_string(bm.world_port) +
+                                    (bm.world_pubkey_path.empty() ? " (No Key)" : " (Key Pinned)");
+                d.text(gx + 22.0f, ry + 27.0f, 0.72f, kColCyanSoft, ep_ln.c_str(), gw - 256.0f);
+
+                std::string live_ln = g_menu.server_probe_busy ? "Probing..." : "Status not checked yet";
+                uint32_t live_c = kOlMuted;
+                if (has_st) {
+                    live_ln = st_it->second.summary;
+                    live_c = st_it->second.reachable ? kOlOk : kOlErr;
+                }
+                d.text(gx + 22.0f, ry + 46.0f, 0.74f, live_c, live_ln.c_str(), gw - 256.0f);
+
+                d.acv_button(gx + gw - 228.0f, ry + 15.0f, 134.0f, 38.0f,
+                             is_act ? "SELECTED" : "SWITCH",
+                             ACT_SELECT_SERVER_BOOKMARK, idx, is_act ? 0 : 1, 0.80f, 12 + r);
+                d.acv_button(gx + gw - 86.0f, ry + 15.0f, 68.0f, 38.0f, "DEL",
+                             ACT_DELETE_SERVER_BOOKMARK, idx, 2, 0.76f, 12 + r);
+            }
+        }
+
+        if (!g_menu.modal_err.empty()) {
+            d.text(gx, ly + lh + 6.0f, 0.78f, kOlErr, g_menu.modal_err.c_str(), gw);
+        } else {
+            d.text(gx, ly + lh + 6.0f, 0.74f, kOlMuted,
+                   "Isolation: switching profiles swaps host, ports, and pinned World RSA key cleanly (never leaks keys or accounts).",
+                   gw);
+        }
+
+        const float fy = my + mh - 50.0f;
+        d.acv_button(gx,          fy, 78.0f,  36.0f, "PREV", ACT_SERVER_BOOKMARKS_SCROLL, -vis, 0, 0.78f, 20);
+        d.acv_button(gx + 84.0f,  fy, 78.0f,  36.0f, "NEXT", ACT_SERVER_BOOKMARKS_SCROLL, +vis, 0, 0.78f, 20);
+        d.acv_button(gx + 172.0f, fy, 224.0f, 36.0f,
+                     g_menu.server_probe_busy ? "PROBING SERVERS..." : "REFRESH LIVE STATUS",
+                     ACT_REFRESH_SERVER_BOOKMARKS, 0, 1, 0.78f, 20);
+        d.acv_button(gx + 406.0f, fy, 224.0f, 36.0f, "EDIT ENDPOINT IN OPTIONS",
+                     ACT_PREBOOT_SCREEN, static_cast<int>(PrebootScreen::Options), 0, 0.76f, 20);
+        d.acv_button(gx + gw - 128.0f, fy, 128.0f, 36.0f, "CLOSE", ACT_MODAL_CANCEL, 0, 0, 0.84f, 20);
+        return;
+    }
     if (g_menu.modal == ModalKind::Maintenance)
     {
         if (!g_menu.cached_paths_valid) {
@@ -11593,6 +11941,7 @@ void draw_modal_dialog_locked(const DrawCtx& base_d, unsigned win_w, unsigned wi
     else if (g_menu.modal == ModalKind::ResetDefaultConfirm)     title = "RESET DEFAULT SAVE PROFILE";
     else if (g_menu.modal == ModalKind::DeleteControlSchemeConfirm) title = "DELETE CONTROL SCHEME";
     else if (g_menu.modal == ModalKind::NewControlScheme)        title = "CREATE NEW CONTROL SCHEME";
+    else if (g_menu.modal == ModalKind::NewServerBookmark)       title = "SAVE COMMUNITY SERVER BOOKMARK";
     else if (g_menu.modal == ModalKind::CloneControlScheme)      title = "CLONE CONTROL SCHEME";
     else if (g_menu.modal == ModalKind::RenameControlScheme)     title = "RENAME CONTROL SCHEME";
     else if (g_menu.modal == ModalKind::RebindKey)               title = "REBIND KB+M ACTION";
@@ -14180,7 +14529,7 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
     }
     {
         acv::shader_prework_skip();
-        std::thread join_auth, join_reset, join_preview, join_vd_preview, join_browse, join_net, join_shader;
+        std::thread join_auth, join_reset, join_preview, join_vd_preview, join_browse, join_net, join_srv, join_shader;
         std::unique_ptr<acv::setup::SetupApp> kill_setup;
         {
             std::lock_guard<std::mutex> lk(g_menu.mtx);
@@ -14190,6 +14539,7 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
             join_vd_preview = std::move(g_menu.acvd_preview_thread);
             join_browse     = std::move(g_menu.setup_browse_thread);
             join_net        = std::move(g_menu.net_test_thread);
+            join_srv        = std::move(g_menu.server_probe_thread);
             join_shader     = std::move(g_menu.shader_rebuild_thread);
             kill_setup      = std::move(g_menu.setup_app);
         }
@@ -14200,6 +14550,7 @@ extern "C" int acv_launcher_hub_setup_boot(char* elf_out, size_t elf_cap)
         if (join_preview.joinable()) join_preview.join();
         if (join_vd_preview.joinable()) join_vd_preview.join();
         if (join_net.joinable()) join_net.join();
+        if (join_srv.joinable()) join_srv.join();
         if (join_shader.joinable()) join_shader.join();
         clear_ac_3d_preview_pending_state();
         clear_acvd_3d_preview_pending_state();
@@ -14580,6 +14931,7 @@ extern "C" void acv_launcher_prework(void)
         std::thread join_vd_preview;
         std::thread join_browse;
         std::thread join_net;
+        std::thread join_srv;
         std::thread join_shader;
         std::unique_ptr<acv::setup::SetupApp> kill_setup;
         {
@@ -14590,6 +14942,7 @@ extern "C" void acv_launcher_prework(void)
             join_vd_preview = std::move(g_menu.acvd_preview_thread);
             join_browse     = std::move(g_menu.setup_browse_thread);
             join_net        = std::move(g_menu.net_test_thread);
+            join_srv        = std::move(g_menu.server_probe_thread);
             join_shader     = std::move(g_menu.shader_rebuild_thread);
             kill_setup      = std::move(g_menu.setup_app);
         }
@@ -14600,6 +14953,7 @@ extern "C" void acv_launcher_prework(void)
         if (join_preview.joinable()) join_preview.join();
         if (join_vd_preview.joinable()) join_vd_preview.join();
         if (join_net.joinable()) join_net.join();
+        if (join_srv.joinable()) join_srv.join();
         if (join_shader.joinable()) join_shader.join();
         clear_ac_3d_preview_pending_state();
         clear_acvd_3d_preview_pending_state();

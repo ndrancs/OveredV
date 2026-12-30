@@ -1,0 +1,463 @@
+diff --git a/include/ps3emu/rsx_offrt_select.h b/include/ps3emu/rsx_offrt_select.h
+index bc3de75c..c7d3872c 100644
+--- a/include/ps3emu/rsx_offrt_select.h
++++ b/include/ps3emu/rsx_offrt_select.h
+@@ -387,6 +387,76 @@ static inline int rsx_zeta_sel_pick(const rsx_zeta_sel* s)
+     return s->best_sub_any;
+ }
+ 
++/* --- GitHub Issue #75: Async Multi-Pass Mipmap Bake Ordering & Overlap Refresh ---
++ *
++ * 1. Cross-label tail deferral after an async `wb_sync` bake:
++ *    When `TexCreateThread` bakes a painted AC part's mip pyramid and dispatches
++ *    `wb_sync` on `cellGcmFinish` (sem=0xFF0, resetting `n_draws` to 0) followed
++ *    immediately by its own task completion semaphore (`masked_off != 0xFF0`),
++ *    that follow-up label MUST be ordered behind the in-flight `wb_sync` job so
++ *    `rt_writeback_store()` finishes before SPURS `compress_dxt` reads guest VRAM.
++ *    Mid-scene EdgeGeom ring fences (`masked_off == 0x810` with `n_draws > 0`)
++ *    and ZPASS occlusion labels (`is_zq_lbl != 0`) remain un-deferred (#71). */
++static inline int rsx_wb_should_cross_label_defer(int skip_local_on_lbl,
++                                                  int is_zq_lbl,
++                                                  uint32_t n_draws,
++                                                  uint32_t masked_off)
++{
++    if (skip_local_on_lbl || is_zq_lbl) return 0;
++    return (n_draws == 0u || masked_off != 0x810u) ? 1 : 0;
++}
++
++static inline int rsx_wb_ranges_overlap(uint64_t a_addr,
++                                        uint64_t a_len,
++                                        uint64_t b_addr,
++                                        uint64_t b_len)
++{
++    if (!a_len || !b_len) return 0;
++    const uint64_t a_end = a_addr + a_len;
++    const uint64_t b_end = b_addr + b_len;
++    return (a_addr < b_end && b_addr < a_end) ? 1 : 0;
++}
++
++/* 2. `s_fifo_rt_snap` baseline refresh when our own Submit-thread writeback of an
++ *    earlier overlapping scratch bake (e.g. Mip 0 1024x1024 @ [0xCBE00700, 0xCC200700))
++ *    modifies the top-down scratch tail already snapshotted by RSX_FIFO for Mip 1..N
++ *    (512x512 @ [0xCC100700, 0xCC200700), 256x256 @ [0xCC1C0700, 0xCC200700), ...).
++ *    Only refresh snapshots that were still clean prior to `rt_writeback_store()`
++ *    so genuine foreign guest CPU asset streams (`snap_was_clean == 0`, #18) stay
++ *    protected from stale readback overwrites. */
++static inline int rsx_wb_snap_should_refresh(int snap_was_clean,
++                                             uint32_t snap_addr,
++                                             uint32_t snap_len,
++                                             uint32_t store_addr,
++                                             uint32_t store_len)
++{
++    if (!snap_was_clean || !snap_len || !store_len) return 0;
++    return rsx_wb_ranges_overlap((uint64_t)snap_addr, (uint64_t)snap_len,
++                                 (uint64_t)store_addr, (uint64_t)store_len);
++}
++
++/* 3. Chronological writeback store ordering by ascending `color_write_gen`
++ *    (tie-breaking by slot index) so same-batch overlapping scratch OffRTs
++ *    commit to guest RAM in exact RSX draw order rather than table slot order. */
++static inline void rsx_wb_sort_slots_by_gen(int* slots,
++                                            const uint64_t* slot_gens,
++                                            int count)
++{
++    for (int i = 1; i < count; i++) {
++        const int cur = slots[i];
++        const uint64_t cg = slot_gens[cur];
++        int j = i - 1;
++        while (j >= 0) {
++            const int prev = slots[j];
++            const uint64_t pg = slot_gens[prev];
++            if (pg < cg || (pg == cg && prev <= cur)) break;
++            slots[j + 1] = prev;
++            j--;
++        }
++        slots[j + 1] = cur;
++    }
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 5ace3394..8f5a26c1 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -13096,11 +13096,23 @@ static double s_fl_wait_ms, s_fl_store_ms;   /* FRAME_LOG: frame-start wait, sto
+ typedef struct {
+     u32 gaddr, glen, gsum;
+ } FifoRtSnap;
++/* Lock hierarchy: s_wb_vm_lock -> s_fifo_snap_lock (never reversed). */
+ static SRWLOCK    s_wb_vm_lock = SRWLOCK_INIT;
++static SRWLOCK    s_fifo_snap_lock = SRWLOCK_INIT;
+ static FifoRtSnap s_fifo_rt_snap[VP_PARITY_MAX][MAX_OFF_RTS];
+ static int        s_fifo_rt_snap_n[VP_PARITY_MAX];
++static u32        s_fifo_rt_snap_epoch[VP_PARITY_MAX];
+ static int        s_batch_has_host_rt = 0;
+ 
++static void fifo_snap_reset_parity(int par)
++{
++    if (par < 0 || par >= VP_PARITY_MAX) return;
++    AcquireSRWLockExclusive(&s_fifo_snap_lock);
++    s_fifo_rt_snap_n[par] = 0;
++    s_fifo_rt_snap_epoch[par]++;
++    ReleaseSRWLockExclusive(&s_fifo_snap_lock);
++}
++
+ static u32 rt_guest_bpp(u32 dxgi)
+ {
+     return dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u :
+@@ -13118,17 +13130,38 @@ static void fifo_snap_add_range(int par, int is_local, u32 raw_off, u64 len64)
+     if (is_local && (gdst < 0xC0000000u || (u64)(gdst - 0xC0000000u) + len64 > 0x10000000ull))
+         return;
+     const u32 glen = (u32)len64;
++    AcquireSRWLockShared(&s_fifo_snap_lock);
++    {
++        const int n0 = s_fifo_rt_snap_n[par];
++        int dup = (n0 >= MAX_OFF_RTS);
++        for (int i = 0; i < n0 && !dup; i++) {
++            if (s_fifo_rt_snap[par][i].gaddr == gdst && s_fifo_rt_snap[par][i].glen == glen)
++                dup = 1;
++        }
++        if (dup) {
++            ReleaseSRWLockShared(&s_fifo_snap_lock);
++            return;
++        }
++    }
++    ReleaseSRWLockShared(&s_fifo_snap_lock);
++
++    AcquireSRWLockShared(&s_wb_vm_lock);
++    AcquireSRWLockExclusive(&s_fifo_snap_lock);
+     const int n = s_fifo_rt_snap_n[par];
+-    for (int i = 0; i < n; i++) {
++    int exists = (n >= MAX_OFF_RTS);
++    for (int i = 0; i < n && !exists; i++) {
+         if (s_fifo_rt_snap[par][i].gaddr == gdst && s_fifo_rt_snap[par][i].glen == glen)
+-            return;
++            exists = 1;
+     }
+-    if (n >= MAX_OFF_RTS) return;
+-    const u32 csum = rt_csum(vm_base + gdst, glen);
+-    s_fifo_rt_snap[par][n].gaddr = gdst;
+-    s_fifo_rt_snap[par][n].glen  = glen;
+-    s_fifo_rt_snap[par][n].gsum  = csum;
+-    s_fifo_rt_snap_n[par] = n + 1;
++    if (!exists) {
++        const u32 csum = rt_csum(vm_base + gdst, glen);
++        s_fifo_rt_snap[par][n].gaddr = gdst;
++        s_fifo_rt_snap[par][n].glen  = glen;
++        s_fifo_rt_snap[par][n].gsum  = csum;
++        s_fifo_rt_snap_n[par] = n + 1;
++    }
++    ReleaseSRWLockExclusive(&s_fifo_snap_lock);
++    ReleaseSRWLockShared(&s_wb_vm_lock);
+ }
+ 
+ static void fifo_snap_record_draw(const D3D12DrawRecord* dr)
+@@ -13136,7 +13169,7 @@ static void fifo_snap_record_draw(const D3D12DrawRecord* dr)
+     if (!dr || !dr->is_vp || dr_is_depth_only(dr)) return;
+     const int par = (int)((u32)s_d3d.vp_parity % VP_PARITY_MAX);
+     if (s_d3d.draws && dr == &s_d3d.draws[0]) {
+-        s_fifo_rt_snap_n[par] = 0;
++        fifo_snap_reset_parity(par);
+         s_batch_has_host_rt = 0;
+     }
+     const u32 offs[4] = { dr->rt_off, dr->rt_mrt[0], dr->rt_mrt[1], dr->rt_mrt[2] };
+@@ -13170,7 +13203,7 @@ static void fifo_snap_record_nv3089(const D3D12DrawRecord* dr)
+     if (!dr || dr->is_clear != 2 || !dr->rt_off) return;
+     const int par = (int)((u32)s_d3d.vp_parity % VP_PARITY_MAX);
+     if (s_d3d.draws && dr == &s_d3d.draws[0]) {
+-        s_fifo_rt_snap_n[par] = 0;
++        fifo_snap_reset_parity(par);
+         s_batch_has_host_rt = 0;
+     }
+     const int is_host = (dr->rt_dma[0] == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+@@ -13214,6 +13247,7 @@ static void off_rt_seed_gsum(OffRT* r, int par)
+     u32 csum = 0;
+     int found = 0;
+     if (par >= 0 && par < VP_PARITY_MAX) {
++        AcquireSRWLockShared(&s_fifo_snap_lock);
+         const int n = s_fifo_rt_snap_n[par];
+         for (int i = 0; i < n; i++) {
+             if (s_fifo_rt_snap[par][i].gaddr == gdst &&
+@@ -13223,6 +13257,7 @@ static void off_rt_seed_gsum(OffRT* r, int par)
+                 break;
+             }
+         }
++        ReleaseSRWLockShared(&s_fifo_snap_lock);
+     }
+     if (!found) csum = rt_csum(vm_base + gdst, glen);
+     r->gaddr = gdst;
+@@ -13795,6 +13830,7 @@ static int           s_cpu_wrote_n = 0;
+ static int           s_cpu_wrote_overflow = 0;
+ 
+ static void rt_writeback_store(void);
++static void hbq_invalidate_range(u32 addr, u32 len);
+ 
+ static void d3d12_pre_nv3089_cpu_write(void)
+ {
+@@ -13813,6 +13849,7 @@ static void d3d12_pre_nv3089_cpu_write(void)
+ static void d3d12_note_nv3089_cpu_wrote(u32 guest_addr, u32 nbytes)
+ {
+     if (!guest_addr || !nbytes) return;
++    hbq_invalidate_range(guest_addr, nbytes);
+     AcquireSRWLockExclusive(&s_cpu_wrote_lock);
+     if (s_cpu_wrote_n < CPU_WROTE_MAX) {
+         s_cpu_wrote[s_cpu_wrote_n].addr = guest_addr;
+@@ -13854,16 +13891,48 @@ static void rt_writeback_store(void)
+     if (cw_n > 0) memcpy(cw, s_cpu_wrote, (size_t)cw_n * sizeof(CpuWroteRange));
+     ReleaseSRWLockShared(&s_cpu_wrote_lock);
+     AcquireSRWLockExclusive(&s_wb_vm_lock);
++    /* Pre-evaluate guest dirty baselines AND in-flight RSX_FIFO snapshot
++     * cleanliness BEFORE writing any OffRT to vm_base, and order pending stores
++     * chronologically by color_write_gen so an earlier store in this pass (or
++     * an earlier mip-bake batch sharing the top-down scratch VRAM stack at
++     * 0xBE00700 / 0xC100700, Issue #75) never self-poisons a sibling OffRT. */
+     int8_t guest_dirty[MAX_OFF_RTS];
+-    memset(guest_dirty, -1, sizeof guest_dirty);
+-    #define IS_GUEST_DIRTY(idx) ( \
+-        guest_dirty[(idx)] >= 0 ? (int)guest_dirty[(idx)] : (int)(guest_dirty[(idx)] = \
+-            (s_d3d.off_rt[(idx)].res && s_d3d.off_rt[(idx)].gsum_ok && \
+-             s_d3d.off_rt[(idx)].glen && s_d3d.off_rt[(idx)].gaddr && \
+-             s_d3d.off_rt[(idx)].gaddr != 0xFFFFFFFFu && \
+-             rt_csum(vm_base + s_d3d.off_rt[(idx)].gaddr, s_d3d.off_rt[(idx)].glen) != s_d3d.off_rt[(idx)].gsum) ? 1 : 0))
++    uint64_t slot_gens[MAX_OFF_RTS];
++    int wb_order[MAX_OFF_RTS];
++    int wb_order_n = 0;
++    for (int idx = 0; idx < MAX_OFF_RTS; idx++) {
++        const OffRT* qr = &s_d3d.off_rt[idx];
++        slot_gens[idx] = qr->color_write_gen;
++        guest_dirty[idx] =
++            (qr->res && qr->gsum_ok && qr->glen && qr->gaddr &&
++             qr->gaddr != 0xFFFFFFFFu &&
++             rt_csum(vm_base + qr->gaddr, qr->glen) != qr->gsum) ? 1 : 0;
++        if (qr->res && (qr->used == 2 || qr->used == 3))
++            wb_order[wb_order_n++] = idx;
++    }
++    rsx_wb_sort_slots_by_gen(wb_order, slot_gens, wb_order_n);
++    #define IS_GUEST_DIRTY(idx) ((int)guest_dirty[(idx)])
++
++    uint8_t snap_clean[VP_PARITY_MAX][MAX_OFF_RTS];
++    int     snap_n[VP_PARITY_MAX] = {0};
++    u32     snap_epoch[VP_PARITY_MAX] = {0};
++    AcquireSRWLockExclusive(&s_fifo_snap_lock);
++    for (int p = 0; p < VP_PARITY_MAX; p++) {
++        if (p == s_rf_parity) continue;
++        const int sn = s_fifo_rt_snap_n[p];
++        snap_n[p] = sn;
++        snap_epoch[p] = s_fifo_rt_snap_epoch[p];
++        for (int k = 0; k < sn; k++) {
++            const FifoRtSnap* fs = &s_fifo_rt_snap[p][k];
++            snap_clean[p][k] = (fs->glen > 0 &&
++                                rt_csum(vm_base + fs->gaddr, fs->glen) == fs->gsum) ? 1u : 0u;
++        }
++    }
++    ReleaseSRWLockExclusive(&s_fifo_snap_lock);
++
+     int any_stored = 0;
+-    for (int i = 0; i < MAX_OFF_RTS; i++) {
++    for (int oi = 0; oi < wb_order_n; oi++) {
++        const int i = wb_order[oi];
+         OffRT* r = &s_d3d.off_rt[i];
+         if (r->res && r->used == 3) {   /* the GPU stored it (wbg_record) */
+             r->used = 1;
+@@ -13998,6 +14067,7 @@ static void rt_writeback_store(void)
+         r->gaddr = dst;
+         r->glen = surf_len;
+         r->gsum_new = has_cpu_overlap ? 0 : 1;
++        hbq_invalidate_range(dst, surf_len);
+         if (!has_cpu_overlap) any_stored = 1;
+         if (has_cpu_overlap) r->gsum_ok = 0;
+     }
+@@ -14098,6 +14168,35 @@ static void rt_writeback_store(void)
+         if (keep_fresh && !z->guest_overwritten)
+             z->gsum = rt_csum(vm_base + z->gaddr, z->glen);
+     }
++    /* Refresh clean in-flight RSX_FIFO snapshots (`s_fifo_rt_snap[p]`) whose
++     * guest range overlaps our own freshly committed GPU writeback so follow-up
++     * mip-bake batches sharing the top-down scratch VRAM stack (e.g. 512x512 @
++     * 0xC100700 inside 1024x1024 @ 0xBE00700, Issue #75) do not mistake our own
++     * earlier mip's writeback for a foreign guest CPU asset stream. */
++    AcquireSRWLockExclusive(&s_fifo_snap_lock);
++    for (int p = 0; p < VP_PARITY_MAX; p++) {
++        if (p == s_rf_parity || snap_n[p] <= 0) continue;
++        if (s_fifo_rt_snap_epoch[p] != snap_epoch[p]) continue;
++        const int cur_n = s_fifo_rt_snap_n[p];
++        const int lim = snap_n[p] < cur_n ? snap_n[p] : cur_n;
++        for (int k = 0; k < lim; k++) {
++            FifoRtSnap* fs = &s_fifo_rt_snap[p][k];
++            int need_refresh = 0;
++            for (int j = 0; j < MAX_OFF_RTS; j++) {
++                const OffRT* s = &s_d3d.off_rt[j];
++                if (!s->gsum_new || !s->glen) continue;
++                if (rsx_wb_snap_should_refresh((int)snap_clean[p][k],
++                                               fs->gaddr, fs->glen,
++                                               s->gaddr, s->glen)) {
++                    need_refresh = 1;
++                    break;
++                }
++            }
++            if (need_refresh)
++                fs->gsum = rt_csum(vm_base + fs->gaddr, fs->glen);
++        }
++    }
++    ReleaseSRWLockExclusive(&s_fifo_snap_lock);
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->gsum_new) continue;
+@@ -21379,9 +21478,9 @@ static void hbq_invalidate_range(u32 addr, u32 len)
+     const u64 a0 = (u64)addr, a1 = a0 + (u64)len;
+     for (int i = 0; i < HBQ_TEX_POOL; i++) {
+         HbqTexSlot* s = &s_hbq.pool[i];
+-        if (!s->res || !s->valid_data || !s->cbytes) continue;
++        if (!s->res || !__atomic_load_n(&s->valid_data, __ATOMIC_ACQUIRE) || !s->cbytes) continue;
+         const u64 s0 = (u64)s->off, s1 = s0 + (u64)s->cbytes;
+-        if (a0 < s1 && s0 < a1) s->valid_data = 0;
++        if (a0 < s1 && s0 < a1) __atomic_store_n(&s->valid_data, 0, __ATOMIC_RELEASE);
+     }
+ }
+ 
+@@ -21399,7 +21498,7 @@ static HbqTexSlot* hbq_acquire_tex(u32 res_w, u32 res_h, u32 mips, DXGI_FORMAT d
+         if (io_used[i]) continue;
+         HbqTexSlot* s = &s_hbq.pool[i];
+         if (s->res && s->w == res_w && s->h == res_h && s->mips == mips && s->dxfmt == (u32)dxfmt) {
+-            if (s->valid_data && s->off == toff && s->fmt == tfmt &&
++            if (__atomic_load_n(&s->valid_data, __ATOMIC_ACQUIRE) && s->off == toff && s->fmt == tfmt &&
+                 s->pitch == tpitch && s->cbytes == cbytes && s->csum == csum) {
+                 io_used[i] = 1;
+                 s->last_use = ++s_hbq.use_seq;
+@@ -21417,7 +21516,7 @@ static HbqTexSlot* hbq_acquire_tex(u32 res_w, u32 res_h, u32 mips, DXGI_FORMAT d
+     if (shape_lru_idx >= 0 && free_idx < 0) {
+         HbqTexSlot* s = &s_hbq.pool[shape_lru_idx];
+         io_used[shape_lru_idx] = 1;
+-        s->valid_data = 0;
++        __atomic_store_n(&s->valid_data, 0, __ATOMIC_RELEASE);
+         s->last_use = ++s_hbq.use_seq;
+         return s;
+     }
+@@ -21426,7 +21525,7 @@ static HbqTexSlot* hbq_acquire_tex(u32 res_w, u32 res_h, u32 mips, DXGI_FORMAT d
+     HbqTexSlot* s = &s_hbq.pool[pick];
+     if (s->res && pick == shape_lru_idx) {
+         io_used[pick] = 1;
+-        s->valid_data = 0;
++        __atomic_store_n(&s->valid_data, 0, __ATOMIC_RELEASE);
+         s->last_use = ++s_hbq.use_seq;
+         return s;
+     }
+@@ -21518,7 +21617,7 @@ static void hbq_reset_fifo_batch(void)
+ {
+     const int par = s_d3d.vp_parity;
+     s_batch_has_host_rt = 0;
+-    s_fifo_rt_snap_n[par % VP_PARITY_MAX] = 0;
++    fifo_snap_reset_parity(par % VP_PARITY_MAX);
+     s_d3d.draw_count   = 0;
+     s_label_sync_cursor = 0;
+     s_label_sync_found  = 0;
+@@ -21755,6 +21854,7 @@ static int hbq_try_exec_1draw(void)
+         const u32 cbytes = (want_mips > 1u)
+             ? (mip_lv[want_mips - 1u].offset + mip_lv[want_mips - 1u].tl.face_bytes)
+             : tl.face_bytes;
++        AcquireSRWLockShared(&s_wb_vm_lock);
+         const u32 tcsum = tex_csum(vm_base + toff, cbytes);
+         const u32 res_w = dxt ? ((tw + 3u) & ~3u) : tw;
+         const u32 res_h = dxt ? ((th + 3u) & ~3u) : th;
+@@ -21763,6 +21863,7 @@ static int hbq_try_exec_1draw(void)
+                                            toff, tfmt, tpitch, cbytes, tcsum,
+                                            pool_used, &tex_hit);
+         if (!slot) {
++            ReleaseSRWLockShared(&s_wb_vm_lock);
+             cl->lpVtbl->Close(cl);
+             return 0;
+         }
+@@ -21785,6 +21886,7 @@ static int hbq_try_exec_1draw(void)
+                 stage_cur       += (u64)lp * lrows;
+             }
+             if (stage_cur > HBQ_UP_BYTES) {
++                ReleaseSRWLockShared(&s_wb_vm_lock);
+                 cl->lpVtbl->Close(cl);
+                 return 0;
+             }
+@@ -21798,6 +21900,7 @@ static int hbq_try_exec_1draw(void)
+                                    mip_lv[l].w, mip_lv[l].h, &mip_lv[l].tl,
+                                    rsx_texture_argb_is_rgba());
+             }
++            ReleaseSRWLockShared(&s_wb_vm_lock);
+ 
+             if (slot->st != D3D12_RESOURCE_STATE_COPY_DEST) {
+                 D3D12_RESOURCE_BARRIER b = {0};
+@@ -21832,16 +21935,20 @@ static int hbq_try_exec_1draw(void)
+               cl->lpVtbl->ResourceBarrier(cl, 1, &b);
+               slot->st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; }
+             slot->off = toff; slot->fmt = tfmt; slot->pitch = tpitch;
+-            slot->cbytes = cbytes; slot->csum = tcsum; slot->valid_data = 1;
+-        } else if (slot->st != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+-            D3D12_RESOURCE_BARRIER b = {0};
+-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-            b.Transition.pResource = slot->res;
+-            b.Transition.StateBefore = slot->st;
+-            b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-            cl->lpVtbl->ResourceBarrier(cl, 1, &b);
+-            slot->st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++            slot->cbytes = cbytes; slot->csum = tcsum;
++            __atomic_store_n(&slot->valid_data, 1, __ATOMIC_RELEASE);
++        } else {
++            ReleaseSRWLockShared(&s_wb_vm_lock);
++            if (slot->st != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
++                D3D12_RESOURCE_BARRIER b = {0};
++                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++                b.Transition.pResource = slot->res;
++                b.Transition.StateBefore = slot->st;
++                b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++                cl->lpVtbl->ResourceBarrier(cl, 1, &b);
++                slot->st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++            }
+         }
+ 
+         D3D12_SHADER_RESOURCE_VIEW_DESC tsd = {0};
+@@ -22172,6 +22279,12 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+         }
+     }
+ 
++    const int std_lbl = (masked_off < 0x1000u && (masked_off & 0xFu) == 0u);
++    const u32 lidx = std_lbl ? (masked_off >> 4) : 0u;
++    const int is_zq_lbl = std_lbl
++        ? (int)((s_zq_lbl_seen[lidx >> 6] >> (lidx & 63u)) & 1ULL)
++        : s_zq_lbl_nonstd_seen;
++
+     /* Pure offscreen bake fast path: dispatch onto the async Submit queue
+      * behind the previous frame so RSX_FIFO can keep parsing the next frame
+      * immediately without waiting ~12 ms on Submit+GPU drain. The Submit
+@@ -22189,11 +22302,6 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+         const int need_grow = (vp_want > s_vp_cap) ||
+                               (!s_d3d.vp_ib || vp_iwant > s_vp_icap) ||
+                               (s_d3d.vf_buf && vf_want > s_vf_cap);
+-        const int std_lbl = (masked_off < 0x1000u && (masked_off & 0xFu) == 0u);
+-        const u32 lidx = std_lbl ? (masked_off >> 4) : 0u;
+-        const int is_zq_lbl = std_lbl
+-            ? (int)((s_zq_lbl_seen[lidx >> 6] >> (lidx & 63u)) & 1ULL)
+-            : s_zq_lbl_nonstd_seen;
+         int has_display = 0;
+         if (!need_grow && !is_zq_lbl) {
+             for (u32 i = 0; i < n_draws; i++) {
+@@ -22231,12 +22339,13 @@ static int d3d12_backend_label_sync(u32 sem_off, u32 val)
+ 
+     /* Preserve strict FIFO ordering for any label that still has an earlier
+      * async writeback-sync release queued on the Submit thread without stalling
+-     * RSX_FIFO: attach the follow-up value behind that wb_sync job. Only match
+-     * across different labels for cellGcmFinish fence label 255 (sem=0xFF0 with
+-     * draws=0 immediately after sem=0x810 dispatched the wb_sync batch), so
+-     * unrelated scene/EdgeGeom labels during the first 128 draws of a frame are
+-     * never artificially delayed behind an async decal bake (Issue #71). */
+-    const int cross_label_finish = (!skip_local_on_lbl && masked_off == 0xFF0u);
++     * RSX_FIFO: attach the follow-up value behind that wb_sync job. Order any
++     * non-ZPASS follow-up fence at draws=0 (e.g. TexCreateThread's task completion
++     * semaphore emitted immediately after cellGcmFinish sem=0xFF0 dispatched
++     * wb_sync, Issue #75) as well as non-EdgeGeom labels while keeping mid-scene
++     * EdgeGeom ring fences (sem=0x810 with n_draws > 0) un-delayed (Issue #71). */
++    const int cross_label_finish =
++        rsx_wb_should_cross_label_defer(skip_local_on_lbl, is_zq_lbl, n_draws, masked_off);
+     if (!has_sync_draw && rsx_submit_defer_tail_lbl_ex(masked_off, val, cross_label_finish)) {
+         if (ls_log > 1)
+             fprintf(stderr, "[LBL-SYNC-TAIL] sem=0x%X val=0x%08X deferred behind wb_sync\n", sem_off, val);

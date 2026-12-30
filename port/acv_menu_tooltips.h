@@ -249,6 +249,12 @@ enum MenuActionId : int {
     ACT_DISPLAY_REVERT_NOW,
     ACT_SKIP_SHADER_PREWORK,
     ACT_MAINT_VERIFY_REPAIR,
+    ACT_OPEN_SERVER_BOOKMARKS,
+    ACT_SELECT_SERVER_BOOKMARK,
+    ACT_SAVE_SERVER_BOOKMARK,
+    ACT_DELETE_SERVER_BOOKMARK,
+    ACT_REFRESH_SERVER_BOOKMARKS,
+    ACT_SERVER_BOOKMARKS_SCROLL,
 };
 
 struct MenuTooltip {
@@ -949,6 +955,30 @@ inline MenuTooltip menu_action_tooltip(int action, int param = 0, bool in_game =
         return { "DANGER", "CONFIRM SERVER WIPE & UPLOAD",
                  "Authenticates with OveredLink, clears server World data, and uploads your local copy.",
                  "Server-side grown/tuned weapon stats and team progress will be replaced.", true, false };
+    case ACT_OPEN_SERVER_BOOKMARKS:
+        return { "SERVERS", "COMMUNITY SERVER BOOKMARKS & BROWSER",
+                 "Browse saved self-hosted OveredLink servers with live ping, pilots, and World Mode.",
+                 "Save custom server profiles (host, ports, RSA PublicKey.pem) and switch in 1 click.", false, false };
+    case ACT_SELECT_SERVER_BOOKMARK:
+        return { "1-CLICK", "SWITCH TO SAVED SERVER PROFILE",
+                 "Switches Custom/LAN host, ports, protocol, and isolated World RSA public key.",
+                 "Never leaks credentials or pinned World Mode keys across different servers.", false, false };
+    case ACT_SAVE_SERVER_BOOKMARK:
+        return { "ACTION", "SAVE CURRENT SERVER AS BOOKMARK",
+                 "Saves the current Custom/LAN host, ports, protocol, and World RSA key as a profile.",
+                 "Re-saving an existing name updates that server bookmark in place.", false, false };
+    case ACT_DELETE_SERVER_BOOKMARK:
+        return { "ACTION", "DELETE SERVER BOOKMARK",
+                 "Removes this saved community server profile from your bookmark list.",
+                 "Your save files and other server bookmarks remain untouched.", false, false };
+    case ACT_REFRESH_SERVER_BOOKMARKS:
+        return { "LIVE", "REFRESH LIVE SERVER STATUS",
+                 "Probes live ping (ms), online pilot count, and World Mode status before launching.",
+                 "Runs asynchronously in the background without stalling the launcher UI.", false, false };
+    case ACT_SERVER_BOOKMARKS_SCROLL:
+        return { "ACTION", "SCROLL SERVER BOOKMARKS",
+                 "Scroll through your saved self-hosted community server bookmarks.",
+                 "", false, false };
     default:
         return {};
     }

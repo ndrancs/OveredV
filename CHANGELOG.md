@@ -3,6 +3,20 @@
 All notable user-facing changes to **OveredV** are documented here.
 Each tagged release automatically publishes its matching section below as the GitHub Release patch notes.
 
+## [v0.9.13-beta] - 2026-12-30
+
+### Workshop Painted-AC Mipmap Decal Writeback Fix (`#75`) & Community Server Bookmarks / Live Status Browser (`#52`)
+- **Workshop Painted-AC Mipmap Decal Writeback Sync & Overlapping Scratch Cache Fix (`#75`, `patches/0173`, `ps3emu/rsx_offrt_select.h`, `rsx_d3d12_backend.c`):**
+  - Synchronized `TexCreateThread` Workshop decal/paint mipmap bake fences (`rsx_wb_should_cross_label_defer`) across in-flight `wb_sync` writeback jobs so CPU `NV3089` / `CELL_GCM_TRANSFER` mip downsamples and DXT compressions wait for GPU offscreen render-target writebacks before reading guest VRAM, while keeping mid-scene EdgeGeom (`0x810` at `n_draws > 0`) and ZPASS labels un-delayed (`#71` preserved).
+  - Pre-evaluated `guest_dirty[]` and stored overlapping `OffRT` writebacks in chronological `color_write_gen` order (`rsx_wb_sort_slots_by_gen`) inside `rt_writeback_store()`, refreshed clean overlapping `s_fifo_rt_snap` entries (`rsx_wb_snap_should_refresh`) across `TexCreateThread`'s top-down `0xC200700` scratch VRAM stack (`0xBE00700` `1024x1024` overlapping `0xC100700` `512x512`), and invalidated `s_hbq` (`HOST_BUFFER` 1-draw fast-path) ranges on `rt_writeback_store()` and CPU `NV3089` writes.
+- **Self-Hosted Community Server Bookmarks & Live Status Browser (`#52`, `port/acv_config.*`, `port/acv_updater.*`, `port/acv_menu.cpp`, `port/acv_menu_tooltips.h`):**
+  - Added named `Custom / LAN` community server bookmarks (up to 16 profiles stored in `acv_launcher.ini`) with 1-click switching directly from the ACV & ACVD **Play Modes** screens (**`SERVERS`**) and **`Options -> System / Network`** (**`SERVER BOOKMARKS & LIVE BROWSER...`**).
+  - Enforces strict per-bookmark endpoint, verified RPCN TLS host, and World Mode RSA `PublicKey.pem` isolation (rejecting built-in official keys and `*.overed.link` spoofing) and scrubs saved custom bookmark hostnames from exported bug-report diagnostics.
+  - Added live pre-launch community server status probing (`probe_custom_server_status` — TCP latency ping + `/api/world/status` online pilot count and World Mode availability).
+- **No game module rebuild required** when updating from `v0.9.7-beta` .. `v0.9.12-beta` (`spu_schema=6`, `abi=4` unchanged).
+
+---
+
 ## [v0.9.12-beta] - 2026-12-29
 
 ### `WorldRayCastPair` Async Teardown Guard (`#70`), Windows Multi-CCD Combat Frame-Pacing (`#71`) & Transactional Windows/Linux Self-Updater (`#40`)

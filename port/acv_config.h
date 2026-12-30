@@ -158,6 +158,20 @@ struct ServerPreset {
     bool        builtin = false;
 };
 
+struct CustomServerBookmark {
+    std::string    id;                 // sanitized slug ("lan_dojo", "eu_community", ...)
+    std::string    name;               // human display name (<= 28 printable ASCII chars)
+    std::string    host = "127.0.0.1";
+    int            port = 36100;
+    ServerProtocol proto = ServerProtocol::Psnr;
+    bool           insecure_tls = false;
+    bool           world_mode = false;
+    std::string    world_host = "127.0.0.1";
+    int            world_port = 50017;
+    std::string    world_pubkey_path;  // pinned RSA PublicKey.pem path (strictly isolated; never "builtin:*")
+    int            status_port = 0;    // optional HTTP/HTTPS /api/world/status port override (0 = auto)
+};
+
 struct LauncherConfig {
     // Resolved paths (derived from PS3_SAVEDATA_ROOT / exe dir at init)
     std::string gamedata_root;
@@ -184,6 +198,9 @@ struct LauncherConfig {
     int            custom_server_port = 36100;
     ServerProtocol custom_server_proto = ServerProtocol::Psnr;
     bool           custom_insecure_tls = false;
+    int            custom_status_port = 0; // optional /api/world/status port override (0 = auto)
+    std::string    active_custom_bookmark; // active saved bookmark slug (if matching)
+    std::vector<CustomServerBookmark> custom_server_bookmarks; // up to 16 named custom server profiles
     int            p2p_port = 3658;
     std::string    online_id = "PS3Player";
 
@@ -654,6 +671,15 @@ bool control_scheme_delete(LauncherConfig& cfg, const std::string& id, std::stri
 int  control_scheme_ensure_editable(LauncherConfig& cfg, std::string* err = nullptr);
 std::string effective_pad_keys_for_config(const LauncherConfig& cfg);
 std::string effective_pad_map_for_config(const LauncherConfig& cfg);
+
+// Named Custom / Community Server Bookmarks (up to 16 user profiles, strict endpoint + RSA pubkey isolation).
+bool validate_server_bookmark_name(const std::string& name, std::string* err = nullptr);
+int  find_server_bookmark_index(const LauncherConfig& cfg, const std::string& id);
+int  active_server_bookmark_index(const LauncherConfig& cfg);
+bool server_bookmark_save_current(LauncherConfig& cfg, const std::string& name,
+                                  std::string* out_id = nullptr, std::string* err = nullptr);
+bool server_bookmark_select(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr);
+bool server_bookmark_delete(LauncherConfig& cfg, const std::string& id, std::string* err = nullptr);
 
 // Load/save INI atomically (.tmp + rename).
 bool config_load(LauncherConfig& cfg);

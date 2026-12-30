@@ -265,12 +265,68 @@ static void test_issue34_acvd_d2c_and_lw_disambiguation(void)
     assert(r_seq_255 > r_seq_321);
 }
 
+/* GitHub Issue #75 (Workshop AC mipmap decal corruption on zoom):
+ *   1. Cross-label tail deferral: when TexCreateThread dispatches an async
+ *      `wb_sync` mip bake on sem=0xFF0 (resetting `n_draws = 0`) and immediately
+ *      emits its own task completion semaphore (`masked_off != 0xFF0`, e.g.
+ *      `0x440`), `rsx_wb_should_cross_label_defer` MUST return 1 so SPURS
+ *      `compress_dxt` never runs before `rt_writeback_store()` finishes.
+ *      Meanwhile mid-scene EdgeGeom ring fences (`masked_off == 0x810` with
+ *      `n_draws > 0`) and ZPASS occlusion labels (`is_zq_lbl == 1`) return 0 (#71).
+ *   2. Overlapping top-down scratch VRAM stack (`0xC200700` top: Mip 0 1024x1024
+ *      @ [0xCBE00700, +0x400000), Mip 1 512x512 @ [0xCC100700, +0x100000),
+ *      Mip 2 256x256 @ [0xCC1C0700, +0x40000), Mip 3 128x128 @ [0xCC1F0700, +0x10000)):
+ *      clean in-flight `s_fifo_rt_snap` entries overlapping our own Mip 0 writeback
+ *      refresh (`rsx_wb_snap_should_refresh == 1`), whereas snapshots already dirtied
+ *      by a genuine foreign CPU asset stream (`snap_was_clean == 0`, #18) or disjoint
+ *      ranges (`0xCB9FD080` 512x512) do NOT refresh.
+ *   3. Chronological writeback store ordering (`rsx_wb_sort_slots_by_gen`) sorts
+ *      same-batch OffRT slots by ascending `color_write_gen`. */
+static void test_issue75_workshop_mip_bake_sync_and_overlap(void)
+{
+    /* 1. Cross-label wb_sync deferral matrix (#75 vs #71) */
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/0, /*is_zq=*/0, /*draws=*/0u,  /*sem=*/0x440u) == 1);
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/0, /*is_zq=*/0, /*draws=*/0u,  /*sem=*/0xFF0u) == 1);
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/0, /*is_zq=*/0, /*draws=*/0u,  /*sem=*/0x810u) == 1);
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/0, /*is_zq=*/0, /*draws=*/12u, /*sem=*/0x440u) == 1);
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/0, /*is_zq=*/0, /*draws=*/12u, /*sem=*/0xFF0u) == 1);
+    /* Issue #71: EdgeGeom sem=0x810 mid-scene (draws > 0) and ZPASS labels stay un-deferred */
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/0, /*is_zq=*/0, /*draws=*/12u, /*sem=*/0x810u) == 0);
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/1, /*is_zq=*/0, /*draws=*/200u,/*sem=*/0x440u) == 0);
+    assert(rsx_wb_should_cross_label_defer(/*skip_local=*/0, /*is_zq=*/1, /*draws=*/0u,  /*sem=*/0x520u) == 0);
+
+    /* 2. Top-down 0xCC200700 TexCreateThread mip scratch overlap refresh */
+    const uint32_t kMip0Addr = 0xCBE00700u, kMip0Len = 0x00400000u; /* 1024x1024 */
+    const uint32_t kMip1Addr = 0xCC100700u, kMip1Len = 0x00100000u; /*  512x512  */
+    const uint32_t kMip2Addr = 0xCC1C0700u, kMip2Len = 0x00040000u; /*  256x256  */
+    const uint32_t kMip3Addr = 0xCC1F0700u, kMip3Len = 0x00010000u; /*  128x128  */
+    const uint32_t kOther512 = 0xCB9FD080u, kOtherLen = 0x00100000u; /* disjoint  */
+
+    assert(rsx_wb_snap_should_refresh(1, kMip1Addr, kMip1Len, kMip0Addr, kMip0Len) == 1);
+    assert(rsx_wb_snap_should_refresh(1, kMip2Addr, kMip2Len, kMip0Addr, kMip0Len) == 1);
+    assert(rsx_wb_snap_should_refresh(1, kMip3Addr, kMip3Len, kMip0Addr, kMip0Len) == 1);
+    assert(rsx_wb_snap_should_refresh(1, kOther512, kOtherLen, kMip0Addr, kMip0Len) == 0);
+    /* Foreign CPU asset stream (#18: snap_was_clean == 0) must NOT refresh */
+    assert(rsx_wb_snap_should_refresh(0, kMip1Addr, kMip1Len, kMip0Addr, kMip0Len) == 0);
+
+    /* 3. Chronological slot sorting by ascending color_write_gen */
+    uint64_t gens[16] = {0};
+    gens[2]  = 510ull; /* Mip 1 drawn second, but occupies lower OffRT slot 2 */
+    gens[9]  = 500ull; /* Mip 0 drawn first, occupies higher OffRT slot 9 */
+    gens[12] = 510ull; /* tie-break by slot index: 2 before 12 */
+    gens[5]  = 480ull; /* earliest draw */
+    int order[4] = { 2, 12, 9, 5 };
+    rsx_wb_sort_slots_by_gen(order, gens, 4);
+    assert(order[0] == 5 && order[1] == 9 && order[2] == 2 && order[3] == 12);
+}
+
 int main(void)
 {
     test_issue28_32_midframe_split_no_hud_feedback();
     test_small_subrect_does_not_override_exact();
     test_lw_slot_invalidation_and_zeta_recency();
     test_issue34_acvd_d2c_and_lw_disambiguation();
-    printf("ALL RSX OFFRT MIDFRAME & D2C (#28 / #32 / #34) TESTS PASSED\n");
+    test_issue75_workshop_mip_bake_sync_and_overlap();
+    printf("ALL RSX OFFRT MIDFRAME, D2C & MIP-BAKE (#28 / #32 / #34 / #75) TESTS PASSED\n");
     return 0;
 }

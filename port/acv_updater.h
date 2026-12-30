@@ -104,4 +104,31 @@ NetSelfTestResult net_self_test_overedlink(const std::string& host,
                                            int rpcn_port = 31313,
                                            int udp_port = 36100);
 
+// Pre-launch Live Status Browser probe for self-hosted community servers (Task #52):
+//   - Measures live TCP ping to host:game_port (falling back to status/world port for UDP-only PSNR)
+//   - Queries OveredLink /api/world/status(?title=acv|acvd) for online pilot count & World Mode availability
+struct ServerLiveStatus {
+    bool        checked = false;
+    bool        reachable = false;
+    bool        tcp_ok = false;
+    bool        api_ok = false;
+    int         ping_ms = -1;
+    bool        pilot_count_known = false;
+    int         online_pilots = 0;
+    bool        world_known = false;
+    bool        world_available = false;
+    std::string announcement_title;
+    std::string summary;
+};
+
+bool parse_overedlink_world_status_json(const std::string& json, ServerLiveStatus& io_status);
+
+ServerLiveStatus probe_custom_server_status(const std::string& host,
+                                            int game_port,
+                                            const std::string& world_host = "",
+                                            int world_port = 0,
+                                            int status_port = 0,
+                                            bool allow_insecure_or_http = false,
+                                            const char* title_slug = "acv");
+
 } // namespace acv
