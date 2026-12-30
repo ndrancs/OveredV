@@ -121,6 +121,8 @@ jobs:
           /tmp/test_acv_social
           clang++ $FLAGS -DACV_WORLD_UNIT_TEST port/tests/test_acv_world.cpp port/acv_world.cpp -o /tmp/test_acv_world
           /tmp/test_acv_world
+          clang++ $FLAGS -DACV_WORLD_UNIT_TEST port/tests/test_crossplay_world_conformance.cpp port/acv_world.cpp -o /tmp/test_crossplay_world_conformance
+          /tmp/test_crossplay_world_conformance
           clang++ $FLAGS port/tests/test_acv_setup_engine.cpp -o /tmp/test_acv_setup_engine
           /tmp/test_acv_setup_engine
           clang++ $FLAGS port/tests/test_acv_maintenance.cpp -o /tmp/test_acv_maintenance
@@ -199,6 +201,8 @@ jobs:
           /tmp/test_np_rpcn_lan
           clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_np_rpcn_relay_multiroom.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_np_rpcn_relay_multiroom
           /tmp/test_np_rpcn_relay_multiroom
+          clang -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -O1 -Ips3recomp/include -Ips3recomp/libs/network port/tests/test_crossplay_wire_conformance.c ps3recomp/libs/network/ps3_net.c -lpthread -o /tmp/test_crossplay_wire_conformance
+          /tmp/test_crossplay_wire_conformance
 
   windows-tests:
     name: Windows Unit Tests (MSVC + Win32 Headers)
@@ -300,6 +304,8 @@ jobs:
           Run-Checked .\test_acv_social.exe @()
           Run-Checked cl ($flags + @("/DACV_WORLD_UNIT_TEST", "port/tests/test_acv_world.cpp", "port/acv_world.cpp", "/Fe:test_acv_world.exe"))
           Run-Checked .\test_acv_world.exe @()
+          Run-Checked cl ($flags + @("/WX", "/DACV_WORLD_UNIT_TEST", "port/tests/test_crossplay_world_conformance.cpp", "port/acv_world.cpp", "/Fe:test_crossplay_world_conformance.exe"))
+          Run-Checked .\test_crossplay_world_conformance.exe @()
           Run-Checked cl ($flags + @("port/tests/test_acv_setup_engine.cpp", "comdlg32.lib", "shell32.lib", "ole32.lib", "uuid.lib", "user32.lib", "/Fe:test_acv_setup_engine.exe"))
           Run-Checked .\test_acv_setup_engine.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_maintenance.cpp", "user32.lib", "/Fe:test_acv_maintenance.exe"))
