@@ -1199,7 +1199,15 @@ bool download(std::string url, const std::string& path, uint64_t cap, int second
                                      WINHTTP_NO_HEADER_INDEX))
                 return fail("Missing redirect Location");
             std::wstring next(location.data());
-            url.assign(next.begin(), next.end());
+            const int n_utf8 = WideCharToMultiByte(
+                CP_UTF8, 0, next.c_str(), static_cast<int>(next.size()),
+                nullptr, 0, nullptr, nullptr);
+            if (n_utf8 <= 0)
+                return fail("Invalid redirect Location");
+            url.assign(static_cast<std::size_t>(n_utf8), '\0');
+            WideCharToMultiByte(
+                CP_UTF8, 0, next.c_str(), static_cast<int>(next.size()),
+                url.data(), n_utf8, nullptr, nullptr);
             continue;
         }
         if (status != 200)
