@@ -181,7 +181,7 @@ def info(data):
                            buckets_offset=num(data, 16, e)))
     elif magic == b'TPF\0':
         take(data, 0, 16)
-        e = '>' if data[12] == 2 else '<'
+        e = '>' if data[12] in (1, 2) else '<'
         print('TPF', dict(endian=e, data_size=num(data, 4, e),
                           textures=num(data, 8, e), platform=data[12],
                           flags=data[13], encoding=data[14]))
