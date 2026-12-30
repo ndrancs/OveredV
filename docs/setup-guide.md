@@ -21,6 +21,21 @@ This repository contains **zero game assets, keys, or Sony firmware bytes**. To 
 
 On the player's machine, **no Python or C/C++ compiler install is required** — if Python (`>= 3.10`) or `clang`/`lld` is missing, the Setup Wizard automatically downloads pinned, SHA-256-verified portable builds from `scripts/toolchain.json` into `<data_dir>/tools/` and links `overedv_game.so` / `overedv_game.dll` completely freestanding.
 
+### Minimum GPU Driver Baselines & Windows SmartScreen / Defender Setup
+
+See **[`docs/COMPATIBILITY.md`](COMPATIBILITY.md)** for the complete `Title × SKU × OS/GPU × Mode` matrix. Before first launch, verify your GPU drivers meet these baselines:
+
+- **Windows 10 (`22H2` Build 19045+) / Windows 11 (`23H2` / `24H2`) `x64` (DirectX 12 Feature Level `12_0`):**
+  - **AMD Radeon:** **AMD Software: Adrenalin Edition `24.1.1+`** (`24.8.1+` recommended).
+  - **NVIDIA GeForce:** **GeForce Game Ready / Studio Driver `551.23+`** (`560.70+` recommended).
+  - **Intel Arc / Iris Xe (Experimental):** **Intel Graphics Driver `31.0.101.5333+`** (`32.0.101.5768+` recommended).
+- **Linux Desktop (`x86_64`, `glibc >= 2.35`) & SteamOS / Steam Deck:**
+  - **AMD Radeon / Steam Deck:** **Mesa `24.0+` (`RADV`)** (`24.2+` / **SteamOS `3.5.19+`** recommended).
+  - **NVIDIA GeForce:** **NVIDIA Driver `555.58+`** (`560.35+` recommended).
+- **Windows SmartScreen & Scoped Windows Defender Folder Exclusions:**
+  1. Verify `OveredV-win64.zip` against `SHA256SUMS.txt` (`Get-FileHash .\OveredV-win64.zip -Algorithm SHA256`). Because builds are not yet signed with a paid EV Authenticode certificate, click **More info → Run anyway** on the first-run Windows SmartScreen prompt.
+  2. Never disable Windows Defender globally. However, because inline **Build Game** runs portable `clang-cl` / `lld-link` over thousands of lifted C functions to link `overedv_game.dll` / `overedvd_game.dll` (and the self-updater atomically swaps `bin\OveredV-Host.exe`), real-time scanning can add 2–5 minutes to compilation or transiently lock `.dll`/`.exe` files. If you encounter slow linking or file-lock errors, add scoped folder exclusions for your `<OveredV-install-dir>` and `%LOCALAPPDATA%\OveredV` in **Windows Security → Virus & threat protection → Manage settings → Exclusions** (or `Add-MpPreference -ExclusionPath "D:\Games\OveredV", "$env:LOCALAPPDATA\OveredV"` in elevated PowerShell).
+
 ---
 
 ## 1. Manual CLI Build Prerequisites (Developers)

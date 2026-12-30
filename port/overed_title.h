@@ -13,6 +13,8 @@
 #include <filesystem>
 #include <string>
 
+#include "overedv_version.h"
+
 namespace overed {
 
 enum class TitleId : int {
@@ -44,9 +46,10 @@ struct TitleDescriptor {
     uint32_t    gprog_min_bytes;     /* 0x38510u | 0x16B38u */
     int         expected_abi;        /* 4 */
     int         expected_spu_schema; /* 6 */
-    bool        online_enabled;      /* ACV: true | ACVD: false (singleplayer-only in Alpha) */
-    bool        world_enabled;       /* ACV: true | ACVD: false (Phase M4 Verdict War) */
-    bool        builder_ready;       /* ACV: true | ACVD: false until Phase M1 builder lands */
+    bool        online_enabled;      /* ACV: true | ACVD: true */
+    bool        world_enabled;       /* ACV: true | ACVD: true (Verdict War) */
+    bool        builder_ready;       /* ACV: true | ACVD: true */
+    const char* port_version_override; /* Optional explicit per-title version; nullptr derives <stem>-<maturity> */
 };
 
 inline const TitleDescriptor& title_descriptor(TitleId id)
@@ -76,6 +79,7 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         true,
         true,
         true,
+        nullptr,
     };
     static constexpr TitleDescriptor kAcvd = {
         TitleId::Acvd,
@@ -102,8 +106,67 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         true,
         true,
         true,
+        nullptr,
     };
     return (id == TitleId::Acvd) ? kAcvd : kAcv;
+}
+
+/* Extracts the leading "vX.Y.Z" (or "X.Y.Z") release stem before any "-beta"/"-alpha"/"+meta" suffix. */
+inline std::string release_stem_from_host_version(const char* host_ver = OVEREDV_VERSION_STR)
+{
+    if (!host_ver || !host_ver[0]) return "v0.0.0";
+    std::string hv;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(host_ver); *p; ++p) {
+        if (*p == '-' || *p == '+' || *p <= 0x20u) break;
+        if (*p <= 0x7Eu) hv.push_back(static_cast<char>(*p));
+    }
+    return hv.empty() ? std::string("v0.0.0") : hv;
+}
+
+/* Returns the per-title port version string (e.g. "v0.9.13-beta" for ACV, "v0.9.13-alpha" for ACVD,
+ * or "v1.0.0" once a title's maturity_badge graduates out of ALPHA/BETA/RC). */
+inline std::string title_port_version(TitleId id, const char* host_ver = OVEREDV_VERSION_STR)
+{
+    const auto& desc = title_descriptor(id);
+    if (desc.port_version_override && desc.port_version_override[0]) {
+        return std::string(desc.port_version_override);
+    }
+    const std::string stem = release_stem_from_host_version(host_ver);
+    std::string badge_lo;
+    if (desc.maturity_badge) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(desc.maturity_badge); *p; ++p) {
+            badge_lo.push_back(static_cast<char>(std::tolower(*p)));
+        }
+    }
+    if (badge_lo == "alpha" || badge_lo == "beta" || badge_lo == "rc") {
+        return stem + "-" + badge_lo;
+    }
+    return stem;
+}
+
+/* Compact pure-ASCII SKU + Sony patch tag for Hub cards and logs (e.g. "BLUS30516 01.03"). */
+inline std::string title_sku_patch_label(TitleId id)
+{
+    const auto& desc = title_descriptor(id);
+    return std::string(desc.title_id) + " " + desc.update_version;
+}
+
+/* Single-title diagnostic summary (e.g. "ACV v0.9.13-beta [BETA, BLUS30516 01.03]"). */
+inline std::string title_version_summary(TitleId id, const char* host_ver = OVEREDV_VERSION_STR)
+{
+    const auto& desc = title_descriptor(id);
+    return std::string(desc.short_name) + " " + title_port_version(id, host_ver) +
+           " [" + desc.maturity_badge + ", " + title_sku_patch_label(id) + "]";
+}
+
+/* Structured startup diagnostic line written at the top of overedv.log. */
+inline std::string format_overed_log_version_header(TitleId active_id, const char* host_ver = OVEREDV_VERSION_STR)
+{
+    const char* hv = (host_ver && host_ver[0]) ? host_ver : "unknown";
+    return std::string("[OveredV] Host ") + hv +
+           " | Active: " + title_version_summary(active_id, hv) +
+           " | Titles: " + title_version_summary(TitleId::Acv, hv) +
+           " ; " + title_version_summary(TitleId::Acvd, hv);
 }
 
 inline TitleId title_id_from_key(const char* raw)

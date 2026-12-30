@@ -994,6 +994,17 @@ void apply_resolved_game_env(const ResolvedGameFiles& r, overed::TitleId tid = g
 {
     const auto& tdesc = overed::title_descriptor(tid);
     const bool is_acvd = (tid == overed::TitleId::Acvd);
+    if (r.ready) {
+        static int s_last_logged_tid = -1;
+        const int tid_i = static_cast<int>(tid);
+        if (s_last_logged_tid != tid_i) {
+            s_last_logged_tid = tid_i;
+            std::fprintf(stderr, "[OveredV] Selected title runtime: %s (Host OveredV %s)\n",
+                         overed::title_version_summary(tid, OVEREDV_VERSION_STR).c_str(),
+                         OVEREDV_VERSION_STR);
+            std::fflush(stderr);
+        }
+    }
     if (!r.game_module.empty()) ps3_setenv("PS3_GAME_MODULE", r.game_module.c_str());
     if (!r.vfs_root.empty())    ps3_setenv("PS3_VFS_ROOT", r.vfs_root.c_str());
     if (!r.libsre.empty())      ps3_setenv("PS3_LIBSRE_IMAGE", r.libsre.c_str());
@@ -9746,24 +9757,37 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.acv_corner_ticks(x_acv, card_y, card_w, card_h, 10.0f, c1_accent);
         if (pad_f) sd.draw_focus_frame(x_acv, card_y, card_w, card_h);
 
-        /* Prominent BETA maturity pill top-right */
+        /* Per-title port version pill top-left + BETA maturity pill top-right */
+        const auto& acv_td = overed::title_descriptor(overed::TitleId::Acv);
+        const std::string acv_pver = overed::title_port_version(overed::TitleId::Acv, OVEREDV_VERSION_STR);
+        const std::string acv_sku  = overed::title_sku_patch_label(overed::TitleId::Acv);
         {
+            const float vtw = acv_ui_text_width(acv_pver.c_str(), 0.74f);
+            const float vw = std::max(104.0f, vtw + 20.0f), vh = 24.0f;
+            const float vx = x_acv + 14.0f, vy = card_y + 14.0f;
+            sd.rect(vx, vy, vw, vh, 0x081722E8u);
+            sd.border(vx, vy, vw, vh, 1.0f, 0x3D6A86EEu);
+            sd.text(vx + (vw - vtw) * 0.5f, vy + 5.5f, 0.74f, kColCyanSoft, acv_pver.c_str());
+
             const float bw = 72.0f, bh = 24.0f;
             const float bx = x_acv + card_w - bw - 14.0f, by = card_y + 14.0f;
             sd.rect(bx, by, bw, bh, 0x0B2434E8u);
             sd.border(bx, by, bw, bh, 1.1f, 0x54D4F7EEu);
-            const char* b_txt = "BETA";
+            const char* b_txt = acv_td.maturity_badge;
             const float btw = acv_ui_text_width(b_txt, 0.80f);
             sd.text(bx + (bw - btw) * 0.5f, by + 5.0f, 0.80f, 0x78EAFFFFu, b_txt);
         }
 
-        /* Clean bottom action prompt (symmetric with Card 2) */
+        /* Clean bottom action prompt + SKU/patch tag (symmetric with Card 2) */
         const char* p_lbl = !files_ok
             ? (hov ? "OPEN GAME SETUP  >" : "SETUP REQUIRED")
             : (hov ? "SELECT PLAY MODE  >" : "READY TO PLAY");
         sd.text(x_acv + 18.0f, card_y + card_h - 32.0f, 0.90f,
                 !files_ok ? (hov ? 0xFF7070FFu : 0xE06060FFu) : (hov ? kColTitleOrange : kColCyan),
                 p_lbl, 220.0f);
+        const float acv_skuw = acv_ui_text_width(acv_sku.c_str(), 0.74f);
+        sd.text(x_acv + card_w - 18.0f - acv_skuw, card_y + card_h - 30.0f, 0.74f,
+                0x8FB7CEFFu, acv_sku.c_str());
     }
 
     /* ---- Card 2: ARMORED CORE: VERDICT DAY [ALPHA] ---- */
@@ -9833,24 +9857,37 @@ void draw_preboot_game_hub_locked(const DrawCtx& d, uint64_t now)
         sd.acv_corner_ticks(x_acvd, card_y, card_w, card_h, 10.0f, c2_accent);
         if (pad_f) sd.draw_focus_frame(x_acvd, card_y, card_w, card_h);
 
-        /* Prominent ALPHA maturity pill top-right (mirrors Card 1's BETA pill) */
+        /* Per-title port version pill top-left + ALPHA maturity pill top-right (mirrors Card 1) */
+        const auto& vd_td = overed::title_descriptor(overed::TitleId::Acvd);
+        const std::string vd_pver = overed::title_port_version(overed::TitleId::Acvd, OVEREDV_VERSION_STR);
+        const std::string vd_sku  = overed::title_sku_patch_label(overed::TitleId::Acvd);
         {
+            const float vtw = acv_ui_text_width(vd_pver.c_str(), 0.74f);
+            const float vw = std::max(104.0f, vtw + 20.0f), vh = 24.0f;
+            const float vx = x_acvd + 14.0f, vy = card_y + 14.0f;
+            sd.rect(vx, vy, vw, vh, 0x261308E8u);
+            sd.border(vx, vy, vw, vh, 1.0f, 0xB86E28EEu);
+            sd.text(vx + (vw - vtw) * 0.5f, vy + 5.5f, 0.74f, 0xFFD094FFu, vd_pver.c_str());
+
             const float bw = 72.0f, bh = 24.0f;
             const float bx = x_acvd + card_w - bw - 14.0f, by = card_y + 14.0f;
             sd.rect(bx, by, bw, bh, 0x3D1C0AE8u);
             sd.border(bx, by, bw, bh, 1.1f, vd_ember);
-            const char* a_txt = "ALPHA";
+            const char* a_txt = vd_td.maturity_badge;
             const float atw = acv_ui_text_width(a_txt, 0.80f);
             sd.text(bx + (bw - atw) * 0.5f, by + 5.0f, 0.80f, 0xFFB85CFFu, a_txt);
         }
 
-        /* Clean bottom action prompt (symmetric with Card 1) */
+        /* Clean bottom action prompt + SKU/patch tag (symmetric with Card 1) */
         const char* vd_prompt = !vd_ok
             ? (hov ? "OPEN GAME SETUP  >" : "SETUP REQUIRED")
             : (hov ? "SELECT PLAY MODE  >" : "READY TO PLAY");
         sd.text(x_acvd + 18.0f, card_y + card_h - 32.0f, 0.90f,
                 !vd_ok ? (hov ? 0xFF7070FFu : 0xE06060FFu) : (hov ? kColTitleOrange : kColCyan),
                 vd_prompt, 220.0f);
+        const float vd_skuw = acv_ui_text_width(vd_sku.c_str(), 0.74f);
+        sd.text(x_acvd + card_w - 18.0f - vd_skuw, card_y + card_h - 30.0f, 0.74f,
+                0xC8A47EFFu, vd_sku.c_str());
     }
 
     /* Secondary Row Directly Below Cards: OPTIONS (~34%) | NEWS & PATCH NOTES (~66%) */
@@ -10197,9 +10234,11 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                       static_cast<int>(PrebootScreen::GameHub), 0, 0.82f, 1);
         sd.acv_button(224.0f, 16.0f, 172.0f, 34.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
                       static_cast<int>(PrebootScreen::InlineSetup), 0, 0.80f, 2);
-        const char* hdr = "ARMORED CORE: VERDICT DAY  [ALPHA]  //  PLAY MODES";
-        const float hw = acv_ui_text_width(hdr, 0.96f);
-        sd.text(640.0f - hw * 0.5f, 24.0f, 0.96f, 0xFFB85CFFu, hdr);
+        const auto& vd_td = overed::title_descriptor(overed::TitleId::Acvd);
+        const std::string vd_hdr = std::string("ARMORED CORE: VERDICT DAY  [") + vd_td.maturity_badge + " " +
+                                   overed::title_port_version(overed::TitleId::Acvd, OVEREDV_VERSION_STR) + "]";
+        const float hw = acv_ui_text_width(vd_hdr.c_str(), 0.92f);
+        sd.text(640.0f - hw * 0.5f, 24.0f, 0.92f, 0xFFB85CFFu, vd_hdr.c_str());
 
         const auto msnap = acv::tactical_map_snapshot();
         std::string r_stat = msnap.valid
@@ -10529,9 +10568,11 @@ void draw_preboot_play_select_locked(const DrawCtx& d, uint64_t now)
                   static_cast<int>(PrebootScreen::GameHub), 0, 0.82f, 1);
     sd.acv_button(224.0f, 16.0f, 172.0f, 34.0f, "SETUP / GAME FILES", ACT_PREBOOT_SCREEN,
                   static_cast<int>(PrebootScreen::InlineSetup), 0, 0.80f, 2);
-    const char* hdr = "ARMORED CORE V  [BETA]  //  PLAY MODES";
-    const float hw = acv_ui_text_width(hdr, 1.04f);
-    sd.text(640.0f - hw * 0.5f, 24.0f, 1.04f, 0xF2FAFFFFu, hdr);
+    const auto& acv_td = overed::title_descriptor(overed::TitleId::Acv);
+    const std::string acv_hdr = std::string("ARMORED CORE V  [") + acv_td.maturity_badge + " " +
+                                overed::title_port_version(overed::TitleId::Acv, OVEREDV_VERSION_STR) + "]  //  PLAY MODES";
+    const float hw = acv_ui_text_width(acv_hdr.c_str(), 0.94f);
+    sd.text(640.0f - hw * 0.5f, 24.0f, 0.94f, 0xF2FAFFFFu, acv_hdr.c_str());
 
     const auto msnap = acv::tactical_map_snapshot();
     std::string r_stat = msnap.valid
@@ -14087,6 +14128,9 @@ extern "C" void acv_launcher_options_init(void)
     const overed::TitleId env_tid  = overed::active_title_from_env();
     g_menu.selected_title = env_tid;
     g_menu.loaded_title   = env_tid;
+    std::fprintf(stderr, "%s\n",
+                 overed::format_overed_log_version_header(env_tid, OVEREDV_VERSION_STR).c_str());
+    std::fflush(stderr);
 
     acv::config_init(g_menu.cfg, std::getenv("PS3_SAVEDATA_ROOT"));
     if (env_tid == overed::TitleId::Acvd) {

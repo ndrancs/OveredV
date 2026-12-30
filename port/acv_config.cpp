@@ -5689,7 +5689,15 @@ std::string build_bug_report_summary(const LauncherConfig& cfg,
 
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
-    oss << "OveredV: " << sanitize_ascii(version_str, "unknown") << "\n";
+    const std::string clean_ver = sanitize_ascii(version_str, "unknown");
+    const overed::TitleId active_tid =
+        (cfg.save_title_is_acvd || overed::active_title_from_env() == overed::TitleId::Acvd)
+            ? overed::TitleId::Acvd
+            : overed::TitleId::Acv;
+    oss << "OveredV: " << clean_ver << "\n";
+    oss << "Title: " << overed::title_version_summary(active_tid, clean_ver.c_str())
+        << " | Catalog: " << overed::title_version_summary(overed::TitleId::Acv, clean_ver.c_str())
+        << " ; " << overed::title_version_summary(overed::TitleId::Acvd, clean_ver.c_str()) << "\n";
     oss << "Platform: " << plat << "\n";
     const int eff_fov = effective_fov_offset(cfg);
     oss << "Display: " << rsx_scale_label(cfg.rsx_scale)

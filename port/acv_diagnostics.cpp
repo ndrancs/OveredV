@@ -522,7 +522,7 @@ namespace {
 bool is_key_diagnostic_line(const std::string& line) {
     if (line.empty()) return false;
     static const char* const kNeedles[] = {
-        "[cellAudio]", "flashMP3", "cellMP3Decoder", "Multistream:",
+        "[OveredV]", "[cellAudio]", "flashMP3", "cellMP3Decoder", "Multistream:",
         "[D3D12]", "PSO FAIL", "Device removed", "DXGI_ERROR",
         "[boot]", "[prx]", "Dantelion2 Panic", "DL_PANIC",
         "UNRES-guest", "ERROR:", "FATAL", "[acv-world]", "[acvd-world]",

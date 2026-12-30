@@ -1252,9 +1252,20 @@ static void test_mute_unfocused_and_bug_report_summary(const fs::path& base)
     for (unsigned char c : summary) {
         assert(c == '\n' || (c >= 0x20u && c <= 0x7Eu));
     }
-    /* Must include non-PII diagnostic fields */
+    /* Must include non-PII diagnostic fields (including distinct per-title version & maturity strings) */
     assert(summary.find("OveredV: v0.2.6-beta") != std::string::npos);
+    assert(summary.find("Title: ACV v0.2.6-beta [BETA, BLUS30516 01.03]") != std::string::npos);
+    assert(summary.find("ACVD v0.2.6-alpha [ALPHA, BLUS31194 01.02]") != std::string::npos);
     assert(summary.find("Platform: Linux x86_64 (Desktop)") != std::string::npos);
+    {
+        acv::LauncherConfig vd_cfg = reloaded;
+        vd_cfg.save_title_is_acvd = true;
+        const std::string vd_sum = acv::build_bug_report_summary(
+            vd_cfg, "v0.9.13-beta", "Windows x86_64 (Desktop)");
+        assert(vd_sum.find("OveredV: v0.9.13-beta") != std::string::npos);
+        assert(vd_sum.find("Title: ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02]") != std::string::npos);
+        assert(vd_sum.find("Catalog: ACV v0.9.13-beta [BETA, BLUS30516 01.03] ; ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02]") != std::string::npos);
+    }
     assert(summary.find("1440p") != std::string::npos);
     assert(summary.find("Aspect=21:9") != std::string::npos);
     assert(summary.find("FOV=+15deg") != std::string::npos); // Togglable online by default

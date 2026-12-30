@@ -80,6 +80,23 @@ int main()
     assert(!overed::is_official_overed_host("overed.link"));
     assert(!overed::is_official_overed_host("evil.overed.link"));
 
+    /* Per-title port version & diagnostic log header formatting */
+    assert(overed::release_stem_from_host_version("v0.9.13-beta") == "v0.9.13");
+    assert(overed::release_stem_from_host_version("v1.0.0") == "v1.0.0");
+    assert(overed::release_stem_from_host_version("") == "v0.0.0");
+    assert(overed::title_port_version(overed::TitleId::Acv, "v0.9.13-beta") == "v0.9.13-beta");
+    assert(overed::title_port_version(overed::TitleId::Acvd, "v0.9.13-beta") == "v0.9.13-alpha");
+    assert(overed::title_sku_patch_label(overed::TitleId::Acv) == "BLUS30516 01.03");
+    assert(overed::title_sku_patch_label(overed::TitleId::Acvd) == "BLUS31194 01.02");
+    assert(overed::title_version_summary(overed::TitleId::Acv, "v0.9.13-beta") ==
+           "ACV v0.9.13-beta [BETA, BLUS30516 01.03]");
+    assert(overed::title_version_summary(overed::TitleId::Acvd, "v0.9.13-beta") ==
+           "ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02]");
+    const std::string log_hdr = overed::format_overed_log_version_header(overed::TitleId::Acvd, "v0.9.13-beta");
+    assert(log_hdr.find("[OveredV] Host v0.9.13-beta") != std::string::npos);
+    assert(log_hdr.find("Active: ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02]") != std::string::npos);
+    assert(log_hdr.find("Titles: ACV v0.9.13-beta [BETA, BLUS30516 01.03] ; ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02]") != std::string::npos);
+
     /* TitleHooks dispatch registry */
     assert(overed::find_title_hooks(overed::TitleId::Acvd) == nullptr);
     overed::register_title_hooks({overed::TitleId::Acvd, mock_acvd_resolve, nullptr});

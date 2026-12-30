@@ -226,6 +226,26 @@ int main() {
     assert(begin().crashed); end();
     std::ifstream untouched(root / "untouched"); std::string contents; untouched >> contents; assert(contents == "private");
 #endif
+    {
+        const std::string prev_home = std::getenv("HOME") ? std::getenv("HOME") : "";
+        const std::string prev_up   = std::getenv("USERPROFILE") ? std::getenv("USERPROFILE") : "";
+        env("HOME", root.string().c_str());
+        env("USERPROFILE", root.string().c_str());
+        const fs::path exp_log = root / "overedv.log";
+        write(exp_log,
+              "[OveredV] Host v0.9.13-beta | Active: ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02] | "
+              "Titles: ACV v0.9.13-beta [BETA, BLUS30516 01.03] ; ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02]\n"
+              "unrelated line\n");
+        const auto exp = acv::diagnostics_export_bug_report_log(exp_log.string(), "", "OveredV: v0.9.13-beta", {});
+        env("HOME", prev_home.c_str());
+        env("USERPROFILE", prev_up.c_str());
+        assert(exp.key_excerpt.find("[OveredV] Host v0.9.13-beta") != std::string::npos);
+        assert(exp.key_excerpt.find("ACVD v0.9.13-alpha [ALPHA, BLUS31194 01.02]") != std::string::npos);
+        if (!exp.exported_path.empty()) {
+            std::error_code rm_ec;
+            fs::remove(exp.exported_path, rm_ec);
+        }
+    }
     fs::remove_all(root);
     std::cout << "ALL DIAGNOSTICS TESTS PASSED\n";
 }
