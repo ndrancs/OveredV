@@ -333,8 +333,37 @@ def _looks_like_encrypted_ps3_iso(iso_path: Path) -> bool:
     return False
 
 
+PS3_SKU_CATALOG: dict[str, dict[str, object]] = {
+    # Armored Core V (NPWR03050_00)
+    "BLUS30516": {"title_key": "acv",  "display_name": "Armored Core V", "region": "US",                 "media": "Blu-ray Disc", "req_ver": "01.03", "supported": True,  "roadmap": ""},
+    "BLJM60378": {"title_key": "acv",  "display_name": "Armored Core V", "region": "Japan",              "media": "Blu-ray Disc", "req_ver": "01.04", "supported": False, "roadmap": "#64"},
+    "BLES01440": {"title_key": "acv",  "display_name": "Armored Core V", "region": "Europe",             "media": "Blu-ray Disc", "req_ver": "01.03", "supported": False, "roadmap": "#65"},
+    "BLAS50448": {"title_key": "acv",  "display_name": "Armored Core V", "region": "Asia",               "media": "Blu-ray Disc", "req_ver": "01.03", "supported": False, "roadmap": "#65"},
+    "NPUB30992": {"title_key": "acv",  "display_name": "Armored Core V", "region": "US PSN Digital",     "media": "PSN Digital",  "req_ver": "01.03", "supported": False, "roadmap": "#65"},
+    # Armored Core: Verdict Day (NPWR04749_00)
+    "BLUS31194": {"title_key": "acvd", "display_name": "Armored Core: Verdict Day", "region": "US",                 "media": "Blu-ray Disc", "req_ver": "01.02", "supported": True,  "roadmap": ""},
+    "BLJM61014": {"title_key": "acvd", "display_name": "Armored Core: Verdict Day", "region": "Japan",              "media": "Blu-ray Disc", "req_ver": "01.03", "supported": False, "roadmap": "#64"},
+    "BLES01898": {"title_key": "acvd", "display_name": "Armored Core: Verdict Day", "region": "Europe",             "media": "Blu-ray Disc", "req_ver": "01.02", "supported": False, "roadmap": "#65"},
+    "BLAS50618": {"title_key": "acvd", "display_name": "Armored Core: Verdict Day", "region": "Asia",               "media": "Blu-ray Disc", "req_ver": "01.02", "supported": False, "roadmap": "#65"},
+    "NPUB31245": {"title_key": "acvd", "display_name": "Armored Core: Verdict Day", "region": "US PSN Digital",     "media": "PSN Digital",  "req_ver": "01.02", "supported": False, "roadmap": "#65"},
+    "NPEB01440": {"title_key": "acvd", "display_name": "Armored Core: Verdict Day", "region": "Europe PSN Digital", "media": "PSN Digital",  "req_ver": "01.02", "supported": False, "roadmap": "#65"},
+    "NPJB00370": {"title_key": "acvd", "display_name": "Armored Core: Verdict Day", "region": "Japan PSN Digital",  "media": "PSN Digital",  "req_ver": "01.03", "supported": False, "roadmap": "#64"},
+}
+
+
+def _normalize_ps3_serial(raw: str) -> str:
+    s = (raw or "").strip().upper().replace("-", "").replace("_", "").replace(" ", "")
+    if len(s) >= 9 and s[:2] in ("BL", "NP") and s[:4].isalpha() and s[4:9].isdigit():
+        return s[:9]
+    return (raw or "").strip()
+
+
 def inspect_ps3_iso(iso_path: Path, expected_title_id: str = "BLUS30516") -> dict:
     """Fast (<10 ms) validation of a PS3 .iso / .dec.iso without extracting files."""
+    exp_tid = _normalize_ps3_serial(expected_title_id) or "BLUS30516"
+    exp_sku = PS3_SKU_CATALOG.get(exp_tid) or PS3_SKU_CATALOG["BLUS30516"]
+    exp_name = str(exp_sku["display_name"])
+    exp_ver = str(exp_sku["req_ver"])
     if not iso_path.is_file():
         return {"ok": False, "encrypted": False, "title_id": "", "message": f"ISO file not found: {iso_path}"}
     try:
@@ -361,21 +390,45 @@ def inspect_ps3_iso(iso_path: Path, expected_title_id: str = "BLUS30516") -> dic
                     ),
                 }
             sfo = parse_param_sfo_bytes(sfo_bytes)
-            tid = sfo.get("TITLE_ID", "").strip()
+            tid = _normalize_ps3_serial(sfo.get("TITLE_ID", ""))
             title = sfo.get("TITLE", "").strip()
-            if tid != expected_title_id:
-                if tid in ("BLES01440", "BLJM60378"):
+            app_ver = (sfo.get("APP_VER", "") or sfo.get("VERSION", "")).strip()
+            ver_tag = f" v{app_ver}" if app_ver else ""
+            found_sku = PS3_SKU_CATALOG.get(tid)
+            if tid != exp_tid:
+                if found_sku is not None:
+                    region = str(found_sku["region"])
+                    if found_sku["title_key"] != exp_sku["title_key"]:
+                        return {
+                            "ok": False,
+                            "encrypted": False,
+                            "title_id": tid,
+                            "region": region,
+                            "app_ver": app_ver,
+                            "message": (
+                                f"Found {found_sku['display_name']} ISO [{tid} ({region}){ver_tag}] — "
+                                f"switch to {found_sku['display_name']} in Overed Hub, or select US {exp_name} ({exp_tid})"
+                            ),
+                        }
+                    roadmap = str(found_sku["roadmap"])
                     return {
                         "ok": False,
                         "encrypted": False,
                         "title_id": tid,
-                        "message": f"Wrong region ({tid}) — OveredV requires US {expected_title_id}",
+                        "region": region,
+                        "app_ver": app_ver,
+                        "message": (
+                            f"Wrong region ({tid}, {region}{ver_tag}) — regional SKU support is tracked in "
+                            f"Milestone 8 ({roadmap}); OveredV currently requires US {exp_tid} + Update v{exp_ver}"
+                        ),
                     }
                 return {
                     "ok": False,
                     "encrypted": False,
                     "title_id": tid,
-                    "message": f"Not Armored Core V US {expected_title_id} (found {tid or 'unknown'})",
+                    "region": "",
+                    "app_ver": app_ver,
+                    "message": f"Not {exp_name} US {exp_tid} (found {tid or 'unknown'}{ver_tag})",
                 }
             eboot_ent = rd.find_entry("PS3_GAME/USRDIR/EBOOT.BIN")
             if eboot_ent is None or eboot_ent.is_dir:
@@ -399,8 +452,10 @@ def inspect_ps3_iso(iso_path: Path, expected_title_id: str = "BLUS30516") -> dic
                 "encrypted": False,
                 "title_id": tid,
                 "title": title,
+                "region": str(exp_sku["region"]),
+                "app_ver": app_ver,
                 "joliet": rd.is_joliet,
-                "message": f"Decrypted ISO verified ({tid}, {gb:.2f} GB — will extract PS3_GAME/ automatically)",
+                "message": f"Decrypted ISO verified ({tid}{ver_tag}, {gb:.2f} GB — will extract PS3_GAME/ automatically)",
             }
     except Exception as exc:
         if _looks_like_encrypted_ps3_iso(iso_path):

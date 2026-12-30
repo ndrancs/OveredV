@@ -1,4 +1,5 @@
 #include "acv_ac_loadout.h"
+#include "overed_title.h"
 
 #include <cmath>
 #include <cstdio>
@@ -216,10 +217,13 @@ bool is_acvd_disc_sfo(const fs::path& usrdir) {
     std::string buf(4096, '\0');
     f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
     buf.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
-    return buf.find("BLUS31194") != std::string::npos ||
-           buf.find("BLES01898") != std::string::npos ||
-           buf.find("BLJM61014") != std::string::npos ||
-           buf.find("NPUB31245") != std::string::npos;
+    for (int i = 0; i < overed::kSkuCount; ++i) {
+        const auto& sku = overed::sku_descriptor(static_cast<overed::SkuId>(i));
+        if (sku.title_id == OVERED_TITLE_ACVD && buf.find(sku.serial) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool is_valid_acv_usrdir(const fs::path& p) {
@@ -280,18 +284,12 @@ fs::path probe_rpcs3_games(const fs::path& rpcs3_dir, bool want_acvd = false) {
             }
         }
     }
-    if (want_acvd) {
-        for (const char* tid : {"BLUS31194", "BLES01898", "BLJM61014", "NPUB31245"}) {
-            if (fs::path hit = probe_root_for_usrdir(rpcs3_dir / "dev_hdd0" / "game" / tid, true); !hit.empty()) {
-                return hit;
-            }
-        }
-    } else {
-        /* Also check dev_hdd0/game/BLUS30516 (patch/install data). */
-        for (const char* tid : {"BLUS30516", "BLES01440", "BLJM60378"}) {
-            if (fs::path hit = probe_root_for_usrdir(rpcs3_dir / "dev_hdd0" / "game" / tid, false); !hit.empty()) {
-                return hit;
-            }
+    const int target_tid = want_acvd ? OVERED_TITLE_ACVD : OVERED_TITLE_ACV;
+    for (int i = 0; i < overed::kSkuCount; ++i) {
+        const auto& sku = overed::sku_descriptor(static_cast<overed::SkuId>(i));
+        if (sku.title_id != target_tid) continue;
+        if (fs::path hit = probe_root_for_usrdir(rpcs3_dir / "dev_hdd0" / "game" / sku.serial, want_acvd); !hit.empty()) {
+            return hit;
         }
     }
     return {};

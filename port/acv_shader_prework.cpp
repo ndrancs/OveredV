@@ -1,4 +1,5 @@
 #include "acv_shader_prework.h"
+#include "overed_title.h"
 
 #include "acv_flver_loader.h"
 
@@ -297,7 +298,9 @@ std::vector<ArchiveInput> collect_shader_inputs(const ShaderPreworkParams& param
     add_dir_bnds(usrdir / "sfx" / "shader", "sfx/shader/");
 
     if (!params.hdd0_root.empty()) {
-        const char* tid = params.is_acvd ? "BLUS31194" : "BLUS30516";
+        const auto& sku = overed::active_sku_for_title(
+            params.is_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv);
+        const char* tid = sku.serial;
         const std::filesystem::path patch_bnd =
             u8_to_path(params.hdd0_root) / "game" / tid / "USRDIR" / "bind" / "patch.bnd";
         if (std::filesystem::is_regular_file(patch_bnd, ec)) {
@@ -340,7 +343,9 @@ std::vector<ArchiveInput> collect_shader_inputs(const ShaderPreworkParams& param
 
 const char* shader_prework_game_tag(bool is_acvd)
 {
-    return is_acvd ? "BLUS31194-01.01" : "BLUS30516-01.03";
+    const auto& sku = overed::sku_descriptor(
+        is_acvd ? overed::SkuId::AcvdUs_BLUS31194 : overed::SkuId::AcvUs_BLUS30516);
+    return sku.pso_game_tag;
 }
 
 bool unwrap_fromsoft_cg_shader(const uint8_t* data, size_t len,

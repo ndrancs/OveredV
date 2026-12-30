@@ -21,6 +21,7 @@
  *   without requiring a 5-minute game-module rebuild.
  */
 
+#include "overed_sku.h"
 #include "ps3emu/ppu_lift.h"
 
 #include <cstdint>
@@ -677,31 +678,41 @@ inline bool patch_x64_entry(void (*target_fn)(ppu_context*), void (*replacement_
 inline void install_acvd(const void* func_table, uint64_t count)
 {
     if (!enabled() || !func_table || count == 0) return;
+    const auto& sku = overed::sku_descriptor(overed::SkuId::AcvdUs_BLUS31194);
+    const auto& ps  = sku.particle_sort;
+    if (!sku.hooks_ready || ps.sort_helper_ea == 0u || ps.depth_key_fn_ea == 0u) return;
     const auto* t = static_cast<const LiftEntryView*>(func_table);
-    s_acvd_sort_0178D0EC = lookup_fn(t, count, 0x0178D0ECULL);
+    s_acvd_sort_0178D0EC = lookup_fn(t, count, ps.sort_helper_ea);
     if (!s_acvd_sort_0178D0EC) return;
-    auto* f3c = lookup_fn(t, count, 0x0179BB3CULL);
-    auto* f40 = lookup_fn(t, count, 0x0179BB40ULL);
+    auto* f3c = ps.depth_key_thunk_ea ? lookup_fn(t, count, ps.depth_key_thunk_ea) : nullptr;
+    auto* f40 = lookup_fn(t, count, ps.depth_key_fn_ea);
     const bool p3c = patch_x64_entry(f3c, acvd_fixed_func_0179BB40);
     const bool p40 = patch_x64_entry(f40, acvd_fixed_func_0179BB40);
-    ppu_register_function(0x0179BB3CULL, acvd_fixed_func_0179BB40);
-    ppu_register_function(0x0179BB40ULL, acvd_fixed_func_0179BB40);
+    if (ps.depth_key_thunk_ea) {
+        ppu_register_function(ps.depth_key_thunk_ea, acvd_fixed_func_0179BB40);
+    }
+    ppu_register_function(ps.depth_key_fn_ea, acvd_fixed_func_0179BB40);
     if (p3c || p40) {
-        std::fprintf(stderr, "[overedv-acvd] installed AltiVec vsubsws particle depth-sort fix (0x0179BB40)\n");
+        std::fprintf(stderr, "[overedv-acvd] installed AltiVec vsubsws particle depth-sort fix (%s 0x%08X)\n",
+                     sku.serial, ps.depth_key_fn_ea);
     }
 }
 
 inline void install_acv(const void* func_table, uint64_t count)
 {
     if (!enabled() || !func_table || count == 0) return;
+    const auto& sku = overed::sku_descriptor(overed::SkuId::AcvUs_BLUS30516);
+    const auto& ps  = sku.particle_sort;
+    if (!sku.hooks_ready || ps.sort_helper_ea == 0u || ps.depth_key_fn_ea == 0u) return;
     const auto* t = static_cast<const LiftEntryView*>(func_table);
-    s_acv_sort_0166C274 = lookup_fn(t, count, 0x0166C274ULL);
+    s_acv_sort_0166C274 = lookup_fn(t, count, ps.sort_helper_ea);
     if (!s_acv_sort_0166C274) return;
-    auto* f60 = lookup_fn(t, count, 0x0167D560ULL);
+    auto* f60 = lookup_fn(t, count, ps.depth_key_fn_ea);
     const bool p60 = patch_x64_entry(f60, acv_fixed_func_0167D560);
-    ppu_register_function(0x0167D560ULL, acv_fixed_func_0167D560);
+    ppu_register_function(ps.depth_key_fn_ea, acv_fixed_func_0167D560);
     if (p60) {
-        std::fprintf(stderr, "[overedv-host] installed AltiVec vsubsws particle depth-sort fix (0x0167D560)\n");
+        std::fprintf(stderr, "[overedv-host] installed AltiVec vsubsws particle depth-sort fix (%s 0x%08X)\n",
+                     sku.serial, ps.depth_key_fn_ea);
     }
 }
 

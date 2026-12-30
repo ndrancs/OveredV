@@ -3,6 +3,7 @@
  */
 
 #include "acv_sortie_telemetry.h"
+#include "overed_title.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1372,13 +1373,10 @@ void sortie_telemetry_init_from_env(SortieTitleId title, bool online_locked, uin
     meta.start_unix_sec    = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
-    if (title == SortieTitleId::Acvd) {
-        meta.sku_serial  = "BLUS31194";
-        meta.sku_version = "01.02";
-    } else {
-        meta.sku_serial  = "BLUS30516";
-        meta.sku_version = "01.03";
-    }
+    const overed::SkuDescriptor& sku = overed::active_sku_for_title(
+        (title == SortieTitleId::Acvd) ? overed::TitleId::Acvd : overed::TitleId::Acv);
+    meta.sku_serial  = sku.serial;
+    meta.sku_version = sku.required_update_version;
 
     std::string err;
     if (g_live_tel.recorder.open(std::filesystem::path(raw_path), meta, kDefaultMaxTelemetryFileBytes, &err)) {

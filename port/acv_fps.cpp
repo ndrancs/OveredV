@@ -13,6 +13,7 @@
 #include <mutex>
 
 #ifndef ACV_FPS_UNIT_TEST
+#  include "overed_title.h"
 #  include "ps3emu/ppu_lift.h"
 #  include "acv_devtools.h"
 #  include "acv_entity_safety.h"
@@ -695,56 +696,48 @@ void FpsNetRatePacer::reset()
 
 namespace {
 
-constexpr uint32_t kAddrDefaultFlip        = 0x0117ABE0u;
-constexpr uint32_t kAddrDefaultSetFlipMode = 0x0117AE68u;
-constexpr uint32_t kAddrSkipFlip           = 0x011ABD60u;
-constexpr uint32_t kAddrSkipSetFlipMode    = 0x011AC518u;
+inline const overed::SkuFpsTable& active_acv_fps_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acv).fps;
+}
 
-/* Offline 60+ FPS physics, Havok step, camera, and timer parity (BLUS30516 v01.03):
- *  - 0x01BD83E4: literal pool float 1/60.0f (0x3C888889) read exclusively by
- *    func_00B69894/func_00B698A0 (FFX/FMOD deferred teardown step) per frame with
- *    no dt. Scaled dynamically by (dt * 30.0f).
- *  - 0x01BCE300 / 0x01BEE0F8: exclusive single-reader 1/30.0f (0x3D088889) step
- *    constants in func_00991EA0 and func_00FA0C60 (Havok/collision step). Scaled
- *    to live clamped dt when overriding native 30 FPS combat.
- *  - 0x00C895E0 (DamageObj::Update, virtual): decrements *(int8_t*)(this+0x29A)
- *    by 1/frame with no dt (2-frame activation delay -> 33ms @ 60 vs 67ms @ 30).
- *  - 0x00A8B6F0 (AcMoveCtrl::PostUpdate, virtual): calls VerticalIntegrate
- *    (func_00A847C8) whose single-step explicit Euler vertical air drag
- *    (vy *= 1 - c*dt*60 when ay < 0) under-damps above 30 FPS. */
-constexpr uint32_t kAddrMoveCtrlApproach    = 0x00A88120u;
-constexpr uint32_t kAddrMoveCtrlPostUpdate  = 0x00A8B6F0u;
-constexpr uint32_t kAddrMoveCtrlKickMove    = 0x00A8C4D8u;
-constexpr uint32_t kAddrKickActionUpdate    = 0x00AC5E80u;
-constexpr uint32_t kAddrBodyColEntry        = 0x00B01680u;
-constexpr uint32_t kAddrDamageObjSetXform     = 0x00299108u;
-constexpr uint32_t kAddrDamageObjBaseSetXform = 0x00C8CB08u;
-constexpr uint32_t kAddrDamageObjUpdate       = 0x00C895E0u;
-constexpr uint32_t kAddrOwParamRateGetter  = 0x001FDD08u;
-constexpr uint32_t kVtOwParam              = 0x01B541C0u;
-constexpr uint32_t kAddrAcBehaviorTimerSet = 0x00B7C194u;
-constexpr uint32_t kAddrSubMoveCtrlUpdate  = 0x00A92F9Cu;
-constexpr uint32_t kAddrSubMoveWrap1       = 0x0102FD9Cu;
-constexpr uint32_t kAddrSubMoveWrap2       = 0x0102FFC8u;
-constexpr uint32_t kAddrAcActionHelper     = 0x00B4E098u;
-constexpr uint32_t kAddrEnemyBladeUpdate1  = 0x00BAD7D8u;
-constexpr uint32_t kAddrEnemyBladeWrap0    = 0x00BADBE8u;
-constexpr uint32_t kAddrEnemyBladeWrap1    = 0x0102BA48u;
-constexpr uint32_t kAddrEnemyBladeWrap2    = 0x0102BAC4u;
-constexpr uint32_t kAddrEnemyBladeWrap3    = 0x0102BD74u;
-constexpr uint32_t kAddrEnemyBladeWrap4    = 0x0102BDF0u;
-constexpr uint32_t kAddrBladeHitShape1     = 0x00BB6120u;
-constexpr uint32_t kAddrBladeHitShape2     = 0x00BB6968u;
-constexpr uint32_t kAddrEnemyBehavUpdate   = 0x00BB943Cu;
-constexpr uint32_t kAddrEnemyWeaponTrig    = 0x00BE3134u;
-constexpr uint32_t kAddrEnemyBladeUpdate2  = 0x00C5CF18u;
-constexpr uint32_t kAddrCamFollowUpdate1   = 0x00DC9EC8u;
-constexpr uint32_t kAddrCamFollowUpdate2   = 0x00DCA0ACu;
-constexpr uint32_t kAddrCamFollowUpdate3   = 0x00DCA2FCu;
-constexpr uint32_t kAddrCamCtrlUpdate      = 0x00A0BF80u;
-constexpr uint32_t kAddrNetVsSceneThunk    = 0x00FA5B0Cu;
-constexpr uint32_t kAddrNetVsSceneUpdate   = 0x00FA5B10u;
-constexpr uint32_t kOffAcvNetVsRateCtrlPtr = 0x00069BA4u;
+#define kAddrDefaultFlip          (active_acv_fps_table().default_flip_ea)
+#define kAddrDefaultSetFlipMode   (active_acv_fps_table().default_set_flip_mode_ea)
+#define kAddrSkipFlip             (active_acv_fps_table().skip_flip_ea)
+#define kAddrSkipSetFlipMode      (active_acv_fps_table().skip_set_flip_mode_ea)
+#define kAddrMoveCtrlApproach     (active_acv_fps_table().move_ctrl_approach_ea)
+#define kAddrMoveCtrlPostUpdate   (active_acv_fps_table().move_ctrl_post_update_ea)
+#define kAddrMoveCtrlKickMove     (active_acv_fps_table().move_ctrl_kick_move_ea)
+#define kAddrKickActionUpdate     (active_acv_fps_table().kick_action_update_ea)
+#define kAddrBodyColEntry         (active_acv_fps_table().body_col_entry_ea)
+#define kAddrDamageObjSetXform    (active_acv_fps_table().damage_obj_set_xform_ea)
+#define kAddrDamageObjBaseSetXform (active_acv_fps_table().damage_obj_base_set_xform_ea)
+#define kAddrDamageObjUpdate      (active_acv_fps_table().damage_obj_update_ea)
+#define kAddrOwParamRateGetter    (active_acv_fps_table().ow_param_rate_getter_ea)
+#define kVtOwParam                (active_acv_fps_table().vt_ow_param)
+#define kAddrAcBehaviorTimerSet   (active_acv_fps_table().ac_behavior_timer_set_ea)
+#define kAddrSubMoveCtrlUpdate    (active_acv_fps_table().sub_move_ctrl_update_ea)
+#define kAddrSubMoveWrap1         (active_acv_fps_table().sub_move_wrap1_ea)
+#define kAddrSubMoveWrap2         (active_acv_fps_table().sub_move_wrap2_ea)
+#define kAddrAcActionHelper       (active_acv_fps_table().ac_action_helper_ea)
+#define kAddrEnemyBladeUpdate1    (active_acv_fps_table().enemy_blade_update1_ea)
+#define kAddrEnemyBladeWrap0      (active_acv_fps_table().enemy_blade_wrap0_ea)
+#define kAddrEnemyBladeWrap1      (active_acv_fps_table().enemy_blade_wrap1_ea)
+#define kAddrEnemyBladeWrap2      (active_acv_fps_table().enemy_blade_wrap2_ea)
+#define kAddrEnemyBladeWrap3      (active_acv_fps_table().enemy_blade_wrap3_ea)
+#define kAddrEnemyBladeWrap4      (active_acv_fps_table().enemy_blade_wrap4_ea)
+#define kAddrBladeHitShape1       (active_acv_fps_table().blade_hit_shape1_ea)
+#define kAddrBladeHitShape2       (active_acv_fps_table().blade_hit_shape2_ea)
+#define kAddrEnemyBehavUpdate     (active_acv_fps_table().enemy_behav_update_ea)
+#define kAddrEnemyWeaponTrig      (active_acv_fps_table().enemy_weapon_trig_ea)
+#define kAddrEnemyBladeUpdate2    (active_acv_fps_table().enemy_blade_update2_ea)
+#define kAddrCamFollowUpdate1     (active_acv_fps_table().cam_follow_update1_ea)
+#define kAddrCamFollowUpdate2     (active_acv_fps_table().cam_follow_update2_ea)
+#define kAddrCamFollowUpdate3     (active_acv_fps_table().cam_follow_update3_ea)
+#define kAddrCamCtrlUpdate        (active_acv_fps_table().cam_ctrl_update_ea)
+#define kAddrNetVsSceneThunk      (active_acv_fps_table().net_vs_scene_thunk_ea)
+#define kAddrNetVsSceneUpdate     (active_acv_fps_table().net_vs_scene_update_ea)
+#define kOffAcvNetVsRateCtrlPtr   (active_acv_fps_table().net_vs_rate_ctrl_ptr_off)
 
 enum class LiteralPatchKind : uint8_t {
     FfxFmodTeardown,  /* 0x01BD83E4: 1/60.0f -> (1/60) * (dt * 30) = dt * 0.5f */
@@ -769,25 +762,35 @@ struct FpsLiteralPatchState {
 
 std::mutex g_patch_mtx;
 FpsLiteralPatchState g_literal_patches[] = {
-    { 0x01BD83E4u, 0x3C888889u, LiteralPatchKind::FfxFmodTeardown, "ffx-fmod-teardown", false, 0x3C888889u },
-    { 0x01BD7020u, 0x3F4CCCCDu, LiteralPatchKind::OwChargeDecay,   "ow-charge-decay",   false, 0x3F4CCCCDu },
-    { 0x01BD378Cu, 0x3C23D70Au, LiteralPatchKind::EnemyVDrag01,    "enemy-vdrag-0.01",  false, 0x3C23D70Au },
-    { 0x01BD3794u, 0x3CF5C28Fu, LiteralPatchKind::EnemyVDrag03,    "enemy-vdrag-0.03",  false, 0x3CF5C28Fu },
-    { 0x01BD4440u, 0xBEB33333u, LiteralPatchKind::FfxParticleFade, "ffx-particle-fade", false, 0xBEB33333u },
-    { 0x01BCE300u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-991EA0", false, 0x3D088889u },
-    { 0x01BEE0F8u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-FA0C60", false, 0x3D088889u },
-    { 0x01BB3078u, 0x3C23D70Au, LiteralPatchKind::BodyDirtyEps,    "body-dirty-0.01",   false, 0x3C23D70Au },
-    { 0x01BB3084u, 0x3E4CCCCDu, LiteralPatchKind::BodyBvhEps,      "body-bvh-0.20",     false, 0x3E4CCCCDu },
+    { 0u, 0x3C888889u, LiteralPatchKind::FfxFmodTeardown, "ffx-fmod-teardown", false, 0x3C888889u },
+    { 0u, 0x3F4CCCCDu, LiteralPatchKind::OwChargeDecay,   "ow-charge-decay",   false, 0x3F4CCCCDu },
+    { 0u, 0x3C23D70Au, LiteralPatchKind::EnemyVDrag01,    "enemy-vdrag-0.01",  false, 0x3C23D70Au },
+    { 0u, 0x3CF5C28Fu, LiteralPatchKind::EnemyVDrag03,    "enemy-vdrag-0.03",  false, 0x3CF5C28Fu },
+    { 0u, 0xBEB33333u, LiteralPatchKind::FfxParticleFade, "ffx-particle-fade", false, 0xBEB33333u },
+    { 0u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-991EA0", false, 0x3D088889u },
+    { 0u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "havok-step-FA0C60", false, 0x3D088889u },
+    { 0u, 0x3C23D70Au, LiteralPatchKind::BodyDirtyEps,    "body-dirty-0.01",   false, 0x3C23D70Au },
+    { 0u, 0x3E4CCCCDu, LiteralPatchKind::BodyBvhEps,      "body-bvh-0.20",     false, 0x3E4CCCCDu },
 };
 
-/* Shared camera follow smoothing literals (bracketed across combat camera follow virtuals):
- *  - 0x01BE71FC (0.20f = 0x3E4CCCCD) <-> 1.0f - pow(0.80f, dt * 30.0f)
- *  - 0x01BE7374 (0.90f = 0x3F666666) & 0x01BE7208 (0.10f = 0x3DCCCCCD) in func_00DC9AD0 */
-constexpr uint32_t kAddrCamLerpConst    = 0x01BE71FCu;
+inline void sync_acv_literal_patch_eas(const overed::SkuFpsTable& ft)
+{
+    g_literal_patches[0].ea = ft.lit_ffx_fmod_teardown_ea;
+    g_literal_patches[1].ea = ft.lit_ow_charge_decay_ea;
+    g_literal_patches[2].ea = ft.lit_enemy_vdrag01_ea;
+    g_literal_patches[3].ea = ft.lit_enemy_vdrag03_ea;
+    g_literal_patches[4].ea = ft.lit_ffx_particle_fade_ea;
+    g_literal_patches[5].ea = ft.lit_havok_step1_ea;
+    g_literal_patches[6].ea = ft.lit_havok_step2_ea;
+    g_literal_patches[7].ea = ft.lit_body_dirty_eps_ea;
+    g_literal_patches[8].ea = ft.lit_body_bvh_eps_ea;
+}
+
+#define kAddrCamLerpConst    (active_acv_fps_table().cam_lerp20_const_ea)
 constexpr uint32_t kCamLerp30Bits       = 0x3E4CCCCDu;
-constexpr uint32_t kAddrCamLerp90Const  = 0x01BE7374u;
+#define kAddrCamLerp90Const  (active_acv_fps_table().cam_lerp90_const_ea)
 constexpr uint32_t kCamLerp90Bits30     = 0x3F666666u;
-constexpr uint32_t kAddrCamLerp10Const  = 0x01BE7208u;
+#define kAddrCamLerp10Const  (active_acv_fps_table().cam_lerp10_const_ea)
 constexpr uint32_t kCamLerp10Bits30     = 0x3DCCCCCDu;
 std::mutex g_cam_lerp_mtx;
 int        g_cam_lerp_depth     = 0;
@@ -1861,6 +1864,12 @@ void hook_body_col_trace(ppu_context* ctx)
 
 void fps_install_hooks()
 {
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acv);
+    if (!sku.hooks_ready) return;
+    {
+        std::lock_guard<std::mutex> lk(g_patch_mtx);
+        sync_acv_literal_patch_eas(sku.fps);
+    }
     g_acv_fps_hooks_installed.store(true, std::memory_order_release);
     ppu_register_function(kAddrDefaultFlip,        hook_default_flip);
     ppu_register_function(kAddrDefaultSetFlipMode, hook_default_set_flip_mode);

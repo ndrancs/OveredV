@@ -24,6 +24,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "overed_sku.h"
+
 namespace acv {
 
 constexpr uint32_t kDlStaticHeapPoolBase     = 0x4CC00000u;
@@ -50,51 +52,35 @@ struct DlStaticHeapLayout {
     uint32_t reg_range_fn_ea;      /* DLAllocatorRegistry::RegisterRange(r3=adapter, r4=buf, r5=sz, r6=0, r7=tmp16) */
 };
 
-inline constexpr DlStaticHeapLayout dl_static_heap_layout_acv()
+inline DlStaticHeapLayout dl_static_heap_layout_for_sku(const overed::SkuDescriptor& sku)
 {
-    /* Verified against BLUS30516 v01.03 EBOOT.elf (TOC 0x01D0E298):
-     *   func_001E5F08 / func_001E60A8 -> DLHeapManager::GetInstance (0x011E7D9C -> 0x011E8348)
-     *   installs vt 0x01B7DFF8 -> vt[+0x04] = 0x011E6720 (OPD 0x01CDBCE8).
-     *   g_DLStaticHeap = 0x01F42C80, adapter = 0x01F42CE0 (+0x60), ptr = 0x01F42C70. */
+    if (!sku.hooks_ready) return DlStaticHeapLayout{};
+    const auto& h = sku.heap;
     return DlStaticHeapLayout{
-        0x011E6720u,
-        0x01C09408u,
-        2u,
-        0x01F42C70u,
-        0x01F42C80u,
-        0x01F42CE0u,
-        0x0Cu,
-        kDlStaticHeapRetailBytes,
-        0x01D0E298u,
-        0x011B43C8u,
-        0x01209F18u,
-        0x0120A320u,
-        0x011B44C8u,
+        h.static_reg_hook_fn_ea,
+        h.static_expected_reg_r4,
+        h.static_expected_reg_r5,
+        h.static_ptr_global_ea,
+        h.static_heap_ea,
+        h.static_adapter_ea,
+        h.static_adapter_buf_off,
+        h.static_old_size_bytes,
+        h.static_helper_toc,
+        h.static_unreg_adapter_fn_ea,
+        h.static_heap_ctor_fn_ea,
+        h.static_heap_init_fn_ea,
+        h.static_reg_range_fn_ea,
     };
 }
 
-inline constexpr DlStaticHeapLayout dl_static_heap_layout_acvd()
+inline DlStaticHeapLayout dl_static_heap_layout_acv()
 {
-    /* Verified against BLUS31194 v01.02 EBOOT.elf (primary TOC 0x01DACEC0,
-     * Dantelion2 KR secondary TOC 0x01DDCDF0):
-     *   func_001DF848 / func_001DF9D8 -> DLHeapManager::GetInstance (0x01327C1C -> 0x01327428)
-     *   installs vt 0x01CFB178 -> vt[+0x04] = 0x013269E8 (OPD 0x01D7FB08).
-     *   g_DLStaticHeap = 0x01F6DF20, adapter = 0x01F6E060 (+0x140), ptr = 0x01F6DF10. */
-    return DlStaticHeapLayout{
-        0x013269E8u,
-        0x01D289A8u,
-        2u,
-        0x01F6DF10u,
-        0x01F6DF20u,
-        0x01F6E060u,
-        0x0Cu,
-        kDlStaticHeapRetailBytes,
-        0x01DDCDF0u,
-        0x012B6E88u,
-        0x012BC128u,
-        0x012BC828u,
-        0x012B6F88u,
-    };
+    return dl_static_heap_layout_for_sku(overed::sku_descriptor(overed::SkuId::AcvUs_BLUS30516));
+}
+
+inline DlStaticHeapLayout dl_static_heap_layout_acvd()
+{
+    return dl_static_heap_layout_for_sku(overed::sku_descriptor(overed::SkuId::AcvdUs_BLUS31194));
 }
 
 inline uint32_t parse_dl_static_heap_bytes(const char* env_mb)

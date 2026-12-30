@@ -1,4 +1,5 @@
 #include "acv_ui_mouse.h"
+#include "overed_title.h"
 
 #include <algorithm>
 #include <atomic>
@@ -356,8 +357,8 @@ bool should_hover_select_list_cell(bool shifts_view, bool list_scrolling)
 bool list_allows_direct_set_cur_policy(uint32_t obj_vt, bool has_scene_msg_map,
                                        bool msg_map_has_selchange)
 {
-    constexpr uint32_t kVtGridCtrlEx = 0x01B174E0u;
-    if (obj_vt == kVtGridCtrlEx && has_scene_msg_map && !msg_map_has_selchange) {
+    const uint32_t vt_grid = overed::active_sku_for_title(overed::TitleId::Acv).ui_mouse.vt_grid_ctrl_ex;
+    if (obj_vt == vt_grid && has_scene_msg_map && !msg_map_has_selchange) {
         return false;
     }
     return true;
@@ -598,15 +599,15 @@ bool compute_list_prestep_pos(int cur_col, int cur_row,
 
 unsigned dialog_confirm_pad_bit(uint32_t dlg_vt)
 {
-    constexpr uint32_t kVtTeamChat = 0x01B1E248u;
-    if (dlg_vt == kVtTeamChat) return 0x0020u; /* D-Pad Right = Transmit */
+    const uint32_t vt_team_chat = overed::active_sku_for_title(overed::TitleId::Acv).ui_mouse.vt_team_chat;
+    if (dlg_vt == vt_team_chat) return 0x0020u; /* D-Pad Right = Transmit */
     return 0x4000u; /* Cross = Confirm */
 }
 
 unsigned dialog_cancel_pad_bit(uint32_t dlg_vt)
 {
-    constexpr uint32_t kVtTeamChat = 0x01B1E248u;
-    if (dlg_vt == kVtTeamChat) return 0x0080u; /* D-Pad Left = Close */
+    const uint32_t vt_team_chat = overed::active_sku_for_title(overed::TitleId::Acv).ui_mouse.vt_team_chat;
+    if (dlg_vt == vt_team_chat) return 0x0080u; /* D-Pad Left = Close */
     return 0x2000u; /* Circle = Cancel / Back */
 }
 
@@ -1188,8 +1189,13 @@ namespace {
  *   flags & 0x60000000 == 0x60000000 => visible/enabled && focusable (func_00494C0C)
  * - CMenuDlgObj vtable[+0x3C]: GetRect(float out[4], obj) (func_006597A0)
  */
-constexpr uint32_t kAddrAppMenuSystemPtr = 0x01F433C0u;
-constexpr uint32_t kAddrMgrTickFunc      = 0x011C6BC4u;
+inline const overed::SkuDescriptor& active_acv_ui_sku()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acv);
+}
+#define kAddrAppMenuSystemPtr (active_acv_ui_sku().ui_mouse.app_menu_system_ptr_ea)
+#define kAddrMgrTickFunc      (active_acv_ui_sku().ui_mouse.mgr_tick_fn_ea)
+#define kAddrLockSightMgrUpd  (active_acv_ui_sku().ui_mouse.locksight_mgr_update_ea)
 constexpr uint32_t kMgrSubObjOffset      = 0x21A8u;
 
 constexpr unsigned kPadCross    = 0x4000u;
@@ -1228,13 +1234,14 @@ inline bool valid_guest_out_rect_ptr(uint32_t ea)
 
 inline bool valid_vtable_ptr(uint32_t vt)
 {
-    /* ELF .rodata vtable range in BLUS30516 v01.03 */
-    return vt >= 0x01B00000u && vt < 0x01C10000u && (vt & 3u) == 0u;
+    const auto& te = active_acv_ui_sku().toc_elf;
+    return vt >= te.vtable_lo && vt < te.vtable_hi && (vt & 3u) == 0u;
 }
 
 inline bool valid_opd_ptr(uint32_t opd)
 {
-    return opd >= 0x01C00000u && opd < 0x01D20000u && (opd & 3u) == 0u;
+    const auto& te = active_acv_ui_sku().toc_elf;
+    return opd >= te.opd_lo && opd < te.opd_hi && (opd & 3u) == 0u;
 }
 
 inline float vm_read_f32(uint32_t ea)
@@ -1498,24 +1505,24 @@ bool call_guest_slider_set_pos(ppu_context* ctx, uint32_t obj_va, int32_t new_po
     return static_cast<int32_t>(vm_read32(obj_va + 0x3Cu)) == target;
 }
 
-constexpr uint32_t kVtWorldMissionMapDialog = 0x01B1ED98u;
-constexpr uint32_t kVtShortKeyGuide         = 0x01B1BB88u;
-constexpr uint32_t kVtKeyGuideModal         = 0x01B1BBF0u;
-constexpr uint32_t kVtEmblemPieceSelect     = 0x01B1B380u;
-constexpr uint32_t kVtEmblemSelect          = 0x01B44F88u;
-constexpr uint32_t kVtEmblemLayerList       = 0x01B45AE0u;
-constexpr uint32_t kVtDecalLayerList        = 0x01B445F8u;
-constexpr uint32_t kVtDecalSetScene         = 0x01B44E00u;
-constexpr uint32_t kVtDecalSetOkCancel      = 0x01B44F20u;
-constexpr uint32_t kVtPaintBaseDialog       = 0x01B1D418u;
-constexpr uint32_t kVtGridCtrlEx            = 0x01B174E0u;
-constexpr uint32_t kVtSceneScriptMessageMap = 0x01B37490u;
-constexpr uint32_t kFnList2DGetCursorRect   = 0x0049F978u;
-constexpr uint32_t kFnList1DGetCursorRect   = 0x0049FC78u;
-constexpr uint32_t kFnShortKeyGuideDraw     = 0x00500C70u;
-constexpr uint32_t kFnDecalSetUpdate        = 0x0092EEB0u;
-constexpr uint32_t kFnEmblemEditUpdate      = 0x00936DB8u;
-constexpr uint32_t kFnDecalPasteUpdate      = 0x00920888u;
+#define kVtWorldMissionMapDialog (active_acv_ui_sku().ui_mouse.vt_world_mission_map_dialog)
+#define kVtShortKeyGuide         (active_acv_ui_sku().ui_mouse.vt_short_key_guide)
+#define kVtKeyGuideModal         (active_acv_ui_sku().ui_mouse.vt_key_guide_modal)
+#define kVtEmblemPieceSelect     (active_acv_ui_sku().ui_mouse.vt_emblem_piece_select)
+#define kVtEmblemSelect          (active_acv_ui_sku().ui_mouse.vt_emblem_select)
+#define kVtEmblemLayerList       (active_acv_ui_sku().ui_mouse.vt_emblem_layer_list)
+#define kVtDecalLayerList        (active_acv_ui_sku().ui_mouse.vt_decal_layer_list)
+#define kVtDecalSetScene         (active_acv_ui_sku().ui_mouse.vt_decal_set_scene)
+#define kVtDecalSetOkCancel      (active_acv_ui_sku().ui_mouse.vt_decal_set_ok_cancel)
+#define kVtPaintBaseDialog       (active_acv_ui_sku().ui_mouse.vt_paint_base_dialog)
+#define kVtGridCtrlEx            (active_acv_ui_sku().ui_mouse.vt_grid_ctrl_ex)
+#define kVtSceneScriptMessageMap (active_acv_ui_sku().ui_mouse.vt_scene_script_message_map)
+#define kFnList2DGetCursorRect   (active_acv_ui_sku().ui_mouse.fn_list2d_get_cursor_rect_ea)
+#define kFnList1DGetCursorRect   (active_acv_ui_sku().ui_mouse.fn_list1d_get_cursor_rect_ea)
+#define kFnShortKeyGuideDraw     (active_acv_ui_sku().ui_mouse.fn_short_key_guide_draw_ea)
+#define kFnDecalSetUpdate        (active_acv_ui_sku().ui_mouse.fn_decal_set_update_ea)
+#define kFnEmblemEditUpdate      (active_acv_ui_sku().ui_mouse.fn_emblem_edit_update_ea)
+#define kFnDecalPasteUpdate      (active_acv_ui_sku().ui_mouse.fn_decal_paste_update_ea)
 
 uint32_t read_obj_toc(uint32_t obj_va, uint32_t vt_off, uint64_t fallback_toc)
 {
@@ -2251,13 +2258,13 @@ struct DialogAffine {
     float sy = 1.0f;
 };
 
-constexpr uint32_t kVtMessageBoxDialog     = 0x01B1C8C0u;
-constexpr uint32_t kVtOptionDialog         = 0x01B23B18u;
-constexpr uint32_t kVtAc45DesignDialog     = 0x01B1AA98u;
-constexpr uint32_t kVtShopBuyCustomDialog  = 0x01B211C8u;
-constexpr uint32_t kVtSliderCtrl           = 0x01B17918u;
-constexpr uint32_t kVtSubDialogContainer   = 0x01B179E0u;
-constexpr uint32_t kVtSubButton            = 0x01B17A48u;
+#define kVtMessageBoxDialog    (active_acv_ui_sku().ui_mouse.vt_message_box_dialog)
+#define kVtOptionDialog        (active_acv_ui_sku().ui_mouse.vt_option_dialog)
+#define kVtAc45DesignDialog    (active_acv_ui_sku().ui_mouse.vt_ac45_design_dialog)
+#define kVtShopBuyCustomDialog (active_acv_ui_sku().ui_mouse.vt_shop_buy_custom_dialog)
+#define kVtSliderCtrl          (active_acv_ui_sku().ui_mouse.vt_slider_ctrl)
+#define kVtSubDialogContainer  (active_acv_ui_sku().ui_mouse.vt_sub_dialog_container)
+#define kVtSubButton           (active_acv_ui_sku().ui_mouse.vt_sub_button)
 
 int32_t read_ac45_design_cur_tab(uint32_t dlg_va)
 {
@@ -5164,8 +5171,9 @@ void ui_mouse_register_title_ops(const UiMouseTitleOps* ops)
 
 void ui_mouse_install_hooks()
 {
+    if (!active_acv_ui_sku().hooks_ready) return;
     ppu_register_function(kAddrMgrTickFunc, acv_menu_mgr_tick_hook);
-    ppu_register_function(0x00CF16D0u, acv_locksight_mgr_update_hook);
+    ppu_register_function(kAddrLockSightMgrUpd, acv_locksight_mgr_update_hook);
     ppu_register_function(kFnList2DGetCursorRect, acv_list2d_get_cursor_rect_hook);
     ppu_register_function(kFnList1DGetCursorRect, acv_list1d_get_cursor_rect_hook);
     ppu_register_function(kFnShortKeyGuideDraw, acv_short_key_guide_draw_hook);

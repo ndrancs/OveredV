@@ -18,6 +18,7 @@
 
 #ifdef PS3_GAME_SPLIT
 #include "acvd_game_calls.h"
+#include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
 
 #include <atomic>
@@ -39,11 +40,15 @@ namespace acvd {
 namespace {
 
 constexpr uint64_t kGuestAddrLimit      = 0xE0000000ull;
-constexpr uint32_t kVaHostUTF16Slot     = 0x01A8DE58u;
+inline const overed::SkuWorldTable& active_acvd_world_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acvd).world;
+}
+#define kVaHostUTF16Slot     (active_acvd_world_table().host_utf16_slot_ea)
 constexpr size_t   kHostUTF16MaxChars   = 27u;
-constexpr uint32_t kVaRegulationURLSlot = 0x01A8E2B0u;
+#define kVaRegulationURLSlot (active_acvd_world_table().regulation_url_slot_ea)
 constexpr size_t   kRegulationURLMaxLen = 71u;
-constexpr uint32_t kVaRegulationPemSlot = 0x01B6B130u;
+#define kVaRegulationPemSlot (active_acvd_world_table().regulation_pem_slot_ea)
 constexpr size_t   kRegulationPemMaxLen = 430u;
 
 acv::WorldModeConfig g_acvd_world_cfg;
@@ -310,10 +315,15 @@ bool patch_blus31194_rodata_slots(const acv::WorldModeConfig& cfg)
 
 void world_install_hooks()
 {
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acvd);
+    if (!sku.hooks_ready) return;
+    const auto& wt = sku.world;
     g_acvd_world_cfg = acv::load_world_config_from_env();
 
     /* Always install the unassigned-battlefield safety guard in ACVD. */
-    ppu_register_function(0x00E94318ull, hook_acvd_default_battlefield);
+    if (wt.default_battlefield_ea) {
+        ppu_register_function(wt.default_battlefield_ea, hook_acvd_default_battlefield);
+    }
 
     if (!g_acvd_world_cfg.enabled) {
         return;
@@ -330,10 +340,14 @@ void world_install_hooks()
         g_acvd_world_cfg.enabled = false;
         return;
     }
-    ppu_register_function(0x019B7EA8ull, hook_acvd_world_client_init);
-    ppu_register_function(0x019C2B40ull, hook_acvd_world_login_tick);
-    if (g_acvd_world_cfg.trace) {
-        ppu_register_function(0x01846CF8ull, hook_acvd_world_rpc_on_response);
+    if (wt.server_client_init_ea) {
+        ppu_register_function(wt.server_client_init_ea, hook_acvd_world_client_init);
+    }
+    if (wt.login_tick_ea) {
+        ppu_register_function(wt.login_tick_ea, hook_acvd_world_login_tick);
+    }
+    if (g_acvd_world_cfg.trace && wt.rpc_on_response_ea) {
+        ppu_register_function(wt.rpc_on_response_ea, hook_acvd_world_rpc_on_response);
     }
     std::fprintf(stderr,
                  "[acvd-world] Verdict War World Mode armed (%s:%u)\n",

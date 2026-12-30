@@ -674,11 +674,122 @@ TITLE_SPECS: dict[str, dict] = {
 }
 
 
+# Multi-SKU catalog mirroring port/overed_sku.h (#63) across all 12 regional & PSN PS3 releases.
+SKU_CATALOG: dict[str, dict[str, object]] = {
+    # Armored Core V (NPWR03050_00)
+    "BLUS30516": {
+        "serial": "BLUS30516", "title_key": "acv", "display_name": "Armored Core V",
+        "region_code": "US", "region_label": "US", "media_kind": "Blu-ray Disc",
+        "required_update": "01.03", "np_comm_id": "NPWR03050_00", "np_service_id": "UP0700-BLUS30516_00",
+        "save_dir_prefix": "BLUS30516", "save_dir_name": "BLUS30516GAMEDAT0C8",
+        "supported": True, "roadmap_issue": "",
+    },
+    "BLJM60378": {
+        "serial": "BLJM60378", "title_key": "acv", "display_name": "Armored Core V",
+        "region_code": "JP", "region_label": "Japan", "media_kind": "Blu-ray Disc",
+        "required_update": "01.04", "np_comm_id": "NPWR03050_00", "np_service_id": "JP0506-BLJM60378_00",
+        "save_dir_prefix": "BLJM60378", "save_dir_name": "BLJM60378GAMEDAT0C8",
+        "supported": False, "roadmap_issue": "#64",
+    },
+    "BLES01440": {
+        "serial": "BLES01440", "title_key": "acv", "display_name": "Armored Core V",
+        "region_code": "EU", "region_label": "Europe", "media_kind": "Blu-ray Disc",
+        "required_update": "01.03", "np_comm_id": "NPWR03050_00", "np_service_id": "EP0700-BLES01440_00",
+        "save_dir_prefix": "BLES01440", "save_dir_name": "BLES01440GAMEDAT0C8",
+        "supported": False, "roadmap_issue": "#65",
+    },
+    "BLAS50448": {
+        "serial": "BLAS50448", "title_key": "acv", "display_name": "Armored Core V",
+        "region_code": "ASIA", "region_label": "Asia", "media_kind": "Blu-ray Disc",
+        "required_update": "01.03", "np_comm_id": "NPWR03050_00", "np_service_id": "HP0700-BLAS50448_00",
+        "save_dir_prefix": "BLAS50448", "save_dir_name": "BLAS50448GAMEDAT0C8",
+        "supported": False, "roadmap_issue": "#65",
+    },
+    "NPUB30992": {
+        "serial": "NPUB30992", "title_key": "acv", "display_name": "Armored Core V",
+        "region_code": "US-PSN", "region_label": "US PSN Digital", "media_kind": "PSN Digital",
+        "required_update": "01.03", "np_comm_id": "NPWR03050_00", "np_service_id": "UP0700-NPUB30992_00",
+        "save_dir_prefix": "BLUS30516", "save_dir_name": "BLUS30516GAMEDAT0C8",
+        "supported": False, "roadmap_issue": "#65",
+    },
+    # Armored Core: Verdict Day (NPWR04749_00)
+    "BLUS31194": {
+        "serial": "BLUS31194", "title_key": "acvd", "display_name": "Armored Core: Verdict Day",
+        "region_code": "US", "region_label": "US", "media_kind": "Blu-ray Disc",
+        "required_update": "01.02", "np_comm_id": "NPWR04749_00", "np_service_id": "UP0700-BLUS31194_00",
+        "save_dir_prefix": "BLUS31194", "save_dir_name": "BLUS31194GAME20C8",
+        "supported": True, "roadmap_issue": "",
+    },
+    "BLJM61014": {
+        "serial": "BLJM61014", "title_key": "acvd", "display_name": "Armored Core: Verdict Day",
+        "region_code": "JP", "region_label": "Japan", "media_kind": "Blu-ray Disc",
+        "required_update": "01.03", "np_comm_id": "NPWR04749_00", "np_service_id": "JP0506-BLJM61014_00",
+        "save_dir_prefix": "BLJM61014", "save_dir_name": "BLJM61014GAME20C8",
+        "supported": False, "roadmap_issue": "#64",
+    },
+    "BLES01898": {
+        "serial": "BLES01898", "title_key": "acvd", "display_name": "Armored Core: Verdict Day",
+        "region_code": "EU", "region_label": "Europe", "media_kind": "Blu-ray Disc",
+        "required_update": "01.02", "np_comm_id": "NPWR04749_00", "np_service_id": "EP0700-BLES01898_00",
+        "save_dir_prefix": "BLES01898", "save_dir_name": "BLES01898GAME20C8",
+        "supported": False, "roadmap_issue": "#65",
+    },
+    "BLAS50618": {
+        "serial": "BLAS50618", "title_key": "acvd", "display_name": "Armored Core: Verdict Day",
+        "region_code": "ASIA", "region_label": "Asia", "media_kind": "Blu-ray Disc",
+        "required_update": "01.02", "np_comm_id": "NPWR04749_00", "np_service_id": "HP0700-BLAS50618_00",
+        "save_dir_prefix": "BLAS50618", "save_dir_name": "BLAS50618GAME20C8",
+        "supported": False, "roadmap_issue": "#65",
+    },
+    "NPUB31245": {
+        "serial": "NPUB31245", "title_key": "acvd", "display_name": "Armored Core: Verdict Day",
+        "region_code": "US-PSN", "region_label": "US PSN Digital", "media_kind": "PSN Digital",
+        "required_update": "01.02", "np_comm_id": "NPWR04749_00", "np_service_id": "UP0700-NPUB31245_00",
+        "save_dir_prefix": "BLUS31194", "save_dir_name": "BLUS31194GAME20C8",
+        "supported": False, "roadmap_issue": "#65",
+    },
+    "NPEB01440": {
+        "serial": "NPEB01440", "title_key": "acvd", "display_name": "Armored Core: Verdict Day",
+        "region_code": "EU-PSN", "region_label": "Europe PSN Digital", "media_kind": "PSN Digital",
+        "required_update": "01.02", "np_comm_id": "NPWR04749_00", "np_service_id": "EP0700-NPEB01440_00",
+        "save_dir_prefix": "BLES01898", "save_dir_name": "BLES01898GAME20C8",
+        "supported": False, "roadmap_issue": "#65",
+    },
+    "NPJB00370": {
+        "serial": "NPJB00370", "title_key": "acvd", "display_name": "Armored Core: Verdict Day",
+        "region_code": "JP-PSN", "region_label": "Japan PSN Digital", "media_kind": "PSN Digital",
+        "required_update": "01.03", "np_comm_id": "NPWR04749_00", "np_service_id": "JP0506-NPJB00370_00",
+        "save_dir_prefix": "BLJM61014", "save_dir_name": "BLJM61014GAME20C8",
+        "supported": False, "roadmap_issue": "#64",
+    },
+}
+
+_PS3_SERIAL_RE = re.compile(r"(?<![A-Z0-9])((?:BL|NP)[A-Z]{2})[-_ ]?(\d{5})(?!\d)", re.IGNORECASE)
+
+
+def extract_ps3_serial(raw: str | None) -> str:
+    if not raw:
+        return ""
+    m = _PS3_SERIAL_RE.search(raw)
+    if not m:
+        return ""
+    return f"{m.group(1).upper()}{m.group(2)}"
+
+
+def find_sku_entry(raw: str | None) -> dict[str, object] | None:
+    serial = extract_ps3_serial(raw)
+    return SKU_CATALOG.get(serial) if serial else None
+
+
 def get_title_spec(title: str | None = "acv") -> dict:
-    key = (title or "acv").strip().lower()
-    if key in ("vd", "overedvd", "blus31194"):
+    raw = (title or "acv").strip()
+    sku = find_sku_entry(raw)
+    if sku is not None:
+        return TITLE_SPECS[str(sku["title_key"])]
+    key = raw.lower()
+    if key in ("vd", "overedvd", "npwr04749_00"):
         key = "acvd"
-    elif key in ("v", "overedv", "blus30516", ""):
+    elif key in ("v", "overedv", "npwr03050_00", ""):
         key = "acv"
     if key not in TITLE_SPECS:
         raise ValueError(f"Unsupported title {title!r} (expected one of: {', '.join(sorted(TITLE_SPECS))})")
@@ -1055,6 +1166,9 @@ def ensure_update_pkg(
         pkg_to_use = local_pkg
         if not is_ps3_pkg_file(pkg_to_use):
             raise RuntimeError(f"Selected file is not a valid PS3 .pkg: {pkg_to_use}")
+        pkg_fp = inspect_pkg_header_for_title(pkg_to_use, title=title)
+        if not pkg_fp["ok"]:
+            raise RuntimeError(str(pkg_fp["message"]))
     else:
         cache_dir = title_dir / "setup" / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -2151,30 +2265,325 @@ def find_compiler(data_dir: Path, explicit_clang: str | None = None) -> dict[str
     return {"clang": clang_bin, "lld": lld_bin}
 
 
-def validate_disc_dir(cand: Path, title: str = "acv") -> tuple[bool, str, str]:
-    """Return (ok, title_id, message) for a candidate PS3_VFS_ROOT (or PS3_GAME dir)."""
+def read_pkg_content_id(pkg_path: Path) -> str:
+    """Read the unencrypted 48-byte ASCII Content-ID at header offset 0x30..0x60 of a PS3 .pkg."""
+    try:
+        with pkg_path.open("rb") as f:
+            hdr = f.read(0x60)
+        if len(hdr) < 0x60 or hdr[:4] != b"\x7fPKG":
+            return ""
+        raw_cid = hdr[0x30:0x60].split(b"\x00", 1)[0]
+        if not raw_cid or any(b < 0x20 or b > 0x7E for b in raw_cid):
+            return ""
+        return raw_cid.decode("ascii").strip()
+    except OSError:
+        return ""
+
+
+def parse_pkg_content_id_info(content_id: str, filename: str = "") -> dict[str, str]:
+    """Extract PS3 SKU serial and patch version (if encoded) from a PSN Content-ID / PKG filename."""
+    probe = f"{content_id} {filename}".strip()
+    serial = extract_ps3_serial(content_id) or extract_ps3_serial(filename)
+    ver = ""
+    for pat in (
+        r"-A(\d{2})(\d{2})-V\d{4}",
+        r"PATCH0*(\d{2})(\d{2})(?:\b|[^0-9])",
+    ):
+        m = re.search(pat, probe, re.IGNORECASE)
+        if m:
+            ver = f"{int(m.group(1)):02d}.{int(m.group(2)):02d}"
+            break
+    return {"content_id": content_id, "serial": serial, "version": ver}
+
+
+def inspect_pkg_header_for_title(pkg_path: Path, title: str = "acv") -> dict[str, object]:
+    """Validate a local PS3 update .pkg against the target title SKU before extraction."""
     spec = get_title_spec(title)
     exp_tid = spec["title_id"]
     upd_ver = spec["update_ver"]
+    if not is_ps3_pkg_file(pkg_path):
+        return {
+            "ok": False,
+            "content_id": "",
+            "serial": "",
+            "version": "",
+            "message": f"Selected file is not a valid PS3 .pkg: {pkg_path.name}",
+        }
+    cid = read_pkg_content_id(pkg_path)
+    info = parse_pkg_content_id_info(cid, pkg_path.name if cid else "")
+    det_tid = info["serial"]
+    det_ver = info["version"]
+    if det_tid and det_tid != exp_tid:
+        sku = SKU_CATALOG.get(det_tid)
+        if sku is not None:
+            reg = str(sku["region_label"])
+            ver_s = f" v{det_ver}" if det_ver else ""
+            if sku["title_key"] != spec["key"]:
+                msg = (
+                    f"Cross-title update PKG detected ({sku['display_name']} [{det_tid}, {reg}]{ver_s}) - "
+                    f"select US {spec['display_name']} ({exp_tid}) Update v{upd_ver}, or clear the override to auto-download v{upd_ver}"
+                )
+            else:
+                msg = (
+                    f"Regional update PKG detected ({det_tid} [{reg}]{ver_s}; tracked in Milestone 8 {sku['roadmap_issue']}) - "
+                    f"OveredV currently requires US {exp_tid} Update v{upd_ver}"
+                )
+        else:
+            msg = f"Mismatched PS3 PKG [{det_tid}] - OveredV requires US {exp_tid} Update v{upd_ver}"
+        return {"ok": False, "content_id": cid, "serial": det_tid, "version": det_ver, "message": msg}
+    if det_ver and det_ver != upd_ver:
+        return {
+            "ok": False,
+            "content_id": cid,
+            "serial": det_tid or exp_tid,
+            "version": det_ver,
+            "message": (
+                f"Wrong update PKG version ({det_tid or exp_tid} v{det_ver}; requires official cumulative Update v{upd_ver}) - "
+                f"clear the Update override to auto-download v{upd_ver} or select the v{upd_ver} .pkg"
+            ),
+        }
+    return {
+        "ok": True,
+        "content_id": cid,
+        "serial": det_tid or exp_tid,
+        "version": det_ver or upd_ver,
+        "message": f"Local PS3 PKG selected ({pkg_path.name}; will extract & verify v{upd_ver})",
+    }
+
+
+def fingerprint_disc_sfo(
+    meta: dict[str, str],
+    title: str = "acv",
+    *,
+    is_patch_layout: bool = False,
+) -> dict[str, object]:
+    """Classify a parsed PS3 PARAM.SFO dictionary against OveredV's multi-SKU catalog (#63)."""
+    spec = get_title_spec(title)
+    exp_tid = spec["title_id"]
+    upd_ver = spec["update_ver"]
+    raw_tid = meta.get("TITLE_ID", "").strip()
+    tid = extract_ps3_serial(raw_tid) or raw_tid
+    title_name = meta.get("TITLE", "").strip() or "PS3 Title"
+    app_ver = meta.get("APP_VER", "").strip()
+    sfo_ver = meta.get("VERSION", "").strip()
+    disp_ver = app_ver or sfo_ver
+    category = meta.get("CATEGORY", "").strip().upper()
+    sku = SKU_CATALOG.get(tid)
+
+    if category == "GD" or is_patch_layout:
+        ver_tag = f" v{disp_ver}" if disp_ver else ""
+        return {
+            "ok": False,
+            "title_id": tid,
+            "title": title_name,
+            "region": str(sku["region_label"]) if sku else "",
+            "app_ver": disp_ver,
+            "category": category or "GD",
+            "supported_sku": False,
+            "message": (
+                f"Found {tid or title_name}{ver_tag} Title Update / Game Data folder (CATEGORY=GD), not a base game disc - "
+                f"select your US {exp_tid} base disc folder (PS3_GAME/) or decrypted .iso on Card 1"
+            ),
+        }
+
+    if tid != exp_tid:
+        ver_tag = f", disc v{disp_ver}" if disp_ver else ""
+        if sku is not None:
+            reg = str(sku["region_label"])
+            media = str(sku["media_kind"])
+            if sku["title_key"] != spec["key"]:
+                msg = (
+                    f"Found {sku['display_name']} [{tid} ({reg}){ver_tag}] - "
+                    f"switch to {sku['display_name']} in Overed Hub, or select US {spec['display_name']} ({exp_tid} v{upd_ver})"
+                )
+            else:
+                msg = (
+                    f"Found {title_name} [{tid} ({reg} {media}){ver_tag}] - "
+                    f"regional SKU support is tracked in Milestone 8 ({sku['roadmap_issue']}); "
+                    f"OveredV currently requires US {exp_tid} v{upd_ver} only"
+                )
+            return {
+                "ok": False,
+                "title_id": tid,
+                "title": title_name,
+                "region": reg,
+                "app_ver": disp_ver,
+                "category": category,
+                "supported_sku": bool(sku["supported"]),
+                "message": msg,
+            }
+        region_hint = spec["region_hints"].get(tid, "")
+        return {
+            "ok": False,
+            "title_id": tid,
+            "title": title_name,
+            "region": "",
+            "app_ver": disp_ver,
+            "category": category,
+            "supported_sku": False,
+            "message": f"Found {title_name} [{tid}{region_hint}{ver_tag}] - OveredV requires US {exp_tid} v{upd_ver} only",
+        }
+
+    ver_suffix = f", US v{disp_ver}" if disp_ver else ""
+    return {
+        "ok": True,
+        "title_id": tid,
+        "title": title_name,
+        "region": str(sku["region_label"]) if sku else "US",
+        "app_ver": disp_ver,
+        "category": category or "DG",
+        "supported_sku": True,
+        "message": f"{title_name} ({tid}{ver_suffix})",
+    }
+
+
+def fingerprint_disc_dir(cand: Path, title: str = "acv") -> dict[str, object]:
+    """Inspect a candidate PS3_VFS_ROOT (or PS3_GAME / mistakenly selected patch folder)."""
+    spec = get_title_spec(title)
+    exp_tid = spec["title_id"]
     if (cand / "PARAM.SFO").is_file() and cand.name == "PS3_GAME":
         cand = cand.parent
     sfo = cand / "PS3_GAME" / "PARAM.SFO"
     if not sfo.is_file():
-        return False, "", "No PS3_GAME/PARAM.SFO found in folder"
+        # Check if the user accidentally pointed Disc Folder at a dev_hdd0/game/<TITLE_ID> update folder!
+        alt_sfo = cand / "PARAM.SFO"
+        if alt_sfo.is_file() and ((cand / "USRDIR" / "bind" / "patch.bnd").is_file() or (cand / "USRDIR").is_dir()):
+            try:
+                meta = parse_param_sfo(alt_sfo)
+                cat = meta.get("CATEGORY", "").strip().upper()
+                is_patch = (cat == "GD") or (cand / "USRDIR" / "bind" / "patch.bnd").is_file()
+                if is_patch or cat == "HG":
+                    return fingerprint_disc_sfo(meta, title=title, is_patch_layout=is_patch)
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "title_id": "",
+            "title": "",
+            "region": "",
+            "app_ver": "",
+            "category": "",
+            "supported_sku": False,
+            "message": f"No PS3_GAME/PARAM.SFO found in folder (select your {exp_tid} disc dump folder containing PS3_GAME/)",
+        }
     try:
         meta = parse_param_sfo(sfo)
     except Exception as e:
-        return False, "", f"Unreadable PARAM.SFO: {e}"
-    tid = meta.get("TITLE_ID", "").strip()
-    title_name = meta.get("TITLE", "").strip() or "PS3 Title"
-    if tid != exp_tid:
-        region_hint = spec["region_hints"].get(tid, "")
-        return (
-            False,
-            tid,
-            f"Found {title_name} [{tid}{region_hint}] - OveredV requires US {exp_tid} v{upd_ver} only",
-        )
-    return True, tid, f"{title_name} ({tid})"
+        return {
+            "ok": False,
+            "title_id": "",
+            "title": "",
+            "region": "",
+            "app_ver": "",
+            "category": "",
+            "supported_sku": False,
+            "message": f"Unreadable PARAM.SFO: {e}",
+        }
+    return fingerprint_disc_sfo(meta, title=title)
+
+
+def validate_disc_dir(cand: Path, title: str = "acv") -> tuple[bool, str, str]:
+    """Return (ok, title_id, message) for a candidate PS3_VFS_ROOT (or PS3_GAME dir)."""
+    fp = fingerprint_disc_dir(cand, title=title)
+    return bool(fp["ok"]), str(fp["title_id"]), str(fp["message"])
+
+
+def diagnose_eboot_override_mismatch(ep: Path, title: str = "acv") -> dict[str, str]:
+    """Inspect sibling/ancestor PARAM.SFO around a mismatched user-selected --eboot path
+    to distinguish unpatched v01.00 disc dumps, outdated patches, regional/cross-title EBOOTs,
+    and modded non-retail EBOOTs (#63)."""
+    spec = get_title_spec(title)
+    exp_tid = spec["title_id"]
+    upd_ver = spec["update_ver"]
+
+    sfo_cands: list[Path] = []
+    base_dir = ep if ep.is_dir() else ep.parent
+    for anc in (base_dir, base_dir.parent, base_dir.parent.parent):
+        sfo_cands.append(anc / "PARAM.SFO")
+        sfo_cands.append(anc / "PS3_GAME" / "PARAM.SFO")
+    for sub_sku in SKU_CATALOG:
+        if ep.is_dir():
+            sfo_cands.append(ep / "game" / sub_sku / "PARAM.SFO")
+            sfo_cands.append(ep / "dev_hdd0" / "game" / sub_sku / "PARAM.SFO")
+
+    meta: dict[str, str] = {}
+    sfo_found: Path | None = None
+    for sc in sfo_cands:
+        if sc.is_file():
+            try:
+                meta = parse_param_sfo(sc)
+                sfo_found = sc
+                break
+            except Exception:
+                continue
+
+    det_tid = extract_ps3_serial(meta.get("TITLE_ID", "")) or extract_ps3_serial(str(ep))
+    det_ver = (meta.get("APP_VER", "") or meta.get("VERSION", "")).strip()
+    det_cat = meta.get("CATEGORY", "").strip().upper()
+    in_ps3_game = any(p.upper() == "PS3_GAME" for p in (sfo_found.parts if sfo_found else ep.parts))
+    has_patch_bnd = False
+    if sfo_found is not None:
+        has_patch_bnd = (sfo_found.parent / "USRDIR" / "bind" / "patch.bnd").is_file()
+
+    if det_tid and det_tid != exp_tid:
+        sku = SKU_CATALOG.get(det_tid)
+        if sku is not None:
+            reg = str(sku["region_label"])
+            ver_s = f" v{det_ver}" if det_ver else ""
+            if sku["title_key"] != spec["key"]:
+                msg = (
+                    f"Cross-title EBOOT detected ({sku['display_name']} [{det_tid}, {reg}]{ver_s}) - "
+                    f"clear the Update override to auto-download US {exp_tid} Update v{upd_ver}, "
+                    f"or switch to {sku['display_name']} in Overed Hub"
+                )
+            else:
+                msg = (
+                    f"Regional EBOOT detected ({det_tid} [{reg}]{ver_s}; tracked in Milestone 8 {sku['roadmap_issue']}) - "
+                    f"OveredV currently requires US {exp_tid} Update v{upd_ver}"
+                )
+        else:
+            msg = f"Mismatched EBOOT SKU [{det_tid}] - OveredV requires US {exp_tid} Update v{upd_ver}"
+        return {"serial": det_tid, "version": det_ver, "message": msg}
+
+    if det_cat == "DG" or in_ps3_game or (det_ver in ("01.00", "1.00") and not has_patch_bnd):
+        ver_lbl = det_ver or "01.00"
+        return {
+            "serial": det_tid or exp_tid,
+            "version": ver_lbl,
+            "message": (
+                f"Unpatched retail disc EBOOT detected ({det_tid or exp_tid} v{ver_lbl}) - "
+                f"OveredV requires official Update v{upd_ver}; clear the Update override to auto-download v{upd_ver} automatically"
+            ),
+        }
+
+    if det_ver and det_ver != upd_ver:
+        return {
+            "serial": det_tid or exp_tid,
+            "version": det_ver,
+            "message": (
+                f"Outdated update EBOOT detected ({det_tid or exp_tid} v{det_ver}; requires official Update v{upd_ver}) - "
+                f"clear the Update override to auto-download v{upd_ver} or install Update v{upd_ver}"
+            ),
+        }
+
+    if det_ver == upd_ver and (det_tid == exp_tid or not det_tid):
+        return {
+            "serial": exp_tid,
+            "version": upd_ver,
+            "message": (
+                f"Modified or non-retail {exp_tid} v{upd_ver} EBOOT detected (SHA-256 mismatch) - "
+                f"OveredV lifts clean official Update v{upd_ver}; clear the Update override to auto-download clean v{upd_ver}"
+            ),
+        }
+
+    return {
+        "serial": det_tid,
+        "version": det_ver,
+        "message": (
+            f"Wrong EBOOT version or SHA-256 (needs US {exp_tid} official Update v{upd_ver} - "
+            f"clear the Update override to auto-download v{upd_ver} automatically)"
+        ),
+    }
 
 
 def scan_environment(
@@ -2316,21 +2725,30 @@ def scan_environment(
     disc_kind = "missing"
     disc_msg = f"Not found - select your {exp_tid} folder (PS3_GAME/) or decrypted .iso/.dec.iso"
     disc_ok = False
+    disc_sku_serial = ""
+    disc_region = ""
+    disc_app_ver = ""
     for cand in disc_candidates:
         if not cand.exists():
             if vfs_root:
                 disc_msg = f"Path does not exist: {cand}"
             continue
         actual = cand.parent if cand.name == "PS3_GAME" else cand
-        ok, tid, msg = validate_disc_dir(actual, title=title_key)
-        if ok:
+        fp = fingerprint_disc_dir(actual, title=title_key)
+        if fp["ok"]:
             found_disc = str(actual.resolve())
             disc_kind = "dir"
             disc_ok = True
-            disc_msg = msg
+            disc_msg = str(fp["message"])
+            disc_sku_serial = str(fp["title_id"])
+            disc_region = str(fp["region"])
+            disc_app_ver = str(fp["app_ver"])
             break
         elif vfs_root:
-            disc_msg = msg
+            disc_msg = str(fp["message"])
+            disc_sku_serial = str(fp["title_id"])
+            disc_region = str(fp["region"])
+            disc_app_ver = str(fp["app_ver"])
     if not disc_ok:
         iso_kw = spec["iso_keywords"]
         iso_candidates.sort(
@@ -2346,9 +2764,15 @@ def scan_environment(
                 disc_kind = "iso"
                 disc_ok = True
                 disc_msg = res["message"]
+                disc_sku_serial = str(res.get("title_id") or exp_tid)
+                disc_region = str(res.get("region") or "US")
+                disc_app_ver = str(res.get("app_ver") or "")
                 break
             elif vfs_root:
                 disc_msg = res["message"]
+                disc_sku_serial = str(res.get("title_id") or "")
+                disc_region = str(res.get("region") or "")
+                disc_app_ver = str(res.get("app_ver") or "")
 
     # 2. Title Update (decrypted EBOOT.elf, encrypted EBOOT.BIN, local .pkg, OR auto-download from Sony CDN)
     eboot_cands: list[Path] = []
@@ -2364,9 +2788,16 @@ def scan_environment(
                 ep / "EBOOT.BIN",
                 ep / "USRDIR" / "EBOOT.elf",
                 ep / "USRDIR" / "EBOOT.BIN",
+                ep / "PS3_GAME" / "USRDIR" / "EBOOT.elf",
+                ep / "PS3_GAME" / "USRDIR" / "EBOOT.BIN",
                 ep / "game" / exp_tid / "USRDIR" / "EBOOT.BIN",
                 ep / "dev_hdd0" / "game" / exp_tid / "USRDIR" / "EBOOT.BIN",
             ])
+            for sub_sku in SKU_CATALOG:
+                if sub_sku == exp_tid:
+                    continue
+                eboot_cands.append(ep / "game" / sub_sku / "USRDIR" / "EBOOT.BIN")
+                eboot_cands.append(ep / "dev_hdd0" / "game" / sub_sku / "USRDIR" / "EBOOT.BIN")
         else:
             eboot_cands.append(ep)
     else:
@@ -2387,20 +2818,27 @@ def scan_environment(
     found_pkg_path = None
     eboot_status = "missing"
     eboot_msg = f"Will download & install official {exp_tid} v{upd_ver} update ({upd_sz_lbl}) automatically"
+    eboot_det_sku = ""
+    eboot_det_ver = ""
     exp_elf_sha = exp_inputs["eboot_elf"]["sha256"].lower()
     exp_bin_sha = exp_inputs["eboot_bin"]["sha256"].lower()
     saw_wrong_eboot = False
+    mismatch_cand: Path | None = None
     if explicit_pkg is not None:
-        if is_ps3_pkg_file(explicit_pkg):
+        pkg_fp = inspect_pkg_header_for_title(explicit_pkg, title=title_key)
+        eboot_det_sku = str(pkg_fp.get("serial") or "")
+        eboot_det_ver = str(pkg_fp.get("version") or "")
+        if pkg_fp["ok"]:
             found_pkg_path = str(explicit_pkg.resolve())
             eboot_status = "pkg"
             if explicit_pkg.stat().st_size == pkg_size and sha256_file(explicit_pkg) == pkg_sha256:
                 eboot_msg = f"Official {exp_tid} v{upd_ver} PKG verified (will extract & decrypt automatically)"
             else:
-                eboot_msg = f"Local PS3 PKG selected ({explicit_pkg.name}; will extract & verify v{upd_ver})"
+                eboot_msg = str(pkg_fp["message"])
         else:
             saw_wrong_eboot = True
-            eboot_msg = f"Selected file is not a valid PS3 .pkg: {explicit_pkg.name}"
+            eboot_status = "mismatch"
+            eboot_msg = str(pkg_fp["message"])
     else:
         for cand in eboot_cands:
             if not cand.is_file():
@@ -2409,19 +2847,38 @@ def scan_environment(
                 if cand.stat().st_size == exp_inputs["eboot_elf"]["size"] and sha256_file(cand) == exp_elf_sha:
                     found_eboot_elf = str(cand.resolve())
                     eboot_status = "decrypted"
+                    eboot_det_sku = exp_tid
+                    eboot_det_ver = upd_ver
                     eboot_msg = f"{exp_tid} v{upd_ver} EBOOT.elf verified"
                     break
                 saw_wrong_eboot = True
+                if mismatch_cand is None:
+                    mismatch_cand = cand
             elif is_sce_encrypted(cand):
                 if cand.stat().st_size == exp_inputs["eboot_bin"]["size"] and sha256_file(cand) == exp_bin_sha:
                     found_eboot_bin = str(cand.resolve())
                     if not found_eboot_elf:
                         eboot_status = "encrypted"
+                        eboot_det_sku = exp_tid
+                        eboot_det_ver = upd_ver
                         eboot_msg = f"{exp_tid} v{upd_ver} EBOOT.BIN verified (will auto-decrypt via RPCS3)"
                 else:
                     saw_wrong_eboot = True
-        if not found_eboot_elf and not found_eboot_bin and eboot_path and saw_wrong_eboot:
-            eboot_msg = f"Wrong EBOOT version or SHA-256 (needs {exp_tid} Update {upd_ver})"
+                    if mismatch_cand is None:
+                        mismatch_cand = cand
+        if not found_eboot_elf and not found_eboot_bin and eboot_path:
+            ep_obj = Path(eboot_path)
+            if not ep_obj.exists():
+                saw_wrong_eboot = True
+                eboot_status = "mismatch"
+                eboot_msg = f"Selected Update/EBOOT path does not exist: {ep_obj}"
+            elif saw_wrong_eboot or ep_obj.is_dir():
+                diag = diagnose_eboot_override_mismatch(mismatch_cand or ep_obj, title=title_key)
+                saw_wrong_eboot = True
+                eboot_status = "mismatch"
+                eboot_det_sku = diag["serial"]
+                eboot_det_ver = diag["version"]
+                eboot_msg = diag["message"]
         if found_eboot_elf and not found_eboot_bin:
             for cand in eboot_cands:
                 if cand.is_file() and is_sce_encrypted(cand) and cand.stat().st_size == exp_inputs["eboot_bin"]["size"]:
@@ -2668,7 +3125,15 @@ def scan_environment(
         "title_id": exp_tid,
         "data_dir": str(data_dir),
         "title_dir": str(title_dir),
-        "disc": {"ok": disc_ok, "kind": disc_kind, "path": found_disc, "message": disc_msg},
+        "disc": {
+            "ok": disc_ok,
+            "kind": disc_kind,
+            "path": found_disc,
+            "sku_serial": disc_sku_serial,
+            "region": disc_region,
+            "app_ver": disc_app_ver,
+            "message": disc_msg,
+        },
         "eboot": {
             "ok": eboot_ok,
             "status": eboot_status,
@@ -2676,6 +3141,8 @@ def scan_environment(
             "bin_path": found_eboot_bin,
             "pkg_path": found_pkg_path,
             "patch_game_dir": patch_game_dir,
+            "detected_sku": eboot_det_sku or (exp_tid if eboot_status == "auto_download" else ""),
+            "detected_version": eboot_det_ver or (upd_ver if eboot_status == "auto_download" else ""),
             "message": eboot_msg,
         },
         "firmware": {
@@ -3198,7 +3665,16 @@ def compile_freestanding_game_module(
     tasks.append(("jobmods_register", jm_src, [*c_flags, "-DPS3_GAME_MODULE", f"-I{ps3recomp_dir / 'runtime' / 'spu'}"]))
 
     # 5. Native title-specific SPU, EdgeGeometry SIMD, and optional PPU hooks
-    spu_hook_flags = [*c_flags, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"]
+    edge_ov = next((ov for ov in (table.get("overlays") or []) if ov.get("name") == "jq_edgegeom"), None)
+    sku_spu_defs: list[str] = []
+    if edge_ov is not None and edge_ov.get("ea") and edge_ov.get("size"):
+        edge_ea_int = int(str(edge_ov["ea"]), 0)
+        edge_sz_int = int(edge_ov["size"])
+        sku_spu_defs = [
+            f"-DOVERED_SKU_EDGEGEOM_EA=0x{edge_ea_int:08X}u",
+            f"-DOVERED_SKU_EDGEGEOM_SIZE=0x{edge_sz_int:X}u",
+        ]
+    spu_hook_flags = [*c_flags, *sku_spu_defs, f"-I{ps3recomp_dir / 'runtime' / 'spu'}", "-O3" if not is_win else "/clang:-O3"]
     if use_fma and not use_v3:
         spu_hook_flags.extend(["-mfma", "-mprefer-vector-width=128"] if not is_win else ["/clang:-mfma", "/clang:-mprefer-vector-width=128"])
     tasks.append(("acv_spu_hooks", src_root / spec["spu_hooks_src"], spu_hook_flags))

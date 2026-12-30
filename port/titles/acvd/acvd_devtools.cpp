@@ -17,6 +17,7 @@
 #include <thread>
 
 #if !defined(ACVD_DEVTOOLS_UNIT_TEST) && defined(PS3_GAME_SPLIT)
+#  include "overed_title.h"
 #  include "ps3emu/ppu_lift.h"
 #  include "vm.h"
 #  include "acv_fps.h"
@@ -335,27 +336,20 @@ std::string devtools_format_telemetry_json(const acv::DevTelemetrySample& s)
 
 namespace {
 
-constexpr uint32_t kAddrAppInstance         = 0x01F72A5Cu; /* AppMenuSystem* */
-constexpr uint32_t kAddrDebugSetting        = 0x01DF5670u; /* g_DebugSetting */
+inline const overed::SkuDevtoolsTable& active_acvd_devtools_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acvd).devtools;
+}
 
-/* Scr_IsMenuDebug: OPD 0x01D4BB00 (sole ref TOC 0x01DBC650) points to ICF-shared
- * `return 0;` stub 0x002E3718. Redirect ONLY OPD 0x01D4BB00 -> synthetic HLE EA
- * inside devtools_prework() (once ppu_hle_inject_base is finalized) so the 1,000+
- * unrelated OPDs sharing 0x002E3718 remain completely untouched. */
-constexpr uint32_t kAddrScrIsMenuDebugOpd   = 0x01D4BB00u;
-constexpr uint32_t kAddrScrIsMenuDebugStub  = 0x002E3718u;
+#define kAddrAppInstance        (active_acvd_devtools_table().app_instance_ea)
+#define kAddrDebugSetting       (active_acvd_devtools_table().debug_setting_ea)
+#define kAddrScrIsMenuDebugOpd  (active_acvd_devtools_table().scr_is_menu_debug_opd_ea)
+#define kAddrScrIsMenuDebugStub (active_acvd_devtools_table().scr_is_menu_debug_stub_ea)
+#define kInitSceneSlotPtr       (active_acvd_devtools_table().init_scene_slot_ptr_ea)
+#define kInitSceneOrigStr       (active_acvd_devtools_table().init_scene_orig_str_ea)
+#define kInitSceneScratchVa     (active_acvd_devtools_table().init_scene_scratch_va)
+#define kMissionListPaths       (active_acvd_devtools_table().mission_list_paths)
 constexpr uint32_t kSynthScrIsMenuDebugOff  = 0x71000u;
-
-/* AppSceneContext::CreateInitScene (0x006E67B8) literal-pool override:
- * 96 zero bytes at 0x01B89520 inside .rodata tail padding (0 references in EBOOT.elf). */
-constexpr uint32_t kInitSceneSlotPtr        = 0x01DB8E98u;
-constexpr uint32_t kInitSceneOrigStr        = 0x01AB1510u;
-constexpr uint32_t kInitSceneScratchVa      = 0x01B89520u;
-
-/* Verified .rodata addresses of viewer:/missionlist.ini in BLUS31194 v01.02 */
-constexpr uint32_t kMissionListPaths[] = {
-    0x01AB5558u, 0x01AB90D0u, 0x01ABA500u,
-};
 
 constexpr size_t kNumFlags = sizeof(kDebugFlags) / sizeof(kDebugFlags[0]);
 
@@ -481,6 +475,7 @@ void apply_viewer_ini_redirects(bool online_locked)
     static const char kNewMission[]  = "/app_home/missions.ini";
     int patched = 0;
     for (uint32_t va : kMissionListPaths) {
+        if (va == 0u) continue;
         char* p = reinterpret_cast<char*>(vm_base + va);
         if (std::memcmp(p, kOrigMission, sizeof(kOrigMission)) == 0) {
             std::memcpy(p, kNewMission, sizeof(kNewMission));

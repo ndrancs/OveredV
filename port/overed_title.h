@@ -13,16 +13,27 @@
 #include <filesystem>
 #include <string>
 
+#include "overed_sku.h"
 #include "overedv_version.h"
 
 namespace overed {
 
 enum class TitleId : int {
-    Acv  = 0, /* Armored Core V (BLUS30516 v01.03) — BETA */
-    Acvd = 1, /* Armored Core: Verdict Day (BLUS31194 v01.02) — ALPHA */
+    Acv  = OVERED_TITLE_ACV,  /* Armored Core V (NPWR03050_00) — BETA */
+    Acvd = OVERED_TITLE_ACVD, /* Armored Core: Verdict Day (NPWR04749_00) — ALPHA */
 };
 
 inline constexpr int kTitleCount = 2;
+
+inline constexpr SkuId default_sku_for_title(TitleId id)
+{
+    return (id == TitleId::Acvd) ? SkuId::AcvdUs_BLUS31194 : SkuId::AcvUs_BLUS30516;
+}
+
+inline TitleId title_id_for_sku(const SkuDescriptor& sku)
+{
+    return (sku.title_id == OVERED_TITLE_ACVD) ? TitleId::Acvd : TitleId::Acv;
+}
 
 struct TitleDescriptor {
     TitleId     id;
@@ -54,26 +65,28 @@ struct TitleDescriptor {
 
 inline const TitleDescriptor& title_descriptor(TitleId id)
 {
-    static constexpr TitleDescriptor kAcv = {
+    const SkuDescriptor& acv_sku  = sku_descriptor(SkuId::AcvUs_BLUS30516);
+    const SkuDescriptor& acvd_sku = sku_descriptor(SkuId::AcvdUs_BLUS31194);
+    static const TitleDescriptor kAcv = {
         TitleId::Acv,
         "acv",
-        "Armored Core V",
+        acv_sku.display_name,
         "ACV",
         "BETA",
         "Playable Beta (Offline & Online)",
-        "BLUS30516",
-        "01.03",
-        "NPWR03050_00",
-        "UP0700-BLUS30516_00",
+        acv_sku.serial,
+        acv_sku.required_update_version,
+        acv_sku.np_comm_id,
+        acv_sku.np_service_id,
         "Armored Core V",
         "overedv_game",
         "acv_paths.env",
         "",
-        "BLUS30516GAMEDAT0C8",
-        "BLUS30516",
+        acv_sku.save_game_dir,
+        acv_sku.save_dir_prefix,
         "v.overed.link",
         50017,
-        0x38510u,
+        acv_sku.gprog_min_bytes,
         4,
         6,
         true,
@@ -81,26 +94,26 @@ inline const TitleDescriptor& title_descriptor(TitleId id)
         true,
         nullptr,
     };
-    static constexpr TitleDescriptor kAcvd = {
+    static const TitleDescriptor kAcvd = {
         TitleId::Acvd,
         "acvd",
-        "Armored Core: Verdict Day",
+        acvd_sku.display_name,
         "ACVD",
         "ALPHA",
         "Alpha (Verdict War, Free Battle & Singleplayer)",
-        "BLUS31194",
-        "01.02",
-        "NPWR04749_00",
-        "UP0700-BLUS31194_00",
+        acvd_sku.serial,
+        acvd_sku.required_update_version,
+        acvd_sku.np_comm_id,
+        acvd_sku.np_service_id,
         "Armored Core: Verdict Day",
         "overedvd_game",
         "acvd_paths.env",
         "acvd",
-        "BLUS31194GAME20C8",
-        "BLUS31194",
+        acvd_sku.save_game_dir,
+        acvd_sku.save_dir_prefix,
         "vd.overed.link",
         50011,
-        0x16B38u,
+        acvd_sku.gprog_min_bytes,
         4,
         6,
         true,
@@ -172,12 +185,15 @@ inline std::string format_overed_log_version_header(TitleId active_id, const cha
 inline TitleId title_id_from_key(const char* raw)
 {
     if (!raw || !raw[0]) return TitleId::Acv;
+    if (const SkuDescriptor* sku = find_sku_by_serial(raw)) {
+        return title_id_for_sku(*sku);
+    }
     std::string s;
     for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
         s.push_back(static_cast<char>(std::tolower(*p)));
     }
-    if (s == "acvd" || s == "vd" || s == "overedvd" || s == "blus31194" || s == "npwr04749_00" ||
-        s.find("verdict day") != std::string::npos || s.find("blus31194") != std::string::npos) {
+    if (s == "acvd" || s == "vd" || s == "overedvd" || s == "npwr04749_00" ||
+        s.find("verdict day") != std::string::npos || s.find("npwr04749_00") != std::string::npos) {
         return TitleId::Acvd;
     }
     return TitleId::Acv;
@@ -185,10 +201,31 @@ inline TitleId title_id_from_key(const char* raw)
 
 inline TitleId active_title_from_env()
 {
+    if (const char* os = std::getenv("OVERED_SKU"); os && os[0]) {
+        if (const SkuDescriptor* sku = find_sku_by_serial(os)) {
+            return title_id_for_sku(*sku);
+        }
+    }
+    if (const char* ps = std::getenv("PS3_SKU"); ps && ps[0]) {
+        if (const SkuDescriptor* sku = find_sku_by_serial(ps)) {
+            return title_id_for_sku(*sku);
+        }
+    }
     if (const char* ot = std::getenv("OVERED_TITLE"); ot && ot[0]) {
         return title_id_from_key(ot);
     }
     return title_id_from_key(std::getenv("PS3_TITLE"));
+}
+
+/* Resolves the active SkuDescriptor for a specific TitleId (honoring OVERED_SKU / PS3_SKU
+ * when matching that title, otherwise returning the title's default active SKU). */
+inline const SkuDescriptor& active_sku_for_title(TitleId tid)
+{
+    const SkuDescriptor& env_sku = active_sku_from_env();
+    if (title_id_for_sku(env_sku) == tid) {
+        return env_sku;
+    }
+    return sku_descriptor(default_sku_for_title(tid));
 }
 
 inline std::filesystem::path title_root_dir(const std::filesystem::path& base_data_dir, TitleId id)

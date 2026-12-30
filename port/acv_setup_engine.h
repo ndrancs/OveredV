@@ -659,11 +659,16 @@ struct ScanState {
     bool disc_ok = false;
     std::string disc_kind;
     std::string disc_path;
+    std::string disc_sku_serial;
+    std::string disc_region;
+    std::string disc_app_ver;
     std::string disc_msg = "Scanning...";
 
     bool eboot_ok = false;
     std::string eboot_status;
     std::string eboot_path;
+    std::string eboot_detected_sku;
+    std::string eboot_detected_ver;
     std::string eboot_msg = "Scanning...";
 
     bool fw_ok = false;
@@ -876,6 +881,9 @@ struct SetupApp {
             s.disc_ok = json_get_bool(d, "ok");
             s.disc_kind = json_get_string(d, "kind");
             s.disc_path = json_get_string(d, "path");
+            s.disc_sku_serial = json_get_string(d, "sku_serial");
+            s.disc_region = json_get_string(d, "region");
+            s.disc_app_ver = json_get_string(d, "app_ver");
             s.disc_msg = json_get_string(d, "message");
 
             const std::string eb = json_get_object(line, "eboot");
@@ -883,6 +891,9 @@ struct SetupApp {
             s.eboot_status = json_get_string(eb, "status");
             s.eboot_path = json_get_string(eb, "elf_path");
             if (s.eboot_path.empty()) s.eboot_path = json_get_string(eb, "bin_path");
+            if (s.eboot_path.empty()) s.eboot_path = json_get_string(eb, "pkg_path");
+            s.eboot_detected_sku = json_get_string(eb, "detected_sku");
+            s.eboot_detected_ver = json_get_string(eb, "detected_version");
             s.eboot_msg = json_get_string(eb, "message");
 
             const std::string fw = json_get_object(line, "firmware");

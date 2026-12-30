@@ -655,8 +655,10 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
         return WorldBackupStatus::Error;
     }
 
-    const fs::path acv_dir  = root / "BLUS30516GAMEDAT0C8";
-    const fs::path acvd_dir = root / "BLUS31194GAME20C8";
+    const overed::SkuDescriptor& acv_sku  = overed::active_sku_for_title(overed::TitleId::Acv);
+    const overed::SkuDescriptor& acvd_sku = overed::active_sku_for_title(overed::TitleId::Acvd);
+    const fs::path acv_dir  = root / acv_sku.save_game_dir;
+    const fs::path acvd_dir = root / acvd_sku.save_game_dir;
     auto has_dir_entry = [&](const fs::path& p) {
         std::error_code sec;
         const auto st = fs::symlink_status(p, sec);
@@ -781,19 +783,22 @@ WorldBackupStatus backup_world_savedata_ex(const std::string& savedata_root,
             if (it_ec) break;
             const std::string dn = path_to_u8_world(entry.path().filename());
             if (!is_acvd) {
-                if (paint_bytes.empty() && dn.rfind("BLUS30516PAINT014", 0) == 0) {
+                if (paint_bytes.empty() && dn.rfind(acv_sku.save_paint_dir, 0) == 0) {
                     read_companion(entry.path() / "PAINT.DAT", paint_bytes);
                 } else if (desdoc_bytes.empty() &&
-                           (dn.rfind("BLUS30516ASSMBLY064", 0) == 0 || dn.rfind("BLUS30516DESDOC", 0) == 0)) {
+                           (dn.rfind(acv_sku.save_design_dir, 0) == 0 ||
+                            dn.rfind(acv_sku.save_design_alt_prefix, 0) == 0)) {
                     read_companion(entry.path() / "DESDOC.DAT", desdoc_bytes);
                 }
             } else {
-                if (paint_bytes.empty() && dn.rfind("BLUS31194PAINT2014", 0) == 0) {
+                if (paint_bytes.empty() && dn.rfind(acvd_sku.save_paint_dir, 0) == 0) {
                     read_companion(entry.path() / "PAINT.DAT", paint_bytes);
                 } else if (desdoc_bytes.empty() &&
-                           (dn.rfind("BLUS31194DESIGN2064", 0) == 0 || dn.rfind("BLUS31194ASSMB2064", 0) == 0)) {
+                           (dn.rfind(acvd_sku.save_design_dir, 0) == 0 ||
+                            dn.rfind(acvd_sku.save_design_alt_prefix, 0) == 0)) {
                     read_companion(entry.path() / "DESDOC.DAT", desdoc_bytes);
-                } else if (unac_bytes.empty() && dn.rfind("BLUS31194UNAC064", 0) == 0) {
+                } else if (unac_bytes.empty() && acvd_sku.save_unac_dir[0] != '\0' &&
+                           dn.rfind(acvd_sku.save_unac_dir, 0) == 0) {
                     read_companion(entry.path() / "UNAC.DAT", unac_bytes);
                 }
             }
@@ -1135,27 +1140,31 @@ void restore_ppu_volatiles(ppu_context* ctx, const PpuVolSave& s)
 }
 
 constexpr uint32_t kGuestAddrLimit              = 0xE0000000u; /* covers 0xD0000000..0xDFFFFFFF PPU stack region */
-constexpr uint32_t kGlobalFlowObjPtr            = 0x01F455D4u;
-constexpr uint32_t kGlobalDesDocPtr             = 0x01E01C00u;
-constexpr uint32_t kVtblPartHolderOwned         = 0x01B74DF8u;
-constexpr uint32_t kVtblPartHolderShop          = 0x01B74E20u;
-constexpr uint32_t kVtblServerPartsParamImpl    = 0x01B74E48u;
-constexpr uint32_t kAddrFlowObjGetActiveDoc     = 0x001C3C54u;
-constexpr uint32_t kAddrSaveDlcValidate         = 0x001C75E0u;
-constexpr uint32_t kAddrTitleFlowInit           = 0x006DFDACu;
-constexpr uint32_t kAddrWorldSortieEnter        = 0x0082A2E4u;
-constexpr uint32_t kAddrVersusBriefingAction    = 0x0087B3A8u;
-constexpr uint32_t kAddrLobbyManagerEnter       = 0x0088E368u;
-constexpr uint32_t kAddrSetupJobBuilder         = 0x009890A8u;
-constexpr uint32_t kAddrServerIfaceInit         = 0x00FCF1E8u;
-constexpr uint32_t kAddrPartHolderSetServerParam = 0x01000440u;
-constexpr uint32_t kAddrServerGetItemData       = 0x016F3730u;
-constexpr uint32_t kAddrServerClientInit        = 0x016F4F2Cu;
-constexpr uint32_t kAddrServerGetSingleItemData = 0x016F6FC8u;
-constexpr uint32_t kAddrServerGetJunkShopItem   = 0x016F7020u;
-constexpr uint32_t kAddrServerGetPartsShopItem  = 0x016F704Cu;
-constexpr uint32_t kAddrServerGetShopSingleItem = 0x016F7078u;
-constexpr uint32_t kAddrLoginTick               = 0x018B3730u;
+inline const overed::SkuWorldTable& active_acv_world_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acv).world;
+}
+#define kGlobalFlowObjPtr             (active_acv_world_table().global_flow_obj_ptr_ea)
+#define kGlobalDesDocPtr              (active_acv_world_table().global_des_doc_ptr_ea)
+#define kVtblPartHolderOwned          (active_acv_world_table().vtbl_part_holder_owned)
+#define kVtblPartHolderShop           (active_acv_world_table().vtbl_part_holder_shop)
+#define kVtblServerPartsParamImpl     (active_acv_world_table().vtbl_server_parts_param)
+#define kAddrFlowObjGetActiveDoc      (active_acv_world_table().flow_obj_get_active_doc_ea)
+#define kAddrSaveDlcValidate          (active_acv_world_table().save_dlc_validate_ea)
+#define kAddrTitleFlowInit            (active_acv_world_table().title_flow_init_ea)
+#define kAddrWorldSortieEnter         (active_acv_world_table().world_sortie_enter_ea)
+#define kAddrVersusBriefingAction     (active_acv_world_table().versus_briefing_action_ea)
+#define kAddrLobbyManagerEnter        (active_acv_world_table().lobby_manager_enter_ea)
+#define kAddrSetupJobBuilder          (active_acv_world_table().setup_job_builder_ea)
+#define kAddrServerIfaceInit          (active_acv_world_table().server_iface_init_ea)
+#define kAddrPartHolderSetServerParam (active_acv_world_table().part_holder_set_server_param_ea)
+#define kAddrServerGetItemData        (active_acv_world_table().server_get_item_data_ea)
+#define kAddrServerClientInit         (active_acv_world_table().server_client_init_ea)
+#define kAddrServerGetSingleItemData  (active_acv_world_table().server_get_single_item_data_ea)
+#define kAddrServerGetJunkShopItem    (active_acv_world_table().server_get_junk_shop_item_ea)
+#define kAddrServerGetPartsShopItem   (active_acv_world_table().server_get_parts_shop_item_ea)
+#define kAddrServerGetShopSingleItem  (active_acv_world_table().server_get_shop_single_item_ea)
+#define kAddrLoginTick                (active_acv_world_table().login_tick_ea)
 
 inline bool guest_range(uint64_t va, uint64_t len)
 {
@@ -2022,6 +2031,8 @@ bool world_guard_and_backup_savedata(WorldModeConfig& cfg, bool active_acvd)
 
 void world_install_hooks()
 {
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acv);
+    if (!sku.hooks_ready) return;
     ensure_loaded();
     /* Mode-independent EBOOT bug fixes (active in Offline, Independent, and World Mode). */
     ppu_register_function(kAddrSaveDlcValidate,          hook_world_sync_validate);

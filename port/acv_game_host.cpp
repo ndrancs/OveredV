@@ -42,6 +42,14 @@ void (*find_lifted(const LiftEntry* t, uint64_t n, uint64_t addr))(ppu_context*)
 
 int resolve_acv_lifted(const void* func_table, uint64_t count)
 {
+    const overed::SkuDescriptor& sku = overed::active_sku_for_title(overed::TitleId::Acv);
+    if (!sku.hooks_ready) {
+        std::fprintf(stderr,
+            "[overedv-host] %s (%s [%s] v%s) PPU/SPU hook table is not lifted yet (Milestone 8 %s).\n",
+            sku.display_name, sku.serial, sku.region_label,
+            sku.required_update_version, sku.roadmap_issue);
+        return 1;
+    }
     const auto* t = static_cast<const LiftEntry*>(func_table);
     int missing = 0;
 #define ACV_GAME_CALL_RESOLVE_(HEX)                                              \
@@ -55,9 +63,10 @@ int resolve_acv_lifted(const void* func_table, uint64_t count)
 #undef ACV_GAME_CALL_RESOLVE_
     if (missing > 0) {
         std::fprintf(stderr,
-            "[overedv-host] game module is missing %d required BLUS30516 v01.03 function(s).\n"
-            "[overedv-host] Ensure you used US Armored Core V (BLUS30516) with Update 01.03 and re-run OveredV with --setup.\n",
-            missing);
+            "[overedv-host] game module is missing %d required %s v%s function(s).\n"
+            "[overedv-host] Ensure you used %s %s (%s) with Update %s and re-run OveredV with --setup.\n",
+            missing, sku.serial, sku.required_update_version,
+            sku.region_label, sku.display_name, sku.serial, sku.required_update_version);
     } else {
         acv::particle_sort_fix::install_acv(func_table, count);
     }
@@ -71,17 +80,25 @@ extern "C" int ps3_game_title_loaded(const void* func_table, uint64_t count)
         std::fprintf(stderr, "[overedv-host] invalid null function table from game module; re-run Setup (--setup).\n");
         return 1;
     }
+    const overed::SkuDescriptor& sku = overed::active_sku_from_env();
+    if (!sku.hooks_ready) {
+        std::fprintf(stderr,
+            "[overedv-host] %s (%s [%s] v%s) is recognized in SkuDescriptor, but its PPU/SPU hooks are not lifted yet (Milestone 8 %s).\n",
+            sku.display_name, sku.serial, sku.region_label,
+            sku.required_update_version, sku.roadmap_issue);
+        return 1;
+    }
     if (!overed::find_title_hooks(overed::TitleId::Acv)) {
         overed::register_title_hooks({overed::TitleId::Acv, resolve_acv_lifted, nullptr});
     }
     acvd::register_title_hooks();
-    const overed::TitleId tid = overed::active_title_from_env();
+    const overed::TitleId tid = overed::title_id_for_sku(sku);
     const overed::TitleHooks* hooks = overed::find_title_hooks(tid);
     if (!hooks || !hooks->resolve_lifted) {
         const auto& desc = overed::title_descriptor(tid);
         std::fprintf(stderr,
             "[overedv-host] %s (%s v%s, %s) runtime hooks are not enabled in this build yet.\n",
-            desc.display_name, desc.title_id, desc.update_version, desc.maturity_badge);
+            desc.display_name, sku.serial, sku.required_update_version, desc.maturity_badge);
         return 1;
     }
     return hooks->resolve_lifted(func_table, count);

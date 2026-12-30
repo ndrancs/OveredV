@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "overed_sku.h"
 #include "spu_context.h"
 #ifdef _WIN32
 #include "ps3emu/ps3_pcore.h"
@@ -48,14 +49,14 @@ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 typedef void (*jqn_fn)(spu_context*);
 extern jqn_fn spu_lookup(uint32_t addr, int image_id);
 
-#define JQN_BIN_EA      0x01A25580u
-#define JQN_BIN_SIZE    0xAC20u
+#define JQN_BIN_EA      (overed_sku_descriptor_c(OVERED_SKU_ACV_BLUS30516)->spu.jq_edgegeom_ea)
+#define JQN_BIN_SIZE    (overed_sku_descriptor_c(OVERED_SKU_ACV_BLUS30516)->spu.jq_edgegeom_size)
 #define JQN_BIN_LS      0x07C00u
 #define JQN_CTX_LS      0x068D0u
-#define JQN_IO_LS       0x12880u
-#define JQN_ACVD_BIN_EA   0x01B8CC00u
-#define JQN_ACVD_BIN_SIZE 0xACA0u
-#define JQN_ACVD_IO_LS    0x12900u
+#define JQN_IO_LS       (overed_sku_descriptor_c(OVERED_SKU_ACV_BLUS30516)->spu.jq_io_ls)
+#define JQN_ACVD_BIN_EA   (overed_sku_descriptor_c(OVERED_SKU_ACVD_BLUS31194)->spu.jq_edgegeom_ea)
+#define JQN_ACVD_BIN_SIZE (overed_sku_descriptor_c(OVERED_SKU_ACVD_BLUS31194)->spu.jq_edgegeom_size)
+#define JQN_ACVD_IO_LS    (overed_sku_descriptor_c(OVERED_SKU_ACVD_BLUS31194)->spu.jq_io_ls)
 #define JQN_DESC_LS     0x3F000u
 #define JQN_RETURN_LS   0x3FF00u
 #define JQN_LIMIT_LS    0x3EF00u      /* stack top may not pass this */
@@ -63,51 +64,25 @@ extern jqn_fn spu_lookup(uint32_t addr, int image_id);
 #define JQN_RING        4096u         /* descriptors queued at once (power of two) */
 #define JQN_MAX_THREADS 12
 
-/* Active title binary constants (defaults to Armored Core V BLUS30516 v01.03;
- * switched to Armored Core: Verdict Day BLUS31194 v01.02 when OVERED_TITLE=acvd). */
-static uint32_t s_bin_ea   = JQN_BIN_EA;
-static uint32_t s_bin_size = JQN_BIN_SIZE;
-static uint32_t s_io_ls    = JQN_IO_LS;
-static int      s_is_acvd  = 0;
-
-static int jqn_str_has_ci(const char* hay, const char* needle)
-{
-    if (!hay || !needle || !*needle) return 0;
-    for (const char* p = hay; *p; p++) {
-        const char* a = p;
-        const char* b = needle;
-        while (*a && *b) {
-            unsigned char ca = (unsigned char)*a;
-            unsigned char cb = (unsigned char)*b;
-            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
-            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
-            if (ca != cb) break;
-            a++; b++;
-        }
-        if (!*b) return 1;
-    }
-    return 0;
-}
+/* Active SKU EdgeGeom SPU binary constants resolved dynamically via OveredSkuDescriptorC. */
+static uint32_t s_bin_ea           = 0x01A25580u;
+static uint32_t s_bin_size         = 0xAC20u;
+static uint32_t s_io_ls            = 0x12880u;
+static uint32_t s_edge_ring_rec_ea = 0x020F0E80u;
 
 static void jqn_select_title_params(void)
 {
-    const char* t = getenv("OVERED_TITLE");
-    if (!t || !*t) t = getenv("PS3_TITLE");
-    const int is_acvd = t && (
-        jqn_str_has_ci(t, "acvd") ||
-        jqn_str_has_ci(t, "blus31194") ||
-        jqn_str_has_ci(t, "verdict day") ||
-        ((t[0] == 'v' || t[0] == 'V') && (t[1] == 'd' || t[1] == 'D') && t[2] == '\0')
-    );
-    s_is_acvd = is_acvd ? 1 : 0;
-    if (is_acvd) {
-        s_bin_ea   = JQN_ACVD_BIN_EA;
-        s_bin_size = JQN_ACVD_BIN_SIZE;
-        s_io_ls    = JQN_ACVD_IO_LS;
+    const OveredSkuDescriptorC* sku = overed_active_sku_from_env_c();
+    if (sku->hooks_ready && sku->spu.jq_edgegeom_ea != 0u) {
+        s_bin_ea           = sku->spu.jq_edgegeom_ea;
+        s_bin_size         = sku->spu.jq_edgegeom_size;
+        s_io_ls            = sku->spu.jq_io_ls;
+        s_edge_ring_rec_ea = sku->spu.edge_ring_record_ea;
     } else {
-        s_bin_ea   = JQN_BIN_EA;
-        s_bin_size = JQN_BIN_SIZE;
-        s_io_ls    = JQN_IO_LS;
+        s_bin_ea           = 0u;
+        s_bin_size         = 0u;
+        s_io_ls            = 0x12880u;
+        s_edge_ring_rec_ea = 0u;
     }
 }
 
@@ -1247,8 +1222,8 @@ static void jqn_watchdog_main(void)
               if (hn < 0) hn = 0;
               for (int hi = 0; hi < hn; hi++) hold_buf[hi] = s_w[hi].holding ? '1' : '0';
               hold_buf[hn] = '\0';
-              if (!s_is_acvd && vm_base) {
-                  const uint8_t* r = vm_base + 0x020F0E80u;   /* ACV BLUS30516 Edge ring record */
+              if (s_edge_ring_rec_ea != 0u && vm_base) {
+                  const uint8_t* r = vm_base + s_edge_ring_rec_ea;
                   const uint32_t lbl_val = jqn_be32(vm_base + VM_HLE_INJECT_BASE + 0x860u);
                   fprintf(stderr, "[acv-jqn]  RSX parked at %08X; ring %08X..%08X write %08X label %08X cached %08X; "
                           "ring turn %u, lock %d, holding %s\n",

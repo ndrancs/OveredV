@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "overed_sku.h"
+
 namespace acv {
 
 /* Guest memory layout parameters for Entity / DamageObj safety guards.
@@ -25,6 +27,21 @@ inline constexpr DamageObjLayout kAcvDamageObjLayout{
 inline constexpr DamageObjLayout kAcvdDamageObjLayout{
     0x2B8u, 0x388u, 0x390u, 0x394u, 0x85u, 0x88u, 0x01CF6ED8u, true,
 };
+
+inline DamageObjLayout damage_obj_layout_for_sku(const overed::SkuDescriptor& sku)
+{
+    const auto& es = sku.entity_safety;
+    return DamageObjLayout{
+        es.raw_shooter_off,
+        es.owner_ptr_off,
+        es.hit_ref_off,
+        es.owner_ref_off,
+        es.entity_state_off,
+        es.entity_refcount_off,
+        es.cmfc_object_vt,
+        es.refcount_is_u32 != 0u,
+    };
+}
 
 /* Valid committed guest address windows for safe read/write checks. */
 struct GuestMemView {

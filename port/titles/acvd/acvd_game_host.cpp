@@ -51,6 +51,14 @@ void (*find_lifted(const LiftEntry* t, uint64_t n, uint64_t addr))(ppu_context*)
 
 int resolve_acvd_lifted(const void* func_table, uint64_t count)
 {
+    const overed::SkuDescriptor& sku = overed::active_sku_for_title(overed::TitleId::Acvd);
+    if (!sku.hooks_ready) {
+        std::fprintf(stderr,
+            "[overedv-acvd] %s (%s [%s] v%s) PPU/SPU hook table is not lifted yet (Milestone 8 %s).\n",
+            sku.display_name, sku.serial, sku.region_label,
+            sku.required_update_version, sku.roadmap_issue);
+        return 1;
+    }
     const auto* t = static_cast<const LiftEntry*>(func_table);
     int missing = 0;
 #define ACVD_GAME_CALL_RESOLVE_(HEX)                                             \
@@ -64,9 +72,10 @@ int resolve_acvd_lifted(const void* func_table, uint64_t count)
 #undef ACVD_GAME_CALL_RESOLVE_
     if (missing > 0) {
         std::fprintf(stderr,
-            "[overedv-acvd] game module is missing %d required BLUS31194 v01.02 function(s).\n"
-            "[overedv-acvd] Ensure you used US Armored Core: Verdict Day (BLUS31194) with Update 01.02 and re-run ACVD Setup.\n",
-            missing);
+            "[overedv-acvd] game module is missing %d required %s v%s function(s).\n"
+            "[overedv-acvd] Ensure you used %s %s (%s) with Update %s and re-run ACVD Setup.\n",
+            missing, sku.serial, sku.required_update_version,
+            sku.region_label, sku.display_name, sku.serial, sku.required_update_version);
     } else {
         acv::particle_sort_fix::install_acvd(func_table, count);
     }
@@ -75,6 +84,8 @@ int resolve_acvd_lifted(const void* func_table, uint64_t count)
 
 void install_acvd_hooks()
 {
+    const overed::SkuDescriptor& sku = overed::active_sku_for_title(overed::TitleId::Acvd);
+    if (!sku.hooks_ready) return;
     acvd::welcome_install_hooks();
     acvd::devtools_install_hooks();
     acv::entity_safety_acvd_install_hooks();
@@ -85,8 +96,9 @@ void install_acvd_hooks()
     acv::mo_sync_install_hooks();
     acvd::ui_mouse_install_hooks();
     std::fprintf(stderr,
-        "[overedv-acvd] installed BLUS31194 v01.02 Alpha hooks "
-        "(FPS+UNAC/Camera/DevTools/Clarity/Glyphs/MO/UI-Mouse)\n");
+        "[overedv-acvd] installed %s v%s Alpha hooks "
+        "(FPS+UNAC/Camera/DevTools/Clarity/Glyphs/MO/UI-Mouse)\n",
+        sku.serial, sku.required_update_version);
 }
 } // namespace
 

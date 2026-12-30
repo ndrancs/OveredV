@@ -1,5 +1,6 @@
 #include "acv_save_pvp.h"
 #include "acv_config.h"
+#include "overed_title.h"
 
 #include <algorithm>
 #include <atomic>
@@ -475,13 +476,17 @@ fs::path find_gprog_in_profile(const fs::path& profile_dir)
         const auto fst = fs::symlink_status(f, ec);
         return !ec && fs::exists(fst) && !fs::is_symlink(fst) && fs::is_regular_file(fst);
     };
-    const fs::path vd_dir = profile_dir / "BLUS31194GAME20C8";
-    const fs::path vd_file = vd_dir / "GPROG.DAT";
-    if (is_valid_file(vd_dir, vd_file)) return vd_file;
-
-    const fs::path std_dir = profile_dir / "BLUS30516GAMEDAT0C8";
-    const fs::path std_file = std_dir / "GPROG.DAT";
-    if (is_valid_file(std_dir, std_file)) return std_file;
+    /* Check all registered ACVD and ACV SKU save_game_dir names in catalog order. */
+    for (int pass = 0; pass < 2; ++pass) {
+        const int want_tid = (pass == 0) ? OVERED_TITLE_ACVD : OVERED_TITLE_ACV;
+        for (int i = 0; i < overed::kSkuCount; ++i) {
+            const auto& sku = overed::sku_descriptor(static_cast<overed::SkuId>(i));
+            if (sku.title_id != want_tid) continue;
+            const fs::path sdir = profile_dir / sku.save_game_dir;
+            const fs::path sfile = sdir / "GPROG.DAT";
+            if (is_valid_file(sdir, sfile)) return sfile;
+        }
+    }
 
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(profile_dir, ec)) {
@@ -639,8 +644,10 @@ std::string discover_acv_param_dir(const std::string& gamedata_root, bool prefer
     };
     const char* primary_env   = prefer_acvd ? "acvd_paths.env" : "acv_paths.env";
     const char* fallback_env  = prefer_acvd ? "acv_paths.env"  : "acvd_paths.env";
-    const char* primary_tid   = prefer_acvd ? "BLUS31194"      : "BLUS30516";
-    const char* fallback_tid  = prefer_acvd ? "BLUS30516"      : "BLUS31194";
+    const char* primary_tid   = overed::active_sku_for_title(
+                                    prefer_acvd ? overed::TitleId::Acvd : overed::TitleId::Acv).serial;
+    const char* fallback_tid  = overed::active_sku_for_title(
+                                    prefer_acvd ? overed::TitleId::Acv : overed::TitleId::Acvd).serial;
     if (!gamedata_root.empty()) {
         const fs::path gp = u8_path(gamedata_root);
         /* Title-scoped paths.env takes precedence over ambient process env so
@@ -1015,8 +1022,11 @@ bool profile_create_pvp_ready(LauncherConfig& cfg,
         return rollback("Could not read cloned GPROG.DAT");
     }
 
+    const std::string slot_folder = gprog.parent_path().filename().string();
+    const overed::SkuDescriptor* slot_sku = overed::find_sku_by_serial(slot_folder.c_str());
     const bool is_acvd_save =
-        (gprog.parent_path().filename().string().find("BLUS31194") != std::string::npos);
+        (slot_sku && slot_sku->title_id == OVERED_TITLE_ACVD) ||
+        (raw.size() == kAcvdGprogSize);
     const std::string pdir = !param_dir_override.empty()
                                  ? param_dir_override
                                  : discover_acv_param_dir(cfg.gamedata_root, is_acvd_save);

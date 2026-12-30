@@ -38,6 +38,93 @@ def make_param_sfo(fields: dict[str, str]) -> bytes:
     return hdr + tbl + bytes(keys_buf) + bytes(vals_buf)
 
 
+def _build_joliet_iso(sfo_bytes: bytes, eboot_bytes: bytes, movie_parts: list[bytes]) -> bytes:
+    def _dir_rec(name_bytes: bytes, lba: int, length: int, flags: int) -> bytes:
+        rec_len = 33 + len(name_bytes) + (0 if (len(name_bytes) % 2 == 1) else 1)
+        rec = bytearray(rec_len)
+        rec[0] = rec_len
+        struct.pack_into("<I", rec, 2, lba)
+        struct.pack_into(">I", rec, 6, lba)
+        struct.pack_into("<I", rec, 10, length)
+        struct.pack_into(">I", rec, 14, length)
+        rec[25] = flags
+        rec[32] = len(name_bytes)
+        rec[33:33 + len(name_bytes)] = name_bytes
+        return bytes(rec)
+
+    sectors: dict[int, bytes] = {}
+
+    def pad_sec(b: bytes) -> bytes:
+        rem = len(b) % 2048
+        return b if rem == 0 else b + b"\x00" * (2048 - rem)
+
+    def jname(s: str) -> bytes:
+        return s.encode("utf-16-be")
+
+    sfo_lba = 22
+    sectors[sfo_lba] = pad_sec(sfo_bytes)
+    eb_lba = sfo_lba + max(1, len(sectors[sfo_lba]) // 2048)
+    sectors[eb_lba] = pad_sec(eboot_bytes)
+    cur_lba = eb_lba + max(1, len(sectors[eb_lba]) // 2048)
+
+    mv_recs = []
+    for idx, part in enumerate(movie_parts):
+        p_lba = cur_lba
+        sectors[p_lba] = pad_sec(part)
+        cur_lba += max(1, len(sectors[p_lba]) // 2048)
+        fl = 0x80 if idx < len(movie_parts) - 1 else 0x00
+        mv_recs.append(_dir_rec(jname("acv_opening.pam;1"), p_lba, len(part), fl))
+
+    usrdir_data = (
+        _dir_rec(b"\x00", 21, 2048, 0x02)
+        + _dir_rec(b"\x01", 20, 2048, 0x02)
+        + _dir_rec(jname("EBOOT.BIN;1"), eb_lba, len(eboot_bytes), 0x00)
+        + b"".join(mv_recs)
+    )
+    sectors[21] = pad_sec(usrdir_data)
+
+    ps3_game_data = (
+        _dir_rec(b"\x00", 20, 2048, 0x02)
+        + _dir_rec(b"\x01", 19, 2048, 0x02)
+        + _dir_rec(jname("PARAM.SFO;1"), sfo_lba, len(sfo_bytes), 0x00)
+        + _dir_rec(jname("USRDIR"), 21, len(sectors[21]), 0x02)
+    )
+    sectors[20] = pad_sec(ps3_game_data)
+
+    root_data = (
+        _dir_rec(b"\x00", 19, 2048, 0x02)
+        + _dir_rec(b"\x01", 19, 2048, 0x02)
+        + _dir_rec(jname("PS3_GAME"), 20, len(sectors[20]), 0x02)
+    )
+    sectors[19] = pad_sec(root_data)
+
+    def make_vd(vtype: int, esc: bytes = b"") -> bytes:
+        vd = bytearray(2048)
+        vd[0] = vtype
+        vd[1:6] = b"CD001"
+        vd[6] = 1
+        if esc:
+            vd[88:88 + len(esc)] = esc
+        struct.pack_into("<H", vd, 128, 2048)
+        struct.pack_into(">H", vd, 130, 2048)
+        rrec = _dir_rec(b"\x00", 19, len(sectors[19]), 0x02)
+        vd[156:156 + len(rrec)] = rrec
+        return bytes(vd)
+
+    sectors[16] = make_vd(1)
+    sectors[17] = make_vd(2, b"%/E")
+    term = bytearray(2048)
+    term[0] = 255
+    term[1:6] = b"CD001"
+    sectors[18] = bytes(term)
+
+    total_secs = cur_lba + 2
+    img = bytearray(total_secs * 2048)
+    for lba, blob in sectors.items():
+        img[lba * 2048:lba * 2048 + len(blob)] = blob
+    return bytes(img)
+
+
 class TestOveredvBuilder(unittest.TestCase):
     def test_param_sfo_and_region_validation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1348,6 +1435,163 @@ class TestOveredvBuilder(unittest.TestCase):
         builder_src = (ROOT / "scripts" / "overedv_builder.py").read_text(encoding="utf-8")
         self.assertIn("if flash_mp3_pic_dst.is_file():", builder_src)
         self.assertIn('if "PS3_DEV_FLASH" not in env_kv:', builder_src)
+
+    def test_issue63_multi_sku_disc_and_update_fingerprinting(self) -> None:
+        import ps3_iso
+
+        # 1. All 12 regional & PSN SKUs exist in SKU_CATALOG and match port/overed_sku.h
+        self.assertEqual(len(ob.SKU_CATALOG), 12)
+        sku_header = (ROOT / "port" / "overed_sku.h").read_text(encoding="utf-8")
+        for serial, meta in ob.SKU_CATALOG.items():
+            self.assertIn(f'"{serial}"', sku_header)
+            self.assertEqual(ob.get_title_spec(serial)["key"], meta["title_key"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+
+            # 2. Valid US BLUS30516 v01.00 & BLUS31194 v01.00 disc folders report region + APP_VER
+            acv_us = root / "acv_us"
+            (acv_us / "PS3_GAME" / "USRDIR").mkdir(parents=True)
+            (acv_us / "PS3_GAME" / "PARAM.SFO").write_bytes(make_param_sfo({
+                "TITLE_ID": "BLUS30516",
+                "TITLE": "ARMORED CORE V",
+                "APP_VER": "01.00",
+                "CATEGORY": "DG",
+            }))
+            (acv_us / "PS3_GAME" / "USRDIR" / "EBOOT.BIN").write_bytes(b"SCE\x00" + b"\xAA" * 64)
+            fp_us = ob.fingerprint_disc_dir(acv_us, title="acv")
+            self.assertTrue(fp_us["ok"])
+            self.assertEqual(fp_us["title_id"], "BLUS30516")
+            self.assertEqual(fp_us["region"], "US")
+            self.assertEqual(fp_us["app_ver"], "01.00")
+            self.assertIn("US v01.00", str(fp_us["message"]))
+
+            # 3. Regional SKUs (JP BLJM60378, Asia BLAS50448, JP ACVD BLJM61014, PSN NPUB31245)
+            for serial, title_key, exp_region, exp_roadmap in (
+                ("BLJM60378", "acv",  "Japan",          "#64"),
+                ("BLAS50448", "acv",  "Asia",           "#65"),
+                ("BLJM61014", "acvd", "Japan",          "#64"),
+                ("BLAS50618", "acvd", "Asia",           "#65"),
+                ("NPUB31245", "acvd", "US PSN Digital", "#65"),
+            ):
+                reg_dir = root / f"disc_{serial}"
+                (reg_dir / "PS3_GAME").mkdir(parents=True)
+                (reg_dir / "PS3_GAME" / "PARAM.SFO").write_bytes(make_param_sfo({
+                    "TITLE_ID": serial,
+                    "TITLE": "ARMORED CORE",
+                    "APP_VER": "01.00",
+                }))
+                ok_r, tid_r, msg_r = ob.validate_disc_dir(reg_dir, title=title_key)
+                self.assertFalse(ok_r)
+                self.assertEqual(tid_r, serial)
+                self.assertIn(exp_region, msg_r)
+                self.assertIn(exp_roadmap, msg_r)
+
+            # 4. Cross-title mixup on folder & ISO (e.g. Verdict Day BLUS31194 on ACV tab & vice versa)
+            sfo_vd = make_param_sfo({"TITLE_ID": "BLUS31194", "TITLE": "Armored Core: Verdict Day", "APP_VER": "01.00"})
+            iso_vd = root / "vd.dec.iso"
+            iso_vd.write_bytes(_build_joliet_iso(sfo_vd, b"SCE\x00" + b"\x22" * 64, [b"x"]))
+            vd_iso_ok = ps3_iso.inspect_ps3_iso(iso_vd, expected_title_id="BLUS31194")
+            self.assertTrue(vd_iso_ok["ok"], vd_iso_ok)
+            vd_on_acv = ps3_iso.inspect_ps3_iso(iso_vd, expected_title_id="BLUS30516")
+            self.assertFalse(vd_on_acv["ok"])
+            self.assertIn("Armored Core: Verdict Day", vd_on_acv["message"])
+            self.assertIn("Overed Hub", vd_on_acv["message"])
+
+            # 5. Mistakenly pointing Card 1 (Disc Folder) at a CATEGORY=GD patch directory
+            patch_as_disc = root / "patch_only"
+            (patch_as_disc / "USRDIR" / "bind").mkdir(parents=True)
+            (patch_as_disc / "USRDIR" / "bind" / "patch.bnd").write_bytes(b"BND3")
+            (patch_as_disc / "PARAM.SFO").write_bytes(make_param_sfo({
+                "TITLE_ID": "BLUS30516",
+                "TITLE": "ARMORED CORE V",
+                "APP_VER": "01.03",
+                "CATEGORY": "GD",
+            }))
+            ok_gd, _, msg_gd = ob.validate_disc_dir(patch_as_disc, title="acv")
+            self.assertFalse(ok_gd)
+            self.assertIn("CATEGORY=GD", msg_gd)
+
+            # 6. Rejecting unpatched v01.00 disc EBOOT, outdated v01.01 update, modded v01.02 EBOOT,
+            #    and cross-title / outdated .pkg files on Card 2 (--eboot)
+            with mock.patch.object(ob, "find_rpcs3_dirs", return_value=[]):
+                # 6a. Unpatched v01.00 retail disc EBOOT
+                sc_unpatched = ob.scan_environment(
+                    data_dir, ROOT,
+                    vfs_root=str(acv_us),
+                    eboot_path=str(acv_us / "PS3_GAME" / "USRDIR" / "EBOOT.BIN"),
+                    title="acv",
+                )
+                self.assertFalse(sc_unpatched["eboot"]["ok"])
+                self.assertEqual(sc_unpatched["eboot"]["status"], "mismatch")
+                self.assertIn("Unpatched retail disc EBOOT", sc_unpatched["eboot"]["message"])
+
+                # 6b. Outdated BLUS30516 v01.01 update folder
+                upd_0101 = root / "game_0101"
+                (upd_0101 / "USRDIR" / "bind").mkdir(parents=True)
+                (upd_0101 / "USRDIR" / "bind" / "patch.bnd").write_bytes(b"BND3")
+                (upd_0101 / "USRDIR" / "EBOOT.BIN").write_bytes(b"SCE\x00" + b"\x33" * 64)
+                (upd_0101 / "PARAM.SFO").write_bytes(make_param_sfo({
+                    "TITLE_ID": "BLUS30516",
+                    "TITLE": "ARMORED CORE V",
+                    "APP_VER": "01.01",
+                    "CATEGORY": "GD",
+                }))
+                sc_outdated = ob.scan_environment(
+                    data_dir, ROOT, vfs_root=str(acv_us), eboot_path=str(upd_0101), title="acv"
+                )
+                self.assertFalse(sc_outdated["eboot"]["ok"])
+                self.assertEqual(sc_outdated["eboot"]["detected_version"], "01.01")
+                self.assertIn("Outdated update EBOOT", sc_outdated["eboot"]["message"])
+
+                # 6c. Modded BLUS31194 v01.02 EBOOT (matching SFO version, wrong SHA-256)
+                mod_0102 = root / "vd_mod_0102"
+                (mod_0102 / "USRDIR" / "bind").mkdir(parents=True)
+                (mod_0102 / "USRDIR" / "bind" / "patch.bnd").write_bytes(b"BND3")
+                (mod_0102 / "USRDIR" / "EBOOT.BIN").write_bytes(b"SCE\x00" + b"\x44" * 64)
+                (mod_0102 / "PARAM.SFO").write_bytes(make_param_sfo({
+                    "TITLE_ID": "BLUS31194",
+                    "TITLE": "Armored Core: Verdict Day",
+                    "APP_VER": "01.02",
+                    "CATEGORY": "GD",
+                }))
+                sc_modded = ob.scan_environment(
+                    data_dir, ROOT, eboot_path=str(mod_0102), title="acvd"
+                )
+                self.assertFalse(sc_modded["eboot"]["ok"])
+                self.assertIn("Modified or non-retail BLUS31194 v01.02 EBOOT", sc_modded["eboot"]["message"])
+
+                # 6d. Cross-title PKG & outdated PKG Content-ID rejection
+                def make_pkg_stub(dst: Path, cid: str) -> Path:
+                    hdr = bytearray(0xA0)
+                    hdr[:4] = b"\x7fPKG"
+                    cid_b = cid.encode("ascii")[:0x2F]
+                    hdr[0x30:0x30 + len(cid_b)] = cid_b
+                    dst.write_bytes(bytes(hdr))
+                    return dst
+
+                wrong_title_pkg = make_pkg_stub(
+                    root / "UP0700-BLUS31194_00-ACVDDGPATCH00102-A0102-V0100-PE.pkg",
+                    "UP0700-BLUS31194_00-ACVDDGPATCH00102",
+                )
+                sc_xpkg = ob.scan_environment(
+                    data_dir, ROOT, vfs_root=str(acv_us), eboot_path=str(wrong_title_pkg), title="acv"
+                )
+                self.assertFalse(sc_xpkg["eboot"]["ok"])
+                self.assertEqual(sc_xpkg["eboot"]["detected_sku"], "BLUS31194")
+                self.assertIn("Cross-title update PKG", sc_xpkg["eboot"]["message"])
+
+                old_ver_pkg = make_pkg_stub(
+                    root / "UP0700-BLUS30516_00-ACVPATCH00000101-A0101-V0100-PE.pkg",
+                    "UP0700-BLUS30516_00-ACVPATCH00000101",
+                )
+                sc_opkg = ob.scan_environment(
+                    data_dir, ROOT, vfs_root=str(acv_us), eboot_path=str(old_ver_pkg), title="acv"
+                )
+                self.assertFalse(sc_opkg["eboot"]["ok"])
+                self.assertEqual(sc_opkg["eboot"]["detected_version"], "01.01")
+                self.assertIn("Wrong update PKG version", sc_opkg["eboot"]["message"])
 
 
 if __name__ == "__main__":

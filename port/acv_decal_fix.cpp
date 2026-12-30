@@ -2,6 +2,7 @@
 
 #ifndef ACV_DECAL_FIX_UNIT_TEST
 #include <cstring>
+#include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
 #include "acv_game_calls.h"
 
@@ -32,8 +33,6 @@ int32_t decal_part_for_widget_id(uint32_t widget_id)
 #ifndef ACV_DECAL_FIX_UNIT_TEST
 
 namespace {
-
-constexpr uint64_t kAddrDecalPartSelectUpdate = 0x0092CE50ULL;
 
 static inline void drain_trampoline(ppu_context* ctx)
 {
@@ -140,7 +139,9 @@ void hook_decal_part_select_update(ppu_context* ctx)
 
 void decal_fix_install_hooks()
 {
-    ppu_register_function(kAddrDecalPartSelectUpdate, hook_decal_part_select_update);
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acv);
+    if (!sku.hooks_ready || sku.decal_fix.decal_part_select_update_ea == 0u) return;
+    ppu_register_function(sku.decal_fix.decal_part_select_update_ea, hook_decal_part_select_update);
 }
 
 #else /* ACV_DECAL_FIX_UNIT_TEST */

@@ -1,6 +1,7 @@
 #include "acvd_welcome.h"
 
 #ifdef PS3_GAME_SPLIT
+#include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
 #include "acvd_game_calls.h"
 
@@ -76,13 +77,18 @@ void drain_trampoline(ppu_context* ctx)
     }
 }
 
-constexpr uint32_t kAddrBootMsgStart    = 0x00928D9Cu;
-constexpr uint32_t kAddrWelcomeTipsInit = 0x007B5EFCu;
-constexpr uint32_t kAddrWelcomeTipsUpd  = 0x007B7AF0u;
-constexpr uint32_t kVtBootMsgTask       = 0x01CBE600u;
-constexpr uint32_t kVtBootMsgDesc       = 0x01CBE728u;
-constexpr uint32_t kVtWelcomeOwner      = 0x01CA8D08u;
-constexpr uint32_t kVtWelcomeNotice     = 0x01CA8DA0u;
+inline const overed::SkuWelcomeTable& active_acvd_welcome_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acvd).welcome;
+}
+
+#define kAddrBootMsgStart    (active_acvd_welcome_table().boot_msg_start_ea)
+#define kAddrWelcomeTipsInit (active_acvd_welcome_table().welcome_tips_init_ea)
+#define kAddrWelcomeTipsUpd  (active_acvd_welcome_table().welcome_tips_update_ea)
+#define kVtBootMsgTask       (active_acvd_welcome_table().vt_boot_msg_task)
+#define kVtBootMsgDesc       (active_acvd_welcome_table().vt_boot_msg_desc)
+#define kVtWelcomeOwner      (active_acvd_welcome_table().vt_welcome_owner)
+#define kVtWelcomeNotice     (active_acvd_welcome_table().vt_welcome_notice)
 constexpr float    kLineGuideCenterDx   = -153.5f;     /* shifts [SPC] Start Game center 793.5 -> 640.0 */
 constexpr float    kPhaseMsgCenterDx    = -270.0f;     /* shifts right-aligned @PhaseMessage ("Loading...") center 910.0 -> 640.0 */
 constexpr float    kPhaseMsgCenteredL   = 705.0f + kPhaseMsgCenterDx; /* 435.0 */
@@ -436,9 +442,11 @@ bool welcome_is_active_now()
 
 void welcome_install_hooks()
 {
-    ppu_register_function(kAddrBootMsgStart,    hook_boot_message_start);
-    ppu_register_function(kAddrWelcomeTipsUpd,  hook_welcome_tips_update);
-    ppu_register_function(kAddrWelcomeTipsInit, hook_welcome_tips_init);
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acvd);
+    if (!sku.hooks_ready) return;
+    if (kAddrBootMsgStart)    ppu_register_function(kAddrBootMsgStart,    hook_boot_message_start);
+    if (kAddrWelcomeTipsUpd)  ppu_register_function(kAddrWelcomeTipsUpd,  hook_welcome_tips_update);
+    if (kAddrWelcomeTipsInit) ppu_register_function(kAddrWelcomeTipsInit, hook_welcome_tips_init);
 }
 
 } // namespace acvd

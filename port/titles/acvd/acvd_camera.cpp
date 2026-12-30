@@ -4,6 +4,7 @@
 #include "acv_camera.h"
 #include "acvd_devtools.h"
 #include "acvd_game_calls.h"
+#include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
 #include "rsx_d3d12_backend.h"
 #include "vm.h"
@@ -34,36 +35,41 @@ constexpr float kNativeAspect = 16.0f / 9.0f;
  * Note: render_ctx's embedded DLFrustum shifted -0x30 relative to ACV
  * (+0x3D0 instead of +0x400): fov=+0x410, near=+0x414, far=+0x418,
  * w=+0x41C, h=+0x420, aspect=+0x490, P=+0x4A0, VP=+0x520. */
-constexpr uint32_t kAddrCamDescGetView   = 0x01141F18u; /* CamDesc::GetViewMatrix inside SetCamera 0x00F68C04 */
-constexpr uint32_t kAddrDrawExecThunk    = 0x00F76C14u; /* tail-jump thunk -> func_00F76C18 */
-constexpr uint32_t kAddrDrawExec         = 0x00F76C18u; /* virtual: DrawThread render queue executor */
-constexpr uint32_t kAddrSceneCullMain    = 0x00A47A58u; /* pure virtual: scene frustum + occ cull + pass setup */
-constexpr uint32_t kAddrSceneDispatch    = 0x00A5B7C0u; /* pure virtual: combat dispatch -> scene cull */
-constexpr uint32_t kAddrSceneDispatchT1  = 0x00A5B934u; /* tail-jump thunk -> func_00A5B7C0 */
-constexpr uint32_t kAddrSceneDispatchT2  = 0x00A5B938u; /* r5=0 + tail-jump thunk -> func_00A5B7C0 */
-constexpr uint32_t kAddrSceneClearCombat = 0x00A06B40u; /* pure virtual: combat GetClearColor inside func_00A31C50 */
-constexpr uint32_t kAddrSceneClearGarage = 0x0065CCB0u; /* pure virtual: garage GetClearColor inside func_00A31C50 */
-constexpr uint32_t kAddrDeferredCamSetup = 0x00A321F0u; /* pure virtual: deferred render-thread camera/viewport setup */
-constexpr uint32_t kAddrOccBuild         = 0x00A37D78u; /* pure virtual: occlusion depth-pass frustum build (01183ECC+01183C38) */
-constexpr uint32_t kAddrOccUpdate        = 0x00A38350u; /* pure virtual: occlusion query buffer rebuild */
-constexpr uint32_t kAddrOccUpdateThunk   = 0x00A3834Cu;
-constexpr uint32_t kAddrOccUpdate2       = 0x00A39510u; /* pure virtual: occlusion query buffer rebuild #2 */
-constexpr uint32_t kAddrOccBase          = 0x01FDAA30u; /* static OccMgr array base (4 slots, stride 0x350) */
-constexpr uint32_t kAddrOccIdx           = 0x01FDB7D8u; /* active OccMgr slot index global */
-constexpr uint32_t kAddrWorldFrustum     = 0x00A13424u; /* pure virtual: IngameWorldImpl + 0x1150 frustum sync */
-constexpr uint32_t kAddrHudPassDraw      = 0x00A17E10u; /* pure virtual: Ingame HUD & MapScan render pass */
-constexpr uint32_t kAddrFriendEmblemCoop = 0x00681440u; /* pure virtual: MissionFrontend Friend AC Emblem/Arrow */
-constexpr uint32_t kAddrFriendEmblemVs   = 0x006A2408u; /* pure virtual: VsFE_Player Friend AC Emblem/Arrow */
-constexpr uint32_t kAddrCombatCsmSplit   = 0x00A3A580u; /* pure virtual: combat CSM shadow cascade splitter */
-constexpr uint32_t kVtblSniperModeHud    = 0x01C9ACA0u; /* ACV_SniperMode: full-screen black scope mask */
-constexpr uint32_t kAddrAuxOccRestore    = 0x011E4214u; /* pure virtual: auxiliary caller of func_01183C38 */
-constexpr uint32_t kAddrAuxOccBuild      = 0x011E4830u; /* pure virtual: auxiliary caller of func_01183ECC */
-constexpr uint32_t kAddrAuxOccRebuild    = 0x011E4F20u; /* pure virtual: auxiliary caller of func_011840E4 */
-constexpr uint32_t kAddrWorldVisUpdate   = 0x00A81EC0u; /* pure virtual: WorldVisibilityTester::Update (vtbl 0x01CC9460 +0x08) */
-constexpr uint32_t kAddrWorldVisThunk    = 0x00A81EBCu; /* tail-jump thunk -> func_00A81EC0 */
-constexpr uint32_t kLrSetNearFarCaller   = 0x00F69264u; /* SetNearFar (0x00F69214) -> SetCamera (0x00F68C04) */
-constexpr uint32_t kLrSetViewportCaller  = 0x010CD21Cu; /* Viewport/Scissor pass (func_00F696C8 -> SetCamera) */
-constexpr uint32_t kTocFrustumBuild      = 0x01DDCDF0u; /* TOC (r2) of func_00F91088 (DLFrustum::BuildPerspective) */
+inline const overed::SkuCameraTable& active_acvd_camera_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acvd).camera;
+}
+
+#define kAddrCamDescGetView   (active_acvd_camera_table().cam_desc_get_view_ea)
+#define kAddrDrawExecThunk    (active_acvd_camera_table().draw_exec_thunk_ea)
+#define kAddrDrawExec         (active_acvd_camera_table().draw_exec_ea)
+#define kAddrSceneCullMain    (active_acvd_camera_table().scene_cull_main_ea)
+#define kAddrSceneDispatch    (active_acvd_camera_table().scene_dispatch_ea)
+#define kAddrSceneDispatchT1  (active_acvd_camera_table().scene_dispatch_t1_ea)
+#define kAddrSceneDispatchT2  (active_acvd_camera_table().scene_dispatch_t2_ea)
+#define kAddrSceneClearCombat (active_acvd_camera_table().scene_clear_combat_ea)
+#define kAddrSceneClearGarage (active_acvd_camera_table().scene_clear_garage_ea)
+#define kAddrDeferredCamSetup (active_acvd_camera_table().deferred_cam_setup_ea)
+#define kAddrOccBuild         (active_acvd_camera_table().occ_build_ea)
+#define kAddrOccUpdate        (active_acvd_camera_table().occ_update_ea)
+#define kAddrOccUpdateThunk   (active_acvd_camera_table().occ_update_thunk_ea)
+#define kAddrOccUpdate2       (active_acvd_camera_table().occ_update2_ea)
+#define kAddrOccBase          (active_acvd_camera_table().occ_base_ea)
+#define kAddrOccIdx           (active_acvd_camera_table().occ_idx_ea)
+#define kAddrWorldFrustum     (active_acvd_camera_table().world_frustum_ea)
+#define kAddrHudPassDraw      (active_acvd_camera_table().hud_pass_draw_ea)
+#define kAddrFriendEmblemCoop (active_acvd_camera_table().friend_emblem_coop_ea)
+#define kAddrFriendEmblemVs   (active_acvd_camera_table().friend_emblem_vs_ea)
+#define kAddrCombatCsmSplit   (active_acvd_camera_table().combat_csm_split_ea)
+#define kVtblSniperModeHud    (active_acvd_camera_table().vtbl_sniper_mode_hud)
+#define kAddrAuxOccRestore    (active_acvd_camera_table().aux_occ_restore_ea)
+#define kAddrAuxOccBuild      (active_acvd_camera_table().aux_occ_build_ea)
+#define kAddrAuxOccRebuild    (active_acvd_camera_table().aux_occ_rebuild_ea)
+#define kAddrWorldVisUpdate   (active_acvd_camera_table().world_vis_update_ea)
+#define kAddrWorldVisThunk    (active_acvd_camera_table().world_vis_thunk_ea)
+#define kLrSetNearFarCaller   (active_acvd_camera_table().lr_set_near_far_caller)
+#define kLrSetViewportCaller  (active_acvd_camera_table().lr_set_viewport_caller)
+#define kTocFrustumBuild      (active_acvd_camera_table().toc_frustum_build)
 constexpr uint32_t kRctxFrustumOff       = 0x3D0u;
 constexpr uint32_t kRctxFovOff           = 0x410u;
 constexpr uint32_t kRctxNearOff          = 0x414u;
@@ -951,7 +957,7 @@ void hook_combat_csm_a3a580(ppu_context* ctx)
 
     /* Model & Shadow Detail (live): force highest-detail AC LOD0 via g_DebugSetting.lod_all_off
      * (0x01DF59B8) and scale CSM shadow cascade split distances at shadow_mgr + 0xD174..+0xD180. */
-    constexpr uint32_t kAddrDebugLodAllOff = 0x01DF59B8u;
+    const uint32_t kAddrDebugLodAllOff = active_acvd_camera_table().debug_lod_all_off_ea;
     const int detail = acv::camera_get_detail_level();
     static bool s_detail_lod_owned = false;
     if (detail >= 1) {
@@ -1270,6 +1276,8 @@ void hook_deferred_cam_a321f0(ppu_context* ctx)
 
 void camera_install_hooks()
 {
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acvd);
+    if (!sku.hooks_ready) return;
     /* Pre-commit and zero the shared aspect mailbox page BEFORE PPU threads run so
      * freestanding hooks (acvd_ppu_hooks.c) can never read an uncommitted page. */
     (void)ensure_cam_scratch_base();

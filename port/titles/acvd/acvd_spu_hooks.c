@@ -342,12 +342,19 @@ static inline int acv_jq_port_structural_ok(const uint8_t* p, uint32_t size, uin
     return 1;
 }
 
+#ifndef OVERED_SKU_EDGEGEOM_EA
+#define OVERED_SKU_EDGEGEOM_EA   0x01B8CC00u
+#endif
+#ifndef OVERED_SKU_EDGEGEOM_SIZE
+#define OVERED_SKU_EDGEGEOM_SIZE 0xACA0u
+#endif
+
 static inline int acvd_is_edgegeom_desc(const uint8_t* d)
 {
     const uint32_t hi = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
     const uint32_t lo = (((uint32_t)d[4] << 24) | ((uint32_t)d[5] << 16) | ((uint32_t)d[6] << 8) | d[7]) & ~1u;
     const uint32_t sz = (uint32_t)(((uint16_t)d[8] << 8) | d[9]) << 4;
-    return hi == 0u && lo == 0x01B8CC00u && sz == 0xACA0u;
+    return hi == 0u && lo == OVERED_SKU_EDGEGEOM_EA && sz == OVERED_SKU_EDGEGEOM_SIZE;
 }
 
 int acv_hook_jq_push(spu_context* ctx)

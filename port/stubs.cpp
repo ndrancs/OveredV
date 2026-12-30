@@ -223,29 +223,16 @@ void dl_temp_thread_exit_cleanup(ppu_context* ctx)
     }
 }
 
-void install_dl_temp_heap_hooks(overed::TitleId tid)
+void install_dl_temp_heap_hooks(const overed::SkuDescriptor& sku)
 {
-    uint32_t alloc_fn_ea = 0u;
-    uint32_t free_fn_ea  = 0u;
-    if (tid == overed::TitleId::Acv) {
-        /* BLUS30516 v01.03: DLSystemHeap::Allocate=0x001E83F0, Free=0x001E8210,
-         * DLTemporaryHeap::GetOrCreate=[0x01260D8C, 0x01260EE8), TLS=[r13 - 28140]. */
-        alloc_fn_ea           = 0x001E83F0u;
-        free_fn_ea            = 0x001E8210u;
-        s_dl_temp_alloc_lr_lo = 0x01260D8Cu;
-        s_dl_temp_alloc_lr_hi = 0x01260EE8u;
-        s_dl_temp_tls_neg_off = 28140u;
-    } else if (tid == overed::TitleId::Acvd) {
-        /* BLUS31194 v01.02: DLSystemHeap::Allocate=0x001E2350, Free=0x001E1E14,
-         * DLTemporaryHeap::GetOrCreate=[0x012B8554, 0x012B86A8), TLS=[r13 - 28256]. */
-        alloc_fn_ea           = 0x001E2350u;
-        free_fn_ea            = 0x001E1E14u;
-        s_dl_temp_alloc_lr_lo = 0x012B8554u;
-        s_dl_temp_alloc_lr_hi = 0x012B86A8u;
-        s_dl_temp_tls_neg_off = 28256u;
-    } else {
+    if (!sku.hooks_ready || sku.heap.dl_temp_sys_alloc_ea == 0u || sku.heap.dl_temp_sys_free_ea == 0u) {
         return;
     }
+    const uint32_t alloc_fn_ea = sku.heap.dl_temp_sys_alloc_ea;
+    const uint32_t free_fn_ea  = sku.heap.dl_temp_sys_free_ea;
+    s_dl_temp_alloc_lr_lo      = sku.heap.dl_temp_alloc_lr_lo;
+    s_dl_temp_alloc_lr_hi      = sku.heap.dl_temp_alloc_lr_hi;
+    s_dl_temp_tls_neg_off      = sku.heap.dl_temp_tls_neg_off;
 
     auto* orig_alloc = ppu_lookup_function(alloc_fn_ea);
     auto* orig_free  = ppu_lookup_function(free_fn_ea);
@@ -404,17 +391,11 @@ void hook_dl_heap_mgr_register_name(ppu_context* ctx)
     }
 }
 
-void install_dl_static_heap_hooks(overed::TitleId tid)
+void install_dl_static_heap_hooks(const overed::SkuDescriptor& sku)
 {
     acv::entity_safety_set_static_heap_range(0u, 0u);
-    acv::DlStaticHeapLayout cfg{};
-    if (tid == overed::TitleId::Acv) {
-        cfg = acv::dl_static_heap_layout_acv();
-    } else if (tid == overed::TitleId::Acvd) {
-        cfg = acv::dl_static_heap_layout_acvd();
-    } else {
-        return;
-    }
+    const acv::DlStaticHeapLayout cfg = acv::dl_static_heap_layout_for_sku(sku);
+    if (cfg.reg_hook_fn_ea == 0u) return;
 
     auto* orig_reg  = ppu_lookup_function(cfg.reg_hook_fn_ea);
     auto* fn_unreg  = ppu_lookup_function(cfg.unreg_adapter_fn_ea);
@@ -478,9 +459,17 @@ void ps3_title_options_init(void)
 {
     acv_launcher_options_init();
     acvd::register_title_hooks();
-    const overed::TitleId tid = overed::active_title_from_env();
-    install_dl_temp_heap_hooks(tid);
-    install_dl_static_heap_hooks(tid);
+    const overed::SkuDescriptor& sku = overed::active_sku_from_env();
+    if (!sku.hooks_ready) {
+        std::fprintf(stderr,
+            "[overedv-host] %s (%s [%s] v%s) is recognized, but its PPU/SPU hook table is not lifted yet (Milestone 8 %s).\n",
+            sku.display_name, sku.serial, sku.region_label,
+            sku.required_update_version, sku.roadmap_issue);
+        return;
+    }
+    const overed::TitleId tid = overed::title_id_for_sku(sku);
+    install_dl_temp_heap_hooks(sku);
+    install_dl_static_heap_hooks(sku);
     if (tid == overed::TitleId::Acv) {
         acv::camera_install_hooks();
         acv::decal_fix_install_hooks();
@@ -501,7 +490,9 @@ void ps3_title_prework(void)
 {
     acv_launcher_prework();
     acv::jpgenc_install_hle();
-    const overed::TitleId tid = overed::active_title_from_env();
+    const overed::SkuDescriptor& sku = overed::active_sku_from_env();
+    if (!sku.hooks_ready) return;
+    const overed::TitleId tid = overed::title_id_for_sku(sku);
     if (tid == overed::TitleId::Acv) {
         acv::world_install_hooks();
         acv::devtools_prework();

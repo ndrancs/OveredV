@@ -25,6 +25,7 @@
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
+#  include "overed_title.h"
 #  include "ps3emu/ppu_lift.h"
 #  include "vm.h"
 #  include "acv_devtools.h"
@@ -436,23 +437,30 @@ float camera_hud_projection_fov_rad(float cur_fov_rad, float cur_aspect)
 
 namespace {
 
-constexpr uint32_t kAddrCamDescGetView  = 0x00DC3BF8u;
-constexpr uint32_t kAddrSceneCullMain   = 0x00A3CC1Cu; /* pure virtual: scene frustum + occ cull + pass setup */
-constexpr uint32_t kAddrSceneDispatch   = 0x00A51A30u; /* pure virtual: combat dispatch -> func_00A3D800 -> func_00A3CC34 */
-constexpr uint32_t kAddrSceneDispatchT1 = 0x00A51BB4u; /* tail-jump thunk -> func_00A51A30 */
-constexpr uint32_t kAddrSceneDispatchT2 = 0x00A51BB8u; /* r5=0 + tail-jump thunk -> func_00A51A30 */
-constexpr uint32_t kAddrSceneClearCombat = 0x009FCAD4u; /* pure virtual: combat GetClearColor inside func_00A273E0 */
-constexpr uint32_t kAddrSceneClearGarage = 0x005E4B6Cu; /* pure virtual: garage GetClearColor inside func_00A273E0 */
-constexpr uint32_t kAddrOccUpdate       = 0x00A2E238u; /* pure virtual: occlusion query buffer rebuild */
-constexpr uint32_t kAddrOccUpdateThunk  = 0x00A2E234u;
-constexpr uint32_t kAddrWorldFrustum    = 0x00A06ED8u; /* pure virtual: IngameWorldImpl + 0x7D0 frustum sync */
-constexpr uint32_t kAddrHudPassDraw     = 0x00A0B950u; /* pure virtual: Ingame HUD & MapScan render pass */
-constexpr uint32_t kAddrFriendEmblemCoop = 0x0060D238u; /* pure virtual: MissionFrontend Friend AC Emblem/Arrow */
-constexpr uint32_t kAddrFriendEmblemVs   = 0x0062F928u; /* pure virtual: VsFE_Player Friend AC Emblem/Arrow */
-constexpr uint32_t kAddrCombatCsmSplit  = 0x00A30070u; /* pure virtual: combat CSM shadow cascade splitter */
-constexpr uint32_t kVtblSniperModeHud   = 0x01B22DF0u; /* ACV_SniperMode: full-screen black scope mask */
-constexpr uint32_t kAddrAuxOccRebuild   = 0x010D3640u; /* pure virtual: auxiliary caller of func_0105D330 */
-constexpr uint32_t kLrSetNearFarCaller  = 0x0019AD90u; /* func_0019AD40 -> func_00196E40 -> func_0019A738 */
+inline const overed::SkuCameraTable& active_acv_camera_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acv).camera;
+}
+
+#define kAddrCamDescGetView   (active_acv_camera_table().cam_desc_get_view_ea)
+#define kAddrDrawExecThunk    (active_acv_camera_table().draw_exec_thunk_ea)
+#define kAddrDrawExec         (active_acv_camera_table().draw_exec_ea)
+#define kAddrSceneCullMain    (active_acv_camera_table().scene_cull_main_ea)
+#define kAddrSceneDispatch    (active_acv_camera_table().scene_dispatch_ea)
+#define kAddrSceneDispatchT1  (active_acv_camera_table().scene_dispatch_t1_ea)
+#define kAddrSceneDispatchT2  (active_acv_camera_table().scene_dispatch_t2_ea)
+#define kAddrSceneClearCombat (active_acv_camera_table().scene_clear_combat_ea)
+#define kAddrSceneClearGarage (active_acv_camera_table().scene_clear_garage_ea)
+#define kAddrOccUpdate        (active_acv_camera_table().occ_update_ea)
+#define kAddrOccUpdateThunk   (active_acv_camera_table().occ_update_thunk_ea)
+#define kAddrWorldFrustum     (active_acv_camera_table().world_frustum_ea)
+#define kAddrHudPassDraw      (active_acv_camera_table().hud_pass_draw_ea)
+#define kAddrFriendEmblemCoop (active_acv_camera_table().friend_emblem_coop_ea)
+#define kAddrFriendEmblemVs   (active_acv_camera_table().friend_emblem_vs_ea)
+#define kAddrCombatCsmSplit   (active_acv_camera_table().combat_csm_split_ea)
+#define kVtblSniperModeHud    (active_acv_camera_table().vtbl_sniper_mode_hud)
+#define kAddrAuxOccRebuild    (active_acv_camera_table().aux_occ_rebuild_ea)
+#define kLrSetNearFarCaller   (active_acv_camera_table().lr_set_near_far_caller)
 constexpr uint32_t kCamScratchOffset    = 0x70000u;    /* unused 4 KB page under VM_HLE_INJECT_BASE */
 constexpr uint32_t kCamScratchSlotCount = 32u;
 constexpr uint32_t kCamScratchSlotBytes = 128u;        /* 32 * 128 = 4096 bytes */
@@ -1395,7 +1403,7 @@ void hook_combat_csm_a30070(ppu_context* ctx)
     /* Model & Shadow Detail (live): force highest-detail AC LOD0 via g_DebugSetting.lod_all_off
      * (0x01D12F0C) and scale CSM shadow cascade split distances at shadow_mgr + 0xCFA4..+0xCFB0
      * using RAII restore so toggling back to Vanilla restores exact authored values. */
-    constexpr uint32_t kAddrDebugLodAllOff = 0x01D12F0Cu;
+    const uint32_t kAddrDebugLodAllOff = active_acv_camera_table().debug_lod_all_off_ea;
     const int detail = camera_get_detail_level();
     static bool s_detail_lod_owned = false;
     if (detail >= 1) {
@@ -1620,9 +1628,11 @@ void hook_scene_clear_garage(ppu_context* ctx)
 
 void camera_install_hooks()
 {
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acv);
+    if (!sku.hooks_ready) return;
     ppu_register_function(kAddrCamDescGetView,   hook_cam_desc_get_view);
-    ppu_register_function(0x001CA8F4u,           hook_draw_exec_1ca8f8);
-    ppu_register_function(0x001CA8F8u,           hook_draw_exec_1ca8f8);
+    ppu_register_function(kAddrDrawExecThunk,    hook_draw_exec_1ca8f8);
+    ppu_register_function(kAddrDrawExec,         hook_draw_exec_1ca8f8);
     ppu_register_function(kAddrSceneCullMain,    hook_scene_cull_a3cc1c);
     ppu_register_function(kAddrSceneDispatch,    hook_scene_dispatch_a51a30);
     ppu_register_function(kAddrSceneDispatchT1,  hook_scene_dispatch_a51a30);

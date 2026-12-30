@@ -5,6 +5,7 @@
 #include "acv_fps.h"
 #include "acvd_devtools.h"
 #include "acvd_game_calls.h"
+#include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
 
 #include <algorithm>
@@ -28,72 +29,64 @@ extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 namespace acvd {
 namespace {
 
-/* Verified BLUS31194 v01.02 flip controllers & 60 FPS combat/camera/UNAC hooks */
-constexpr uint32_t kAddrDefaultFlip        = 0x014938A0u;
-constexpr uint32_t kAddrDefaultSetFlipMode = 0x01493B68u;
-constexpr uint32_t kAddrSkipFlip           = 0x014940A0u;
-constexpr uint32_t kAddrSkipSetFlipMode    = 0x0149493Cu;
+inline const overed::SkuFpsTable& active_acvd_fps_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acvd).fps;
+}
 
-constexpr uint32_t kAddrMoveCtrlApproach   = 0x00A8EFE0u; /* AcMoveCtrl::vt[+0x80] approach stick */
-constexpr uint32_t kAddrMoveCtrlPostUpdate = 0x00A9227Cu; /* AcMoveCtrl::PostUpdate (r4=this) */
-constexpr uint32_t kAddrMoveCtrlKickMove   = 0x00A93020u; /* AcMoveCtrl::KickMove (r3=this) */
-constexpr uint32_t kAddrKickActionUpdate   = 0x00AC06E0u; /* KickAction::Update (vt 0x01CCAB48 +0x10) */
-constexpr uint32_t kAddrBodyColEntry       = 0x00AF68D0u; /* AcBodyColListener::OnCollision */
-constexpr uint32_t kAddrDamageObjSetXform     = 0x002E3790u; /* DamageObjSub::SetTransform (vt[+0x58], 3/8 subclasses) */
-constexpr uint32_t kAddrDamageObjBaseSetXform = 0x00C983A8u; /* DamageObjBase::SetTransform (vt[+0x58], 5/8 subclasses) */
-constexpr uint32_t kAddrDamageObjUpdate       = 0x00C948C8u; /* DamageObj::Update (+0x2AA int8 delay) */
-constexpr uint32_t kAddrOwParamRateGetter  = 0x003363F4u; /* OwParam::GetRate (vt 0x01CCCD90 +0xC) */
-constexpr uint32_t kVtOwParam              = 0x01CCCD90u;
-constexpr uint32_t kAddrAcBehaviorTimerSet = 0x00B61FB0u; /* AcBehaviorTimerSet (+0xDA8 = 3) */
-constexpr uint32_t kAddrSubMoveCtrlUpdate  = 0x00A9C0FCu; /* SubMoveCtrl::Update (+0xC0 countdown) */
-constexpr uint32_t kAddrSubMoveWrap1       = 0x00F0BB18u;
-constexpr uint32_t kAddrSubMoveWrap2       = 0x00F0BD1Cu;
-constexpr uint32_t kAddrSubMoveWrap3       = 0x00A946F0u;
-constexpr uint32_t kAddrSubMoveWrap4       = 0x00A943C0u;
-constexpr uint32_t kAddrEnemyBehavUpdate   = 0x00BA1888u; /* EnemyBehav::Update (+0x4F0 countdown) */
-constexpr uint32_t kAddrEnemyWeaponTrig    = 0x00BECC20u; /* EnemyWeaponTrig (+0x10 countdown) */
-constexpr uint32_t kAddrEnemyBladeUpdate1  = 0x00B97610u; /* EnemyBladeUpdate1 (+0x540 countdown) */
-constexpr uint32_t kAddrEnemyBladeWrap0    = 0x00B979C8u;
-constexpr uint32_t kAddrBladeHitShape1     = 0x00B9F0D8u; /* BladeBehavior swept-capsule HitShape #1 */
-constexpr uint32_t kAddrBladeHitShape2     = 0x00B9F920u; /* BladeBehavior swept-capsule HitShape #2 */
-constexpr uint32_t kAddrEnemyBladeUpdate2  = 0x00C6F4F8u; /* EnemyBladeUpdate2 (+0xC countdown) */
-constexpr uint32_t kAddrCamFollowUpdate1   = 0x011487C8u; /* CamFollowUpdate1 */
-constexpr uint32_t kAddrCamFollowUpdate2   = 0x011489A0u; /* CamFollowUpdate2 */
-constexpr uint32_t kAddrCamFollowUpdate3   = 0x01148BE4u; /* CamFollowUpdate3 */
-constexpr uint32_t kAddrCamCtrlUpdate      = 0x00A18408u; /* CamCtrlUpdate */
-
-/* Verified BLUS31194 v01.02 UNAC, AI, & P2P netcode virtual entrypoints + TOC/vtable thunks
- * (ppu_register_function intercepts indirect virtual dispatches; direct C calls bypass it). */
-constexpr uint32_t kAddrUnacAiCaller1      = 0x002F4AD0u; /* calls 003FA8A0(*(this+0x46C0)) */
-constexpr uint32_t kAddrUnacAiCaller1Thunk = 0x01A6B7D4u; /* TOC thunk -> 002F4AD0 */
-constexpr uint32_t kAddrUnacAiCaller2      = 0x002F8BD4u; /* calls 003FA8A0(r4) */
-constexpr uint32_t kAddrUnacAiCaller3      = 0x002F9FC0u; /* calls 003FA8A0(this) */
-constexpr uint32_t kAddrUnacAiCaller3Thunk = 0x002FA4E8u; /* secondary-vtable thunk -> 002F9FC0 */
-constexpr uint32_t kAddrUnacTargetUpdate   = 0x00303B60u; /* loops 003F71B0 over [*(this+0x14)..*(this+0x18)) */
-constexpr uint32_t kAddrUnacTargetThunk    = 0x01A6FFB4u; /* TOC thunk -> 00303B60 */
-constexpr uint32_t kAddrAiTacticalVirtual  = 0x003EA740u; /* calls 003E9A68(this) (+0x30 10-frame cd) */
-constexpr uint32_t kAddrAiTacticalThunk    = 0x003EA73Cu; /* thunk -> 003EA740 */
-constexpr uint32_t kAddrAcAiCtrlVirtual1   = 0x0030D5C0u; /* calls 0031DAE8(this) & 0033465C(this+0x2058) */
-constexpr uint32_t kAddrAcAiCtrlVirtual2   = 0x003163D4u; /* calls 0031DAE8(this) */
-constexpr uint32_t kAddrNetVsSceneThunk    = 0x00EA9014u; /* thunk -> 00EA9018 */
-constexpr uint32_t kAddrNetVsSceneUpdate   = 0x00EA9018u; /* NetVsSceneAdminImpl::Update */
-constexpr uint32_t kOffAcvdNetVsRateCtrlPtr = 0x000960BCu;
-
-/* Camera lerp TOC constants bracketed strictly across CamFollow/CamCtrl virtuals:
- *  - 0x01DDC2DC (0.20f = 0x3E4CCCCD): 6 camera readers (01143F80..011471A0)
- *  - 0x01DDC44C (0.90f = 0x3F666666) & 0x01DDC2E8 (0.10f = 0x3DCCCCCD): exclusive to 01148470 */
-constexpr uint32_t kAddrCamLerp20Const = 0x01DDC2DCu;
+#define kAddrDefaultFlip          (active_acvd_fps_table().default_flip_ea)
+#define kAddrDefaultSetFlipMode   (active_acvd_fps_table().default_set_flip_mode_ea)
+#define kAddrSkipFlip             (active_acvd_fps_table().skip_flip_ea)
+#define kAddrSkipSetFlipMode      (active_acvd_fps_table().skip_set_flip_mode_ea)
+#define kAddrMoveCtrlApproach     (active_acvd_fps_table().move_ctrl_approach_ea)
+#define kAddrMoveCtrlPostUpdate   (active_acvd_fps_table().move_ctrl_post_update_ea)
+#define kAddrMoveCtrlKickMove     (active_acvd_fps_table().move_ctrl_kick_move_ea)
+#define kAddrKickActionUpdate     (active_acvd_fps_table().kick_action_update_ea)
+#define kAddrBodyColEntry         (active_acvd_fps_table().body_col_entry_ea)
+#define kAddrDamageObjSetXform    (active_acvd_fps_table().damage_obj_set_xform_ea)
+#define kAddrDamageObjBaseSetXform (active_acvd_fps_table().damage_obj_base_set_xform_ea)
+#define kAddrDamageObjUpdate      (active_acvd_fps_table().damage_obj_update_ea)
+#define kAddrOwParamRateGetter    (active_acvd_fps_table().ow_param_rate_getter_ea)
+#define kVtOwParam                (active_acvd_fps_table().vt_ow_param)
+#define kAddrAcBehaviorTimerSet   (active_acvd_fps_table().ac_behavior_timer_set_ea)
+#define kAddrSubMoveCtrlUpdate    (active_acvd_fps_table().sub_move_ctrl_update_ea)
+#define kAddrSubMoveWrap1         (active_acvd_fps_table().sub_move_wrap1_ea)
+#define kAddrSubMoveWrap2         (active_acvd_fps_table().sub_move_wrap2_ea)
+#define kAddrSubMoveWrap3         (active_acvd_fps_table().sub_move_wrap3_ea)
+#define kAddrSubMoveWrap4         (active_acvd_fps_table().sub_move_wrap4_ea)
+#define kAddrEnemyBehavUpdate     (active_acvd_fps_table().enemy_behav_update_ea)
+#define kAddrEnemyWeaponTrig      (active_acvd_fps_table().enemy_weapon_trig_ea)
+#define kAddrEnemyBladeUpdate1    (active_acvd_fps_table().enemy_blade_update1_ea)
+#define kAddrEnemyBladeWrap0      (active_acvd_fps_table().enemy_blade_wrap0_ea)
+#define kAddrBladeHitShape1       (active_acvd_fps_table().blade_hit_shape1_ea)
+#define kAddrBladeHitShape2       (active_acvd_fps_table().blade_hit_shape2_ea)
+#define kAddrEnemyBladeUpdate2    (active_acvd_fps_table().enemy_blade_update2_ea)
+#define kAddrCamFollowUpdate1     (active_acvd_fps_table().cam_follow_update1_ea)
+#define kAddrCamFollowUpdate2     (active_acvd_fps_table().cam_follow_update2_ea)
+#define kAddrCamFollowUpdate3     (active_acvd_fps_table().cam_follow_update3_ea)
+#define kAddrCamCtrlUpdate        (active_acvd_fps_table().cam_ctrl_update_ea)
+#define kAddrUnacAiCaller1        (active_acvd_fps_table().unac_ai_caller1_ea)
+#define kAddrUnacAiCaller1Thunk   (active_acvd_fps_table().unac_ai_caller1_thunk_ea)
+#define kAddrUnacAiCaller2        (active_acvd_fps_table().unac_ai_caller2_ea)
+#define kAddrUnacAiCaller3        (active_acvd_fps_table().unac_ai_caller3_ea)
+#define kAddrUnacAiCaller3Thunk   (active_acvd_fps_table().unac_ai_caller3_thunk_ea)
+#define kAddrUnacTargetUpdate     (active_acvd_fps_table().unac_target_update_ea)
+#define kAddrUnacTargetThunk      (active_acvd_fps_table().unac_target_thunk_ea)
+#define kAddrAiTacticalVirtual    (active_acvd_fps_table().ai_tactical_virtual_ea)
+#define kAddrAiTacticalThunk      (active_acvd_fps_table().ai_tactical_thunk_ea)
+#define kAddrAcAiCtrlVirtual1     (active_acvd_fps_table().ac_ai_ctrl_virtual1_ea)
+#define kAddrAcAiCtrlVirtual2     (active_acvd_fps_table().ac_ai_ctrl_virtual2_ea)
+#define kAddrNetVsSceneThunk      (active_acvd_fps_table().net_vs_scene_thunk_ea)
+#define kAddrNetVsSceneUpdate     (active_acvd_fps_table().net_vs_scene_update_ea)
+#define kOffAcvdNetVsRateCtrlPtr  (active_acvd_fps_table().net_vs_rate_ctrl_ptr_off)
+#define kAddrCamLerp20Const       (active_acvd_fps_table().cam_lerp20_const_ea)
 constexpr uint32_t kCamLerp20Bits30    = 0x3E4CCCCDu;
-constexpr uint32_t kAddrCamLerp90Const = 0x01DDC44Cu;
+#define kAddrCamLerp90Const       (active_acvd_fps_table().cam_lerp90_const_ea)
 constexpr uint32_t kCamLerp90Bits30    = 0x3F666666u;
-constexpr uint32_t kAddrCamLerp10Const = 0x01DDC2E8u;
+#define kAddrCamLerp10Const       (active_acvd_fps_table().cam_lerp10_const_ea)
 constexpr uint32_t kCamLerp10Bits30    = 0x3DCCCCCDu;
-
-/* BLUS31194 v01.02 AppPad::Update (func_00F8B268) menu auto-repeat globals:
- *   0x01DF5590 = Pad.Repeat.Start    (stock 15 frames = 533 ms @ 30 FPS -> 31 @ 60 FPS)
- *   0x01DF5594 = Pad.Repeat.Interval (stock  5 frames = 200 ms @ 30 FPS -> 11 @ 60 FPS) */
-constexpr uint32_t kAddrPadRepeatStart    = 0x01DF5590u;
-constexpr uint32_t kAddrPadRepeatInterval = 0x01DF5594u;
+#define kAddrPadRepeatStart       (active_acvd_fps_table().pad_repeat_start_ea)
+#define kAddrPadRepeatInterval    (active_acvd_fps_table().pad_repeat_interval_ea)
 constexpr uint32_t kPadRepeatStart30      = 15u;
 constexpr uint32_t kPadRepeatInterval30   = 5u;
 
@@ -125,14 +118,25 @@ struct LiteralPatchState {
  *  - 0x01DD744C (0.01f):   exclusive reader func_00FBB310/00FBB41C (Body::SetTransform dirty gate) */
 std::mutex g_patch_mtx;
 LiteralPatchState g_literal_patches[] = {
-    { 0x01DC1C68u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "vd-havok-934958",   false, 0x3D088889u },
-    { 0x01DD3724u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "vd-havok-EA7F00",   false, 0x3D088889u },
-    { 0x01DC6414u, 0xBEB33333u, LiteralPatchKind::FfxParticleFade, "vd-ffx-fade-AA69A4", false, 0xBEB33333u },
-    { 0x01DC7D64u, 0x3F4CCCCDu, LiteralPatchKind::OwChargeDecay,   "vd-ow-decay",       false, 0x3F4CCCCDu },
-    { 0x01DC5EA0u, 0x3C23D70Au, LiteralPatchKind::EnemyVDrag01,    "vd-enemy-vdrag01",  false, 0x3C23D70Au },
-    { 0x01DC8A60u, 0x3C888889u, LiteralPatchKind::FfxFmodTeardown, "vd-ffx-fmod-B55018", false, 0x3C888889u },
-    { 0x01DD744Cu, 0x3C23D70Au, LiteralPatchKind::BodyDirtyEps,    "vd-body-dirty01",   false, 0x3C23D70Au },
+    { 0u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "vd-havok-934958",    false, 0x3D088889u },
+    { 0u, 0x3D088889u, LiteralPatchKind::HavokFixedStep,  "vd-havok-EA7F00",    false, 0x3D088889u },
+    { 0u, 0xBEB33333u, LiteralPatchKind::FfxParticleFade, "vd-ffx-fade-AA69A4", false, 0xBEB33333u },
+    { 0u, 0x3F4CCCCDu, LiteralPatchKind::OwChargeDecay,   "vd-ow-decay",        false, 0x3F4CCCCDu },
+    { 0u, 0x3C23D70Au, LiteralPatchKind::EnemyVDrag01,    "vd-enemy-vdrag01",   false, 0x3C23D70Au },
+    { 0u, 0x3C888889u, LiteralPatchKind::FfxFmodTeardown, "vd-ffx-fmod-B55018", false, 0x3C888889u },
+    { 0u, 0x3C23D70Au, LiteralPatchKind::BodyDirtyEps,    "vd-body-dirty01",    false, 0x3C23D70Au },
 };
+
+inline void sync_acvd_literal_patch_eas(const overed::SkuFpsTable& ft)
+{
+    g_literal_patches[0].ea = ft.lit_havok_step1_ea;
+    g_literal_patches[1].ea = ft.lit_havok_step2_ea;
+    g_literal_patches[2].ea = ft.lit_ffx_particle_fade_ea;
+    g_literal_patches[3].ea = ft.lit_ow_charge_decay_ea;
+    g_literal_patches[4].ea = ft.lit_enemy_vdrag01_ea;
+    g_literal_patches[5].ea = ft.lit_ffx_fmod_teardown_ea;
+    g_literal_patches[6].ea = ft.lit_body_dirty_eps_ea;
+}
 
 std::mutex              g_dt_mtx;
 acv::FpsDtEstimator     g_dt_est{};
@@ -1384,6 +1388,12 @@ void hook_blade_hitshape2(ppu_context* ctx) { guard_blade_hitshape_substep(ctx, 
 
 void fps_install_hooks()
 {
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acvd);
+    if (!sku.hooks_ready) return;
+    {
+        std::lock_guard<std::mutex> lk(g_patch_mtx);
+        sync_acvd_literal_patch_eas(sku.fps);
+    }
     acv::fps_register_title_sync(on_fps_toggle);
     ppu_register_function(kAddrDefaultFlip,        hook_default_flip);
     ppu_register_function(kAddrDefaultSetFlipMode, hook_default_set_flip_mode);

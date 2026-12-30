@@ -14,6 +14,7 @@
 #include <thread>
 
 #ifndef ACV_DEVTOOLS_UNIT_TEST
+#  include "overed_title.h"
 #  include "ps3emu/ppu_lift.h"
 #  include "acv_fps.h"
 #  include "acv_sortie_telemetry.h"
@@ -377,22 +378,19 @@ std::string devtools_format_telemetry_json(const DevTelemetrySample& s)
 
 namespace {
 
-constexpr uint32_t kAddrAppInstance     = 0x01F433C0u; /* App::GetInstance */
-constexpr uint32_t kAddrDebugSetting    = 0x01D12BCCu; /* g_DebugSetting */
-constexpr uint32_t kAddrScrIsMenuDebug  = 0x006EACCCu; /* GlobalScriptInterface::Scr_IsMenuDebug */
+inline const overed::SkuDevtoolsTable& active_acv_devtools_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acv).devtools;
+}
 
-/* AppSceneContext::CreateInitScene (0x006F7508) literal-pool override */
-constexpr uint32_t kInitSceneSlotPtr    = 0x01BC0294u;
-constexpr uint32_t kInitSceneOrigStr    = 0x0194BDF0u;
-constexpr uint32_t kInitSceneScratchVa  = 0x019465D0u;
-
-/* Verified .rodata addresses of viewer:/MapList.ini & viewer:/missionlist.ini */
-constexpr uint32_t kMapListPaths[] = {
-    0x0194F860u, 0x01950548u, 0x01951FB0u,
-};
-constexpr uint32_t kMissionListPaths[] = {
-    0x01949880u, 0x0194FD50u, 0x019502A0u, 0x01950B68u,
-};
+#define kAddrAppInstance     (active_acv_devtools_table().app_instance_ea)
+#define kAddrDebugSetting    (active_acv_devtools_table().debug_setting_ea)
+#define kAddrScrIsMenuDebug  (active_acv_devtools_table().scr_is_menu_debug_ea)
+#define kInitSceneSlotPtr    (active_acv_devtools_table().init_scene_slot_ptr_ea)
+#define kInitSceneOrigStr    (active_acv_devtools_table().init_scene_orig_str_ea)
+#define kInitSceneScratchVa  (active_acv_devtools_table().init_scene_scratch_va)
+#define kMapListPaths        (active_acv_devtools_table().map_list_paths)
+#define kMissionListPaths    (active_acv_devtools_table().mission_list_paths)
 
 constexpr size_t kNumFlags = sizeof(kDebugFlags) / sizeof(kDebugFlags[0]);
 
@@ -671,6 +669,8 @@ void read_active_scene_vtables(uint32_t& root_vt, uint32_t& child_vt, uint32_t& 
 
 void devtools_install_hooks()
 {
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acv);
+    if (!sku.hooks_ready || kAddrScrIsMenuDebug == 0u) return;
     if (env_truthy("ACV_MENU_DEBUG")) {
         g_dev.menu_debug_enabled.store(true, std::memory_order_release);
         ppu_register_function(kAddrScrIsMenuDebug, hook_scr_is_menu_debug);

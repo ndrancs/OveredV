@@ -8,6 +8,7 @@
 #include "acv_visual_clarity.h"
 #include "acvd_game_calls.h"
 #include "acvd_welcome.h"
+#include "overed_title.h"
 #include "ps3emu/ppu_lift.h"
 
 #include <algorithm>
@@ -63,33 +64,37 @@ namespace {
  *   List2D::MoveCursor [+0x6C] (0x004D0678)
  * - ListAxis (0x2C bytes): List1D Y=+0x30; List2D X=+0x40, Y=+0x6C
  */
-constexpr uint32_t kAddrAppMenuSystemPtr = 0x01F72A5Cu;
-constexpr uint32_t kAddrMgrTickFunc      = 0x012C55D4u;
+inline const overed::SkuDescriptor& active_acvd_ui_sku()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acvd);
+}
+#define kAddrAppMenuSystemPtr    (active_acvd_ui_sku().ui_mouse.app_menu_system_ptr_ea)
+#define kAddrMgrTickFunc         (active_acvd_ui_sku().ui_mouse.mgr_tick_fn_ea)
 constexpr uint32_t kMgrSubObjOffset      = 0x1F20u;
 constexpr uint32_t kMgrStackOffset       = 0x20u;
 constexpr uint32_t kMgrModalDlgOffset    = 0x2B4u;
 constexpr uint32_t kMgrModalPrioOffset   = 0x1ED8u;
 constexpr uint32_t kList2DYAxisOffset    = 0x6Cu;
 
-constexpr uint32_t kVtMessageBoxDialog      = 0x01C914A8u;
-constexpr uint32_t kVtOptionDialog          = 0x01CF1B68u; /* BLUS31194 v01.02 OptionDialog (Screen Settings) */
-constexpr uint32_t kVtWorldMissionMapDialog = 0x01C94510u; /* BLUS31194 v01.02 WorldMissionMapDialog */
-constexpr uint32_t kVtShortKeyGuide         = 0x01C90958u; /* BLUS31194 v01.02 ShortKeyGuide top/bottom bar */
-constexpr uint32_t kVtPaintBaseDialog       = 0x01C923E8u; /* BLUS31194 v01.02 Lua base dialog (dlg+0x174->scene) */
-constexpr uint32_t kVtGridCtrlEx            = 0x01C8C7E0u; /* BLUS31194 v01.02 GridCtrlEx */
-constexpr uint32_t kVtSceneScriptMessageMap = 0x01CA9620u; /* BLUS31194 v01.02 SceneScriptMessageMap */
-constexpr uint32_t kVtEmblemEditScene       = 0x01CB9240u; /* BLUS31194 v01.02 EmblemEditScene */
-constexpr uint32_t kVtDecalPasteScene       = 0x01CB7F98u; /* BLUS31194 v01.02 DecalPasteScene */
-constexpr uint32_t kVtSliderCtrl            = 0x01C8CEC8u;
-constexpr uint32_t kVtSubDialogContainer    = 0x01C8CFB0u;
-constexpr uint32_t kVtSubButton             = 0x01C8D028u;
-constexpr uint32_t kFnList2DGetCursorRect   = 0x004CBFC0u;
-constexpr uint32_t kFnList1DGetCursorRect   = 0x004CC380u;
-constexpr uint32_t kFnShortKeyGuideDraw     = 0x00519968u;
-constexpr uint32_t kFnEmblemEditUpdate      = 0x008D4918u;
-constexpr uint32_t kFnDecalPasteUpdate      = 0x008BF5B8u;
-constexpr uint32_t kTocMenuText             = 0x01DDCDF0u; /* BLUS31194 v01.02 CMenuText::GetText (0x00FDEFF4) TOC */
-constexpr uint32_t kAddrLockSightMgrUpdate  = 0x00CF8868u;
+#define kVtMessageBoxDialog      (active_acvd_ui_sku().ui_mouse.vt_message_box_dialog)
+#define kVtOptionDialog          (active_acvd_ui_sku().ui_mouse.vt_option_dialog)
+#define kVtWorldMissionMapDialog (active_acvd_ui_sku().ui_mouse.vt_world_mission_map_dialog)
+#define kVtShortKeyGuide         (active_acvd_ui_sku().ui_mouse.vt_short_key_guide)
+#define kVtPaintBaseDialog       (active_acvd_ui_sku().ui_mouse.vt_paint_base_dialog)
+#define kVtGridCtrlEx            (active_acvd_ui_sku().ui_mouse.vt_grid_ctrl_ex)
+#define kVtSceneScriptMessageMap (active_acvd_ui_sku().ui_mouse.vt_scene_script_message_map)
+#define kVtEmblemEditScene       (active_acvd_ui_sku().ui_mouse.vt_emblem_edit_scene)
+#define kVtDecalPasteScene       (active_acvd_ui_sku().ui_mouse.vt_decal_paste_scene)
+#define kVtSliderCtrl            (active_acvd_ui_sku().ui_mouse.vt_slider_ctrl)
+#define kVtSubDialogContainer    (active_acvd_ui_sku().ui_mouse.vt_sub_dialog_container)
+#define kVtSubButton             (active_acvd_ui_sku().ui_mouse.vt_sub_button)
+#define kFnList2DGetCursorRect   (active_acvd_ui_sku().ui_mouse.fn_list2d_get_cursor_rect_ea)
+#define kFnList1DGetCursorRect   (active_acvd_ui_sku().ui_mouse.fn_list1d_get_cursor_rect_ea)
+#define kFnShortKeyGuideDraw     (active_acvd_ui_sku().ui_mouse.fn_short_key_guide_draw_ea)
+#define kFnEmblemEditUpdate      (active_acvd_ui_sku().ui_mouse.fn_emblem_edit_update_ea)
+#define kFnDecalPasteUpdate      (active_acvd_ui_sku().ui_mouse.fn_decal_paste_update_ea)
+#define kTocMenuText             (active_acvd_ui_sku().ui_mouse.toc_menu_text)
+#define kAddrLockSightMgrUpdate  (active_acvd_ui_sku().ui_mouse.locksight_mgr_update_ea)
 
 constexpr unsigned kPadSquare = 0x8000u;
 constexpr unsigned kPadCross  = 0x4000u;
@@ -124,24 +129,26 @@ inline bool valid_guest_out_rect_ptr(uint32_t ea)
 
 inline bool valid_vtable_ptr(uint32_t vt)
 {
-    /* ELF .rodata vtable range in BLUS31194 v01.02 */
-    return vt >= 0x01C70000u && vt < 0x01D20000u && (vt & 3u) == 0u;
+    const auto& te = active_acvd_ui_sku().toc_elf;
+    return vt >= te.vtable_lo && vt < te.vtable_hi && (vt & 3u) == 0u;
 }
 
 inline bool valid_opd_ptr(uint32_t opd)
 {
-    /* ELF OPD range in BLUS31194 v01.02 */
-    return opd >= 0x01D27000u && opd < 0x01DA5000u && (opd & 3u) == 0u;
+    const auto& te = active_acvd_ui_sku().toc_elf;
+    return opd >= te.opd_lo && opd < te.opd_hi && (opd & 3u) == 0u;
 }
 
 inline bool valid_code_fn(uint32_t fn)
 {
-    return fn >= 0x00010000u && fn < 0x01A80000u;
+    const auto& te = active_acvd_ui_sku().toc_elf;
+    return fn >= te.code_lo && fn < te.code_hi;
 }
 
 inline bool valid_toc_ptr(uint32_t toc)
 {
-    return toc >= 0x01D00000u && toc < 0x02000000u;
+    const auto& te = active_acvd_ui_sku().toc_elf;
+    return toc >= te.toc_lo && toc < te.toc_hi;
 }
 
 inline float vm_read_f32(uint32_t ea)
@@ -3497,6 +3504,7 @@ void acv_locksight_mgr_update_hook(ppu_context* ctx)
 
 static void vd_ui_mouse_install_ppu_hooks()
 {
+    if (!active_acvd_ui_sku().hooks_ready) return;
     ppu_register_function(kAddrMgrTickFunc, acv_menu_mgr_tick_hook);
     ppu_register_function(kAddrLockSightMgrUpdate, acv_locksight_mgr_update_hook);
     ppu_register_function(kFnList2DGetCursorRect, acv_list2d_get_cursor_rect_hook);

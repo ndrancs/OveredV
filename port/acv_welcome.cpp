@@ -10,6 +10,7 @@
 #include <vector>
 
 #ifndef ACV_WELCOME_UNIT_TEST
+#  include "overed_title.h"
 #  include "ps3emu/ppu_lift.h"
 #  include "acv_game_calls.h"
 extern "C" {
@@ -221,6 +222,11 @@ int patch_welcome_tips_fmg(uint8_t* fmg_buf, size_t max_buf_bytes)
 
 namespace {
 
+inline const overed::SkuWelcomeTable& active_acv_welcome_table()
+{
+    return overed::active_sku_for_title(overed::TitleId::Acv).welcome;
+}
+
 void DRAIN_TRAMPOLINE(ppu_context* ctx)
 {
     while (g_trampoline_fn) {
@@ -230,7 +236,6 @@ void DRAIN_TRAMPOLINE(ppu_context* ctx)
     }
 }
 
-constexpr uint32_t kAddrWelcomeTipsInit = 0x00825E48u;
 constexpr uint32_t kGuestAddrLimit      = 0xD0000000u;
 constexpr size_t   kMaxWelcomeFmgScan   = 1024u * 1024u;
 
@@ -267,16 +272,17 @@ void close_boot_gate()
 
 void hook_boot_message_start(ppu_context* ctx)
 {
+    const auto& wt = active_acv_welcome_table();
     const uint64_t task = ctx->gpr[3];
     auto action = BootNagGate::Action::PassThrough;
     {
         std::lock_guard<std::mutex> lock(boot_nag_mutex);
         if (!skip_boot_nags.load() || !strictly_offline() ||
-            !guest_range(task, 0x20u) || vm_read32(task) != 0x01B4A240u) {
+            !guest_range(task, 0x20u) || vm_read32(task) != wt.vt_boot_msg_task) {
             boot_nag_gate.close();
         } else {
             const uint32_t desc = vm_read32(task + 0x1Cu);
-            if (!guest_range(desc, 0x10u) || vm_read32(desc) != 0x01B4A380u) {
+            if (!guest_range(desc, 0x10u) || vm_read32(desc) != wt.vt_boot_msg_desc) {
                 boot_nag_gate.close();
             } else {
                 action = boot_nag_gate.next(vm_read32(desc + 4u), vm_read32(desc + 0x0Cu));
@@ -306,10 +312,11 @@ void hook_welcome_tips_update(ppu_context* ctx)
     ACV_LIFTED_FN(00827E50)(ctx);
     DRAIN_TRAMPOLINE(ctx);
 
+    const auto& wt = active_acv_welcome_table();
     WelcomeSnapshot next;
-    if (guest_range(owner, 0xB4u) && vm_read32(owner) == 0x01B36AD8u) {
+    if (guest_range(owner, 0xB4u) && vm_read32(owner) == wt.vt_welcome_owner) {
         const uint32_t notice = vm_read32(owner + 0xB0u);
-        if (guest_range(notice, 0x3098u) && vm_read32(notice) == 0x01B36B60u) {
+        if (guest_range(notice, 0x3098u) && vm_read32(notice) == wt.vt_welcome_notice) {
             const uint32_t state = vm_read32(notice + 0x3088u);
             next.page_count = vm_read32(notice + 0x2E70u);
             next.current_page = vm_read32(notice + 0x3094u);
@@ -373,9 +380,12 @@ void hook_welcome_tips_init(ppu_context* ctx)
 
 void welcome_install_hooks()
 {
-    ppu_register_function(0x00986250u, hook_boot_message_start);
-    ppu_register_function(0x00827E50u, hook_welcome_tips_update);
-    ppu_register_function(kAddrWelcomeTipsInit, hook_welcome_tips_init);
+    const auto& sku = overed::active_sku_for_title(overed::TitleId::Acv);
+    if (!sku.hooks_ready) return;
+    const auto& wt = sku.welcome;
+    if (wt.boot_msg_start_ea)      ppu_register_function(wt.boot_msg_start_ea,      hook_boot_message_start);
+    if (wt.welcome_tips_update_ea) ppu_register_function(wt.welcome_tips_update_ea, hook_welcome_tips_update);
+    if (wt.welcome_tips_init_ea)   ppu_register_function(wt.welcome_tips_init_ea,   hook_welcome_tips_init);
 }
 
 #endif

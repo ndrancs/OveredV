@@ -69,10 +69,10 @@ static void test_setup_app_json_state_machine()
     assert(saw_title_acvd);
     app.set_title(overed::TitleId::Acv);
 
-    /* 1. Scan event populates ScanState cleanly */
+    /* 1. Scan event populates ScanState cleanly (including optional per-SKU serial/region/version) */
     app.handle_json_line(
-        R"({"type":"scan","disc":{"ok":true,"kind":"folder","path":"D:/ACV","message":"BLUS30516 ready"},)"
-        R"("eboot":{"ok":true,"status":"decrypted","elf_path":"EBOOT.elf","message":"Ready"},)"
+        R"({"type":"scan","disc":{"ok":true,"kind":"folder","path":"D:/ACV","sku_serial":"BLUS30516","region":"US","app_ver":"01.00","message":"BLUS30516 ready"},)"
+        R"("eboot":{"ok":true,"status":"decrypted","elf_path":"EBOOT.elf","detected_sku":"BLUS30516","detected_version":"01.03","message":"Ready"},)"
         R"("firmware":{"ok":true,"status":"ready","dev_flash":"fw","message":"28 SPRX"},)"
         R"("rpcs3":{"needed":false,"ok":true,"binary":"","message":"Not needed"},)"
         R"("compiler":{"ok":true,"message":"clang++ 20"},)"
@@ -80,7 +80,9 @@ static void test_setup_app_json_state_machine()
         R"("already_built":false,"can_build":true})");
     assert(app.scan.loaded);
     assert(app.scan.disc_ok && app.scan.disc_kind == "folder" && app.scan.disc_path == "D:/ACV");
+    assert(app.scan.disc_sku_serial == "BLUS30516" && app.scan.disc_region == "US" && app.scan.disc_app_ver == "01.00");
     assert(app.scan.eboot_ok && app.scan.eboot_path == "EBOOT.elf");
+    assert(app.scan.eboot_detected_sku == "BLUS30516" && app.scan.eboot_detected_ver == "01.03");
     assert(app.scan.fw_ok && app.scan.fw_path == "fw");
     assert(!app.scan.rpcs3_needed && app.scan.rpcs3_ok);
     assert(app.scan.compiler_ok && app.scan.can_build && !app.scan.already_built);

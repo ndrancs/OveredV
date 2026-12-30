@@ -1,4 +1,5 @@
 #include "acv_visual_clarity.h"
+#include "overed_sku.h"
 
 #include <algorithm>
 #include <atomic>
@@ -68,11 +69,30 @@ std::atomic<uint64_t> g_last_scan_frame{0u};
 std::atomic<bool>     g_ever_saw_scan{false};
 #endif
 
-constexpr uint64_t kFpScanGrade      = 0x732df126817cf0f3ull; /* ACV BLUS30516 v01.03 */
-constexpr uint64_t kFpScanGradeAcvd  = 0xc939086d8cffb56eull; /* ACVD BLUS31194 v01.02 (fp 0x0374C781) */
-constexpr uint64_t kFpLineNoise         = 0x05006a89be8e200full;
-constexpr uint64_t kFpMakeLineNoise     = 0xa46bf09fbdc2f91aull;
-constexpr uint64_t kFpMakeLineNoiseAcvd = 0x2b95d5ad7220c1d6ull; /* ACVD BLUS31194 v01.02 (VS 0x2d046510d8b3d887, 64x72 R32F line) */
+inline uint64_t fp_scan_grade_acv()
+{
+    return overed::sku_descriptor(overed::SkuId::AcvUs_BLUS30516).visual_clarity.fp_scan_grade;
+}
+inline uint64_t fp_scan_grade_acvd()
+{
+    return overed::sku_descriptor(overed::SkuId::AcvdUs_BLUS31194).visual_clarity.fp_scan_grade;
+}
+inline uint64_t fp_line_noise()
+{
+    return overed::sku_descriptor(overed::SkuId::AcvUs_BLUS30516).visual_clarity.fp_line_noise;
+}
+inline uint64_t fp_make_line_noise_acv()
+{
+    return overed::sku_descriptor(overed::SkuId::AcvUs_BLUS30516).visual_clarity.fp_make_line_noise;
+}
+inline uint64_t fp_make_line_noise_acvd()
+{
+    return overed::sku_descriptor(overed::SkuId::AcvdUs_BLUS31194).visual_clarity.fp_make_line_noise;
+}
+inline uint64_t fp_boost_distort()
+{
+    return overed::sku_descriptor(overed::SkuId::AcvUs_BLUS30516).visual_clarity.fp_boost_distort;
+}
 
 #ifndef ACV_VISUAL_CLARITY_UNIT_TEST
 /* Most-recent cache of ACVD's normal combat color-grade pass so Clean/Subtle/Monochrome
@@ -181,10 +201,10 @@ bool visual_clarity_is_scan_mode_draw(const ClarityDrawContext& ctx,
         ctx.rt_w < 1200u || ctx.rt_h < 680u) {
         return false;
     }
-    if (ctx.fp_hash64 == kFpScanGradeAcvd) {
+    if (ctx.fp_hash64 == fp_scan_grade_acvd()) {
         return is_acvd_scan_grade_fpk(fpk);
     }
-    if (ctx.fp_hash64 != kFpScanGrade) {
+    if (ctx.fp_hash64 != fp_scan_grade_acv()) {
         return false;
     }
     const float* k2  = &fpk[2 * 4];
@@ -200,7 +220,7 @@ bool visual_clarity_should_clip_damage_line(const ClaritySettings& cfg,
                                             const ClarityDrawContext& ctx)
 {
     if (cfg.distortion == ScreenDistortionMode::Vanilla) return false;
-    if ((ctx.fp_hash64 != kFpMakeLineNoise && ctx.fp_hash64 != kFpMakeLineNoiseAcvd) || ctx.blend != 0u) return false;
+    if ((ctx.fp_hash64 != fp_make_line_noise_acv() && ctx.fp_hash64 != fp_make_line_noise_acvd()) || ctx.blend != 0u) return false;
     if (ctx.rt_w != 64u || ctx.rt_h != 72u) return false;
     if (cfg.distortion == ScreenDistortionMode::Off) return true;
     /* Reduced (~35%): keep 1 of every 3 horizontal tear segments deterministically. */
@@ -240,11 +260,11 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
      *    Gauge_LWeapon / Gauge_RWeapon / Gauge_SWeapon) whose k[0] = 1.0 - ratio
      *    is the alpha-discard threshold! Zeroing or scaling k[0] freezes all 4
      *    circular FCS reticle quadrant meters at 100% full. */
-    constexpr uint64_t kFpBoostDistort    = 0x4c83462429063a85ull;
+    const uint64_t kFpBoostDistort = fp_boost_distort();
 
     if (cfg.scan_tint != ScanTintMode::Vanilla &&
         visual_clarity_is_scan_mode_draw(ctx, fpk, fpk_count)) {
-        if (ctx.fp_hash64 == kFpScanGradeAcvd) {
+        if (ctx.fp_hash64 == fp_scan_grade_acvd()) {
             /* ACVD BLUS31194 v01.02 Scan Mode pass (fp64=0xc939086d8cffb56e):
              * Lerp toward this frame's normal combat HDR grade pass (or captured baseline
              * neutral combat grade when invoked standalone) so Clean removes the heavy
@@ -374,7 +394,7 @@ bool visual_clarity_apply_draw(const ClaritySettings& cfg,
          *    fp64 = 0x05006a89be8e200f (fp 0x033D0801), 1280x720, blend=0, fpk_count >= 8.
          *    k[0..2, 4] = [R_shift, G_shift, B_shift, static_weight], k[5]=[1,0,0,0],
          *    k[6]=[-0.5,0,0,0], k[7]=[contrast,0,0,0]. Preserve literals k[5]/k[6]. */
-        if (ctx.fp_hash64 == kFpLineNoise &&
+        if (ctx.fp_hash64 == fp_line_noise() &&
             ctx.blend == 0u &&
             ctx.rt_w >= 1200u && ctx.rt_h >= 680u &&
             fpk_count >= 8) {
@@ -513,7 +533,7 @@ void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
     if (info->blend == 0u &&
         info->rt_w >= 1200u && info->rt_h >= 680u &&
         info->fpk && info->fpk_count >= 13) {
-        if (info->fp_hash64 == kFpScanGradeAcvd) {
+        if (info->fp_hash64 == fp_scan_grade_acvd()) {
             if (is_acvd_scan_grade_fpk(info->fpk)) {
                 g_last_scan_frame.store(info->frame, std::memory_order_relaxed);
                 g_ever_saw_scan.store(true, std::memory_order_release);
@@ -521,7 +541,7 @@ void rsx_draw_hook(void* /*user*/, rsx_d3d12_draw_info* info)
                 std::memcpy(g_acvd_normal_grade_k, info->fpk, sizeof(g_acvd_normal_grade_k));
                 g_has_acvd_normal_grade = true;
             }
-        } else if (info->fp_hash64 == kFpScanGrade) {
+        } else if (info->fp_hash64 == fp_scan_grade_acv()) {
             const float* k2  = &info->fpk[2 * 4];
             const float* k11 = &info->fpk[11 * 4];
             if ((k2[3] > 0.35f) && (k11[0] < -0.25f) && (k11[2] > k11[0] + 0.15f)) {

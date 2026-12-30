@@ -35,10 +35,8 @@ struct MoLayout {
 
 inline MoLayout active_mo_layout()
 {
-    if (overed::active_title_from_env() == overed::TitleId::Acvd) {
-        return { 0x02235D64u, 0x98u };
-    }
-    return { 0x02157EA0u, 0xA0u };
+    const overed::SkuDescriptor& sku = overed::active_sku_from_env();
+    return { sku.mo_sync.mgr_ptr_ea, sku.mo_sync.ring_off };
 }
 
 constexpr uint32_t kGuestMinPtr      = 0x00010000u;
