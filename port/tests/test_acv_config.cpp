@@ -607,6 +607,69 @@ void test_4k_filters_and_reticle_config(const fs::path& tmp)
         assert(g_set_env["ACV_60FPS"] == "1");
         assert(g_set_env["ACV_SP_60FPS"] == "1");
 
+        /* OVCP (0x4F56) / OVCA (0x4F57) v1 competitive wire codec & agreed FPS tier lock (#50). */
+        {
+            acv::CompetitiveRoomRuleset rs;
+            rs.allowed_fps_tiers = acv::kCompetitiveFps30; // Strict 30 Hz tournament room
+            rs.rule_flags = acv::kCompetitiveDefaultRules;
+            for (int i = 0; i < 20; ++i) rs.regulation_sha1[i] = static_cast<uint8_t>(0xA0 + i);
+            uint8_t rs_blob[acv::kCompetitiveWireBlobLen] = {};
+            assert(acv::encode_competitive_ruleset(rs, rs_blob));
+            assert(rs_blob[0] == 'O' && rs_blob[1] == 'V' && rs_blob[2] == 'C' && rs_blob[3] == 'P');
+            acv::CompetitiveRoomRuleset rs_dec;
+            assert(acv::decode_competitive_ruleset(rs_blob, sizeof(rs_blob), rs_dec));
+            assert(rs_dec.allowed_fps_tiers == acv::kCompetitiveFps30);
+            assert(rs_dec.rule_flags == acv::kCompetitiveDefaultRules);
+            assert(std::memcmp(rs_dec.regulation_sha1, rs.regulation_sha1, 20) == 0);
+
+            /* 120 FPS bit (0x08) must be rejected by OVCP v1 encoder & decoder. */
+            acv::CompetitiveRoomRuleset bad_rs = rs;
+            bad_rs.allowed_fps_tiers = 0x08;
+            assert(!acv::encode_competitive_ruleset(bad_rs, rs_blob));
+            rs_blob[5] = 0x08;
+            assert(!acv::decode_competitive_ruleset(rs_blob, sizeof(rs_blob), rs_dec));
+
+            /* Applying 30 Hz room ruleset steps a 90 FPS user down to 30 FPS and locks FOV/Scan/Reticle. */
+            cfg.fps_60 = true;
+            cfg.fps_90 = true;
+            cfg.fov_offset = 20;
+            cfg.scan_tint = 3;
+            cfg.reticle_style = acv::ReticleStyle::Crosshair;
+            cfg.reticle_opacity = 80;
+            acv::apply_competitive_room_ruleset(cfg, &rs);
+            assert(acv::effective_target_fps(cfg) == 30);
+            assert(!acv::effective_60fps(cfg));
+            assert(acv::effective_fov_offset(cfg) == 0);
+            assert(acv::effective_scan_tint(cfg) == 0);
+            assert(acv::effective_reticle_opacity(cfg) == 0);
+
+            auto att = acv::build_competitive_attestation(cfg, rs.regulation_sha1, false);
+            assert(att.active_fps == 30 && att.fov_offset == 0 && att.scan_tint == 0 && !att.reticle_visible);
+            uint8_t att_blob[acv::kCompetitiveWireBlobLen] = {};
+            acv::encode_competitive_attestation(att, att_blob);
+            assert(att_blob[0] == 'O' && att_blob[1] == 'V' && att_blob[2] == 'C' && att_blob[3] == 'A');
+            acv::CompetitiveMemberAttestation att_dec;
+            assert(acv::decode_competitive_attestation(att_blob, sizeof(att_blob), att_dec));
+            assert(att_dec.active_fps == 30 && att_dec.fov_offset == 0 && att_dec.scan_tint == 0 && !att_dec.reticle_visible);
+            assert(std::memcmp(att_dec.regulation_sha1, rs.regulation_sha1, 20) == 0);
+
+            /* Applying 60 Hz-only room ruleset steps a 90 FPS user down to 60 FPS and a 30 FPS user up to 60 FPS. */
+            rs.allowed_fps_tiers = acv::kCompetitiveFps60;
+            acv::apply_competitive_room_ruleset(cfg, &rs);
+            assert(acv::effective_target_fps(cfg) == 60);
+            cfg.fps_60 = false;
+            cfg.fps_90 = false;
+            assert(acv::effective_target_fps(cfg) == 60);
+            assert(acv::effective_60fps(cfg));
+
+            /* Clearing ruleset restores user settings. */
+            cfg.fps_60 = true;
+            cfg.fps_90 = false;
+            acv::apply_competitive_room_ruleset(cfg, nullptr);
+            assert(!cfg.competitive_rules_locked);
+            assert(acv::effective_fov_offset(cfg) == 20);
+        }
+
         /* ReticleStyle::Off forces opacity 0; new reticle_style & overlay_pad_shortcut round-trip cleanly. */
         cfg.competitive_rules_locked = false;
         cfg.online_without_psnr = false;

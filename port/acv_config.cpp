@@ -2277,19 +2277,43 @@ bool is_competitive_online(const LauncherConfig& cfg)
     return is_online_session(cfg);
 }
 
-bool effective_60fps(const LauncherConfig& cfg)
+static int desired_unclamped_target_fps(const LauncherConfig& cfg)
 {
-    /* 60+ FPS uses dynamic-dt physics parity and remains available online;
-     * is_competitive_online() gates DevTools, FOV, and visual clarity only. */
-    return cfg.fps_60;
+    if (!cfg.fps_60) return 30;
+    if (cfg.fps_120) return is_online_session(cfg) ? 90 : 120;
+    if (cfg.fps_90)  return 90;
+    return 60;
 }
 
 int effective_target_fps(const LauncherConfig& cfg)
 {
-    if (!effective_60fps(cfg)) return 30;
-    if (cfg.fps_120) return is_online_session(cfg) ? 90 : 120;
-    if (cfg.fps_90)  return 90;
-    return 60;
+    int fps = desired_unclamped_target_fps(cfg);
+    if (is_competitive_online(cfg)) {
+        if (fps > 90) fps = 90;
+        const uint8_t mask = cfg.competitive_fps_mask & kCompetitiveFpsOnlineAll;
+        if (mask != 0) {
+            auto allowed = [&](int candidate) -> bool {
+                if (candidate == 30) return (mask & kCompetitiveFps30) != 0;
+                if (candidate == 60) return (mask & kCompetitiveFps60) != 0;
+                if (candidate == 90) return (mask & kCompetitiveFps90) != 0;
+                return false;
+            };
+            if (!allowed(fps)) {
+                /* Prefer stepping down to the nearest allowed tier first, then up if needed. */
+                if (fps >= 90 && allowed(60)) fps = 60;
+                else if (fps >= 60 && allowed(30)) fps = 30;
+                else if (allowed(60)) fps = 60;
+                else if (allowed(90)) fps = 90;
+                else fps = 30;
+            }
+        }
+    }
+    return fps;
+}
+
+bool effective_60fps(const LauncherConfig& cfg)
+{
+    return effective_target_fps(cfg) >= 60;
 }
 
 int effective_vblank_mhz(const LauncherConfig& cfg)
@@ -2314,22 +2338,120 @@ bool effective_120fps(const LauncherConfig& cfg)
 
 int effective_fov_offset(const LauncherConfig& cfg)
 {
-    if (is_competitive_online(cfg)) return 0;
+    if (is_competitive_online(cfg)) {
+        if (cfg.competitive_rule_flags == 0 || (cfg.competitive_rule_flags & kCompetitiveRuleVanillaFov) != 0)
+            return 0;
+    }
     return std::clamp(cfg.fov_offset, -10, 25);
 }
 
 int effective_scan_tint(const LauncherConfig& cfg)
 {
-    if (is_competitive_online(cfg)) return 0;
+    if (is_competitive_online(cfg)) {
+        if (cfg.competitive_rule_flags == 0 || (cfg.competitive_rule_flags & kCompetitiveRuleVanillaScan) != 0)
+            return 0;
+    }
     return std::clamp(cfg.scan_tint, 0, 3);
 }
 
 int effective_reticle_opacity(const LauncherConfig& cfg)
 {
-    if (is_competitive_online(cfg)) return 0;
+    if (is_competitive_online(cfg)) {
+        if (cfg.competitive_rule_flags == 0 || (cfg.competitive_rule_flags & kCompetitiveRuleReticleOff) != 0)
+            return 0;
+    }
     if (cfg.reticle_style == ReticleStyle::Off) return 0;
     if (cfg.reticle_opacity <= 0) return 0;
     return std::clamp(cfg.reticle_opacity, 25, 100);
+}
+
+bool encode_competitive_ruleset(const CompetitiveRoomRuleset& rs, uint8_t out_blob[kCompetitiveWireBlobLen])
+{
+    if (!out_blob) return false;
+    constexpr uint8_t kKnownRules = kCompetitiveRuleVanillaFov | kCompetitiveRuleVanillaScan |
+                                    kCompetitiveRuleReticleOff | kCompetitiveRuleRequireRegHash |
+                                    kCompetitiveRuleAllowStockRpcs3;
+    if (rs.allowed_fps_tiers == 0 || (rs.allowed_fps_tiers & ~kCompetitiveFpsOnlineAll) != 0) return false;
+    if ((rs.rule_flags & ~kKnownRules) != 0) return false;
+    out_blob[0] = 'O'; out_blob[1] = 'V'; out_blob[2] = 'C'; out_blob[3] = 'P';
+    out_blob[4] = 1;
+    out_blob[5] = rs.allowed_fps_tiers;
+    out_blob[6] = rs.rule_flags;
+    out_blob[7] = 0;
+    std::memcpy(out_blob + 8, rs.regulation_sha1, 20);
+    return true;
+}
+
+bool decode_competitive_ruleset(const uint8_t* data, size_t len, CompetitiveRoomRuleset& out)
+{
+    if (!data || len != kCompetitiveWireBlobLen) return false;
+    if (data[0] != 'O' || data[1] != 'V' || data[2] != 'C' || data[3] != 'P' || data[4] != 1 || data[7] != 0)
+        return false;
+    constexpr uint8_t kKnownRules = kCompetitiveRuleVanillaFov | kCompetitiveRuleVanillaScan |
+                                    kCompetitiveRuleReticleOff | kCompetitiveRuleRequireRegHash |
+                                    kCompetitiveRuleAllowStockRpcs3;
+    if (data[5] == 0 || (data[5] & ~kCompetitiveFpsOnlineAll) != 0) return false;
+    if ((data[6] & ~kKnownRules) != 0) return false;
+    out.allowed_fps_tiers = data[5];
+    out.rule_flags = data[6];
+    std::memcpy(out.regulation_sha1, data + 8, 20);
+    return true;
+}
+
+void apply_competitive_room_ruleset(LauncherConfig& cfg, const CompetitiveRoomRuleset* rs)
+{
+    if (!rs) {
+        cfg.competitive_rules_locked = false;
+        cfg.competitive_fps_mask = 0;
+        cfg.competitive_rule_flags = 0;
+        return;
+    }
+    cfg.competitive_rules_locked = true;
+    cfg.competitive_fps_mask = rs->allowed_fps_tiers & kCompetitiveFpsOnlineAll;
+    cfg.competitive_rule_flags = rs->rule_flags;
+}
+
+CompetitiveMemberAttestation build_competitive_attestation(
+    const LauncherConfig& cfg, const uint8_t reg_sha1[20], bool modded_or_devtools)
+{
+    CompetitiveMemberAttestation ca;
+    ca.active_fps = static_cast<uint8_t>(std::clamp(effective_target_fps(cfg), 0, 255));
+    ca.fov_offset = static_cast<int8_t>(std::clamp(effective_fov_offset(cfg), -128, 127));
+    ca.scan_tint = static_cast<uint8_t>(std::clamp(effective_scan_tint(cfg), 0, 3));
+    ca.reticle_visible = effective_reticle_opacity(cfg) > 0;
+    ca.modded_or_devtools = modded_or_devtools;
+    if (reg_sha1) std::memcpy(ca.regulation_sha1, reg_sha1, 20);
+    return ca;
+}
+
+void encode_competitive_attestation(const CompetitiveMemberAttestation& ca, uint8_t out_blob[kCompetitiveWireBlobLen])
+{
+    if (!out_blob) return;
+    out_blob[0] = 'O'; out_blob[1] = 'V'; out_blob[2] = 'C'; out_blob[3] = 'A';
+    out_blob[4] = 1;
+    out_blob[5] = ca.active_fps;
+    out_blob[6] = static_cast<uint8_t>(ca.fov_offset);
+    uint8_t vf = static_cast<uint8_t>(ca.scan_tint & 0x0Fu);
+    if (ca.reticle_visible) vf |= 0x10u;
+    if (ca.modded_or_devtools) vf |= 0x20u;
+    out_blob[7] = vf;
+    std::memcpy(out_blob + 8, ca.regulation_sha1, 20);
+}
+
+bool decode_competitive_attestation(const uint8_t* data, size_t len, CompetitiveMemberAttestation& out)
+{
+    if (!data || len != kCompetitiveWireBlobLen) return false;
+    if (data[0] != 'O' || data[1] != 'V' || data[2] != 'C' || data[3] != 'A' || data[4] != 1)
+        return false;
+    const uint8_t vf = data[7];
+    if ((vf & ~0x3Fu) != 0 || (vf & 0x0Fu) > 3) return false;
+    out.active_fps = data[5];
+    out.fov_offset = static_cast<int8_t>(data[6]);
+    out.scan_tint = vf & 0x0Fu;
+    out.reticle_visible = (vf & 0x10u) != 0;
+    out.modded_or_devtools = (vf & 0x20u) != 0;
+    std::memcpy(out.regulation_sha1, data + 8, 20);
+    return true;
 }
 
 bool is_directory_writable_probe(const std::string& dir)

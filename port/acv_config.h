@@ -266,7 +266,9 @@ struct LauncherConfig {
     bool        discord_rpc = true;      // optional local Discord IPC Rich Presence (silent no-op if absent)
     bool        share_map_region = true; // opt-in coarse regional dot on live server tactical map
     bool        online_without_psnr = false; // runtime-only: preserve PS3_NET_ONLINE=1 without PSNR_SERVER
-    bool        competitive_rules_locked = false; // runtime-only: reserved for future server/community rulesets
+    bool        competitive_rules_locked = false; // runtime-only: active server/room competitive ruleset lock
+    uint8_t     competitive_fps_mask = 0; // runtime-only: 0=any online tier (30/60/90), else OVCP bitmask (0x01=30,0x02=60,0x04=90)
+    uint8_t     competitive_rule_flags = 0; // runtime-only: 0=lock all (FOV/Scan/Reticle), else explicit OVCP rule_flags
     bool        user_rsx_aspect_override = false; // runtime-only: preserve explicit RSX_ASPECT env var
 
     // Keyboard, mouse & gyro controls (persisted in acv_launcher.ini)
@@ -486,6 +488,45 @@ int effective_fov_offset(const LauncherConfig& cfg);
 int effective_scan_tint(const LauncherConfig& cfg);
 // Effective mouse aim reticle opacity (0 when Off or under competitive rules, else 25..100).
 int effective_reticle_opacity(const LauncherConfig& cfg);
+
+// OveredLink Competitive Room Ruleset & Attestation wire codec v1 (OVCP 0x4F56 / OVCA 0x4F57, 28 bytes).
+constexpr uint32_t kCompetitiveRoomFlag            = 0x20000000u;
+constexpr uint16_t kAttrCompetitiveRuleset         = 0x4F56u;
+constexpr uint16_t kAttrCompetitiveAttest          = 0x4F57u;
+constexpr size_t   kCompetitiveWireBlobLen         = 28;
+constexpr uint8_t  kCompetitiveFps30               = 0x01u;
+constexpr uint8_t  kCompetitiveFps60               = 0x02u;
+constexpr uint8_t  kCompetitiveFps90               = 0x04u;
+constexpr uint8_t  kCompetitiveFpsOnlineAll        = 0x07u;
+constexpr uint8_t  kCompetitiveRuleVanillaFov      = 0x01u;
+constexpr uint8_t  kCompetitiveRuleVanillaScan     = 0x02u;
+constexpr uint8_t  kCompetitiveRuleReticleOff      = 0x04u;
+constexpr uint8_t  kCompetitiveRuleRequireRegHash  = 0x08u;
+constexpr uint8_t  kCompetitiveRuleAllowStockRpcs3 = 0x10u;
+constexpr uint8_t  kCompetitiveDefaultRules        = 0x0Fu;
+
+struct CompetitiveRoomRuleset {
+    uint8_t allowed_fps_tiers = kCompetitiveFpsOnlineAll;
+    uint8_t rule_flags = kCompetitiveDefaultRules;
+    uint8_t regulation_sha1[20] = {};
+};
+
+struct CompetitiveMemberAttestation {
+    uint8_t active_fps = 30;
+    int8_t  fov_offset = 0;
+    uint8_t scan_tint = 0;
+    bool    reticle_visible = false;
+    bool    modded_or_devtools = false;
+    uint8_t regulation_sha1[20] = {};
+};
+
+bool encode_competitive_ruleset(const CompetitiveRoomRuleset& rs, uint8_t out_blob[kCompetitiveWireBlobLen]);
+bool decode_competitive_ruleset(const uint8_t* data, size_t len, CompetitiveRoomRuleset& out);
+void apply_competitive_room_ruleset(LauncherConfig& cfg, const CompetitiveRoomRuleset* rs);
+CompetitiveMemberAttestation build_competitive_attestation(
+    const LauncherConfig& cfg, const uint8_t reg_sha1[20] = nullptr, bool modded_or_devtools = false);
+void encode_competitive_attestation(const CompetitiveMemberAttestation& ca, uint8_t out_blob[kCompetitiveWireBlobLen]);
+bool decode_competitive_attestation(const uint8_t* data, size_t len, CompetitiveMemberAttestation& out);
 
 // Initialize config paths from base_savedata_dir (e.g. getenv("PS3_SAVEDATA_ROOT")).
 // Loads acv_launcher.ini if present and scans save profiles.
