@@ -235,6 +235,7 @@ set(OVERED_CORE_SOURCES
     acv_save_pvp.cpp
     acv_save_backup.cpp
     acv_share_codes.cpp
+    acv_sortie_telemetry.cpp
     acv_cjk_font.cpp
     acv_i18n.cpp
     acv_overlay_d3d12.c

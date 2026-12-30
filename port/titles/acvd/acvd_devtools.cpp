@@ -20,6 +20,7 @@
 #  include "ps3emu/ppu_lift.h"
 #  include "vm.h"
 #  include "acv_fps.h"
+#  include "acv_sortie_telemetry.h"
 extern "C" {
 extern uint8_t* vm_base;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
@@ -717,6 +718,11 @@ void devtools_prework()
             g_dev.telemetry_interval_ms = static_cast<uint64_t>(std::clamp(ms, 16u, 10000u));
         }
     }
+    acv::sortie_telemetry_init_from_env(acv::SortieTitleId::Acvd, online_locked,
+                                        static_cast<uint32_t>(acv::fps_get_target_vblank_mhz()));
+    if (acv::sortie_telemetry_env_active()) {
+        g_dev.telemetry_active.store(true, std::memory_order_release);
+    }
 }
 
 void devtools_on_flip(bool online_locked, bool fps60_active, float measured_fps, uint64_t flip_gen)
@@ -739,6 +745,21 @@ void devtools_on_flip(bool online_locked, bool fps60_active, float measured_fps,
             } else {
                 should_sleep_pause = true;
             }
+        }
+
+        if (acv::sortie_telemetry_env_active()) {
+            uint32_t rvt = 0u, cvt = 0u, svt = 0u;
+            read_active_scene_vtables(rvt, cvt, svt);
+            const float lpos[3] = { 0.0f, 0.0f, 0.0f };
+            const float lvel[3] = { g_dev.live.vx, g_dev.live.vy, g_dev.live.vz };
+            const float cpos[3] = { g_dev.live.cam_x, g_dev.live.cam_y, g_dev.live.cam_z };
+            acv::sortie_telemetry_record_live_flip(
+                flip_gen, now * 1000ull,
+                g_dev.live.dt > 0.0f ? g_dev.live.dt : (measured_fps > 1.0f ? 1.0f / measured_fps : 1.0f / 60.0f),
+                cvt ? cvt : rvt,
+                g_dev.live.has_move_ctrl, g_dev.live.move_ctrl_va, lpos, lvel,
+                g_dev.live.has_camera, cpos, g_dev.live.cam_fov_deg, g_dev.live.cam_aspect,
+                g_dev.live.last_col_vclose, g_dev.live.kick_frames);
         }
 
         const bool want_log = (g_dev.telemetry_fp != nullptr) || g_dev.telemetry_stderr;

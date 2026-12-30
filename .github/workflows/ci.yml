@@ -137,6 +137,8 @@ jobs:
           /tmp/test_acv_utf8_cjk
           clang++ $FLAGS -pthread port/tests/test_acv_i18n.cpp port/acv_i18n.cpp port/acv_cjk_font.cpp port/acv_config.cpp -o /tmp/test_acv_i18n
           /tmp/test_acv_i18n
+          clang++ $FLAGS port/tests/test_acv_sortie_telemetry.cpp port/acv_sortie_telemetry.cpp -o /tmp/test_acv_sortie_telemetry
+          /tmp/test_acv_sortie_telemetry
           clang++ -std=c++20 -Wall -Wextra -Werror -O1 -Iport $(sdl2-config --cflags) port/overedv_setup_gui.cpp port/acv_cjk_font.cpp port/acv_i18n.cpp $(sdl2-config --libs) -o /tmp/overedv-setup
           /tmp/overedv-setup --help >/dev/null
 
@@ -326,6 +328,8 @@ jobs:
           Run-Checked .\test_acv_utf8_cjk.exe @()
           Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_i18n.cpp", "port/acv_i18n.cpp", "port/acv_cjk_font.cpp", "port/acv_config.cpp", "/Fe:test_acv_i18n.exe"))
           Run-Checked .\test_acv_i18n.exe @()
+          Run-Checked cl ($flags + @("/WX", "port/tests/test_acv_sortie_telemetry.cpp", "port/acv_sortie_telemetry.cpp", "/Fe:test_acv_sortie_telemetry.exe"))
+          Run-Checked .\test_acv_sortie_telemetry.exe @()
 
       - name: Build and run Win32 native geometry runner unit tests (clang-cl)
         run: |
