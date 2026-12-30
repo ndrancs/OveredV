@@ -1650,6 +1650,7 @@ class TestOveredvBuilder(unittest.TestCase):
             (fake_ps3 / "runtime" / "prx").mkdir(parents=True)
             (fake_ps3 / "runtime" / "ppu" / "game_module.c").write_text("int gm;\n", encoding="utf-8")
             (fake_ps3 / "runtime" / "ppu" / "game_libc.c").write_text("int gl;\n", encoding="utf-8")
+            (fake_ps3 / "runtime" / "ppu" / "game_libc_kernel32.def").write_text("LIBRARY kernel32\n", encoding="utf-8")
 
             for title_key, exp_edge_ea in (("acv", "0x01A25580u"), ("acvd", "0x01B8CC00u")):
                 tdir = ob.title_work_root(data_dir, title_key)
@@ -1674,7 +1675,7 @@ class TestOveredvBuilder(unittest.TestCase):
                             Path(cmd[idx + 1]).write_bytes(b"OBJ")
                         elif tok.startswith("/Fo") and len(tok) > 3:
                             Path(tok[3:]).write_bytes(b"OBJ")
-                        elif tok.startswith("/OUT:") and len(tok) > 5:
+                        elif tok.lower().startswith("/out:") and len(tok) > 5:
                             Path(tok[5:]).write_bytes(b"DLL")
                     return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -1683,7 +1684,7 @@ class TestOveredvBuilder(unittest.TestCase):
                     for idx, tok in enumerate(cmd):
                         if tok == "-o" and idx + 1 < len(cmd):
                             Path(cmd[idx + 1]).write_bytes(b"SO")
-                        elif tok.startswith("/OUT:") and len(tok) > 5:
+                        elif tok.lower().startswith("/out:") and len(tok) > 5:
                             Path(tok[5:]).write_bytes(b"DLL")
 
                 em = ob.Emitter(json_mode=False)
